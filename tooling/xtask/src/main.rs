@@ -34,6 +34,7 @@ mod artifacts;
 mod bench;
 mod config;
 mod driver;
+mod ide;
 mod pgo;
 
 const DEFAULT_GDB_PORT: u16 = 1234;
@@ -650,59 +651,70 @@ fn build_platform(
     offline: bool,
     kernel_features: &[String],
 ) -> Result<BootArtifact, String> {
-    let output = artifact_root(root, plan, release);
-    create_dir_all(&output)
-        .map_err(|err| format!("failed to create {}: {err}", output.display()))?;
+    let ide_output = std::sync::Mutex::new(Vec::new());
+    if let Err(error) = ide::refresh(root, offline, &[]) {
+        eprintln!("warning: cannot update rust-analyzer project: {error}");
+    }
+    let result = (|| {
+        let output = artifact_root(root, plan, release);
+        create_dir_all(&output)
+            .map_err(|err| format!("failed to create {}: {err}", output.display()))?;
 
-    println!("==> building kernel");
-    let kernel_artifact = build_kernel(root, plan, release, offline, kernel_features)?;
+        println!("==> building kernel");
+        let kernel_artifact = build_kernel(root, plan, release, offline, kernel_features, &ide_output)?;
 
-    println!("==> generating kernel SDK");
-    let sdk = create_kernel_sdk(root, plan, release)?;
+        println!("==> generating kernel SDK");
+        let sdk = create_kernel_sdk(root, plan, release)?;
 
-    println!("==> building drivers");
-    let mut drivers = resolve_all(root, plan, &sdk, release, offline)?;
+        println!("==> building drivers");
+        let mut drivers = resolve_all(root, plan, &sdk, release, offline, &ide_output)?;
 
-    println!("==> publishing drivers");
-    publish_drivers(&output, &mut drivers)?;
-    let debug_search_paths = vec![output.join("drivers")];
+        println!("==> publishing drivers");
+        publish_drivers(&output, &mut drivers)?;
+        let debug_search_paths = vec![output.join("drivers")];
 
-    println!("==> writing boot package manifest");
-    let package_manifest = write_boot_package_manifest(&output, &drivers)?;
+        println!("==> writing boot package manifest");
+        let package_manifest = write_boot_package_manifest(&output, &drivers)?;
 
-    println!("==> building bootloader-visible kernel stub");
-    let stub = build_stub(root, plan, release, &kernel_artifact, &package_manifest)?;
+        println!("==> building bootloader-visible kernel stub");
+        let stub = build_stub(root, plan, release, &kernel_artifact, &package_manifest, &ide_output)?;
 
-    println!("==> creating UEFI boot image");
-    let image_path = output.join("image").join(&plan.bootloader.output);
-    let image = create_uefi_image(ImageRequest {
-        workspace_root: root,
-        platform_id: &plan.id,
-        stub: &stub.executable,
-        output: &image_path,
-        release,
-        offline,
-        bootloader: &plan.bootloader.spec,
-    })?;
+        println!("==> creating UEFI boot image");
+        let image_path = output.join("image").join(&plan.bootloader.output);
+        let image = create_uefi_image(ImageRequest {
+            workspace_root: root,
+            platform_id: &plan.id,
+            stub: &stub.executable,
+            output: &image_path,
+            release,
+            offline,
+            bootloader: &plan.bootloader.spec,
+        })?;
 
-    let boot = BootArtifact { image };
+        let boot = BootArtifact { image };
 
-    println!("==> writing artifact manifest");
-    publish_artifact_manifest(
-        plan,
-        release,
-        &output,
-        &kernel_artifact,
-        &sdk,
-        &drivers,
-        &stub,
-        &boot,
-        &debug_search_paths,
-    )?;
+        println!("==> writing artifact manifest");
+        publish_artifact_manifest(
+            plan,
+            release,
+            &output,
+            &kernel_artifact,
+            &sdk,
+            &drivers,
+            &stub,
+            &boot,
+            &debug_search_paths,
+        )?;
 
-    let metadata = output.join("pgo.json");
-    if metadata.exists() { remove_file(metadata).map_err(|error| error.to_string())?; }
-    Ok(boot)
+        let metadata = output.join("pgo.json");
+        if metadata.exists() { remove_file(metadata).map_err(|error| error.to_string())?; }
+        Ok(boot)
+    })();
+    let observations = ide_output.into_inner().unwrap_or_default();
+    if let Err(error) = ide::refresh(root, offline, &observations) {
+        eprintln!("warning: cannot update rust-analyzer project: {error}");
+    }
+    result
 }
 fn artifact_root(root: &Path, plan: &BuildPlan, release: bool) -> PathBuf {
     var_os("RUSTOS_PGO_ARTIFACT_ROOT")
@@ -776,6 +788,7 @@ fn build_kernel(
     release: bool,
     offline: bool,
     extra_features: &[String],
+    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<KernelArtifact, String> {
     let mut kernel = kernel_command(root, plan, release, offline, extra_features, "build")?;
     kernel.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
@@ -786,6 +799,7 @@ fn build_kernel(
         &plan.kernel.binary,
         "exe",
         "building PE kernel",
+        ide_output,
     )?;
     let output = artifact_root(root, plan, release).join("kernel");
     let published = output.join("kernel.exe");
@@ -811,6 +825,7 @@ fn build_stub(
     release: bool,
     kernel: &KernelArtifact,
     boot_packages: &Path,
+    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<StubArtifact, String> {
     let (package_id, package_name) = cargo_package_identity(&plan.stub.manifest)?;
     if package_name != plan.stub.package {
@@ -848,6 +863,7 @@ fn build_stub(
         &plan.stub.binary,
         "",
         "building bootloader-visible kernel stub",
+        ide_output,
     )?;
     let published = artifact_root(root, plan, release)
         .join("stub")

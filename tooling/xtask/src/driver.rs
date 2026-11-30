@@ -49,6 +49,7 @@ pub fn resolve_all(
     sdk: &KernelSdkArtifact,
     release: bool,
     offline: bool,
+    ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
 ) -> Result<Vec<DriverPackageArtifact>, String> {
     let cpu_count = available_parallelism().map_or(1, usize::from);
     let worker_count = cpu_count.min(plan.drivers.boot_packages.len());
@@ -78,6 +79,7 @@ pub fn resolve_all(
                             sdk,
                             release,
                             jobs,
+                            ide_output,
                             DriverProvenance::LocalCargo {
                                 manifest: manifest.clone(),
                             },
@@ -124,6 +126,7 @@ pub fn resolve_all(
                                 sdk,
                                 release,
                                 jobs,
+                                ide_output,
                                 DriverProvenance::GitCargo {
                                     repository: repository.clone(),
                                     revision: revision.clone(),
@@ -169,6 +172,7 @@ fn build_cargo_driver(
     sdk: &KernelSdkArtifact,
     release: bool,
     jobs: usize,
+    ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
     provenance: DriverProvenance,
 ) -> Result<DriverPackageArtifact, String> {
     let package = package_metadata(manifest)?;
@@ -244,6 +248,7 @@ fn build_cargo_driver(
         &target.name,
         "dll",
         &format!("building driver `{}`", package.name),
+        ide_output,
     )?;
     resolve_files(&configuration, &binary, provenance)
 }
@@ -376,7 +381,22 @@ pub fn cargo_artifact(
     target_name: &str,
     extension: &str,
     step: &str,
+    ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
 ) -> Result<PathBuf, String> {
+    let mut observation = crate::ide::CargoOutput {
+        args: command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+        env: command
+            .get_envs()
+            .map(|(key, value)| (
+                key.to_string_lossy().into_owned(),
+                value.map(|value| value.to_string_lossy().into_owned()),
+            ))
+            .collect(),
+        messages: Vec::new(),
+    };
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
 
@@ -439,6 +459,13 @@ pub fn cargo_artifact(
             continue;
         };
 
+        if matches!(
+            message["reason"].as_str(),
+            Some("compiler-artifact" | "build-script-executed")
+        ) {
+            observation.messages.push(message.clone());
+        }
+
         if let Some(rendered) = message
             .get("message")
             .and_then(|value| value.get("rendered"))
@@ -489,6 +516,10 @@ pub fn cargo_artifact(
     let stderr = stderr_thread
         .join()
         .map_err(|_| format!("stderr forwarding thread panicked during {step}"))?;
+
+    if let Ok(mut observations) = ide_output.lock() {
+        observations.push(observation);
+    }
 
     if !status.success() {
         return Err(format!(
