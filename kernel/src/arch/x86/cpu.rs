@@ -260,7 +260,7 @@ impl CpuPlatform for X86Platform {
         let apic_time = Stopwatch::start();
         let started = match ApicImpl::init_apic_full() {
             Ok(_) => {
-                APIC.lock().as_ref().unwrap().start_aps();
+                APIC.get().unwrap().start_aps();
                 true
             }
             Err(err) => {

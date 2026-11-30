@@ -145,11 +145,19 @@ impl LocalApic for Lapic {
                 options(nostack, preserves_flags),
             ) };
         } else {
-            with_interrupts_disabled(|| {
+            loop {
                 self.wait_for_delivery();
-                self.write(APICOffset::Icr2, hi << 24);
-                self.write(APICOffset::Icr1, lo);
-            });
+                if with_interrupts_disabled(|| {
+                    if self.read(APICOffset::Icr1) & (1 << 12) != 0 {
+                        return false;
+                    }
+                    self.write(APICOffset::Icr2, hi << 24);
+                    self.write(APICOffset::Icr1, lo);
+                    true
+                }) {
+                    break;
+                }
+            }
         }
     }}
 }

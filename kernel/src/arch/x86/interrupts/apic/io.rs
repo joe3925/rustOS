@@ -1,11 +1,13 @@
 use crate::memory::paging::mmio::map_physical_pages;
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use x86_64::PhysAddr;
+use spin::Mutex;
 
 pub(crate) struct Ioapic {
     mapping: KernelMapping,
     gsi_base: u32,
     entry_count: u32,
+    access: Mutex<()>,
 }
 
 impl Ioapic {
@@ -20,6 +22,7 @@ impl Ioapic {
             mapping,
             gsi_base,
             entry_count: 0,
+            access: Mutex::new(()),
         };
         result.entry_count = ((result.read_register(1) >> 16) & 0xff) + 1;
         Ok(result)
@@ -29,6 +32,7 @@ impl Ioapic {
         self.mapping.address().as_mut_ptr()
     }
     fn read_register(&self, register: u32) -> u32 {
+        let _access = self.access.lock();
         unsafe {
             let ioregsel = self.ptr();
             let iowin = (self.mapping.address().as_u64() + 0x10) as *const u32;
@@ -42,6 +46,7 @@ impl Ioapic {
     }
 
     pub fn unmask_irq(&self, source: u32, vector: u8, destination: u8) {
+        let _access = self.access.lock();
         let irq = source - self.gsi_base;
         let reg_low = 0x10 + (irq as u32) * 2;
         let reg_high = reg_low + 1;
@@ -62,6 +67,7 @@ impl Ioapic {
     }
 
     pub fn mask_irq(&self, source: u32) {
+        let _access = self.access.lock();
         let irq = source - self.gsi_base;
         let reg_low = 0x10 + (irq as u32) * 2;
         unsafe {

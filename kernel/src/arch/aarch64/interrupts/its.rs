@@ -7,7 +7,7 @@ use crate::arch::aarch64::cpu::clean_to_poc;
 use crate::memory::paging::map::{allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys};
 use crate::memory::paging::mmio::map_physical_pages;
 use crate::platform::CpuPlatform;
-use crate::sync_platform::IrqSafeMutex;
+use core::sync::atomic::{AtomicU16, Ordering};
 use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
 use kernel_types::irq::{
     MSI_KIND_MSI, MSI_KIND_MSIX, MSI_REQUESTER_PCI, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
@@ -82,6 +82,7 @@ struct Binding {
 
 struct State {
     writer: u64,
+    failed: bool,
     devices: [Option<Device>; ITS_MAX_DEVICES],
     bindings: [Option<Binding>; ITS_MAX_BINDINGS],
     collections: [bool; 256],
@@ -98,7 +99,8 @@ pub(super) struct Its {
     property_table: Memory,
     itt_entry_size: u64,
     physical_targets: bool,
-    state: IrqSafeMutex<State>,
+    state: Mutex<State>,
+    dispatch: [AtomicU16; ITS_MAX_BINDINGS],
 }
 
 unsafe impl Send for Its {}
@@ -136,8 +138,10 @@ impl Its {
             property_table,
             itt_entry_size,
             physical_targets: typer & GITS_TYPER_PTA != 0,
-            state: IrqSafeMutex::new(State {
+            dispatch: [const { AtomicU16::new(u16::MAX) }; ITS_MAX_BINDINGS],
+            state: Mutex::new(State {
                 writer: 0,
+                failed: false,
                 devices: [None; ITS_MAX_DEVICES],
                 bindings: [None; ITS_MAX_BINDINGS],
                 collections: [false; 256],
@@ -260,7 +264,10 @@ impl Its {
         let device_id = request.requester.requester_id as u32;
         let event_id = request.table_index as u32;
         let mut state = self.state.lock();
-        let target = state.collection_targets[collection as usize]?;
+        if state.failed || event_id >= 256 {
+            return None;
+        }
+        let target = (*state.collection_targets.get(collection as usize)?)?;
         let binding_index = state.bindings.iter().position(Option::is_none)?;
         let lpi = LPI_BASE + binding_index as u32;
         let device_index = match state
@@ -319,6 +326,7 @@ impl Its {
             event: event_id,
             target,
         });
+        self.dispatch[binding_index].store(vector as u16, Ordering::Release);
         Some(MsiMessage::new(
             self.physical_base + GITS_TRANSLATER,
             event_id,
@@ -334,17 +342,15 @@ impl Its {
         else {
             return;
         };
-        let binding = state.bindings[index].take().unwrap();
-        let _ = self.command(
+        self.dispatch[index].store(u16::MAX, Ordering::Release);
+        let binding = state.bindings[index].unwrap();
+        if self.command(
             &mut state,
-            [
-                GITS_CMD_DISCARD | (binding.device as u64) << 32,
-                binding.event as u64,
-                0,
-                0,
-            ],
-        );
-        let _ = self.command(&mut state, [GITS_CMD_SYNC, 0, binding.target, 0]);
+            [GITS_CMD_DISCARD | (binding.device as u64) << 32, binding.event as u64, 0, 0],
+        ).is_none() || self.command(&mut state, [GITS_CMD_SYNC, 0, binding.target, 0]).is_none() {
+            return;
+        }
+        state.bindings[index] = None;
         if let Some(device_index) = state
             .devices
             .iter()
@@ -353,26 +359,25 @@ impl Its {
             let device = state.devices[device_index].as_mut().unwrap();
             device.users = device.users.saturating_sub(1);
             if device.users == 0 {
-                let _ = self.command(
+                if self.command(
                     &mut state,
                     [GITS_CMD_MAPD | (binding.device as u64) << 32, 0, 0, 0],
-                );
-                state.devices[device_index] = None;
+                ).is_some() {
+                    state.devices[device_index] = None;
+                }
             }
         }
     }
 
     pub(super) fn vector_for_lpi(&self, lpi: u32) -> Option<u8> {
-        self.state
-            .lock()
-            .bindings
-            .iter()
-            .flatten()
-            .find(|binding| binding.lpi == lpi)
-            .map(|binding| binding.vector)
+        let index = lpi.checked_sub(LPI_BASE)? as usize;
+        u8::try_from(self.dispatch.get(index)?.load(Ordering::Acquire)).ok()
     }
 
     fn command(&self, state: &mut State, words: [u64; 4]) -> Option<()> {
+        if state.failed {
+            return None;
+        }
         let address = self.command_queue.virt + state.writer;
         unsafe {
             for (index, word) in words.into_iter().enumerate() {
@@ -389,6 +394,7 @@ impl Its {
             }
             spin_loop();
         }
+        state.failed = true;
         None
     }
 

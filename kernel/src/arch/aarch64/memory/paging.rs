@@ -304,6 +304,8 @@ fn resolve_in_root(
         user_accessible: attrs.permissions.data.unprivileged != DataRights::None
             || attrs.permissions.execute.unprivileged(),
         writable: attrs.permissions.data.privileged == DataRights::ReadWrite,
+        executable: attrs.permissions.execute.privileged()
+            || attrs.permissions.execute.unprivileged(),
     })
 }
 
@@ -456,6 +458,16 @@ impl PagingPlatform for Aarch64Platform {
         with_interrupts_disabled(|| {
             resolve_in_root(address_space_root, virt)
         })
+    }
+
+    unsafe fn clean_executable_mapping_write(alias: VirtAddr, size: usize) {
+        super::super::cpu::clean_to_poc(alias.as_u64(), size);
+    }
+
+    fn finish_executable_mapping_writes() {
+        unsafe {
+            asm!("ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags));
+        }
     }
 
     fn local_flush_tlb_all(_include_global: bool) {

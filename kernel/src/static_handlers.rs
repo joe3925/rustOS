@@ -13,7 +13,6 @@ use crate::platform;
 use crate::benchmarking::{
     BenchSpanGuard, BenchWindow, bench_log_span_end, bench_span_guard, bench_submit_rip_sample,
 };
-use crate::console::CONSOLE;
 use crate::drivers::ACPI::ACPIImpl;
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::drivers::pnp::request::DpcFn;
@@ -35,7 +34,7 @@ use crate::memory::paging::map::{
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{
     current_cpu_id, current_platform_cpu_id, cycle_counter_frequency_hz, platform_cpu_ids,
-    read_pci_config_u32, serial_write_bytes, write_pci_config_u32,
+    read_pci_config_u32, write_pci_config_u32,
 };
 use crate::registry::reg::{
     create_key, delete_key, delete_value, get_value, list_keys, list_values, set_value,
@@ -214,10 +213,7 @@ pub extern "C" fn kernel_platform_cpu_ids() -> Vec<PlatformCpuId> {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn print(str: &str) {
-    serial_write_bytes(str.as_bytes());
-    if let Some(console) = CONSOLE.lock().as_mut() {
-        console.print(str.as_bytes());
-    }
+    crate::console::write_output(str.as_bytes(), crate::console::OutputKind::Console);
 }
 
 #[unsafe(no_mangle)]

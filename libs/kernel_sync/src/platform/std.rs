@@ -73,17 +73,6 @@ impl Platform for StdPlatform {
         park();
     }
 
-    #[inline]
-    fn interrupts_enabled() -> bool {
-        false
-    }
-
-    #[inline]
-    fn disable_interrupts() {}
-
-    #[inline]
-    fn enable_interrupts() {}
-
     fn spawn_thread(name: String, entry: ThreadEntry, context: usize, _cpu: usize) {
         Builder::new()
             .name(name)

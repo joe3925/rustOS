@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use crate::executable::program::PROGRAM_MANAGER;
-use crate::idt::interrupt_impl::{InterruptGuard, drain_softirqs, run_irq_maintenance};
+use crate::idt::interrupt_impl::{InterruptGuard, drain_softirqs};
 use crate::memory::heap::heap::mimalloc_thread_done;
 use crate::memory::paging::address_space::{
     current_address_space_root, kernel_address_space_root, switch_address_space_root,
@@ -869,7 +869,7 @@ pub(crate) extern "C" fn ipi_handler(
     _: IrqBorrowedHandle,
     _: usize,
 ) -> bool {
-    run_irq_maintenance();
+    current_percpu().soft_irq_kick_pending.store(false, Ordering::Relaxed);
     if KERNEL_INITIALIZED.load(Ordering::Relaxed) {
         current_percpu()
             .local_schedule_pending

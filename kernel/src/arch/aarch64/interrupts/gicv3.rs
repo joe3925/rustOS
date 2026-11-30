@@ -138,7 +138,6 @@ impl GicV3 {
             .msi
             .as_ref()
             .and_then(|msi| msi.vector_for_interrupt(intid))
-            .map(u32::from)
             .unwrap_or(intid);
 
         Some(InterruptToken { raw, interrupt_id })

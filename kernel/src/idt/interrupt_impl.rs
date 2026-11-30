@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 use core::array::from_fn;
 use core::cell::UnsafeCell;
 use core::future::Future;
-use core::hint::spin_loop;
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, forget, offset_of, size_of};
 use core::ops::Deref;
@@ -756,18 +755,9 @@ impl IrqManager {
             let Some(registration) = entry.try_read() else {
                 drop(entries);
                 drop(lifecycle);
-                with_interrupts_disabled(|| {
-                    current_percpu()
-                        .soft_irq_maintenance
-                        .store(true, Ordering::Relaxed);
-                    run_irq_maintenance();
-                });
                 while entry.id.load(Ordering::Acquire) == handle.id {
-                    if interrupts_enabled() {
-                        yield_now();
-                    } else {
-                        spin_loop();
-                    }
+                    assert!(interrupts_enabled(), "IRQ unregister cannot wait with interrupts disabled");
+                    yield_now();
                 }
                 return;
             };
@@ -785,26 +775,19 @@ impl IrqManager {
         }
         drop(entries);
         drop(lifecycle);
-        if let Some(owner_cpu) = owner_cpu {
+        if let Some(owner_cpu) = owner_cpu
+            && entry.access.load(Ordering::Acquire) & SLOT_READERS != 0
+        {
+            assert!(interrupts_enabled(), "IRQ unregister cannot wait with interrupts disabled");
             let owner = percpu_by_id(owner_cpu).unwrap();
-            owner.soft_irq_maintenance.store(true, Ordering::Release);
-            with_interrupts_disabled(|| {
-                if owner_cpu == current_cpu_id() {
-                    run_irq_maintenance();
-                } else {
-                    assert!(send_ipi(
-                        *owner.platform_cpu_id.get().unwrap(),
-                        scheduler_ipi_vector(),
-                    ));
-                }
-            });
+            assert!(send_ipi(
+                *owner.platform_cpu_id.get().unwrap(),
+                scheduler_ipi_vector(),
+            ));
         }
         while entry.access.load(Ordering::Acquire) & SLOT_READERS != 0 {
-            if interrupts_enabled() {
-                yield_now();
-            } else {
-                spin_loop();
-            }
+            assert!(interrupts_enabled(), "IRQ unregister cannot wait with interrupts disabled");
+            yield_now();
         }
         let lifecycle = BINDING_LIFECYCLE.lock();
         let registration = unsafe { (*entry.registration.get()).assume_init_read() };
@@ -843,22 +826,21 @@ pub(crate) fn register_local_interrupt(
     options: InterruptEntryOptions,
 ) {
     let inner = create_irq_handle_inner(DropHook::new(dummy_drop, 0));
-    with_interrupts_disabled(|| {
-        ActivePlatform::configure_local_interrupt_entry(interrupt_id, &options);
-        irq_manager()
-            .install_handle(
-                interrupt_id as usize,
-                NO_SOURCE,
-                inner,
-                handler,
-                0,
-                true,
-                current_cpu_id(),
-                true,
-                &options,
-            )
-            .expect("cannot register local interrupt");
-    });
+    assert!(!interrupts_enabled());
+    ActivePlatform::configure_local_interrupt_entry(interrupt_id, &options);
+    irq_manager()
+        .install_handle(
+            interrupt_id as usize,
+            NO_SOURCE,
+            inner,
+            handler,
+            0,
+            true,
+            current_cpu_id(),
+            true,
+            &options,
+        )
+        .expect("cannot register local interrupt");
 }
 
 fn irq_manager() -> &'static IrqManager {
@@ -1147,41 +1129,6 @@ pub(crate) extern "C" fn softirq_eligible() -> bool {
 }
 
 #[cfg_attr(irq_check, irq::context)]
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn run_irq_maintenance() {
-    let cpu = current_percpu();
-    cpu.soft_irq_kick_pending.store(false, Ordering::Relaxed);
-    if !cpu.soft_irq_maintenance.load(Ordering::Acquire) {
-        return;
-    }
-    cpu.soft_irq_maintenance.swap(false, Ordering::AcqRel);
-    let queue = &cpu.soft_irq_queue;
-    let mut previous: *mut IdMapEntry = null_mut();
-    let mut current = queue.head.load(Ordering::Relaxed);
-    while let Some(entry) = unsafe { current.as_ref() } {
-        let pending = unsafe { &mut *entry.soft_pending.get() };
-        let next = pending.next;
-        if entry.access.load(Ordering::Acquire) & SLOT_CLOSED != 0 {
-            if previous.is_null() {
-                queue.head.store(next, Ordering::Relaxed);
-            } else {
-                unsafe { (*(*previous).soft_pending.get()).next = next };
-            }
-            if next.is_null() {
-                queue.tail.store(previous, Ordering::Relaxed);
-            }
-            pending.next = null_mut();
-            pending.count = 0;
-            pending.state = SoftState::Idle;
-            entry.access.fetch_sub(1, Ordering::Release);
-        } else {
-            previous = current;
-        }
-        current = next;
-    }
-}
-
-#[cfg_attr(irq_check, irq::context)]
 pub(crate) extern "C" fn drain_softirqs() {
     assert!(!interrupts_enabled());
     if !softirq_eligible() {
@@ -1209,20 +1156,20 @@ pub(crate) extern "C" fn drain_softirqs() {
             count
         };
         let registration = IrqReadGuard { entry };
+        enable_interrupts();
         if entry.access.load(Ordering::Acquire) & SLOT_CLOSED == 0 {
             let callback = registration.handler.soft.unwrap();
             let handle = from_ref(&*registration.inner);
             let ctx = registration.ctx;
             let owner_cpu = registration.owner_cpu as u32;
             assert_ne!(count, 0);
-            enable_interrupts();
             #[allow(unused_unsafe)]
             #[cfg_attr(irq_check, irq::trusted(unsafe))]
             unsafe {
                 callback(entry.vector as u32, owner_cpu, count, handle, ctx);
             }
-            disable_interrupts();
         }
+        disable_interrupts();
         let pending = unsafe { &mut *entry.soft_pending.get() };
         if entry.access.load(Ordering::Acquire) & SLOT_CLOSED != 0 {
             pending.count = 0;

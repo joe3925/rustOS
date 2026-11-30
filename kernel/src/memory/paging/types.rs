@@ -43,6 +43,7 @@ pub struct ResolvedMapping {
     pub phys_addr: PhysAddr,
     pub user_accessible: bool,
     pub writable: bool,
+    pub executable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

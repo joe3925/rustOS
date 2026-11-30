@@ -105,14 +105,6 @@ impl Platform for ModelPlatform {
         yield_now();
     }
 
-    fn interrupts_enabled() -> bool {
-        false
-    }
-
-    fn disable_interrupts() {}
-
-    fn enable_interrupts() {}
-
     fn spawn_thread(_name: String, _entry: ThreadEntry, _context: usize, _cpu: usize) {
         panic!("thread-pool spawning is not used by primitive loom models")
     }

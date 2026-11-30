@@ -17,7 +17,6 @@ use crate::memory::paging::layout::{
 use crate::memory::paging::map::{commit_heap_range, decommit_heap_range};
 use crate::platform::{
     cycle_counter, cycle_counter_frequency_hz, enable_interrupts_and_halt, interrupts_enabled,
-    with_interrupts_disabled,
 };
 use crate::structs::linked_list::{LinkedList, ListNode};
 use crate::util::boot_info;
@@ -317,7 +316,7 @@ pub fn committed_heap_bytes() -> usize {
 }
 
 pub fn get_mimalloc_free_memory() -> usize {
-    MIMALLOC_OS_ALLOCATOR.lock().free_memory()
+    MIMALLOC_OS_FREE_BYTES.load(Ordering::Relaxed)
 }
 
 pub unsafe fn mimalloc_alloc(layout: Layout) -> *mut u8 {
@@ -428,6 +427,8 @@ impl<A> Locked<A> {
     }
 }
 
+static MIMALLOC_OS_FREE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
 struct RangeAllocator {
     free_list: LinkedList,
     initialized: bool,
@@ -459,6 +460,7 @@ impl RangeAllocator {
         self.start = start;
         self.size = size;
         self.free_bytes = 0;
+        MIMALLOC_OS_FREE_BYTES.store(self.free_bytes, Ordering::Relaxed);
         self.free_list = LinkedList::new();
     }
 
@@ -474,11 +476,8 @@ impl RangeAllocator {
         }
 
         self.free_bytes = self.size;
+        MIMALLOC_OS_FREE_BYTES.store(self.free_bytes, Ordering::Relaxed);
         self.initialized = true;
-    }
-
-    fn free_memory(&self) -> usize {
-        self.free_bytes
     }
 
     unsafe fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
@@ -507,6 +506,7 @@ impl RangeAllocator {
             }
 
             self.free_bytes = self.free_bytes.saturating_sub(size);
+            MIMALLOC_OS_FREE_BYTES.store(self.free_bytes, Ordering::Relaxed);
             alloc_start as *mut u8
         }
     }
@@ -527,6 +527,7 @@ impl RangeAllocator {
             let size = align_up_to_base_page(size as u64).unwrap_or(0) as usize;
             self.add_free_region(addr, size);
             self.free_bytes = self.free_bytes.saturating_add(size).min(self.size);
+            MIMALLOC_OS_FREE_BYTES.store(self.free_bytes, Ordering::Relaxed);
         }
     }
 
@@ -754,9 +755,7 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
             let run_size = (chunk - run_start) * MIMALLOC_COMMIT_GRANULARITY;
             let start_addr = VirtAddr::new(run_addr as u64);
 
-            let res = with_interrupts_disabled(|| {
-                commit_heap_range(start_addr.into(), run_size as u64, flags, true)
-            });
+            let res = commit_heap_range(start_addr.into(), run_size as u64, flags, true);
 
             if let Err(e) = res {
                 println!(
@@ -848,10 +847,10 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
         let run_addr = tracker.track_start + run_start * MIMALLOC_COMMIT_GRANULARITY;
         let run_size = (chunk - run_start) * MIMALLOC_COMMIT_GRANULARITY;
 
-        with_interrupts_disabled(|| unsafe {
+        unsafe {
             decommit_heap_range(VirtAddr::new(run_addr as u64).into(), run_size as u64)
                 .expect("mimalloc failed to decommit heap range");
-        });
+        }
 
         tracker.clear_range(run_start, chunk);
         MIMALLOC_ARENA_COMMITTED.fetch_sub(run_size, Ordering::Relaxed);
@@ -872,12 +871,7 @@ fn mimalloc_record_commit_cycles(start: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *mut c_void {
     unsafe {
-        let ptr = with_interrupts_disabled(|| {
-            MIMALLOC_OS_ALLOCATOR
-                .lock()
-                .alloc(size, alignment)
-                .cast::<c_void>()
-        });
+        let ptr = MIMALLOC_OS_ALLOCATOR.lock().alloc(size, alignment).cast::<c_void>();
 
         if ptr.is_null() {
             println!(
@@ -895,9 +889,7 @@ pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *m
 pub unsafe extern "C" fn rustos_mi_os_free(addr: *mut c_void, size: usize) {
     unsafe {
         if !addr.is_null() {
-            with_interrupts_disabled(|| {
-                MIMALLOC_OS_ALLOCATOR.lock().free(addr.cast::<u8>(), size)
-            });
+            MIMALLOC_OS_ALLOCATOR.lock().free(addr.cast::<u8>(), size);
         }
     }
 }

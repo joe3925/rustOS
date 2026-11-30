@@ -12,7 +12,7 @@ use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_spac
 use crate::memory::paging::layout::align_up_to_base_page;
 use crate::memory::user_pins::UserMemoryPins;
 use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload};
-use crate::platform::{enable_interrupts_and_halt, user_vm_layout, with_interrupts_disabled};
+use crate::platform::{enable_interrupts_and_halt, user_vm_layout};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::TaskHandle;
 use crate::util::generate_guid;
@@ -781,9 +781,7 @@ impl ProgramManager {
         let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
         prog.pid = pid;
         if let Some(ref mut task) = prog.main_thread {
-            with_interrupts_disabled(move || {
-                task.inner.write().parent_pid = pid;
-            });
+            task.inner.write().parent_pid = pid;
         }
 
         let handle = Arc::new(RwLock::new(prog));

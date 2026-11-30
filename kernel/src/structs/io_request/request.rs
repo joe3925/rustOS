@@ -9,17 +9,15 @@ use core::future::Future;
 use core::mem::{MaybeUninit, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
-use core::ptr::{copy_nonoverlapping, write_unaligned};
+use core::ptr::copy_nonoverlapping;
 use core::slice::from_raw_parts_mut;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use crate::executable::program::{Message, ProgramHandle, QueueHandle, UserHandle};
 use crate::file_system::file::File;
 use crate::memory::io_buffer::OwnedIoBuffer;
-use crate::memory::paging::address_space::{current_address_space_root, switch_address_space_root};
 use crate::memory::paging::layout::{base_page_size, kernel_space_base};
 use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
-use crate::platform::with_interrupts_disabled;
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use crate::util::generate_guid;
 use kernel_executor::runtime::runtime::abort_task;
@@ -868,49 +866,18 @@ fn user_ptr_range_ok(addr: u64, bytes: usize) -> bool {
             .is_some_and(|end| is_user_addr(end - 1))
 }
 
-fn with_process_address_space<T>(owner: &ProgramHandle, f: impl FnOnce() -> T) -> T {
-    let process_address_space_root = owner.read().address_space_root;
-    let old_address_space_root = current_address_space_root();
-
-    with_interrupts_disabled(|| {
-        unsafe {
-            switch_address_space_root(process_address_space_root);
-        }
-        let result = f();
-        unsafe {
-            switch_address_space_root(old_address_space_root);
-        }
-        result
-    })
-}
-
 fn copy_to_user_bytes(owner: &ProgramHandle, dst: u64, bytes: &[u8]) -> Result<(), u64> {
     if !user_ptr_range_ok(dst, bytes.len()) {
         return Err(IO_STATUS_INVALID_PARAMETER);
     }
-
-    with_process_address_space(owner, || unsafe {
-        copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
-    });
-
-    Ok(())
-}
-
-pub(super) fn copy_to_user_value<T: Clone>(
-    owner: &ProgramHandle,
-    dst: u64,
-    value: &T,
-) -> Result<(), u64> {
-    if !user_ptr_range_ok(dst, size_of::<T>()) {
-        return Err(IO_STATUS_INVALID_PARAMETER);
+    let program = owner.read();
+    unsafe {
+        program.user_memory.lock().access_bytes(
+            kernel_types::arch::VirtAddr::new(dst), bytes.len(), true, true, |target, offset, count| {
+                copy_nonoverlapping(bytes.as_ptr().add(offset), target, count);
+            },
+        ).map_err(|_| IO_STATUS_INVALID_PARAMETER)
     }
-
-    let cloned = value.clone();
-    with_process_address_space(owner, || unsafe {
-        write_unaligned(dst as *mut T, cloned);
-    });
-
-    Ok(())
 }
 
 fn alloc_user_bytes(owner: &ProgramHandle, bytes: &[u8]) -> Result<u64, u64> {

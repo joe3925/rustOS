@@ -1,3 +1,4 @@
+use crate::console::write_metadata_bytes;
 use core::arch::asm;
 use crate::arch::debug_transport;
 use crate::arch::debug_transport::begin_initialize;
@@ -6,7 +7,7 @@ use crate::machine::machine_info;
 use crate::platform::{CpuPlatform, DebugPlatform, DebugTransportPlatform};
 use super::cpu::psci_call;
 use super::platform::Aarch64Platform;
-use super::serial::{try_read_byte, write_metadata_bytes};
+use super::serial::{try_read_byte};
 
 const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
 

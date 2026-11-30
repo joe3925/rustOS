@@ -1,10 +1,11 @@
+use crate::console::write_metadata_bytes;
 use core::arch::asm;
 use crate::arch::debug_transport;
 use crate::arch::debug_transport::begin_initialize;
 use crate::debug_metadata::register_sink;
 use crate::platform::{DebugPlatform, DebugTransportPlatform};
 use super::platform::X86Platform;
-use super::serial::{init_once, try_read_byte, write_metadata_bytes};
+use super::serial::{init_once, try_read_byte};
 use x86_64::structures::idt::InterruptDescriptorTable;
 
 pub(crate) fn poll_rx_once() {

@@ -39,31 +39,30 @@ impl InterruptPlatform for X86Platform {
         let variant = usize::from(matches!(options.stack, EntryStack::Ist(_)))
             + 2 * usize::from(matches!(options.completion, InterruptCompletion::None));
         let stub = IRQ_VECTOR_STUBS[vector as usize - 32][variant];
-        Self::with_interrupts_disabled(|| {
-            let cpu = current_percpu();
-            let mut table = cpu.interrupt_table.load(Ordering::Relaxed);
-            let first = table.is_null();
-            unsafe {
-                if first {
-                    let mut allocation = Box::<InterruptDescriptorTable>::new_uninit();
-                    copy_nonoverlapping(
-                        IDT.get().expect("IDT is not initialized"),
-                        allocation.as_mut_ptr(),
-                        1,
-                    );
-                    table = Box::into_raw(allocation.assume_init());
-                    cpu.interrupt_table.store(table, Ordering::Release);
-                }
-                let gate = (&mut *table)[vector]
-                    .set_handler_addr(VirtAddr::new(stub as *const () as u64));
-                if let EntryStack::Ist(index) = options.stack {
-                    gate.set_stack_index(index);
-                }
-                if first {
-                    (&*table).load_unsafe();
-                }
+        assert!(!Self::interrupts_enabled());
+        let cpu = current_percpu();
+        let mut table = cpu.interrupt_table.load(Ordering::Relaxed);
+        let first = table.is_null();
+        unsafe {
+            if first {
+                let mut allocation = Box::<InterruptDescriptorTable>::new_uninit();
+                copy_nonoverlapping(
+                    IDT.get().expect("IDT is not initialized"),
+                    allocation.as_mut_ptr(),
+                    1,
+                );
+                table = Box::into_raw(allocation.assume_init());
+                cpu.interrupt_table.store(table, Ordering::Release);
             }
-        });
+            let gate = (&mut *table)[vector]
+                .set_handler_addr(VirtAddr::new(stub as *const () as u64));
+            if let EntryStack::Ist(index) = options.stack {
+                gate.set_stack_index(index);
+            }
+            if first {
+                (&*table).load_unsafe();
+            }
+        }
     }
 
     const DYNAMIC_VECTOR_START: u8 = vectors::DYNAMIC_VECTOR_START;
@@ -182,15 +181,14 @@ impl InterruptPlatform for X86Platform {
         let Ok(destination) = u8::try_from(target) else {
             return false;
         };
-        let guard = APIC.lock();
-        let Some(apic) = guard.as_ref() else {
+        let Some(apic) = APIC.get() else {
             return false;
         };
         apic.bind_wired_interrupt(source.0, vector, destination)
     }
 
     fn unbind_wired_interrupt(source: HardwareInterruptId) {
-        if let Some(apic) = APIC.lock().as_ref() {
+        if let Some(apic) = APIC.get() {
             apic.unbind_wired_interrupt(source.0);
         }
     }

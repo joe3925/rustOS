@@ -6,7 +6,7 @@ use crate::static_handlers;
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{
     current_is_in_interrupt, cycle_counter, cycle_counter_frequency_hz, processor_count,
-    request_task_yield, with_interrupts_disabled,
+    request_task_yield,
 };
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
@@ -100,9 +100,6 @@ impl WorkerPlatform for KernelExecutorPlatform {
         WORKER_INDEX.get()
     }
 
-    fn with_scheduler_critical<R>(f: impl FnOnce() -> R) -> R {
-        with_interrupts_disabled(f)
-    }
 }
 
 impl ExecutorPlatform for KernelExecutorPlatform {
@@ -112,9 +109,6 @@ impl ExecutorPlatform for KernelExecutorPlatform {
         (cycle_counter() as u128 * 1_000_000_000 / frequency as u128) as u64
     }
 
-    fn with_scheduler_critical<R>(f: impl FnOnce() -> R) -> R {
-        with_interrupts_disabled(f)
-    }
 
     const PERSISTENT_RUNTIME_WORKERS: bool = true;
 

@@ -179,7 +179,6 @@ pub trait ExecutorPlatform: Sized + Send + Sync + 'static {
     }
     fn runtime_search<const START: bool>() -> bool { false }
 
-    fn with_scheduler_critical<R>(f: impl FnOnce() -> R) -> R { f() }
     fn submit_blocking(job: Job);
     fn submit_blocking_many(jobs: &[Job]);
     fn try_steal_blocking_one() -> bool;

@@ -3,7 +3,7 @@ use core::cmp::{max, min};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::platform::PageTableFrameAllocator;
-use crate::sync_platform::IrqSafeRwLock;
+use spin::RwLock;
 use crate::util::boot_info;
 use kernel_abi::{MemoryRegion, MemoryRegionKind};
 use kernel_types::arch::PhysAddr;
@@ -25,8 +25,8 @@ const RUNTIME_BITMAP_EMPTY: usize = 0;
 const RUNTIME_BITMAP_INITIALIZING: usize = 1;
 const RUNTIME_BITMAP_READY: usize = 2;
 
-static MEMORY_BITMAP: IrqSafeRwLock<FrameBitmap> = IrqSafeRwLock::new(FrameBitmap::new());
-static RECLAIMED_MEMORY_BITMAP: IrqSafeRwLock<FrameBitmap> = IrqSafeRwLock::new(FrameBitmap::new());
+static MEMORY_BITMAP: RwLock<FrameBitmap> = RwLock::new(FrameBitmap::new());
+static RECLAIMED_MEMORY_BITMAP: RwLock<FrameBitmap> = RwLock::new(FrameBitmap::new());
 static RUNTIME_MEMORY_BITMAP: RuntimeBitmapSlot = RuntimeBitmapSlot::new();
 
 static USED_MEMORY_BYTES: AtomicUsize = AtomicUsize::new(0);

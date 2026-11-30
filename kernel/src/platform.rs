@@ -71,6 +71,7 @@ pub trait ConsolePlatform: Platform {
     }
 
     fn serial_write_bytes(bytes: &[u8]);
+    fn serial_write_metadata_bytes(bytes: &[u8]);
 }
 
 pub trait DebugTransportPlatform: Platform {
@@ -178,6 +179,9 @@ pub trait PagingPlatform: AddressSpacePlatform {
     ) -> Result<Option<PhysAddr>, PageMapError>;
 
     fn resolve_mapping(root: AddressSpaceRoot, virt: VirtAddr) -> Option<ResolvedMapping>;
+
+    unsafe fn clean_executable_mapping_write(_alias: VirtAddr, _size: usize) {}
+    fn finish_executable_mapping_writes() {}
 
     fn local_flush_tlb_all(include_global: bool);
     fn local_flush_tlb_range(start: VirtAddr, size: u64, stride: u64);
@@ -300,7 +304,7 @@ pub fn current_percpu() -> &'static <ActivePlatform as CpuPlatform>::PerCpuState
 }
 
 pub fn serial_write_bytes(bytes: &[u8]) {
-    <ActivePlatform as ConsolePlatform>::serial_write_bytes(bytes);
+    crate::console::write_output(bytes, crate::console::OutputKind::Serial);
 }
 
 pub fn init_early_serial_mapping() -> Result<(), PageMapError> {

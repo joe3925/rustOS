@@ -154,6 +154,11 @@ pub extern "C" fn kernel_main(ctx: usize) {
     initialize_bootstrap_provider();
     reclaim_kernel_stub();
     start_reaper();
+    let output_task = Task::new_kernel_mode(
+        crate::console::output_worker, 0, StackSize::Medium, "console".into(), 0,
+    );
+    crate::console::OUTPUT_WORKER.call_once(|| output_task.clone());
+    scheduler().add_task(output_task);
     resize_bitmap_for_ram(boot_usable_bytes()).expect(&format!(
         "Failed to resize phys frame bitmap to capacity {}",
         boot_usable_bytes()

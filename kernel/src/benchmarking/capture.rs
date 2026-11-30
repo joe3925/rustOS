@@ -27,7 +27,6 @@ use crate::memory::paging::frame_alloc::total_usable_bytes;
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{
     context_switch_count, current_cpu_id, processor_count, scheduler_time_ns,
-    with_interrupts_disabled,
 };
 use crate::profiling::backtrace::{Backtrace, BacktraceStatus, MAX_BACKTRACE_DEPTH};
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
@@ -737,7 +736,7 @@ fn bench_spans_enabled() -> bool {
 }
 
 fn bench_metrics_event(core_id: usize, timestamp_ns: u64) -> BenchEvent {
-    let heap_used_bytes = with_interrupts_disabled(used_memory) as u64;
+    let heap_used_bytes = used_memory() as u64;
     let used_bytes = frame_alloc::used_bytes().saturating_add(boot_info().kernel_len as u64);
     BenchEvent {
         seq: 0,

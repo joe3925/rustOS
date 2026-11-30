@@ -4,7 +4,7 @@ use crate::memory::paging::stack::StackSize;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
 use crate::scheduling::tls::ensure_current_thread_runtime_initialized;
-use kernel_sync::{Platform, ThreadEntry, completion, locks, queues};
+use kernel_sync::{Platform, ThreadEntry, completion, queues};
 use kernel_sync::channels::mpmc;
 use kernel_sync::channels::mpmc::{BoundedReceiver, BoundedSender, Receiver, Sender};
 use kernel_sync::completion::PortPermit;
@@ -65,21 +65,6 @@ impl Platform for KernelPlatform {
         scheduler().park_current();
     }
 
-    #[inline]
-    fn interrupts_enabled() -> bool {
-        platform::interrupts_enabled()
-    }
-
-    #[inline]
-    fn disable_interrupts() {
-        platform::disable_interrupts();
-    }
-
-    #[inline]
-    fn enable_interrupts() {
-        platform::enable_interrupts();
-    }
-
     fn spawn_thread(name: String, entry: ThreadEntry, context: usize, cpu: usize) {
         let task = Task::new_kernel_mode(entry, context, StackSize::Tiny, name, 0);
         scheduler().add_task_on(task, Some(cpu));
@@ -101,8 +86,6 @@ pub type CompletionPort<T> = completion::CompletionPort<KernelPlatform, T>;
 pub type CompletionPortPermit<T> = PortPermit<KernelPlatform, T>;
 pub type ThreadPool = thread_pool::ThreadPool<KernelPlatform>;
 pub type BoundedThreadPool = thread_pool::BoundedThreadPool<KernelPlatform>;
-pub type IrqSafeMutex<T> = locks::IrqSafeMutex<KernelPlatform, T>;
-pub type IrqSafeRwLock<T> = locks::IrqSafeRwLock<KernelPlatform, T>;
 
 #[inline]
 pub fn mpmc_channel<T>() -> (MpmcSender<T>, MpmcReceiver<T>) {

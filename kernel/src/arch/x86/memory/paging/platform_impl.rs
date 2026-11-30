@@ -175,6 +175,7 @@ impl PagingPlatform for X86Platform {
                 phys_addr: PhysAddr::new(mapping.output().raw()),
                 user_accessible: flags.contains(PageTableFlags::USER_ACCESSIBLE),
                 writable: flags.contains(PageTableFlags::WRITABLE),
+                executable: !flags.contains(PageTableFlags::NO_EXECUTE),
             })
         })
     }

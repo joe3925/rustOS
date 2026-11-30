@@ -30,10 +30,6 @@ pub trait Platform: Sized + 'static {
     #[cfg_attr(irq_check, irq::forbidden)]
     fn park_current();
 
-    fn interrupts_enabled() -> bool;
-    fn disable_interrupts();
-    fn enable_interrupts();
-
     fn spawn_thread(name: String, entry: ThreadEntry, context: usize, cpu: usize);
 
     #[inline]
