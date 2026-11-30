@@ -14,6 +14,7 @@ type BitmapWord = u64;
 
 const WORD_BITS: usize = BitmapWord::BITS as usize;
 const WORD_MAX: BitmapWord = BitmapWord::MAX;
+const FRAME_INDEX_ATTEMPTS: usize = 2;
 const CONTIGUOUS_ALLOC_RETRIES: usize = 4;
 const ZERO_WORD_FAST_MIN_FRAMES: usize = 16;
 
@@ -95,6 +96,11 @@ pub struct RuntimeFrameBitmap {
     hierarchy: HierarchyLayout,
     dirty_free: HierarchicalFrameIndex,
     zeroed_free: HierarchicalFrameIndex,
+}
+
+pub(super) struct FrameClaim {
+    pub(super) frame: usize,
+    pub(super) was_zeroed: bool,
 }
 
 pub struct RuntimeFrameBitmapBuilder {
@@ -431,32 +437,17 @@ impl HierarchicalFrameIndex {
 }
 
 impl RuntimeFrameBitmap {
-    fn claim_from(&self, index: &HierarchicalFrameIndex) -> Option<usize> {
+    fn claim_from(&self, index: &HierarchicalFrameIndex) -> Option<FrameClaim> {
         let frame = index.find_candidate(&self.hierarchy)?;
         let word_index = frame / WORD_BITS;
         let mask = BitmapWord::from(1u8) << (frame & (WORD_BITS - 1));
-        let mut old = self.words.load_word(word_index, Ordering::Acquire);
+        try_claim_word_mask(&self.words, word_index, mask).then(|| self.finish_frame_claim(frame))
+    }
 
-        loop {
-            if old & mask != 0 {
-                return None;
-            }
-
-            match self.words.compare_exchange_weak_word(
-                word_index,
-                old,
-                old | mask,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.dirty_free.remove(&self.hierarchy, frame);
-                    self.zeroed_free.remove(&self.hierarchy, frame);
-                    return Some(frame);
-                }
-                Err(actual) => old = actual,
-            }
-        }
+    fn finish_frame_claim(&self, frame: usize) -> FrameClaim {
+        self.dirty_free.remove(&self.hierarchy, frame);
+        let was_zeroed = self.zeroed_free.remove(&self.hierarchy, frame);
+        FrameClaim { frame, was_zeroed }
     }
 
     fn finish_contiguous_claim(&self, start: usize, count: usize) -> usize {
@@ -533,20 +524,55 @@ impl RuntimeFrameBitmap {
 
     /// Allocates one physical frame using only atomic bitmap operations.
     pub fn alloc_frame(&self) -> Option<usize> {
-        self.claim_from(&self.dirty_free)
-            .or_else(|| self.claim_from(&self.zeroed_free))
-            .or_else(|| {
-                let frame = self.alloc_contiguous_general(1)?;
-                Some(self.finish_contiguous_claim(frame, 1))
-            })
+        self.claim_frame(false).map(|claim| claim.frame)
     }
 
-    pub fn alloc_zeroed_frame(&self) -> Option<usize> {
-        self.claim_from(&self.zeroed_free)
+    pub(super) fn claim_frame(&self, prefer_zeroed: bool) -> Option<FrameClaim> {
+        let (first, second) = if prefer_zeroed {
+            (&self.zeroed_free, &self.dirty_free)
+        } else {
+            (&self.dirty_free, &self.zeroed_free)
+        };
+        for _ in 0..FRAME_INDEX_ATTEMPTS {
+            if let Some(claim) = self.claim_from(first).or_else(|| self.claim_from(second)) {
+                return Some(claim);
+            }
+        }
+
+        let word_count = self.words.word_len();
+        if word_count == 0 {
+            return None;
+        }
+        let start = self.next_word.fetch_add(1, Ordering::Relaxed) % word_count;
+        for word_index in (start..word_count).chain(0..start) {
+            let mut old = self.words.load_word(word_index, Ordering::Relaxed);
+            while old != WORD_MAX {
+                let bit = old.trailing_ones() as usize;
+                let frame = word_index * WORD_BITS + bit;
+                if frame >= self.frames {
+                    break;
+                }
+                let mask = BitmapWord::from(1u8) << bit;
+                match self.words.compare_exchange_weak_word(
+                    word_index,
+                    old,
+                    old | mask,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        self.next_word.store(word_index + 1, Ordering::Relaxed);
+                        return Some(self.finish_frame_claim(frame));
+                    }
+                    Err(actual) => old = actual,
+                }
+            }
+        }
+        None
     }
 
     pub fn alloc_dirty_frame(&self) -> Option<usize> {
-        self.claim_from(&self.dirty_free)
+        self.claim_from(&self.dirty_free).map(|claim| claim.frame)
     }
 
     pub unsafe fn publish_zeroed_frame(&self, frame: usize) {

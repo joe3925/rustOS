@@ -124,11 +124,12 @@ impl KernelFrameAllocator {
         };
         let runtime = &state.memory;
 
-        if let Some(frame) = runtime.alloc_zeroed_frame() {
+        let claim = runtime.claim_frame(true)?;
+        let frame = claim.frame;
+        if claim.was_zeroed {
             return finish_runtime_frame_allocation(runtime, frame);
         }
 
-        let frame = runtime.alloc_frame()?;
         let phys = match checked_frame_phys(frame, cached_frame_size()) {
             Some(phys) => PhysAddr::new(phys),
             None => {
