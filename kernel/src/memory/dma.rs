@@ -1,30 +1,22 @@
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use core::array::from_fn;
 use crate::drivers::pnp::device::DevNodeExt;
-use crate::memory::device_mmu::DeviceMmuAttachment;
-use crate::memory::device_mmu::DeviceMmuBackendInfo;
-use crate::memory::device_mmu::DeviceMmuDeviceIdentity;
-use crate::memory::device_mmu::DeviceMmuDomain;
-use crate::memory::device_mmu::DeviceMmuError;
-use crate::memory::device_mmu::DeviceMmuMapPermissions;
-use crate::memory::device_mmu::DeviceMmuSystem;
-use crate::memory::device_mmu::MappingRecord;
-use alloc::sync::Arc;
-use alloc::sync::Weak;
+use crate::machine::machine_info;
+use crate::memory::device_mmu::{
+    DeviceMmuAttachment, DeviceMmuBackendInfo, DeviceMmuDeviceIdentity, DeviceMmuDomain,
+    DeviceMmuError, DeviceMmuMapPermissions, DeviceMmuSystem, MappingRecord,
+};
+use crate::platform::discover_required_device_mmu;
 use kernel_types::device::DeviceObject;
-use kernel_types::dma::DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE;
-use kernel_types::dma::DeviceMmuPlatformDeviceIdentity;
-use kernel_types::dma::DmaBufferView;
-use kernel_types::dma::DmaDeviceHandle;
-use kernel_types::dma::DmaDeviceState;
-use kernel_types::dma::DmaMapError;
-use kernel_types::dma::DmaMappedBuffer;
-use kernel_types::dma::DmaMappingStrategy;
-use kernel_types::dma::DmaPciDeviceIdentity;
-use kernel_types::dma::IoBufferBacking;
-use kernel_types::dma::IoBufferDmaMappingLayout;
-use kernel_types::dma::PhysicalFrameExtent;
+use kernel_types::dma::{
+    DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE, DeviceMmuPlatformDeviceIdentity, DmaBufferView,
+    DmaDeviceHandle, DmaDeviceState, DmaMapError, DmaMappedBuffer, DmaMappingStrategy,
+    DmaPciDeviceIdentity, IoBufferBacking, IoBufferDmaMappingLayout, PhysicalFrameExtent,
+};
 use kernel_types::error::DriverErrorKind;
-use spin::Mutex;
-use spin::Once;
+use spin::{Mutex, Once};
+
 static DMA_MANAGER: Once<DmaManager> = Once::new();
 
 pub fn init_dma_manager() {
@@ -727,8 +719,8 @@ struct DmaManager {
 impl DmaManager {
     fn new() -> Self {
         Self {
-            device_mmu: crate::platform::discover_required_device_mmu(
-                crate::machine::machine_info(),
+            device_mmu: discover_required_device_mmu(
+                machine_info(),
             ),
             state: Mutex::new(DmaManagerState::new()),
         }
@@ -1053,7 +1045,7 @@ impl DmaManager {
 }
 
 struct DmaManagerState {
-    devices: alloc::collections::BTreeMap<usize, Arc<RegisteredDmaDevice>>,
+    devices: BTreeMap<usize, Arc<RegisteredDmaDevice>>,
     pending_unmaps: [Option<PendingUnmap>; MAX_PENDING_UNMAPS],
     reserved_cookies: [bool; MAX_PENDING_UNMAPS],
 }
@@ -1063,8 +1055,8 @@ const MAX_PENDING_UNMAPS: usize = 256;
 impl DmaManagerState {
     fn new() -> Self {
         Self {
-            devices: alloc::collections::BTreeMap::new(),
-            pending_unmaps: core::array::from_fn(|_| None),
+            devices: BTreeMap::new(),
+            pending_unmaps: from_fn(|_| None),
             reserved_cookies: [false; MAX_PENDING_UNMAPS],
         }
     }

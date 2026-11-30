@@ -1,14 +1,19 @@
 use aarch64_cpu::asm::barrier::{SY, isb};
 use aarch64_cpu::registers::{VBAR_EL1, Writeable};
-use spin::Once;
-
+use crate::arch::aarch64::platform::Aarch64Platform;
+use crate::idt::interrupt_impl::register_local_interrupt;
+use crate::memory::paging::tlb::handle_remote_tlb_shootdown;
 use crate::platform::InterruptPlatform;
-
-use super::controller::InterruptController;
+use crate::scheduling::scheduler::{ipi_handler, yield_interrupt};
+use kernel_types::irq::{IrqHandler, set_irq_context_query};
+use spin::Once;
+use super::controller::{
+    InterruptController, SCHEDULER_SGI, TASK_YIELD_SGI, TLB_SHOOTDOWN_SGI, VIRTUAL_TIMER_PPI,
+};
 use super::discovery::discover_gicv3;
 use super::entry::aarch64_exception_vectors;
 use super::gicv3::GicV3;
-use crate::arch::aarch64::platform::Aarch64Platform;
+use super::super::timer::timer_interrupt;
 
 static INTERRUPT_CONTROLLER: Once<InterruptController> = Once::new();
 
@@ -23,29 +28,29 @@ pub(crate) fn init_boot_interrupts() {
     let gic = GicV3::new(description);
     gic.init_distributor();
     INTERRUPT_CONTROLLER.call_once(|| InterruptController::GicV3(gic));
-    kernel_types::irq::set_irq_context_query(irq_context_query);
+    set_irq_context_query(irq_context_query);
 }
 
 pub(crate) fn init_current_cpu_interrupts() {
     for (vector, handler) in [
         (
-            super::controller::VIRTUAL_TIMER_PPI,
-            kernel_types::irq::IrqHandler::Hard(super::super::timer::timer_interrupt),
+            VIRTUAL_TIMER_PPI,
+            IrqHandler::Hard(timer_interrupt),
         ),
         (
-            super::controller::SCHEDULER_SGI,
-            kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::ipi_handler),
+            SCHEDULER_SGI,
+            IrqHandler::Hard(ipi_handler),
         ),
         (
-            super::controller::TASK_YIELD_SGI,
-            kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::yield_interrupt),
+            TASK_YIELD_SGI,
+            IrqHandler::Hard(yield_interrupt),
         ),
         (
-            super::controller::TLB_SHOOTDOWN_SGI,
-            kernel_types::irq::IrqHandler::Hard(crate::memory::paging::tlb::handle_remote_tlb_shootdown),
+            TLB_SHOOTDOWN_SGI,
+            IrqHandler::Hard(handle_remote_tlb_shootdown),
         ),
     ] {
-        crate::idt::interrupt_impl::register_local_interrupt(vector as u32, handler, ());
+        register_local_interrupt(vector as u32, handler, ());
     }
     controller().init_current_cpu();
 }

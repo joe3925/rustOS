@@ -1,33 +1,37 @@
-use crate::drivers::ACPI::ACPIImpl;
-use crate::machine::MachineInterruptInfo;
-use crate::machine::{CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInfo};
-use crate::memory::device_mmu::{
-    DeviceMmuDiscoveryError, DeviceMmuDiscoveryResult, DeviceMmuSystem,
-};
-use crate::memory::paging::types::UserVmLayout;
-use crate::profiling::backtrace::StackBounds;
-use crate::profiling::backtrace::UnwindStep;
 use acpi::AcpiTables;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Debug;
+use core::ops::RangeInclusive;
+use core::time::Duration;
+use crate::arch::unwind::PeUnwindModule;
+use crate::drivers::ACPI::ACPIImpl;
+use crate::machine::{
+    CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInfo, MachineInterruptInfo,
+};
+use crate::memory::device_mmu::{
+    DeviceMmuBackend, DeviceMmuDiscoveryError, DeviceMmuDiscoveryResult, DeviceMmuSystem,
+};
+use crate::memory::paging::types::{
+    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, UserVmLayout,
+};
+use crate::profiling::backtrace::{StackBounds, UnwindStart, UnwindStep};
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::irq::{HardwareInterruptId, MsiBindingRequest, MsiMessage, PlatformCpuId};
-use kernel_types::memory::Module;
-use kernel_types::memory::PhysicalMappingCache;
+use kernel_types::memory::{Module, PhysicalMappingCache};
 use kernel_types::pci::PciConfigAddress;
 use kernel_types::runtime::BlockOnThreadState;
 use kernel_types::status::PageMapError;
-
-use crate::memory::paging::types::{
-    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping,
-};
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::platform::Aarch64Platform;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::x86::platform::X86Platform;
 
 #[cfg(target_arch = "x86_64")]
-pub type ActivePlatform = crate::arch::x86::platform::X86Platform;
+pub type ActivePlatform = X86Platform;
 
 #[cfg(target_arch = "aarch64")]
-pub type ActivePlatform = crate::arch::aarch64::platform::Aarch64Platform;
+pub type ActivePlatform = Aarch64Platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuStartupError {
@@ -118,7 +122,7 @@ pub trait InterruptPlatform: CpuPlatform {
 }
 
 pub trait TimerPlatform: Platform {
-    fn wait_duration(time: core::time::Duration);
+    fn wait_duration(time: Duration);
     fn calibrate_boot_timer();
     fn init_periodic_timer();
     fn cycle_counter() -> u64;
@@ -187,6 +191,7 @@ pub trait PciConfigPlatform: Platform {
 }
 
 pub trait DeviceMmuPlatform: Platform {
+    type Backend: DeviceMmuBackend;
 
     fn discover_device_mmu(
         machine: &MachineInfo,
@@ -237,15 +242,15 @@ pub trait TaskPlatform: CpuPlatform {
 pub trait UnwindPlatform: TaskPlatform {
     type UnwindContext;
 
-    fn begin_current_unwind() -> crate::profiling::backtrace::UnwindStart<Self::UnwindContext>;
+    fn begin_current_unwind() -> UnwindStart<Self::UnwindContext>;
 
     fn begin_unwind(
         state: &Self::TaskContext,
-    ) -> crate::profiling::backtrace::UnwindStart<Self::UnwindContext>;
+    ) -> UnwindStart<Self::UnwindContext>;
 
     fn unwind_next(
         context: &mut Self::UnwindContext,
-        module: Option<crate::arch::unwind::PeUnwindModule>,
+        module: Option<PeUnwindModule>,
         stack_bounds: StackBounds,
     ) -> UnwindStep;
 }
@@ -379,7 +384,7 @@ pub fn is_dynamic_vector(vector: u8) -> bool {
     <ActivePlatform as InterruptPlatform>::is_dynamic_vector(vector)
 }
 
-pub fn dynamic_vector_range() -> core::ops::RangeInclusive<u8> {
+pub fn dynamic_vector_range() -> RangeInclusive<u8> {
     <ActivePlatform as InterruptPlatform>::DYNAMIC_VECTOR_START
         ..=<ActivePlatform as InterruptPlatform>::DYNAMIC_VECTOR_END
 }
@@ -408,7 +413,7 @@ pub fn leave_interrupt(was_in_interrupt: bool) {
     <ActivePlatform as InterruptPlatform>::leave_interrupt(was_in_interrupt);
 }
 
-pub fn wait_duration(time: core::time::Duration) {
+pub fn wait_duration(time: Duration) {
     <ActivePlatform as TimerPlatform>::wait_duration(time);
 }
 

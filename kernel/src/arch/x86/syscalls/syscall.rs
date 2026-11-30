@@ -1,11 +1,13 @@
-use super::super::cpu::platform_cpu_id;
-use super::super::gdt::PER_CPU_GDT;
-
+use core::arch::naked_asm;
+use core::mem::size_of;
 use crate::executable::program::{Message, UserHandle};
 use crate::structs::io_request::request::{RequestId, UserIoCompletion, UserIoOp};
 use crate::syscalls::syscall_impl::*;
-use core::arch::naked_asm;
 use kernel_types::executor::{UserExecutorDomainCreate, UserExecutorDomainUpdate};
+use super::super::cpu::platform_cpu_id;
+use super::super::gdt::PER_CPU_GDT;
+use super::super::interrupts::entry::FPU_STATE_OFFSET;
+use super::super::scheduling::state::FpuState;
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::registers::model_specific::{LStar, Star};
@@ -66,9 +68,9 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
 
         "sysretq",
 
-        entry_frame_size = const super::super::interrupts::entry::FPU_STATE_OFFSET
-            + core::mem::size_of::<super::super::scheduling::state::FpuState>(),
-        fpu_state_offset = const super::super::interrupts::entry::FPU_STATE_OFFSET,
+        entry_frame_size = const FPU_STATE_OFFSET
+            + size_of::<FpuState>(),
+        fpu_state_offset = const FPU_STATE_OFFSET,
         handler = sym syscall_handler,
     );
 }

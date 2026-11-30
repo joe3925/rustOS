@@ -1,19 +1,19 @@
-use crate::platform::ExecutorPlatform;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
-use core::ptr;
+use core::ptr::null;
 use core::task::{Context, Poll, Waker};
-
-use crate::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex};
-
 use crate::domain::{ExecutorDomainId, ExecutorDomainState};
 use crate::global_async::GlobalAsyncExecutor;
-use crate::platform::Job;
+use crate::platform::{
+    CurrentExecutorContext, CurrentExecutorContextGuard, ExecutorPlatform, Job,
+    current_executor_context,
+};
 use crate::runtime::runtime::{submit_blocking, submit_blocking_many};
+use crate::sync::{Arc, Mutex};
+use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel_sync::completion::TaskOutcome;
 
 const STATE_PENDING: u8 = 0;
@@ -128,8 +128,8 @@ unsafe fn cancel_registered<E: ExecutorPlatform, F, R>(ptr: *const ()) {
     if task.header.try_start_running() {
         let raw = task.header.domain_id.load(Ordering::Acquire);
         let _context = (raw != 0).then(|| {
-            crate::platform::CurrentExecutorContextGuard::<E>::enter(
-                crate::platform::CurrentExecutorContext {
+            CurrentExecutorContextGuard::<E>::enter(
+                CurrentExecutorContext {
                     task_id: 0,
                     domain_id: raw,
                 },
@@ -219,7 +219,7 @@ impl<R> Drop for BlockingJoin<R> {
         }
         unsafe { (&*self.ptr).drop_waker() };
         (self.drop_fn)(self.ptr);
-        self.ptr = ptr::null();
+        self.ptr = null();
     }
 }
 
@@ -284,8 +284,8 @@ where
             }
         }
         let _context = (raw != 0).then(|| {
-            crate::platform::CurrentExecutorContextGuard::<E>::enter(
-                crate::platform::CurrentExecutorContext {
+            CurrentExecutorContextGuard::<E>::enter(
+                CurrentExecutorContext {
                     task_id: 0,
                     domain_id: raw,
                 },
@@ -319,7 +319,7 @@ where
     let task = Arc::new(SharedTask::<F, R>::new(func));
     let join_ptr = Arc::into_raw(task.clone()) as *const SharedTaskHeader<R>;
     let raw =
-        crate::platform::current_executor_context::<E>().map_or(0, |context| context.domain_id);
+        current_executor_context::<E>().map_or(0, |context| context.domain_id);
     task.header.domain_id.store(raw, Ordering::Release);
     let prepare = || {
         if raw != 0 {
@@ -409,8 +409,9 @@ where
 
 #[cfg(all(test, not(any(loom, feature = "loom"))))]
 mod tests {
-    use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use crate::test_support::TestExecutorPlatform;
+    use super::*;
 
     fn run_same_blocking_task_twice<F>(
         task: Arc<SharedTask<F, usize>>,
@@ -421,8 +422,8 @@ mod tests {
         let ctx1 = Arc::into_raw(task.clone()) as usize;
         let ctx2 = Arc::into_raw(task) as usize;
 
-        blocking_trampoline::<crate::test_support::TestExecutorPlatform, F, usize>(ctx1);
-        blocking_trampoline::<crate::test_support::TestExecutorPlatform, F, usize>(ctx2);
+        blocking_trampoline::<TestExecutorPlatform, F, usize>(ctx1);
+        blocking_trampoline::<TestExecutorPlatform, F, usize>(ctx2);
 
         let header = unsafe { &*header };
         assert_eq!(header.take_result(), Some(TaskOutcome::Completed(321)));
@@ -450,11 +451,13 @@ mod tests {
 
 #[cfg(all(test, any(loom, feature = "loom")))]
 mod loom_tests {
-    use super::*;
-    use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use crate::sync::{exhaustive_model, Arc};
     use core::mem::ManuallyDrop;
     use core::task::{RawWaker, RawWakerVTable, Waker};
+    use crate::sync::{Arc, exhaustive_model};
+    use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use loom::thread::spawn;
+    use std::sync;
+    use super::*;
 
     struct ModelWakeCounter {
         wakes: AtomicUsize,
@@ -462,27 +465,27 @@ mod loom_tests {
 
     unsafe fn clone_model_waker(ptr: *const ()) -> RawWaker {
         let arc =
-            ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-        let cloned = std::sync::Arc::clone(&arc);
+            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
+        let cloned = sync::Arc::clone(&arc);
         RawWaker::new(
-            std::sync::Arc::into_raw(cloned).cast::<()>(),
+            sync::Arc::into_raw(cloned).cast::<()>(),
             &MODEL_WAKER_VTABLE,
         )
     }
 
     unsafe fn wake_model_waker(ptr: *const ()) {
-        let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) };
+        let arc = unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) };
         arc.wakes.fetch_add(1, Ordering::AcqRel);
     }
 
     unsafe fn wake_model_waker_by_ref(ptr: *const ()) {
         let arc =
-            ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
+            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
         arc.wakes.fetch_add(1, Ordering::AcqRel);
     }
 
     unsafe fn drop_model_waker(ptr: *const ()) {
-        drop(unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
+        drop(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
     }
 
     static MODEL_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
@@ -492,9 +495,9 @@ mod loom_tests {
         drop_model_waker,
     );
 
-    fn model_waker(counter: std::sync::Arc<ModelWakeCounter>) -> Waker {
+    fn model_waker(counter: sync::Arc<ModelWakeCounter>) -> Waker {
         let raw = RawWaker::new(
-            std::sync::Arc::into_raw(counter).cast::<()>(),
+            sync::Arc::into_raw(counter).cast::<()>(),
             &MODEL_WAKER_VTABLE,
         );
         unsafe { Waker::from_raw(raw) }
@@ -510,7 +513,7 @@ mod loom_tests {
 
             let header_a = header.clone();
             let runs_a = runs.clone();
-            let runner_a = loom::thread::spawn(move || {
+            let runner_a = spawn(move || {
                 if header_a.try_start_running() {
                     runs_a.fetch_add(1, Ordering::AcqRel);
                     header_a.store_result(11);
@@ -519,7 +522,7 @@ mod loom_tests {
 
             let header_b = header.clone();
             let runs_b = runs.clone();
-            let runner_b = loom::thread::spawn(move || {
+            let runner_b = spawn(move || {
                 if header_b.try_start_running() {
                     runs_b.fetch_add(1, Ordering::AcqRel);
                     header_b.store_result(22);
@@ -540,7 +543,7 @@ mod loom_tests {
     fn loom_blocking_join_pending_poll_gets_completion_wake() {
         exhaustive_model(|| {
             let header = Arc::new(SharedTaskHeader::<usize>::new());
-            let counter = std::sync::Arc::new(ModelWakeCounter {
+            let counter = sync::Arc::new(ModelWakeCounter {
                 wakes: AtomicUsize::new(0),
             });
             let returned_pending = Arc::new(AtomicBool::new(false));
@@ -548,7 +551,7 @@ mod loom_tests {
 
             let waiter_header = header.clone();
             let waiter_pending = returned_pending.clone();
-            let waiter = loom::thread::spawn(move || {
+            let waiter = spawn(move || {
                 if waiter_header.take_result().is_none() {
                     waiter_header.register_waker(&waker);
 
@@ -561,7 +564,7 @@ mod loom_tests {
             });
 
             let worker_header = header.clone();
-            let worker = loom::thread::spawn(move || {
+            let worker = spawn(move || {
                 worker_header.store_result(33);
                 if let Some(waker) = worker_header.take_waker() {
                     waker.wake();

@@ -1,18 +1,19 @@
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::any::{Any, TypeId, type_name};
+use core::marker::PhantomData;
+use core::mem::size_of;
+use core::ops::{Deref, DerefMut};
+use core::ptr::{NonNull, null};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use crate::{EvtDriverDeviceAdd, EvtDriverProbeDevice, EvtDriverUnload};
 use crate::error::DriverErrorKind;
 use crate::fs::Path;
 use crate::io::DeviceOps;
 use crate::memory::Module;
 use crate::pnp::{BootType, DeviceIds, DriverRole, PnpOps};
-use crate::{EvtDriverDeviceAdd, EvtDriverProbeDevice, EvtDriverUnload};
-use alloc::boxed::Box;
-use alloc::string::String;
-use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
-use core::any::{type_name, Any, TypeId};
-use core::marker::PhantomData;
-use core::ops::{Deref, DerefMut};
-use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use spin::{Once, RwLock};
 
 pub type ModuleHandle = Arc<RwLock<Module>>;
@@ -613,7 +614,7 @@ impl DeviceInit {
     }
 
     pub fn set_dev_ext_from<T: 'static + Send + Sync>(&mut self, value: T) {
-        self.dev_ext_size = core::mem::size_of::<T>();
+        self.dev_ext_size = size_of::<T>();
         self.dev_ext_type = Some(TypeId::of::<T>());
         self.dev_ext_ready = Some(DevExtBox::from_value(value));
     }
@@ -715,9 +716,9 @@ impl DevExtBox {
 
                 a.downcast_ref::<T>()
                     .map(|r| r as *const T)
-                    .unwrap_or(ptr::null())
+                    .unwrap_or(null())
             }
-            None => ptr::null(),
+            None => null(),
         }
     }
 }

@@ -1,10 +1,11 @@
-use crate::channels::mpmc::BoundedSendError;
-use crate::channels::mpmc::{RecvError, TryRecvError};
-use crate::test::support::{recv_timeout, P};
+use crate::channels::mpmc::{BoundedSendError, RecvError, TryRecvError, bounded_mpmc_channel};
+use crate::test::support::{P, recv_timeout};
+use std::sync::mpsc::channel;
+use std::thread::{spawn, yield_now};
 
 #[test]
 fn capacity_len_and_fifo_progress() {
-    let (sender, receiver) = crate::channels::mpmc::bounded_mpmc_channel::<P, i32>(2, 1);
+    let (sender, receiver) = bounded_mpmc_channel::<P, i32>(2, 1);
 
     assert_eq!(sender.capacity(), 2);
     assert!(sender.is_empty());
@@ -21,7 +22,7 @@ fn capacity_len_and_fifo_progress() {
 
 #[test]
 fn disconnect_paths_match_unbounded_mpmc() {
-    let (sender, receiver) = crate::channels::mpmc::bounded_mpmc_channel::<P, i32>(2, 1);
+    let (sender, receiver) = bounded_mpmc_channel::<P, i32>(2, 1);
 
     sender.try_send(10).unwrap();
     drop(sender);
@@ -29,7 +30,7 @@ fn disconnect_paths_match_unbounded_mpmc() {
     assert_eq!(receiver.recv(), Err(RecvError));
     assert_eq!(receiver.try_recv(), Err(TryRecvError::Disconnected));
 
-    let (sender, receiver) = crate::channels::mpmc::bounded_mpmc_channel::<P, i32>(2, 1);
+    let (sender, receiver) = bounded_mpmc_channel::<P, i32>(2, 1);
     drop(receiver);
     assert_eq!(sender.try_send(11), Err(BoundedSendError::Disconnected(11)));
     assert!(sender.is_disconnected());
@@ -37,11 +38,11 @@ fn disconnect_paths_match_unbounded_mpmc() {
 
 #[test]
 fn blocking_recv_is_woken_by_try_send() {
-    let (sender, receiver) = crate::channels::mpmc::bounded_mpmc_channel::<P, usize>(4, 1);
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (sender, receiver) = bounded_mpmc_channel::<P, usize>(4, 1);
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
 
-    let handle = std::thread::spawn(move || {
+    let handle = spawn(move || {
         ready_tx.send(()).unwrap();
         done_tx.send(receiver.recv()).unwrap();
     });
@@ -55,19 +56,19 @@ fn blocking_recv_is_woken_by_try_send() {
 
 #[test]
 fn concurrent_producers_and_consumers_transfer_all_values() {
-    let (sender, receiver) = crate::channels::mpmc::bounded_mpmc_channel::<P, usize>(64, 4);
+    let (sender, receiver) = bounded_mpmc_channel::<P, usize>(64, 4);
     let producers = 4usize;
     let consumers = 4usize;
     let per_producer = 96usize;
     let total = producers * per_producer;
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (out_tx, out_rx) = channel();
     let mut producer_handles = Vec::new();
     let mut consumer_handles = Vec::new();
 
     for _ in 0..consumers {
         let receiver = receiver.clone();
         let out_tx = out_tx.clone();
-        consumer_handles.push(std::thread::spawn(move || {
+        consumer_handles.push(spawn(move || {
             while let Ok(value) = receiver.recv() {
                 out_tx.send(value).unwrap();
             }
@@ -77,7 +78,7 @@ fn concurrent_producers_and_consumers_transfer_all_values() {
 
     for producer in 0..producers {
         let sender = sender.clone();
-        producer_handles.push(std::thread::spawn(move || {
+        producer_handles.push(spawn(move || {
             for n in 0..per_producer {
                 let mut value = producer * per_producer + n;
                 loop {
@@ -85,7 +86,7 @@ fn concurrent_producers_and_consumers_transfer_all_values() {
                         Ok(()) => break,
                         Err(BoundedSendError::Full(v)) => {
                             value = v;
-                            std::thread::yield_now();
+                            yield_now();
                         }
                         Err(BoundedSendError::Disconnected(_)) => panic!("receiver dropped"),
                     }

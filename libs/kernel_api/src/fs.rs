@@ -1,27 +1,32 @@
 use alloc::string::String;
 use alloc::vec::Vec;
+use kernel_sys::{
+    file_open, fs_list_dir, fs_make_dir, fs_remove_dir, vfs_notify_label_published,
+    vfs_notify_label_unpublished,
+};
 use kernel_types::error::KernelError;
-pub use kernel_types::fs::*;
 use kernel_types::fs::{File, OpenFlags, Path};
+
+pub use kernel_types::fs::*;
 pub async fn open(path: &Path, flags: &[OpenFlags]) -> Result<File, KernelError> {
-    unsafe { kernel_sys::file_open(path, flags).await }
+    unsafe { file_open(path, flags).await }
 }
 
 pub async fn list_dir(path: &Path) -> Result<Vec<String>, KernelError> {
-    unsafe { kernel_sys::fs_list_dir(path).await }
+    unsafe { fs_list_dir(path).await }
 }
 
 pub async fn make_dir(path: &Path) -> Result<(), KernelError> {
-    unsafe { kernel_sys::fs_make_dir(path).await }
+    unsafe { fs_make_dir(path).await }
 }
 
 pub async fn remove_dir(path: &Path) -> Result<(), KernelError> {
-    unsafe { kernel_sys::fs_remove_dir(path).await }
+    unsafe { fs_remove_dir(path).await }
 }
 
 pub fn notify_label_published(label: &str, symlink: &str) {
     unsafe {
-        kernel_sys::vfs_notify_label_published(
+        vfs_notify_label_published(
             label.as_ptr(),
             label.len(),
             symlink.as_ptr(),
@@ -31,5 +36,5 @@ pub fn notify_label_published(label: &str, symlink: &str) {
 }
 
 pub fn notify_label_unpublished(label: &str) {
-    unsafe { kernel_sys::vfs_notify_label_unpublished(label.as_ptr(), label.len()) }
+    unsafe { vfs_notify_label_unpublished(label.as_ptr(), label.len()) }
 }

@@ -1,9 +1,9 @@
 use core::future::Future;
 use core::hint::{cold_path, unlikely};
 use core::pin::Pin;
+use core::ptr::eq;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use core::task::{Context, Poll, Waker};
-
 use spin::Mutex;
 
 pub const MAX_COMPLETION_SLOTS: usize = 1024;
@@ -172,7 +172,7 @@ impl CompletionTable {
     }
 
     pub fn attach(&self, head: u16, token: &CompletionToken<'_>) {
-        if unlikely(!core::ptr::eq(token.table, self)) {
+        if unlikely(!eq(token.table, self)) {
             cold_path();
             panic!("virtio: completion token attached to the wrong table");
         }

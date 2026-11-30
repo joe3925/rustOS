@@ -1,27 +1,27 @@
-use alloc::{string::ToString, sync::Arc, vec::Vec};
-use core::{
-    future::{Future, poll_fn},
-    pin::pin,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-};
+use alloc::{format, vec};
+use alloc::string::ToString;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
+use crate::platform::{current_cpu_id, ordered_cycle_counter, processor_count, send_ipi};
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::structs::per_cpu::percpu_by_id;
+use crate::structs::stopwatch::Stopwatch;
 use kernel_executor::runtime::runtime::{TaskOutcome, spawn_join_owned};
-use kernel_types::{
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus},
-    irq::{
-        IrqBorrowedHandle, IrqFrame, IrqMeta, MSI_KIND_MSI, MsiBindingRequest, MsiRequest,
-        MsiRequester, MsiTarget,
-    },
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{
+    BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
 };
-
-use crate::{
-    idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future},
-    platform,
-    scheduling::runtime::runtime::KernelExecutorPlatform,
-    structs::stopwatch::Stopwatch,
+use kernel_types::irq::{
+    IrqBorrowedHandle, IrqFrame, IrqHandler, IrqMeta, MSI_KIND_MSI, MsiBindingRequest, MsiRequest,
+    MsiRequester, MsiTarget,
 };
-
-use super::{bench_case_end, bench_case_start, bench_measure, task_batch::yield_once};
+use super::{bench_case_end, bench_case_start, bench_measure};
+use super::boot_state::current_repetition;
+use super::task_batch::yield_once;
 
 const WARMUP: usize = 128;
 const SAMPLES: usize = 1_024;
@@ -51,16 +51,16 @@ extern "C" fn interrupt(
     handle: IrqBorrowedHandle,
     ctx: usize,
 ) -> bool {
-    let started = platform::ordered_cycle_counter();
+    let started = ordered_cycle_counter();
     let run = unsafe { &*(ctx as *const Run) };
     let index = run.sequence[cpu as usize].load(Ordering::Acquire);
     let sample = &run.samples[index];
     sample.started.store(started, Ordering::Relaxed);
     sample.irq_cpu.store(cpu as usize, Ordering::Relaxed);
     let inner = unsafe { &*handle };
-    let signaled = platform::ordered_cycle_counter();
+    let signaled = ordered_cycle_counter();
     inner.signal_one(IrqMeta::with_tag(index as u64));
-    let finished = platform::ordered_cycle_counter();
+    let finished = ordered_cycle_counter();
     sample.signaled.store(signaled, Ordering::Relaxed);
     sample.finished.store(finished, Ordering::Release);
     true
@@ -68,15 +68,15 @@ extern "C" fn interrupt(
 
 pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
     async move {
-        let cpus = platform::processor_count();
+        let cpus = processor_count();
         let targets: Vec<_> = (0..cpus)
             .map(|cpu| {
-                let state = crate::structs::per_cpu::percpu_by_id(cpu).unwrap();
+                let state = percpu_by_id(cpu).unwrap();
                 (cpu, *state.platform_cpu_id.get().unwrap())
             })
             .collect();
         let mut cases = [("uncontended", 1), ("contended", BURST)];
-        let repetition = super::boot_state::current_repetition().await;
+        let repetition = current_repetition().await;
         cases.rotate_left(repetition.saturating_sub(1) as usize % 2);
 
         for (case, waiters) in cases {
@@ -104,7 +104,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                     MsiRequester::none(),
                     None,
                 ),
-                &kernel_types::irq::IrqHandler::Hard(interrupt).descriptor(),
+                &IrqHandler::Hard(interrupt).descriptor(),
                 Arc::as_ptr(&run) as usize,
             )
             .expect("cannot allocate benchmark interrupt");
@@ -129,14 +129,14 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                                 result
                             })
                             .await;
-                            let resumed = platform::ordered_cycle_counter();
+                            let resumed = ordered_cycle_counter();
                             assert!(registered && result.is_ok() && result.count == 1);
                             assert!((base..base + waiters).contains(&(result.meta.tag as usize)));
                             let sample = &run.samples[result.meta.tag as usize];
                             assert_eq!(sample.resumed.swap(resumed, Ordering::Relaxed), 0);
                             sample
                                 .waiter_cpu
-                                .store(platform::current_cpu_id(), Ordering::Relaxed);
+                                .store(current_cpu_id(), Ordering::Relaxed);
                         },
                     ));
                 }
@@ -151,8 +151,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                         run.sequence[cpu].store(index, Ordering::Release);
                         run.samples[index]
                             .requested
-                            .store(platform::ordered_cycle_counter(), Ordering::Release);
-                        assert!(platform::send_ipi(target, vector));
+                            .store(ordered_cycle_counter(), Ordering::Release);
+                        assert!(send_ipi(target, vector));
                     }
                     if waiters != 1 {
                         while run.samples[first..end]
@@ -177,8 +177,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
 
             let mut remote = 0;
             let mut overlaps = 0;
-            let mut irq_counts = alloc::vec![0usize; cpus];
-            let mut resume_counts = alloc::vec![0usize; cpus];
+            let mut irq_counts = vec![0usize; cpus];
+            let mut resume_counts = vec![0usize; cpus];
             for (index, sample) in run.samples.iter().enumerate().skip(WARMUP) {
                 let requested = sample.requested.load(Ordering::Relaxed);
                 let started = sample.started.load(Ordering::Relaxed);
@@ -227,8 +227,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 );
             }
             for _ in 0..128 {
-                let started = platform::ordered_cycle_counter();
-                let finished = platform::ordered_cycle_counter();
+                let started = ordered_cycle_counter();
+                let finished = ordered_cycle_counter();
                 bench_measure(
                     handle,
                     "counter_pair".to_string(),
@@ -244,7 +244,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 ] {
                     bench_measure(
                         handle,
-                        alloc::format!("{name}.cpu{cpu}"),
+                        format!("{name}.cpu{cpu}"),
                         value as f64,
                         BenchMetricUnit::Count,
                         BenchMetricDirection::Informational,

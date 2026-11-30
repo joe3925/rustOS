@@ -4,19 +4,23 @@
 //! Technology (IOMMU) specification 48882.
 
 use alloc::vec::Vec;
-
+use core::hint::spin_loop;
+use core::ptr::{read_volatile, write_volatile};
+use crate::println;
+use crate::memory::paging::mmio::map_physical_pages;
 use kernel_types::dma::{DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity};
-use kernel_types::memory::KernelMapping;
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
+use super::{platform_route_matches, platform_translation_id_end};
+use super::backend::{
+    AmdIvhdDeviceEntry, AmdPlatformIommuInfo, X86PlatformDeviceRoute, alloc_zeroed_pages_contiguous,
+};
+use super::domain::{IommuDomain, IommuError};
+use super::page_table::{
+    AMD_IR, AMD_IW, PTE_ADDR_MASK, PTE_P, X86IommuPageTableFormat, alloc_root_table, unmap_range,
+};
 use x86_64::PhysAddr;
 use x86_64::instructions::port::Port;
-
-use super::backend::alloc_zeroed_pages_contiguous;
-use super::domain::{IommuDomain, IommuError};
-use super::page_table::{self, AMD_IR, AMD_IW, PTE_ADDR_MASK, PTE_P};
-use super::backend::{AmdIvhdDeviceEntry, AmdPlatformIommuInfo, X86PlatformDeviceRoute};
-use crate::memory::paging::mmio::map_physical_pages;
-use crate::println;
 
 const DEV_TAB_BAR: usize = 0x0000;
 const CMD_BUF_BAR: usize = 0x0008;
@@ -102,7 +106,7 @@ impl AmdViBackend {
             let register_mapping = map_physical_pages(
                 PhysAddr::new(unit.register_base).into(),
                 0x3000,
-                kernel_types::memory::PhysicalMappingCache::Uncached,
+                PhysicalMappingCache::Uncached,
             )
             .map_err(|_| IommuError::HardwareError)?;
             let reg_va = register_mapping.address().as_mut_ptr::<u8>();
@@ -177,7 +181,7 @@ impl AmdViBackend {
             (unit_index, domain_id, unit.iova_end)
         };
 
-        let root_phys = page_table::alloc_root_table()?;
+        let root_phys = alloc_root_table()?;
         Ok(IommuDomain::new(
             root_phys,
             domain_id,
@@ -207,7 +211,7 @@ impl AmdViBackend {
             )
         };
 
-        let root_phys = page_table::alloc_root_table()?;
+        let root_phys = alloc_root_table()?;
         Ok(IommuDomain::new(
             root_phys,
             domain_id,
@@ -246,7 +250,7 @@ impl AmdViBackend {
             return Err(IommuError::Unsupported);
         }
 
-        let end = super::platform_translation_id_end(identity)?;
+        let end = platform_translation_id_end(identity)?;
         for source_id in identity.iommu_id_base..end {
             attach_source_id(unit, domain, source_id as u16)?;
         }
@@ -261,11 +265,11 @@ impl AmdViBackend {
         iova: u64,
         page_count: u32,
     ) -> Result<(), IommuError> {
-        let result = page_table::unmap_range(
+        let result = unmap_range(
             domain.root_phys,
             iova,
             page_count as u64 * 4096,
-            page_table::X86IommuPageTableFormat::Amd,
+            X86IommuPageTableFormat::Amd,
         );
 
         let mut inner = self.inner.lock();
@@ -377,7 +381,7 @@ fn attach_source_id(
 fn unit_has_platform_route(unit: &AmdUnit, identity: DeviceMmuPlatformDeviceIdentity) -> bool {
     unit.platform_routes
         .iter()
-        .any(|route| super::platform_route_matches(route, identity))
+        .any(|route| platform_route_matches(route, identity))
 }
 
 fn write_dte(dev_table_va: *mut u64, requester_id: u16, domain: &IommuDomain) {
@@ -449,7 +453,7 @@ fn wait_for_command_slots(unit: &mut AmdUnit, required: u32) -> Result<(), Iommu
             return Ok(());
         }
 
-        core::hint::spin_loop();
+        spin_loop();
     }
 
     recover_command_path(unit);
@@ -467,7 +471,7 @@ fn wait_for_completion(unit: &mut AmdUnit) -> Result<(), IommuError> {
             recover_command_path(unit);
             return Err(IommuError::HardwareError);
         }
-        core::hint::spin_loop();
+        spin_loop();
     }
 
     recover_command_path(unit);
@@ -615,10 +619,10 @@ fn clear_status_bits(base: *mut u8, bits: u64) {
 
 #[inline]
 unsafe fn read_reg64(base: *mut u8, off: usize) -> u64 {
-    unsafe { core::ptr::read_volatile(base.add(off) as *const u64) }
+    unsafe { read_volatile(base.add(off) as *const u64) }
 }
 
 #[inline]
 unsafe fn write_reg64(base: *mut u8, off: usize, v: u64) {
-    unsafe { core::ptr::write_volatile(base.add(off) as *mut u64, v) }
+    unsafe { write_volatile(base.add(off) as *mut u64, v) }
 }

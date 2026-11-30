@@ -1,10 +1,14 @@
 //! Pure boot/runtime reconciliation, shared with host-side validation.
-use crate::{BootOwnership, Delta, Key, Registry, ValuePath};
-use alloc::{
-    collections::BTreeSet,
-    string::{String, ToString},
-    vec::Vec,
+use alloc::format;
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cmp::Reverse;
+use crate::{
+    BootOwnership, Delta, FrameError, Key, Registry, RegistryBatch, RegistrySnapshot, ValuePath,
+    decode_frame,
 };
+use prost::Message;
 
 pub fn canonical_path(path: &str) -> String {
     path.split(['/', '\\'])
@@ -48,7 +52,7 @@ pub fn ownership(tree: &Registry) -> BootOwnership {
             });
         }
         for (name, child) in &key.sub_keys {
-            visit(alloc::format!("{path}/{name}"), child, out);
+            visit(format!("{path}/{name}"), child, out);
         }
     }
     let mut out = BootOwnership::default();
@@ -90,7 +94,7 @@ pub fn merge(
         overlay(runtime.root.entry(name.clone()).or_default(), key);
     }
     let mut old = previous.keys.clone();
-    old.sort_by_key(|path| core::cmp::Reverse(path.matches('/').count()));
+    old.sort_by_key(|path| Reverse(path.matches('/').count()));
     for path in old {
         if !current_keys.contains(path.as_str()) {
             remove_key(runtime, &path, true);
@@ -100,9 +104,8 @@ pub fn merge(
 }
 /// Apply a single legacy operation. Nested batches are deliberately rejected.
 pub fn apply(tree: &mut Registry, delta: &Delta) -> Result<(), &'static str> {
-    use crate::delta::Delta as Op;
     match delta.delta.as_ref().ok_or("empty registry operation")? {
-        Op::CreateKey(d) => {
+        crate::delta::Delta::CreateKey(d) => {
             let path = canonical_path(&d.path);
             let mut parts = path.split('/');
             let first = parts
@@ -114,8 +117,8 @@ pub fn apply(tree: &mut Registry, delta: &Delta) -> Result<(), &'static str> {
                 key = key.sub_keys.entry(part.to_string()).or_default();
             }
         }
-        Op::DeleteKey(d) => remove_key(tree, &d.path, false),
-        Op::SetValue(d) => {
+        crate::delta::Delta::DeleteKey(d) => remove_key(tree, &d.path, false),
+        crate::delta::Delta::SetValue(d) => {
             let data = d
                 .data
                 .clone()
@@ -126,12 +129,12 @@ pub fn apply(tree: &mut Registry, delta: &Delta) -> Result<(), &'static str> {
                 .values
                 .insert(d.name.clone(), data);
         }
-        Op::DeleteValue(d) => {
+        crate::delta::Delta::DeleteValue(d) => {
             if let Some(key) = key_mut(tree, &d.key_path) {
                 key.values.remove(&d.name);
             }
         }
-        Op::Batch(_) => return Err("nested registry batch"),
+        crate::delta::Delta::Batch(_) => return Err("nested registry batch"),
     }
     Ok(())
 }
@@ -139,7 +142,7 @@ pub fn apply(tree: &mut Registry, delta: &Delta) -> Result<(), &'static str> {
 pub fn apply_batch(
     tree: &mut Registry,
     owner: &mut BootOwnership,
-    batch: &crate::RegistryBatch,
+    batch: &RegistryBatch,
 ) -> Result<(), &'static str> {
     let mut next = tree.clone();
     for delta in &batch.changes {
@@ -166,7 +169,6 @@ pub fn replay(
     snapshot_seq: u64,
     bytes: &[u8],
 ) -> Result<Replay, &'static str> {
-    use prost::Message;
     let mut out = Replay {
         sequence: snapshot_seq,
         applied: 0,
@@ -174,9 +176,9 @@ pub fn replay(
     };
     let mut previous = None;
     while out.valid_len < bytes.len() {
-        let (seq, payload, len) = match crate::decode_frame(&bytes[out.valid_len..], 2) {
+        let (seq, payload, len) = match decode_frame(&bytes[out.valid_len..], 2) {
             Ok(frame) => frame,
-            Err(crate::FrameError::WrongVersion) => return Err("unsupported WAL version"),
+            Err(FrameError::WrongVersion) => return Err("unsupported WAL version"),
             Err(_) => break,
         };
         if previous.is_some_and(|old| seq <= old) {
@@ -204,14 +206,13 @@ pub fn decode_owned_snapshot(
     bytes: &[u8],
     schema_version: u32,
 ) -> Result<(u64, Registry, BootOwnership), &'static str> {
-    use prost::Message;
     let (seq, payload, len) =
-        crate::decode_frame(bytes, 2).map_err(|_| "invalid snapshot frame")?;
+        decode_frame(bytes, 2).map_err(|_| "invalid snapshot frame")?;
     if len != bytes.len() {
         return Err("trailing snapshot bytes");
     }
     let snapshot =
-        crate::RegistrySnapshot::decode(payload).map_err(|_| "invalid snapshot payload")?;
+        RegistrySnapshot::decode(payload).map_err(|_| "invalid snapshot payload")?;
     let registry = snapshot.registry.ok_or("missing snapshot registry")?;
     if registry.schema_version != schema_version {
         return Err("unsupported registry schema");

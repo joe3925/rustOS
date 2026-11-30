@@ -1,10 +1,13 @@
-use crate::platform::ConsolePlatform;
+use core::hint::spin_loop;
+use core::mem::forget;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use kernel_types::arch::PhysAddr;
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::platform::ConsolePlatform;
 use crate::sync_platform::IrqSafeMutex;
+use kernel_types::arch::PhysAddr;
 use kernel_types::memory::PhysicalMappingCache;
 use kernel_types::status::PageMapError;
-
+use super::debug::poll_rx_once;
 use super::platform::Aarch64Platform;
 
 const UART_BASE: usize = 0x0900_0000;
@@ -42,7 +45,7 @@ fn try_write_byte_unlocked(byte: u8) -> bool {
 #[inline]
 fn write_byte_unlocked(byte: u8) {
     while !try_write_byte_unlocked(byte) {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
@@ -101,20 +104,20 @@ pub(crate) fn write_metadata_bytes(bytes: &[u8]) {
 
 impl ConsolePlatform for Aarch64Platform {
     fn init_early_serial_mapping() -> Result<(), PageMapError> {
-        let mapped = crate::memory::paging::mmio::map_physical_pages(
+        let mapped = map_physical_pages(
             PhysAddr::new(UART_BASE as u64),
             UART_MAPPING_SIZE,
             PhysicalMappingCache::Uncached,
         )?;
 
         UART_VIRT_BASE.store(mapped.address().as_u64() as usize, Ordering::Release);
-        core::mem::forget(mapped);
+        forget(mapped);
 
         Ok(())
     }
 
     fn serial_write_bytes(bytes: &[u8]) {
-        super::debug::poll_rx_once();
+        poll_rx_once();
 
         let _guard = WRITE_LOCK.lock();
         write_bytes_unlocked(bytes);

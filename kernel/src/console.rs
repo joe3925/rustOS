@@ -1,25 +1,23 @@
-use crate::util::take_framebuffer;
 use core::fmt;
-use core::fmt::Write;
+use core::convert::Infallible;
+use core::fmt::{Arguments, Write};
+use core::hint::spin_loop;
+use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, Ordering};
+use crate::platform::serial_write_bytes;
+use crate::sync_platform::IrqSafeMutex;
+use crate::util::take_framebuffer;
 use crossbeam_queue::ArrayQueue;
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::iso_8859_5::FONT_9X18;
 use embedded_graphics::pixelcolor::Rgb888;
-use embedded_graphics::prelude::DrawTarget;
-use embedded_graphics::prelude::OriginDimensions;
-use embedded_graphics::prelude::Point;
-use embedded_graphics::prelude::RgbColor;
-use embedded_graphics::prelude::Size;
-use embedded_graphics::text::Baseline;
-use embedded_graphics::text::Text;
-use embedded_graphics::text::TextStyle;
-use embedded_graphics::text::TextStyleBuilder;
+use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, RgbColor, Size};
+use embedded_graphics::text::{Baseline, Text, TextStyle, TextStyleBuilder};
 use kernel_abi::PixelFormat;
-use crate::sync_platform::IrqSafeMutex;
 use lazy_static::lazy_static;
 use spin::Once;
+
 const FRAMEBUFFER_CONSOLE: bool = true;
 const FONT_HEIGHT: usize = 18;
 const FONT_WIDTH: usize = 9;
@@ -87,7 +85,7 @@ struct SerialPrintWriter;
 
 impl fmt::Write for SerialPrintWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        crate::platform::serial_write_bytes(s.as_bytes());
+        serial_write_bytes(s.as_bytes());
         Ok(())
     }
 }
@@ -318,13 +316,13 @@ impl OriginDimensions for Screen {
 
 impl DrawTarget for Screen {
     type Color = Rgb888;
-    type Error = core::convert::Infallible;
+    type Error = Infallible;
 
     fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
     where
-        I: IntoIterator<Item = embedded_graphics::prelude::Pixel<Self::Color>>,
+        I: IntoIterator<Item = Pixel<Self::Color>>,
     {
-        for embedded_graphics::prelude::Pixel(coord, color) in pixels {
+        for Pixel(coord, color) in pixels {
             if coord.x < 0 || coord.y < 0 {
                 continue;
             }
@@ -506,7 +504,7 @@ impl Console {
             let take = self.pending_len.min(avail);
             let chunk = &self.pending[..take];
 
-            let s = core::str::from_utf8(chunk).unwrap_or("?");
+            let s = from_utf8(chunk).unwrap_or("?");
 
             let p = Point::new(self.cursor_pose.x as i32, self.cursor_pose.y as i32);
             let _ = Text::with_text_style(s, p, self.style, self.text_style).draw(&mut self.screen);
@@ -574,7 +572,7 @@ fn queue_slot(slot: PrintSlot) {
     }
 }
 
-fn queue_print(args: fmt::Arguments) {
+fn queue_print(args: Arguments) {
     if PRINT_QUEUE_FULL_PANIC.load(Ordering::Acquire) {
         return;
     }
@@ -587,7 +585,7 @@ fn queue_print(args: fmt::Arguments) {
 fn print_queue_full_panic(slot: PrintSlot) -> ! {
     if PRINT_QUEUE_FULL_PANIC.swap(true, Ordering::AcqRel) {
         loop {
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 
@@ -603,7 +601,7 @@ fn print_queue_full_panic(slot: PrintSlot) -> ! {
             break;
         }
 
-        core::hint::spin_loop();
+        spin_loop();
     }
 
     panic!("print queue full");
@@ -620,7 +618,7 @@ fn try_flush_print_queue() -> bool {
     false
 }
 
-pub(crate) fn _print(args: fmt::Arguments) {
+pub(crate) fn _print(args: Arguments) {
     let _ = SerialPrintWriter.write_fmt(args);
     if (FRAMEBUFFER_CONSOLE) {
         if PRINT_QUEUE_FULL_PANIC.load(Ordering::Acquire) {
@@ -647,14 +645,14 @@ pub(crate) fn _print(args: fmt::Arguments) {
                 return;
             }
 
-            core::hint::spin_loop();
+            spin_loop();
             tries += 1;
         }
     }
 }
 
 pub(crate) fn _print_atomic(message: &str) {
-    crate::platform::serial_write_bytes(message.as_bytes());
+    serial_write_bytes(message.as_bytes());
     if (FRAMEBUFFER_CONSOLE) {
         if PRINT_QUEUE_FULL_PANIC.load(Ordering::Acquire) {
             let _ = try_flush_print_queue();
@@ -680,7 +678,7 @@ pub(crate) fn _print_atomic(message: &str) {
                 return;
             }
 
-            core::hint::spin_loop();
+            spin_loop();
             tries += 1;
         }
     }

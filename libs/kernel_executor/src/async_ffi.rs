@@ -1,11 +1,11 @@
-use crate::future_allocation::FutureAllocation;
 use core::alloc::Layout;
-use core::ptr::NonNull;
 use core::future::Future;
 use core::marker::PhantomData;
-use core::mem::MaybeUninit;
+use core::mem::{MaybeUninit, align_of, size_of};
 use core::pin::Pin;
+use core::ptr::{NonNull, drop_in_place, null_mut};
 use core::task::{Context, Poll};
+use crate::future_allocation::FutureAllocation;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -19,7 +19,7 @@ pub struct AbiFutureAllocation {
 impl AbiFutureAllocation {
     pub const fn null() -> Self {
         Self {
-            ptr: core::ptr::null_mut(),
+            ptr: null_mut(),
             reserved: [0; 2],
             capacity: 0,
             align: 0,
@@ -112,7 +112,7 @@ where
 {
     #[inline]
     fn into_abi(self) -> AbiFuture<Self::Output> {
-        let storage = FutureAllocation::allocate(core::mem::size_of::<F>(), core::mem::align_of::<F>())
+        let storage = FutureAllocation::allocate(size_of::<F>(), align_of::<F>())
             .expect("AbiFuture allocation failed");
         let allocation = AbiFutureAllocation {
             ptr: storage.ptr.as_ptr().cast(),
@@ -153,5 +153,5 @@ where
 }
 
 unsafe extern "C" fn drop_future<F>(future: *mut ()) {
-    unsafe { core::ptr::drop_in_place(future.cast::<F>()) };
+    unsafe { drop_in_place(future.cast::<F>()) };
 }

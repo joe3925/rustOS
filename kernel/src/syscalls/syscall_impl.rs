@@ -1,43 +1,48 @@
-use crate::executable::program::{
-    HandleTable, Message, MessageId, PROGRAM_MANAGER, ProgramHandle, RoutingAction, RoutingRule, UserHandle,
-};
-use crate::memory::io_buffer::{MappedIoBufferBacking, UserBufferAccess};
-use crate::memory::paging::layout::{base_page_size, kernel_space_base};
-use crate::memory::paging::stack::StackSize;
-use crate::platform::{self, resolve_mapping_in_root};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::task::Task;
-use crate::structs::completion_queue::{CompletionQueue, CompletionQueueError};
-use crate::structs::io_request::message::MessageDelivery;
-use crate::structs::io_request::request::{
-    FileObject, IoOpcode, KernelIoOp, RequestId, UserIoCompletion, UserIoOp, UserPathDescriptor,
-};
-use crate::{format, print};
-use crate::{scheduling::task::TaskHandle, util::generate_guid};
-use alloc::slice;
+use alloc::slice::{from_raw_parts, from_raw_parts_mut};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kernel_executor::global_async::{
-    ExecutorDomainConfig, GlobalAsyncExecutor,
+use core::str;
+use core::ffi::CStr;
+use core::mem::size_of;
+use core::ptr::{copy_nonoverlapping, read_unaligned, write_unaligned};
+use crate::{format, print};
+use crate::executable::program::{
+    HandleTable, Message, MessageId, MessageQueue, PROGRAM_MANAGER, ProgramHandle, RoutingAction,
+    RoutingRule, UserHandle,
 };
+use crate::memory::io_buffer::{MappedIoBufferBacking, UserBufferAccess};
+use crate::memory::paging::layout::{align_up_to_base_page, base_page_size, kernel_space_base};
+use crate::memory::paging::stack::StackSize;
+use crate::object_manager::behavior::DESTROY_BIT;
+use crate::object_manager::manager::{
+    AccessContext, InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload,
+    ObjectQueryBuffer, ObjectQueryContext, ObjectQueryError, TaskQueueRef,
+};
+use crate::platform::current_cpu_id;
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::{Task, TaskHandle};
+use crate::scheduling::tls::CURRENT_PROCESS_ID;
+use crate::structs::completion_queue::{CompletionQueue, CompletionQueueError};
+use crate::structs::executor_domain::{DEFAULT_PROCESS_IO_WEIGHT, UserExecutorDomain};
+use crate::structs::io_request::message::MessageDelivery;
+use crate::structs::io_request::request::{
+    FileObject, IoOpcode, IoRequestOutput, KernelIoOp, RequestId, UserIoCompletion, UserIoOp,
+    UserPathDescriptor,
+};
+use crate::util::generate_guid;
+use kernel_executor::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
+use kernel_types::guid_to_string;
 use kernel_types::arch::{PhysAddr, VirtAddr};
 use kernel_types::dma::{IoBufferError, PhysicalFrameExtent};
 use kernel_types::executor::{
     USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
 };
 use kernel_types::fs::{OpenFlags, Path};
-use kernel_types::guid_to_string;
 use kernel_types::object_manager::{ObjectInformationClass, ObjectTag, UserObjectBasicInfo};
 
-use crate::object_manager::manager::{
-    AccessContext, InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload,
-    ObjectQueryBuffer, ObjectQueryContext, ObjectQueryError, TaskQueueRef,
-};
-use crate::structs::executor_domain::{DEFAULT_PROCESS_IO_WEIGHT, UserExecutorDomain};
-
-fn ensure_process_object(pid: u64, prog: &ProgramHandle) -> alloc::sync::Arc<Object> {
+fn ensure_process_object(pid: u64, prog: &ProgramHandle) -> Arc<Object> {
     let process_dir = alloc::format!("\\Process\\{}", pid);
     let path = alloc::format!("{}\\Program", process_dir);
     if let Ok(o) = OBJECT_MANAGER.open(path.clone()) {
@@ -57,7 +62,7 @@ fn ensure_process_object(pid: u64, prog: &ProgramHandle) -> alloc::sync::Arc<Obj
 fn ensure_default_queue_object(
     pid: u64,
     prog: &ProgramHandle,
-) -> (alloc::sync::Arc<Object>, TaskQueueRef) {
+) -> (Arc<Object>, TaskQueueRef) {
     let path = alloc::format!("\\Process\\{}\\Resources\\Queues\\Default", pid);
     if let Ok(o) = OBJECT_MANAGER.open(path.clone()) {
         if let ObjectPayload::Queue(q) = &o.payload {
@@ -76,7 +81,7 @@ fn ensure_default_queue_object(
     (obj, q)
 }
 
-fn ensure_thread_object(pid: u64, th: &TaskHandle) -> alloc::sync::Arc<Object> {
+fn ensure_thread_object(pid: u64, th: &TaskHandle) -> Arc<Object> {
     let tid = th.task_id();
     let dir = alloc::format!("\\Process\\{}\\Resources\\Threads", pid);
     let path = alloc::format!("{}\\{}", dir, tid);
@@ -106,7 +111,7 @@ fn u64_to_str_ptr(value: *const u8) -> Option<String> {
         while *value.add(len) != 0 {
             len += 1;
         }
-        let slice = slice::from_raw_parts(value, len);
+        let slice = from_raw_parts(value, len);
         String::from_utf8(Vec::from(slice)).ok()
     }
 }
@@ -230,7 +235,7 @@ fn invalid_handle(handle: UserHandle) -> u64 {
 }
 
 fn current_process() -> Result<(u64, ProgramHandle), u64> {
-    let caller_pid = crate::scheduling::tls::CURRENT_PROCESS_ID.get();
+    let caller_pid = CURRENT_PROCESS_ID.get();
 
     match PROGRAM_MANAGER.get(caller_pid) {
         Some(handle) => Ok((caller_pid, handle)),
@@ -350,7 +355,7 @@ pub(crate) fn sys_io_buffer_register(user_address: u64, length: usize, access: u
         Some(end) => end,
         None => return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0),
     };
-    let mapped_end = match crate::memory::paging::layout::align_up_to_base_page(end) {
+    let mapped_end = match align_up_to_base_page(end) {
         Some(end) => end,
         None => return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0),
     };
@@ -466,7 +471,7 @@ fn copy_user_bytes(addr: u64, len: usize) -> Result<Vec<u8>, u64> {
         return Err(make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0));
     }
 
-    Ok(unsafe { slice::from_raw_parts(ptr, len) }.to_vec())
+    Ok(unsafe { from_raw_parts(ptr, len) }.to_vec())
 }
 
 fn copy_user_string(addr: u64, len: usize) -> Result<String, u64> {
@@ -476,7 +481,7 @@ fn copy_user_string(addr: u64, len: usize) -> Result<String, u64> {
 
     let bytes = copy_user_bytes(addr, len)?;
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    core::str::from_utf8(&bytes[..end])
+    str::from_utf8(&bytes[..end])
         .map(|s| s.to_string())
         .map_err(|_| make_err(ErrClass::File, FileErr::PathInvalid as u16, 0))
 }
@@ -519,7 +524,7 @@ fn copy_user_path_descriptors(addr: u64, count: usize) -> Result<Vec<String>, u6
         return Ok(Vec::new());
     }
     let bytes = count
-        .checked_mul(core::mem::size_of::<UserPathDescriptor>())
+        .checked_mul(size_of::<UserPathDescriptor>())
         .ok_or_else(|| make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0))?;
     validate_user_buffer(addr, bytes)?;
     let mut paths = Vec::new();
@@ -738,7 +743,7 @@ fn build_kernel_io_op(
         IoOpcode::MessageSendAwait => {
             let length = usize::try_from(op.length)
                 .map_err(|_| make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0))?;
-            if length < core::mem::size_of::<Message>() {
+            if length < size_of::<Message>() {
                 return Err(make_err(
                     ErrClass::Common,
                     CommonErr::BufferTooSmall as u16,
@@ -829,7 +834,7 @@ pub(crate) fn sys_print(ptr: *const u8) -> u64 {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0);
     }
 
-    let c_str = unsafe { core::ffi::CStr::from_ptr(ptr.cast()) };
+    let c_str = unsafe { CStr::from_ptr(ptr.cast()) };
 
     if let Ok(s) = c_str.to_str() {
         print_wrapper(s.to_string());
@@ -840,7 +845,7 @@ pub(crate) fn sys_print(ptr: *const u8) -> u64 {
 }
 pub(crate) fn sys_destroy_task(task_handle: UserHandle) -> u64 {
     let caller_pid = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap()
         .inner
         .read()
@@ -934,7 +939,7 @@ pub(crate) fn sys_executor_domain_create(
     config_ptr: *const UserExecutorDomainCreate,
 ) -> UserHandle {
     if config_ptr.is_null()
-        || !user_ptr_ok(config_ptr, core::mem::size_of::<UserExecutorDomainCreate>())
+        || !user_ptr_ok(config_ptr, size_of::<UserExecutorDomainCreate>())
     {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0);
     }
@@ -963,7 +968,7 @@ pub(crate) fn sys_executor_domain_configure(
     update_ptr: *const UserExecutorDomainUpdate,
 ) -> u64 {
     if update_ptr.is_null()
-        || !user_ptr_ok(update_ptr, core::mem::size_of::<UserExecutorDomainUpdate>())
+        || !user_ptr_ok(update_ptr, size_of::<UserExecutorDomainUpdate>())
     {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0);
     }
@@ -1008,7 +1013,7 @@ fn write_object_info(output: *mut u8, output_len: usize, value: &[u8]) -> u64 {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 2);
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(value.as_ptr(), output, required);
+        copy_nonoverlapping(value.as_ptr(), output, required);
     }
     0
 }
@@ -1148,12 +1153,12 @@ pub(crate) fn sys_io_enqueue<const WAIT: bool>(
     out_completion: *mut UserIoCompletion,
     timeout_ns: u64,
 ) -> u64 {
-    if op_ptr.is_null() || !user_ptr_ok(op_ptr, core::mem::size_of::<UserIoOp>()) {
+    if op_ptr.is_null() || !user_ptr_ok(op_ptr, size_of::<UserIoOp>()) {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0);
     }
     if WAIT
         && (out_completion.is_null()
-            || !user_ptr_ok(out_completion, core::mem::size_of::<UserIoCompletion>())
+            || !user_ptr_ok(out_completion, size_of::<UserIoCompletion>())
             || !out_completion.is_aligned())
     {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 1);
@@ -1163,7 +1168,7 @@ pub(crate) fn sys_io_enqueue<const WAIT: bool>(
         Ok(current) => current,
         Err(err) => return err,
     };
-    let user_op = unsafe { core::ptr::read_unaligned(op_ptr) };
+    let user_op = unsafe { read_unaligned(op_ptr) };
     let (queue, prepared) = {
         let program = caller.read();
         let handles = program.handle_table.read();
@@ -1212,11 +1217,11 @@ pub(crate) fn sys_io_enqueue_many(
         return 0;
     }
 
-    let ops_bytes = match count.checked_mul(core::mem::size_of::<UserIoOp>()) {
+    let ops_bytes = match count.checked_mul(size_of::<UserIoOp>()) {
         Some(bytes) => bytes,
         None => return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0),
     };
-    let ids_bytes = match count.checked_mul(core::mem::size_of::<RequestId>()) {
+    let ids_bytes = match count.checked_mul(size_of::<RequestId>()) {
         Some(bytes) => bytes,
         None => return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 1),
     };
@@ -1244,7 +1249,7 @@ pub(crate) fn sys_io_enqueue_many(
 
     let mut submitted = 0usize;
     for idx in 0..count {
-        let user_op = unsafe { core::ptr::read_unaligned(ops_ptr.add(idx)) };
+        let user_op = unsafe { read_unaligned(ops_ptr.add(idx)) };
         let op = match build_kernel_io_op(caller_pid, &caller, user_op) {
             Ok(op) => op,
             Err(err) => {
@@ -1268,7 +1273,7 @@ pub(crate) fn sys_io_enqueue_many(
         };
 
         unsafe {
-            core::ptr::write_unaligned(out_request_ids.add(idx), request_id);
+            write_unaligned(out_request_ids.add(idx), request_id);
         }
         submitted += 1;
     }
@@ -1294,7 +1299,7 @@ pub(crate) fn sys_completion_wait(
         return 0;
     }
 
-    let bytes = match max.checked_mul(core::mem::size_of::<UserIoCompletion>()) {
+    let bytes = match max.checked_mul(size_of::<UserIoCompletion>()) {
         Some(bytes) => bytes,
         None => return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0),
     };
@@ -1315,7 +1320,7 @@ pub(crate) fn sys_completion_wait(
         Err(err) => return err,
     };
 
-    let out = unsafe { slice::from_raw_parts_mut(out_completions, max) };
+    let out = unsafe { from_raw_parts_mut(out_completions, max) };
     queue.wait_completions(out, timeout_ns) as u64
 }
 
@@ -1338,7 +1343,7 @@ pub(crate) fn sys_io_cancel(completion_queue_handle: UserHandle, request_id: Req
 
 pub(crate) fn sys_get_thread() -> UserHandle {
     let task = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap();
     let caller_pid = task.inner.read().parent_pid;
     let Some(caller) = PROGRAM_MANAGER.get(caller_pid) else {
@@ -1355,7 +1360,7 @@ pub(crate) fn sys_mq_request(target: UserHandle, message_ptr: *mut Message) -> u
     let msg = unsafe { &mut *message_ptr };
 
     let sender_pid = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap()
         .inner
         .read()
@@ -1400,7 +1405,7 @@ pub(crate) fn sys_rule_add(rule_ptr: *const UserRoutingRule) -> u64 {
     let rule_u = unsafe { &*rule_ptr };
 
     let caller_pid = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap()
         .inner
         .read()
@@ -1515,7 +1520,7 @@ pub(crate) fn sys_rule_clear(rule_ptr: *const UserRoutingRule) -> u64 {
     let rule_u = unsafe { &*rule_ptr };
 
     let caller_pid = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap()
         .inner
         .read()
@@ -1544,7 +1549,7 @@ pub(crate) fn sys_rule_clear(rule_ptr: *const UserRoutingRule) -> u64 {
 
 pub(crate) fn sys_get_default_mq_handle() -> UserHandle {
     let caller_pid = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap()
         .inner
         .read()
@@ -1559,7 +1564,7 @@ pub(crate) fn sys_get_default_mq_handle() -> UserHandle {
 
 pub(crate) fn sys_create_mq() -> UserHandle {
     let caller_pid = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap()
         .inner
         .read()
@@ -1573,7 +1578,7 @@ pub(crate) fn sys_create_mq() -> UserHandle {
     let _ = OBJECT_MANAGER.mkdirp(dir.clone());
 
     let name = guid_to_string(&generate_guid());
-    let qh: TaskQueueRef = alloc::sync::Arc::new(crate::executable::program::MessageQueue::new());
+    let qh: TaskQueueRef = Arc::new(MessageQueue::new());
     let obj = Object::with_name(ObjectTag::Queue, name.clone(), ObjectPayload::Queue(qh));
     let _ = OBJECT_MANAGER.link(alloc::format!("{}\\{}", dir, name), &obj);
     prog.read().create_user_handle_for_object(obj)
@@ -1581,7 +1586,7 @@ pub(crate) fn sys_create_mq() -> UserHandle {
 
 pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> u64 {
     let caller_pid = scheduler()
-        .get_current_task(platform::current_cpu_id())
+        .get_current_task(current_cpu_id())
         .unwrap()
         .inner
         .read()
@@ -1634,7 +1639,7 @@ pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> u64 {
     };
 
     unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), va.as_mut_ptr::<u8>(), bytes.len());
+        copy_nonoverlapping(bytes.as_ptr(), va.as_mut_ptr::<u8>(), bytes.len());
         *va.as_mut_ptr::<u8>().add(bytes.len()) = 0;
     }
     va.as_u64()
@@ -1837,7 +1842,7 @@ pub(crate) fn sys_symlink_create(
         control,
         InterfaceMask::from_raw(
             ObjectTag::Symlink,
-            crate::object_manager::behavior::DESTROY_BIT,
+            DESTROY_BIT,
         ),
     )
 }
@@ -1859,7 +1864,7 @@ pub(crate) fn sys_symlink_withdraw(control_handle: UserHandle) -> u64 {
     };
     let required = InterfaceMask::from_raw(
         ObjectTag::Symlink,
-        crate::object_manager::behavior::DESTROY_BIT,
+        DESTROY_BIT,
     );
     if entry.object.tag != ObjectTag::Symlink || !entry.interface.contains(required) {
         return make_err(ErrClass::Common, CommonErr::AccessDenied as u16, 0);
@@ -1900,7 +1905,7 @@ pub(crate) fn sys_message_complete(delivery_handle: UserHandle, status: u64, res
         };
         delivery
     };
-    if !delivery.complete(crate::structs::io_request::request::IoRequestOutput {
+    if !delivery.complete(IoRequestOutput {
         status,
         result,
         extra: 0,

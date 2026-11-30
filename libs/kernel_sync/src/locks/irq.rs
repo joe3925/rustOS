@@ -1,9 +1,9 @@
+use core::hint::spin_loop;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
-use spin::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
 use crate::platform::contract::Platform;
+use spin::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub struct IrqSafeMutex<P: Platform, T> {
     inner: Mutex<T>,
@@ -41,7 +41,7 @@ impl<P: Platform, T> IrqSafeMutex<P, T> {
                 };
             }
 
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 
@@ -142,7 +142,7 @@ impl<P: Platform, T> IrqSafeRwLock<P, T> {
                 };
             }
 
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 
@@ -187,7 +187,7 @@ impl<P: Platform, T> IrqSafeRwLock<P, T> {
                 };
             }
 
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 

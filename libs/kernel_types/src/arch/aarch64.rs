@@ -1,9 +1,8 @@
-use crate::arch::AddressSpaceRoot;
-use crate::arch::PagingPlatform;
-use crate::arch::PhysAddr;
-use crate::arch::PlatformInfo;
-use crate::arch::TranslatedBlock;
-use crate::arch::VirtAddr;
+use core::arch::{asm, naked_asm};
+use crate::arch::{
+    AddressSpaceRoot, PagingPlatform, PhysAddr, PlatformInfo, TranslatedBlock, VirtAddr,
+};
+
 pub struct Platform;
 
 pub type X86Platform = Platform;
@@ -14,7 +13,7 @@ impl PlatformInfo for Platform {
         let value: u64;
 
         unsafe {
-            core::arch::asm!(
+            asm!(
                 "isb",
                 "mrs {value}, cntvct_el0",
                 value = out(reg) value,
@@ -54,7 +53,7 @@ fn sys_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __chkstk() {
-    core::arch::naked_asm!(
+    naked_asm!(
         "mov x16, sp",
         "mov x17, x15",
         "lsl x17, x17, #4",

@@ -1,20 +1,28 @@
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::vec;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem;
 use core::future::Future;
-use core::mem::{align_of, size_of, ManuallyDrop};
-use core::pin::Pin;
+use core::mem::{ManuallyDrop, align_of, size_of};
+use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use std::sync::{Condvar, Mutex};
-use std::task::Wake;
-use std::time::Duration;
-
+use crate::spawn_join;
 use crate::async_ffi::{AbiFuture, FutureExt};
 use crate::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
+use crate::runtime::runtime;
 use crate::runtime::runtime::{
-    JoinAll, TaskOutcome, block_on, spawn_detached, spawn_detached_in_executor_domain,
-    spawn_join_owned as spawn, spawn_join_owned_in_executor_domain as spawn_in_executor_domain,
+    JoinAll, JoinStorage, TaskOutcome, block_on, spawn_detached, spawn_detached_in_executor_domain,
+    spawn_join_owned, spawn_join_owned_in_executor_domain,
 };
 use crate::runtime::slab::constants::{INLINE_FUTURE_ALIGN, JOINABLE_STORAGE_SIZE};
+use crate::test_support::{
+    TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, stress_task_count, wait_until,
+};
+use std::thread;
+use std::sync::{Condvar, Mutex};
+use std::task::Wake;
+use std::time::{Duration, Instant};
 
 fn counting_waker(count: Arc<AtomicUsize>) -> Waker {
     unsafe fn clone(ptr: *const ()) -> RawWaker {
@@ -31,7 +39,7 @@ fn counting_waker(count: Arc<AtomicUsize>) -> Waker {
         arc.fetch_add(1, Ordering::AcqRel);
     }
     unsafe fn drop(ptr: *const ()) {
-        unsafe { core::mem::drop(Arc::from_raw(ptr as *const AtomicUsize)) };
+        unsafe { mem::drop(Arc::from_raw(ptr as *const AtomicUsize)) };
     }
 
     static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
@@ -40,21 +48,21 @@ fn counting_waker(count: Arc<AtomicUsize>) -> Waker {
 
 #[test]
 fn caller_storage_and_spawn_join_macro_return_results() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let mut storage = core::pin::pin!(crate::runtime::runtime::JoinStorage::<usize>::new());
-    let explicit = crate::runtime::runtime::spawn::<crate::test_support::TestExecutorPlatform, _, _>(
+    let mut storage = pin!(JoinStorage::<usize>::new());
+    let explicit = runtime::spawn::<TestExecutorPlatform, _, _>(
         storage.as_mut(),
         async { 41usize },
     );
     assert_eq!(
-        block_on::<crate::test_support::TestExecutorPlatform, _>(explicit),
+        block_on::<TestExecutorPlatform, _>(explicit),
         TaskOutcome::Completed(41)
     );
 
     assert_eq!(
-        block_on::<crate::test_support::TestExecutorPlatform, _>(crate::spawn_join!(crate::test_support::TestExecutorPlatform; async { 42usize })),
+        block_on::<TestExecutorPlatform, _>(spawn_join!(TestExecutorPlatform; async { 42usize })),
         TaskOutcome::Completed(42)
     );
 }
@@ -88,11 +96,11 @@ impl WakeSignal {
     }
 
     fn wait_for_wakes(&self, expected: usize, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let mut guard = self.lock.lock().expect("wake signal lock");
 
         while self.wake_count() < expected {
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 return false;
             }
@@ -185,7 +193,7 @@ impl Future for ExternalWakeFuture {
             this.started = true;
             let ready = this.ready.clone();
             let waker = cx.waker().clone();
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 ready.store(true, Ordering::Release);
                 waker.wake();
             });
@@ -337,7 +345,7 @@ fn take_child_waker(slot: &Arc<Mutex<Option<Waker>>>) -> Waker {
 #[test]
 fn block_on_returns_immediately_for_ready_future() {
     assert_eq!(
-        block_on::<crate::test_support::TestExecutorPlatform, _>(async { 123usize }),
+        block_on::<TestExecutorPlatform, _>(async { 123usize }),
         123
     );
 }
@@ -375,24 +383,24 @@ fn join_all_polls_ready_queue_after_child_wakes_parent() {
 // over-aligned futures all have to complete through the same public spawn API.
 #[test]
 fn spawn_joinhandle_completes_small_and_large_heap_storage_paths() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     assert!(size_of::<LargeJoinFuture>() > JOINABLE_STORAGE_SIZE);
     assert!(size_of::<LargeResult>() > JOINABLE_STORAGE_SIZE);
     assert!(align_of::<OverAlignedJoinFuture>() > INLINE_FUTURE_ALIGN);
 
-    let result = block_on::<crate::test_support::TestExecutorPlatform, _>(async {
-        let inline = spawn::<crate::test_support::TestExecutorPlatform, _, _>(async { 11usize });
-        let large_future = spawn::<crate::test_support::TestExecutorPlatform, _, _>(LargeJoinFuture {
+    let result = block_on::<TestExecutorPlatform, _>(async {
+        let inline = spawn_join_owned::<TestExecutorPlatform, _, _>(async { 11usize });
+        let large_future = spawn_join_owned::<TestExecutorPlatform, _, _>(LargeJoinFuture {
             _padding: [0; JOINABLE_STORAGE_SIZE + 1],
             value: 22,
         });
-        let large_result = spawn::<crate::test_support::TestExecutorPlatform, _, _>(async {
+        let large_result = spawn_join_owned::<TestExecutorPlatform, _, _>(async {
             LargeResult([33usize; 128])
         });
         let over_aligned =
-            spawn::<crate::test_support::TestExecutorPlatform, _, _>(OverAlignedJoinFuture {
+            spawn_join_owned::<TestExecutorPlatform, _, _>(OverAlignedJoinFuture {
                 value: 44,
             });
 
@@ -417,13 +425,13 @@ fn spawn_joinhandle_completes_small_and_large_heap_storage_paths() {
 // instead of relying on block_on or JoinAll to poll in a loop.
 #[test]
 fn slab_joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed.clone(),
@@ -436,7 +444,7 @@ fn slab_joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
         Poll::Pending
     ));
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -459,8 +467,8 @@ fn slab_joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
 
 #[test]
 fn joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
@@ -474,7 +482,7 @@ fn joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
         ),
         _padding: [0; JOINABLE_STORAGE_SIZE + 1],
     };
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(future);
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
 
     let join_wake = WakeSignal::new();
     assert!(matches!(
@@ -482,7 +490,7 @@ fn joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
         Poll::Pending
     ));
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -508,13 +516,13 @@ fn joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
 // a stale waker left over from an earlier poll.
 #[test]
 fn slab_joinhandle_completion_uses_latest_registered_waiter() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed,
@@ -533,7 +541,7 @@ fn slab_joinhandle_completion_uses_latest_registered_waiter() {
         Poll::Pending
     ));
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -560,8 +568,8 @@ fn slab_joinhandle_completion_uses_latest_registered_waiter() {
 
 #[test]
 fn joinhandle_completion_uses_latest_registered_waiter() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
@@ -570,7 +578,7 @@ fn joinhandle_completion_uses_latest_registered_waiter() {
         inner: ControlledFuture::new(ready.clone(), child_waker.clone(), completed, 100usize),
         _padding: [0; JOINABLE_STORAGE_SIZE + 1],
     };
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(future);
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
 
     let stale_waiter = WakeSignal::new();
     let latest_waiter = WakeSignal::new();
@@ -584,7 +592,7 @@ fn joinhandle_completion_uses_latest_registered_waiter() {
         Poll::Pending
     ));
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -614,14 +622,14 @@ fn joinhandle_completion_uses_latest_registered_waiter() {
 // dropped without consuming the result.
 #[test]
 fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed.clone(),
@@ -635,7 +643,7 @@ fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
         poll_once(&mut handle, &join_wake.waker()),
         Poll::Pending
     ));
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -652,7 +660,7 @@ fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
 
     drop(handle);
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         drops.load(Ordering::Acquire) == 1
     });
 }
@@ -662,14 +670,14 @@ fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
 // still be dropped exactly once when the slot is released.
 #[test]
 fn dropping_pending_slab_joinhandle_drops_result_after_task_finishes() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed.clone(),
@@ -683,7 +691,7 @@ fn dropping_pending_slab_joinhandle_drops_result_after_task_finishes() {
         poll_once(&mut handle, &join_wake.waker()),
         Poll::Pending
     ));
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -694,15 +702,15 @@ fn dropping_pending_slab_joinhandle_drops_result_after_task_finishes() {
     ready.store(true, Ordering::Release);
     take_child_waker(&child_waker).wake();
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         completed.load(Ordering::Acquire) == 1 && drops.load(Ordering::Acquire) == 1
     });
 }
 
 #[test]
 fn dropping_completed_joinhandle_drops_unconsumed_result_once() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
@@ -719,14 +727,14 @@ fn dropping_completed_joinhandle_drops_unconsumed_result_once() {
         ),
         _padding: [0; JOINABLE_STORAGE_SIZE + 1],
     };
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(future);
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
 
     let join_wake = WakeSignal::new();
     assert!(matches!(
         poll_once(&mut handle, &join_wake.waker()),
         Poll::Pending
     ));
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -743,15 +751,15 @@ fn dropping_completed_joinhandle_drops_unconsumed_result_once() {
 
     drop(handle);
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         drops.load(Ordering::Acquire) == 1
     });
 }
 
 #[test]
 fn dropping_pending_joinhandle_drops_result_after_task_finishes() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
@@ -768,14 +776,14 @@ fn dropping_pending_joinhandle_drops_result_after_task_finishes() {
         ),
         _padding: [0; JOINABLE_STORAGE_SIZE + 1],
     };
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(future);
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
 
     let join_wake = WakeSignal::new();
     assert!(matches!(
         poll_once(&mut handle, &join_wake.waker()),
         Poll::Pending
     ));
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         child_waker
             .lock()
             .expect("controlled future waker lock")
@@ -786,7 +794,7 @@ fn dropping_pending_joinhandle_drops_result_after_task_finishes() {
     ready.store(true, Ordering::Release);
     take_child_waker(&child_waker).wake();
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         completed.load(Ordering::Acquire) == 1 && drops.load(Ordering::Acquire) == 1
     });
 }
@@ -797,12 +805,12 @@ fn dropping_pending_joinhandle_drops_result_after_task_finishes() {
 #[test]
 #[should_panic(expected = "JoinHandle polled after completion")]
 fn slab_joinhandle_panics_when_polled_after_completion() {
-    let guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let mut handle = spawn::<crate::test_support::TestExecutorPlatform, _, _>(async { 5usize });
+    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(async { 5usize });
     assert_eq!(
-        block_on::<crate::test_support::TestExecutorPlatform, _>(async { (&mut handle).await }),
+        block_on::<TestExecutorPlatform, _>(async { (&mut handle).await }),
         TaskOutcome::Completed(5)
     );
     drop(guard);
@@ -833,16 +841,16 @@ fn join_all_empty_is_ready_without_parent_wake() {
 // JoinAll paths to cooperate while many tasks are in flight.
 #[test]
 fn many_joinable_tasks_reschedule_across_core_count_shards() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let tasks = super::support::stress_task_count(256);
+    let tasks = stress_task_count(256);
     let expected = tasks * (tasks - 1) / 2;
 
-    let results = block_on::<crate::test_support::TestExecutorPlatform, _>(async {
+    let results = block_on::<TestExecutorPlatform, _>(async {
         let handles = (0..tasks)
             .map(|i| {
-                spawn::<crate::test_support::TestExecutorPlatform, _, _>(YieldMany {
+                spawn_join_owned::<TestExecutorPlatform, _, _>(YieldMany {
                     remaining: i % 5,
                     value: i,
                 })
@@ -863,45 +871,45 @@ fn many_joinable_tasks_reschedule_across_core_count_shards() {
 
 #[test]
 fn spawn_detached_runs_small_and_large_heap_futures() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     assert!(size_of::<LargeDetachedFuture>() > 4096);
 
     let counter = Arc::new(AtomicUsize::new(0));
-    let inline_tasks = super::support::stress_task_count(128);
+    let inline_tasks = stress_task_count(128);
 
     for _ in 0..inline_tasks {
         let counter = counter.clone();
-        spawn_detached::<crate::test_support::TestExecutorPlatform, _>(async move {
+        spawn_detached::<TestExecutorPlatform, _>(async move {
             counter.fetch_add(1, Ordering::AcqRel);
         });
     }
 
-    spawn_detached::<crate::test_support::TestExecutorPlatform, _>(LargeDetachedFuture {
+    spawn_detached::<TestExecutorPlatform, _>(LargeDetachedFuture {
         _padding: [0; 4097],
         counter: counter.clone(),
     });
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         counter.load(Ordering::Acquire) == inline_tasks + 1
     });
 }
 
 #[test]
 fn dropping_joinhandles_does_not_cancel_queued_work() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let completed = Arc::new(AtomicUsize::new(0));
 
     let small_completed = completed.clone();
-    let small = spawn::<crate::test_support::TestExecutorPlatform, _, _>(async move {
+    let small = spawn_join_owned::<TestExecutorPlatform, _, _>(async move {
         small_completed.fetch_add(1, Ordering::AcqRel);
         1usize
     });
 
-    let large = spawn::<crate::test_support::TestExecutorPlatform, _, _>(LargeCountingJoinFuture {
+    let large = spawn_join_owned::<TestExecutorPlatform, _, _>(LargeCountingJoinFuture {
         _padding: [0; JOINABLE_STORAGE_SIZE + 1],
         counter: completed.clone(),
         value: 2,
@@ -910,7 +918,7 @@ fn dropping_joinhandles_does_not_cancel_queued_work() {
     drop(small);
     drop(large);
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         completed.load(Ordering::Acquire) == 2
     });
 }
@@ -919,12 +927,12 @@ fn dropping_joinhandles_does_not_cancel_queued_work() {
 // different host thread after returning Pending.
 #[test]
 fn externally_woken_future_is_rescheduled_by_executor_waker() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
-    let value = block_on::<crate::test_support::TestExecutorPlatform, _>(async {
-        spawn::<crate::test_support::TestExecutorPlatform, _, _>(ExternalWakeFuture {
+    let value = block_on::<TestExecutorPlatform, _>(async {
+        spawn_join_owned::<TestExecutorPlatform, _, _>(ExternalWakeFuture {
             started: false,
             ready,
         })
@@ -939,13 +947,13 @@ fn externally_woken_future_is_rescheduled_by_executor_waker() {
 // and driven to completion by the same executor backend.
 #[test]
 fn abi_spawn_internal_runs_owned_abi_future() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let completed = Arc::new(AtomicUsize::new(0));
     let completed_for_future = completed.clone();
-    block_on::<crate::test_support::TestExecutorPlatform, _>(spawn::<
-        crate::test_support::TestExecutorPlatform,
+    block_on::<TestExecutorPlatform, _>(spawn_join_owned::<
+        TestExecutorPlatform,
         _,
         _,
     >(async move {
@@ -953,12 +961,12 @@ fn abi_spawn_internal_runs_owned_abi_future() {
             completed_for_future.fetch_add(1, Ordering::AcqRel);
         }
         .into_abi();
-        crate::runtime::runtime::spawn_detached::<crate::test_support::TestExecutorPlatform, _>(
+        spawn_detached::<TestExecutorPlatform, _>(
             future,
         );
     }));
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         completed.load(Ordering::Acquire) == 1
     });
 }
@@ -1012,16 +1020,16 @@ impl Future for RootAbiProbe {
 
 #[test]
 fn abi_future_polls_inline_with_exact_parent_context() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let domain = GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global()
+    let domain = GlobalAsyncExecutor::<TestExecutorPlatform>::global()
         .create_executor_domain(ExecutorDomainConfig::default());
     let parent_context = Arc::new(AtomicUsize::new(0));
     let child_context = Arc::new(AtomicUsize::new(0));
     let child_drops = Arc::new(AtomicUsize::new(0));
 
-    block_on::<crate::test_support::TestExecutorPlatform, _>(spawn_in_executor_domain::<crate::test_support::TestExecutorPlatform, _, _>(
+    block_on::<TestExecutorPlatform, _>(spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(
         &domain,
         RootAbiProbe {
             parent_context: parent_context.clone(),
@@ -1031,11 +1039,11 @@ fn abi_future_polls_inline_with_exact_parent_context() {
         },
     ));
 
-    GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global()
+    GlobalAsyncExecutor::<TestExecutorPlatform>::global()
         .destroy_executor_domain(domain.id())
         .unwrap();
-    super::support::wait_until(Duration::from_secs(5), || {
-        GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global().get_executor_domain(domain.id()).is_none()
+    wait_until(Duration::from_secs(5), || {
+        GlobalAsyncExecutor::<TestExecutorPlatform>::global().get_executor_domain(domain.id()).is_none()
     });
     assert_eq!(
         parent_context.load(Ordering::Acquire),
@@ -1046,14 +1054,14 @@ fn abi_future_polls_inline_with_exact_parent_context() {
 
 #[test]
 fn spawn_in_executor_domain_completes_joinhandle() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let domain = GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global()
+    let domain = GlobalAsyncExecutor::<TestExecutorPlatform>::global()
         .create_executor_domain(ExecutorDomainConfig::default());
 
-    let value = block_on::<crate::test_support::TestExecutorPlatform, _>(async {
-        spawn_in_executor_domain::<crate::test_support::TestExecutorPlatform, _, _>(
+    let value = block_on::<TestExecutorPlatform, _>(async {
+        spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(
             &domain,
             async { 1234usize },
         )
@@ -1061,39 +1069,39 @@ fn spawn_in_executor_domain_completes_joinhandle() {
     });
     assert_eq!(value, TaskOutcome::Completed(1234));
 
-    GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global()
+    GlobalAsyncExecutor::<TestExecutorPlatform>::global()
         .destroy_executor_domain(domain.id())
         .unwrap();
-    super::support::wait_until(Duration::from_secs(10), || {
-        GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global().get_executor_domain(domain.id()).is_none()
+    wait_until(Duration::from_secs(10), || {
+        GlobalAsyncExecutor::<TestExecutorPlatform>::global().get_executor_domain(domain.id()).is_none()
     });
 }
 
 #[test]
 fn spawn_detached_in_executor_domain_executes_work() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let domain = GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global()
+    let domain = GlobalAsyncExecutor::<TestExecutorPlatform>::global()
         .create_executor_domain(ExecutorDomainConfig::default());
     let counter = Arc::new(AtomicUsize::new(0));
     let counter_for_task = counter.clone();
 
-    spawn_detached_in_executor_domain::<crate::test_support::TestExecutorPlatform, _>(
+    spawn_detached_in_executor_domain::<TestExecutorPlatform, _>(
         &domain,
         async move {
         counter_for_task.fetch_add(1, Ordering::AcqRel);
     },
     );
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         counter.load(Ordering::Acquire) == 1
     });
 
-    GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global()
+    GlobalAsyncExecutor::<TestExecutorPlatform>::global()
         .destroy_executor_domain(domain.id())
         .unwrap();
-    super::support::wait_until(Duration::from_secs(10), || {
-        GlobalAsyncExecutor::<crate::test_support::TestExecutorPlatform>::global().get_executor_domain(domain.id()).is_none()
+    wait_until(Duration::from_secs(10), || {
+        GlobalAsyncExecutor::<TestExecutorPlatform>::global().get_executor_domain(domain.id()).is_none()
     });
 }

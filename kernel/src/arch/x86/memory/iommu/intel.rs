@@ -2,17 +2,25 @@
 //! layouts follow Intel VT-d Architecture Specification rev 4.1.
 //!
 use alloc::vec::Vec;
-
-use kernel_types::dma::{DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity};
-use kernel_types::memory::KernelMapping;
-use spin::Mutex;
-use x86_64::{PhysAddr, VirtAddr};
-
-use super::domain::{IommuDomain, IommuError};
-use super::page_table::{self, PTE_ADDR_MASK};
-use super::backend::{IntelDeviceScope, IntelPciPath, IntelPlatformIommuInfo, X86PlatformDeviceRoute};
-use crate::memory::paging::mmio::map_physical_pages;
+use core::arch::asm;
+use core::cmp::min;
+use core::hint::spin_loop;
+use core::ptr::{null_mut, read_volatile, write_volatile};
 use crate::println;
+use crate::memory::paging::mmio::map_physical_pages;
+use kernel_types::dma::{DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use spin::Mutex;
+use super::{platform_route_matches, platform_translation_id_end};
+use super::backend::{
+    IntelDeviceScope, IntelPciPath, IntelPlatformIommuInfo, X86PlatformDeviceRoute,
+    alloc_zeroed_pages_contiguous,
+};
+use super::domain::{IommuDomain, IommuError};
+use super::page_table::{
+    PTE_ADDR_MASK, X86IommuPageTableFormat, alloc_root_table, phys_to_mut, unmap_range,
+};
+use x86_64::{PhysAddr, VirtAddr};
 
 const VER_REG: usize = 0x00;
 const CAP_REG: usize = 0x08;
@@ -85,7 +93,7 @@ impl IntelVtdBackend {
             let register_mapping = map_physical_pages(
                 PhysAddr::new(unit.register_base).into(),
                 0x1000,
-                kernel_types::memory::PhysicalMappingCache::Uncached,
+                PhysicalMappingCache::Uncached,
             )
             .map_err(|_| IommuError::HardwareError)?;
             let reg_va = register_mapping.address().as_mut_ptr::<u8>();
@@ -107,19 +115,19 @@ impl IntelVtdBackend {
             };
 
             let mgaw = ((cap >> 16) & 0x3f) as u32;
-            let iova_end = 1u64 << core::cmp::min(mgaw + 1, 48);
+            let iova_end = 1u64 << min(mgaw + 1, 48);
 
             let nd = (cap & 0x7) as u32;
             let domain_id_count = domain_id_count_from_nd(nd).ok_or(IommuError::Unsupported)?;
 
-            let root_phys = page_table::alloc_root_table()?;
+            let root_phys = alloc_root_table()?;
             let queued_invalidation = (ver >> 4) >= 6;
             let (inv_queue_phys, inv_queue_va, inv_queue_mapping) = if queued_invalidation {
-                let (phys, mapping) = super::backend::alloc_zeroed_pages_contiguous(1)?;
+                let (phys, mapping) = alloc_zeroed_pages_contiguous(1)?;
                 let address = mapping.address().as_mut_ptr::<u64>();
                 (phys.as_u64(), address, Some(mapping))
             } else {
-                (0, core::ptr::null_mut(), None)
+                (0, null_mut(), None)
             };
             let mut inv_queue_tail = 0u16;
 
@@ -214,7 +222,7 @@ impl IntelVtdBackend {
             (unit_index, domain_id, unit.iova_end, unit.page_table_levels)
         };
 
-        let root_phys = page_table::alloc_root_table()?;
+        let root_phys = alloc_root_table()?;
         Ok(IommuDomain::new(
             root_phys,
             domain_id,
@@ -245,7 +253,7 @@ impl IntelVtdBackend {
             )
         };
 
-        let root_phys = page_table::alloc_root_table()?;
+        let root_phys = alloc_root_table()?;
         Ok(IommuDomain::new(
             root_phys,
             domain_id,
@@ -287,7 +295,7 @@ impl IntelVtdBackend {
             return Err(IommuError::Unsupported);
         }
 
-        let end = super::platform_translation_id_end(identity)?;
+        let end = platform_translation_id_end(identity)?;
         for source_id in identity.iommu_id_base..end {
             attach_source_id(unit, domain, source_id as u16)?;
         }
@@ -304,11 +312,11 @@ impl IntelVtdBackend {
         iova: u64,
         page_count: u32,
     ) -> Result<(), IommuError> {
-        let result = page_table::unmap_range(
+        let result = unmap_range(
             domain.root_phys,
             iova,
             page_count as u64 * 4096,
-            page_table::X86IommuPageTableFormat::Intel {
+            X86IommuPageTableFormat::Intel {
                 levels: domain.page_table_levels,
             },
         );
@@ -411,7 +419,7 @@ fn ensure_context_table(unit: &mut VtdUnit, bus: u8) -> Result<u64, IommuError> 
         return Ok(unit.context_table_phys[bus as usize]);
     }
 
-    let new_ctx = page_table::alloc_root_table()?;
+    let new_ctx = alloc_root_table()?;
     unit.context_table_phys[bus as usize] = new_ctx;
 
     write_table_pair(
@@ -449,7 +457,7 @@ fn invalidate_context_domain(unit: &mut VtdUnit, domain_id: u16) {
 fn unit_has_platform_route(unit: &VtdUnit, identity: DeviceMmuPlatformDeviceIdentity) -> bool {
     unit.platform_routes
         .iter()
-        .any(|route| super::platform_route_matches(route, identity))
+        .any(|route| platform_route_matches(route, identity))
 }
 
 #[inline]
@@ -556,7 +564,7 @@ fn find_parent_bridge(ecam_base: u64, start_bus: u8, target_bus: u8) -> Option<P
         let Ok(bus_va) = map_physical_pages(
             bus_pa.into(),
             1 << 20,
-            kernel_types::memory::PhysicalMappingCache::Uncached,
+            PhysicalMappingCache::Uncached,
         ) else {
             continue;
         };
@@ -627,7 +635,7 @@ fn cfg_function_base(bus_base: *const u8, device: u8, function: u8) -> *const u8
 
 #[inline]
 unsafe fn read_cfg32(base: *const u8, off: usize) -> u32 {
-    unsafe { core::ptr::read_volatile(base.add(off) as *const u32) }
+    unsafe { read_volatile(base.add(off) as *const u32) }
 }
 
 #[inline]
@@ -648,7 +656,7 @@ fn domain_id_count_from_nd(nd: u32) -> Option<u32> {
 unsafe fn read_reg32(base: *mut u8, off: usize) -> u32 {
     let value: u32;
     unsafe {
-        core::arch::asm!(
+        asm!(
             "mov {value:e}, dword ptr [{address}]",
             address = in(reg) base.add(off),
             value = out(reg) value,
@@ -660,23 +668,23 @@ unsafe fn read_reg32(base: *mut u8, off: usize) -> u32 {
 
 #[inline]
 unsafe fn write_reg32(base: *mut u8, off: usize, v: u32) {
-    unsafe { core::ptr::write_volatile(base.add(off) as *mut u32, v) }
+    unsafe { write_volatile(base.add(off) as *mut u32, v) }
 }
 
 #[inline]
 unsafe fn read_reg64(base: *mut u8, off: usize) -> u64 {
-    unsafe { core::ptr::read_volatile(base.add(off) as *const u64) }
+    unsafe { read_volatile(base.add(off) as *const u64) }
 }
 
 #[inline]
 unsafe fn write_reg64(base: *mut u8, off: usize, v: u64) {
-    unsafe { core::ptr::write_volatile(base.add(off) as *mut u64, v) }
+    unsafe { write_volatile(base.add(off) as *mut u64, v) }
 }
 
 #[inline]
 unsafe fn wait_bit_set32(base: *mut u8, off: usize, bit: u32) {
     while unsafe { read_reg32(base, off) } & bit == 0 {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
@@ -696,14 +704,14 @@ unsafe fn submit_queued_invalidation(
     let byte_tail = (*tail as u64) * 16;
     unsafe { write_reg64(reg_base, IQT_REG, byte_tail) };
     while unsafe { read_reg64(reg_base, IQH_REG) } & 0xfff != byte_tail {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
 #[inline]
 unsafe fn wait_bit_clear32(base: *mut u8, off: usize, bit: u32) {
     while unsafe { read_reg32(base, off) } & bit != 0 {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
@@ -716,7 +724,7 @@ unsafe fn gcmd_issue(base: *mut u8, cmd_bit: u32) {
 #[inline]
 unsafe fn wait_bit_clear64(base: *mut u8, off: usize, bit: u64) {
     while unsafe { read_reg64(base, off) } & bit != 0 {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
@@ -727,7 +735,7 @@ fn write_table_pair(
     second: u64,
 ) -> Result<(), IommuError> {
     unsafe {
-        let ptr = page_table::phys_to_mut::<u64>(table_phys).add(index);
+        let ptr = phys_to_mut::<u64>(table_phys).add(index);
         ptr.write_volatile(first);
         ptr.add(1).write_volatile(second);
     }

@@ -1,31 +1,34 @@
+use bootloader_api::{BootloaderConfig, entry_point, info};
 use bootloader_api::config::Mapping;
-use bootloader_api::info;
 use bootloader_api::info::MemoryRegionKind::{Bootloader, UnknownBios, UnknownUefi, Usable};
 use bootloader_api::info::PixelFormat::{Bgr, Rgb, U8, Unknown};
-use bootloader_api::{BootloaderConfig, entry_point};
 use core::arch::asm;
-use core::ptr;
-use goblin::pe::header::COFF_MACHINE_X86_64;
-use kernel_abi::KernelSections;
-use kernel_abi::arch::{
-    KERNEL_PE_BASE, PeTlsDirectory, STUB_DYNAMIC_RANGE_END, STUB_DYNAMIC_RANGE_START,
-    STUB_IMAGE_BASE, X86BootArchInfo,
-};
-use kernel_abi::{
-    BootInfo, FdtHeader, FrameBuffer, FrameBufferInfo, MemoryRegionKind, Optional, PixelFormat,
-    RUSTOS_BOOT_INFO_MAGIC,
-};
-use x86_64::instructions::port::Port;
-use x86_64::structures::paging::{
-    FrameAllocator, Mapper, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
-    mapper::OffsetPageTable, mapper::TranslateError,
-};
-use x86_64::{PhysAddr, VirtAddr};
-
+use core::hint::spin_loop;
+use core::ptr::null;
+use crate::align_up;
 use crate::platform::{
     BootFrameSource, BootInfoParts, BootloaderMemoryRegion, BootloaderPlatform,
     KernelImagePermissions, KernelImagePlatform, PhysRange, Platform,
 };
+use goblin::pe::header::COFF_MACHINE_X86_64;
+use goblin::pe::tls::ImageTlsDirectory;
+use kernel_abi::{
+    BootInfo, FdtHeader, FrameBuffer, FrameBufferInfo, KernelSections, MemoryRegionKind, Optional,
+    PixelFormat, RUSTOS_BOOT_INFO_MAGIC,
+};
+use kernel_abi::arch::{
+    KERNEL_PE_BASE, PeTlsDirectory, STUB_DYNAMIC_RANGE_END, STUB_DYNAMIC_RANGE_START,
+    STUB_IMAGE_BASE, X86BootArchInfo,
+};
+use super::validate_tls_fields;
+use x86_64::{PhysAddr, VirtAddr};
+use x86_64::instructions::hlt;
+use x86_64::instructions::port::Port;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::paging::{
+    FrameAllocator, Mapper, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+};
+use x86_64::structures::paging::mapper::{OffsetPageTable, TranslateError};
 
 pub struct X86Platform;
 
@@ -77,7 +80,7 @@ impl Platform for X86Platform {
         unsafe {
             let mut line_status = Port::<u8>::new(0x3FD);
             while line_status.read() & 0x20 == 0 {
-                core::hint::spin_loop();
+                spin_loop();
             }
             let mut data = Port::<u8>::new(0x3F8);
             data.write(byte);
@@ -86,7 +89,7 @@ impl Platform for X86Platform {
 
     fn halt() -> ! {
         loop {
-            x86_64::instructions::hlt();
+            hlt();
         }
     }
 }
@@ -178,7 +181,7 @@ impl KernelImagePlatform for X86Platform {
         Ok(())
     }
 
-    fn tls_directory_from_pe(directory: goblin::pe::tls::ImageTlsDirectory) -> Self::TlsDirectory {
+    fn tls_directory_from_pe(directory: ImageTlsDirectory) -> Self::TlsDirectory {
         PeTlsDirectory {
             start_address_of_raw_data: directory.start_address_of_raw_data,
             end_address_of_raw_data: directory.end_address_of_raw_data,
@@ -194,7 +197,7 @@ impl KernelImagePlatform for X86Platform {
         image_size: u64,
         directory: &Self::TlsDirectory,
     ) -> Result<(), &'static str> {
-        super::validate_tls_fields(
+        validate_tls_fields(
             image_base,
             image_size,
             directory.start_address_of_raw_data,
@@ -311,7 +314,7 @@ impl BootloaderPlatform for X86Platform {
             boot_packages: parts.boot_packages,
             stub_base: stub_image_base(),
             stub_size: stub_image_size(bootloader_info),
-            stub_sections: unsafe { KernelSections::from_raw_parts(ptr::null(), 0) },
+            stub_sections: unsafe { KernelSections::from_raw_parts(null(), 0) },
         })
     }
 }
@@ -355,7 +358,7 @@ fn stub_image_base() -> u64 {
 }
 
 fn stub_image_size(bootloader_info: &bootloader_api::BootInfo) -> u64 {
-    crate::align_up(
+    align_up(
         bootloader_info
             .kernel_len
             .max(X86Platform::base_page_size()),
@@ -422,7 +425,7 @@ unsafe fn init_offset_mapper(physical_memory_offset: u64) -> OffsetPageTable<'st
 }
 
 unsafe fn active_level_4_table(physical_memory_offset: u64) -> &'static mut PageTable {
-    let (frame, _) = x86_64::registers::control::Cr3::read();
+    let (frame, _) = Cr3::read();
     let address = physical_memory_offset + frame.start_address().as_u64();
     unsafe { &mut *(address as *mut PageTable) }
 }

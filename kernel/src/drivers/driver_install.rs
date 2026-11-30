@@ -1,17 +1,20 @@
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::str::from_utf8;
+use crate::alloc::string::ToString;
 use crate::drivers::pnp::manager::PNP_MANAGER;
-use alloc::{format, string::String, vec::Vec};
+use crate::error::error_with_message;
+use crate::file_system::file::File;
+use crate::registry::reg::{create_key, get_key, get_value, set_value};
+use kernel_types::error::{
+    DriverErrorKind, ErrorKind, FileErrorKind, KernelError, ResultErrorContext,
+};
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::pnp::{BootType, DriverRole};
-use kernel_types::{
-    error::{DriverErrorKind, ErrorKind, FileErrorKind, KernelError, ResultErrorContext},
-    status::Data,
-};
+use kernel_types::status::Data;
 use toml::Spanned;
 use toml::de::{DeInteger, DeTable};
-
-use crate::alloc::string::ToString;
-use crate::error::error_with_message;
-use crate::{file_system::file::File, registry::reg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterPosition {
@@ -73,10 +76,10 @@ async fn ensure_directory(path: &Path) -> Result<(), KernelError> {
 
 pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
     let f = File::open(path, &[OpenFlags::ReadOnly, OpenFlags::Open]).await?;
-    let mut bytes = alloc::vec![0u8; f.size as usize];
+    let mut bytes = vec![0u8; f.size as usize];
     let n = f.read(&mut bytes).await?;
     bytes.truncate(n);
-    let src = core::str::from_utf8(&bytes).map_err(|_| {
+    let src = from_utf8(&bytes).map_err(|_| {
         error_with_message(
             DriverErrorKind::InvalidParameter,
             format_args!("driver manifest is not valid UTF-8"),
@@ -260,8 +263,8 @@ fn deint_to_u32(di: &DeInteger) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
-fn escape_key(s: &str) -> alloc::string::String {
-    let mut out = alloc::string::String::with_capacity(s.len());
+fn escape_key(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         out.push(match b {
             b'\\' => '#',
@@ -273,14 +276,14 @@ fn escape_key(s: &str) -> alloc::string::String {
     out
 }
 async fn ensure_class_key(cls: &str) -> Result<(), KernelError> {
-    let class_key = alloc::format!("SYSTEM/CurrentControlSet/Class/{}", cls);
+    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", cls);
 
-    if reg::get_key(&class_key).await.is_none() {
-        reg::create_key(class_key.clone()).await?;
+    if get_key(&class_key).await.is_none() {
+        create_key(class_key.clone()).await?;
     }
 
-    reg::create_key(alloc::format!("{}/UpperFilters", class_key)).await?;
-    reg::create_key(alloc::format!("{}/LowerFilters", class_key)).await?;
+    create_key(format!("{}/UpperFilters", class_key)).await?;
+    create_key(format!("{}/LowerFilters", class_key)).await?;
     Ok(())
 }
 
@@ -301,17 +304,17 @@ async fn reg_add_filter_index(
         FilterPosition::Lower => "lower",
     };
 
-    let base = alloc::format!("SYSTEM/CurrentControlSet/Filters/{}/{}", kind, id_key);
-    reg::create_key(base.clone()).await?;
+    let base = format!("SYSTEM/CurrentControlSet/Filters/{}/{}", kind, id_key);
+    create_key(base.clone()).await?;
 
-    let pos_path = alloc::format!("{}/{}", base, pos_s);
-    reg::create_key(pos_path.clone()).await?;
+    let pos_path = format!("{}/{}", base, pos_s);
+    create_key(pos_path.clone()).await?;
 
-    let svc_path = alloc::format!("{}/{}", pos_path, service);
-    reg::create_key(svc_path.clone()).await?;
+    let svc_path = format!("{}/{}", pos_path, service);
+    create_key(svc_path.clone()).await?;
 
-    reg::set_value(&svc_path, "Order", Data::U32(order)).await?;
-    reg::set_value(&svc_path, "Service", Data::Str(service.to_string())).await?;
+    set_value(&svc_path, "Order", Data::U32(order)).await?;
+    set_value(&svc_path, "Service", Data::Str(service.to_string())).await?;
     Ok(())
 }
 
@@ -320,47 +323,47 @@ async fn reg_append_class_filter(
     pos: FilterPosition,
     service: &str,
 ) -> Result<(), KernelError> {
-    let class_key = alloc::format!("SYSTEM/CurrentControlSet/Class/{}", class);
-    if reg::get_key(&class_key).await.is_none() {
-        reg::create_key(class_key.clone()).await?;
+    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
+    if get_key(&class_key).await.is_none() {
+        create_key(class_key.clone()).await?;
     }
 
     let list_key = match pos {
-        FilterPosition::Upper => alloc::format!("{}/UpperFilters", class_key),
-        FilterPosition::Lower => alloc::format!("{}/LowerFilters", class_key),
+        FilterPosition::Upper => format!("{}/UpperFilters", class_key),
+        FilterPosition::Lower => format!("{}/LowerFilters", class_key),
     };
 
-    if reg::get_key(&list_key).await.is_none() {
-        reg::create_key(list_key.clone()).await?;
+    if get_key(&list_key).await.is_none() {
+        create_key(list_key.clone()).await?;
     }
 
-    let idx = reg::get_key(&list_key)
+    let idx = get_key(&list_key)
         .await
         .map(|k| k.values.len())
         .unwrap_or(0);
 
-    reg::set_value(
+    set_value(
         &list_key,
-        &alloc::format!("{}", idx),
+        &format!("{}", idx),
         Data::Str(service.to_string()),
     )
     .await
 }
 
 async fn reg_append_class_member(class: &str, service: &str) -> Result<(), KernelError> {
-    let class_key = alloc::format!("SYSTEM/CurrentControlSet/Class/{}", class);
-    if reg::get_key(&class_key).await.is_none() {
-        reg::create_key(class_key.clone()).await?;
+    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
+    if get_key(&class_key).await.is_none() {
+        create_key(class_key.clone()).await?;
     }
 
-    let members_key = alloc::format!("{}/Members", class_key);
-    if reg::get_key(&members_key).await.is_none() {
-        reg::create_key(members_key.clone()).await?;
+    let members_key = format!("{}/Members", class_key);
+    if get_key(&members_key).await.is_none() {
+        create_key(members_key.clone()).await?;
     }
 
-    if let Some(k) = reg::get_key(&members_key).await {
+    if let Some(k) = get_key(&members_key).await {
         for name in k.values.keys() {
-            if let Some(Data::Str(s)) = reg::get_value(&members_key, name).await {
+            if let Some(Data::Str(s)) = get_value(&members_key, name).await {
                 if s == service {
                     return Ok(());
                 }
@@ -368,14 +371,14 @@ async fn reg_append_class_member(class: &str, service: &str) -> Result<(), Kerne
         }
     }
 
-    let idx = reg::get_key(&members_key)
+    let idx = get_key(&members_key)
         .await
         .map(|k| k.values.len())
         .unwrap_or(0);
 
-    reg::set_value(
+    set_value(
         &members_key,
-        &alloc::format!("{}", idx),
+        &format!("{}", idx),
         Data::Str(service.to_string()),
     )
     .await
@@ -391,11 +394,11 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
         .with_context(|| format!("parsing driver manifest `{toml_path:?}`"))?;
     let driver_name = service_name_from_image(&driver.image);
 
-    let key_path = alloc::format!("SYSTEM/CurrentControlSet/Services/{}/", driver_name);
+    let key_path = format!("SYSTEM/CurrentControlSet/Services/{}/", driver_name);
 
     let toml_target_path =
-        Path::from_string(&alloc::format!("C:/system/toml/{}.toml", driver_name));
-    let img_target_path = Path::from_string(&alloc::format!("C:/system/mod/{}", driver.image));
+        Path::from_string(&format!("C:/system/toml/{}.toml", driver_name));
+    let img_target_path = Path::from_string(&format!("C:/system/mod/{}", driver.image));
 
     let toml_dir = toml_path.parent().ok_or_else(|| {
         error_with_message(
@@ -415,55 +418,55 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
     let toml_src = File::open(&toml_path, &[OpenFlags::ReadOnly, OpenFlags::Open]).await?;
     toml_src.move_no_copy(&toml_target_path).await?;
 
-    reg::create_key(key_path.clone()).await?;
-    reg::set_value(
+    create_key(key_path.clone()).await?;
+    set_value(
         &key_path,
         "ImagePath",
         Data::Str(img_target_path.to_string()),
     )
     .await?;
-    reg::set_value(
+    set_value(
         &key_path,
         "TomlPath",
         Data::Str(toml_target_path.to_string()),
     )
     .await?;
-    reg::set_value(&key_path, "Start", Data::U32(driver.start.as_u32())).await?;
+    set_value(&key_path, "Start", Data::U32(driver.start.as_u32())).await?;
 
     let role_u32 = match driver.role {
         DriverRole::Service => 0,
         DriverRole::Function => 1,
         DriverRole::Filter => 2,
     };
-    reg::set_value(&key_path, "Role", Data::U32(role_u32)).await?;
+    set_value(&key_path, "Role", Data::U32(role_u32)).await?;
 
     match driver.role {
         DriverRole::Function => {
             if let Some(cls) = &driver.class {
-                reg::set_value(&key_path, "Class", Data::Str(cls.clone())).await?;
+                set_value(&key_path, "Class", Data::Str(cls.clone())).await?;
                 ensure_class_key(cls).await?;
                 reg_append_class_member(cls, driver_name).await?;
 
                 if driver.hwids.is_empty() {
-                    let class_key = alloc::format!("SYSTEM/CurrentControlSet/Class/{}", cls);
-                    reg::set_value(&class_key, "Class", Data::Str(driver_name.to_string())).await?;
-                    if reg::get_value(&class_key, "Version").await.is_none() {
-                        reg::set_value(&class_key, "Version", Data::U32(1))
+                    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", cls);
+                    set_value(&class_key, "Class", Data::Str(driver_name.to_string())).await?;
+                    if get_value(&class_key, "Version").await.is_none() {
+                        set_value(&class_key, "Version", Data::U32(1))
                             .await
                             .with_context(|| format!("setting class version for `{class_key}`"))?;
                     }
-                    if reg::get_value(&class_key, "Description").await.is_none() {
+                    if get_value(&class_key, "Description").await.is_none() {
                         let _ =
-                            reg::set_value(&class_key, "Description", Data::Str(cls.clone())).await;
+                            set_value(&class_key, "Description", Data::Str(cls.clone())).await;
                     }
                 }
             }
 
             if !driver.hwids.is_empty() {
-                let hwk = alloc::format!("{}/Hwids", key_path.trim_end_matches('/'));
-                reg::create_key(hwk.clone()).await?;
+                let hwk = format!("{}/Hwids", key_path.trim_end_matches('/'));
+                create_key(hwk.clone()).await?;
                 for (i, h) in driver.hwids.iter().enumerate() {
-                    reg::set_value(&hwk, &alloc::format!("{}", i), Data::Str(h.clone())).await?;
+                    set_value(&hwk, &format!("{}", i), Data::Str(h.clone())).await?;
                 }
             }
         }
@@ -475,31 +478,31 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
                     format_args!("filter driver is missing its filter table"),
                 )
             })?;
-            let flt_key = alloc::format!("{}/Filter", key_path.trim_end_matches('/'));
-            reg::create_key(flt_key.clone()).await?;
+            let flt_key = format!("{}/Filter", key_path.trim_end_matches('/'));
+            create_key(flt_key.clone()).await?;
             let pos_s = match f.position {
                 FilterPosition::Upper => "upper",
                 FilterPosition::Lower => "lower",
             };
-            reg::set_value(&flt_key, "Position", Data::Str(pos_s.to_string())).await?;
-            reg::set_value(&flt_key, "Order", Data::U32(f.order)).await?;
+            set_value(&flt_key, "Position", Data::Str(pos_s.to_string())).await?;
+            set_value(&flt_key, "Order", Data::U32(f.order)).await?;
             match &f.target {
                 FilterTarget::Hwid(s) => {
-                    reg::set_value(&flt_key, "TargetKind", Data::Str("hwid".into())).await?;
-                    reg::set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
+                    set_value(&flt_key, "TargetKind", Data::Str("hwid".into())).await?;
+                    set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
                 }
                 FilterTarget::Class(s) => {
-                    reg::set_value(&flt_key, "TargetKind", Data::Str("class".into())).await?;
-                    reg::set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
+                    set_value(&flt_key, "TargetKind", Data::Str("class".into())).await?;
+                    set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
                     reg_append_class_filter(s, f.position, driver_name).await?;
                     if driver.start != BootType::Demand {
-                        reg::set_value(&key_path, "Start", Data::U32(BootType::Demand.as_u32()))
+                        set_value(&key_path, "Start", Data::U32(BootType::Demand.as_u32()))
                             .await?;
                     }
                 }
                 FilterTarget::Driver(s) => {
-                    reg::set_value(&flt_key, "TargetKind", Data::Str("driver".into())).await?;
-                    reg::set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
+                    set_value(&flt_key, "TargetKind", Data::Str("driver".into())).await?;
+                    set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
                 }
             }
             reg_add_filter_index(&f.target, f.position, f.order, driver_name).await?;
@@ -509,9 +512,9 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
     }
 
     for rw in driver.reg_writes.iter() {
-        reg::create_key(rw.path.clone()).await?;
+        create_key(rw.path.clone()).await?;
         for (name, val) in rw.values.iter() {
-            reg::set_value(&rw.path, name, val.clone()).await?;
+            set_value(&rw.path, name, val.clone()).await?;
         }
     }
 
@@ -526,7 +529,7 @@ pub async fn install_prepacked_drivers() -> Result<(), KernelError> {
         .with_context(|| format!("listing prepacked driver directory `{driver_root}`"))?;
 
     for pkg in packages {
-        let pkg_path = alloc::format!("{driver_root}/{pkg}");
+        let pkg_path = format!("{driver_root}/{pkg}");
 
         let entries = match File::list_dir(&Path::from_string(&pkg_path)).await {
             Ok(e) => e,
@@ -550,7 +553,7 @@ pub async fn install_prepacked_drivers() -> Result<(), KernelError> {
             continue;
         };
 
-        let toml_path = Path::from_string(&alloc::format!("{pkg_path}/{toml_name}"));
+        let toml_path = Path::from_string(&format!("{pkg_path}/{toml_name}"));
         install_driver_toml(toml_path.clone())
             .await
             .with_context(|| format!("installing prepacked driver `{toml_path:?}`"))?;

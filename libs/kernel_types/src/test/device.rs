@@ -1,16 +1,17 @@
-use alloc::{string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::type_name;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use crate::arch::VirtAddr;
-use spin::RwLock;
-
 use crate::device::{
-    DevExtError, DeviceInit, DeviceObject, DeviceStack, DriverPackage, DriverRuntime, DriverState,
-    StackLayer,
+    DevExtError, DeviceInit, DeviceObject, DeviceStack, DriverObject, DriverPackage, DriverRuntime,
+    DriverState, StackLayer,
 };
 use crate::fs::Path;
 use crate::memory::Module;
 use crate::pnp::{BootType, DriverRole};
+use spin::RwLock;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TestExt {
@@ -62,7 +63,7 @@ fn device_init_moves_typed_extension_into_device_object() {
 
     match dev.try_devext::<u64>() {
         Err(DevExtError::TypeMismatch { expected }) => {
-            assert_eq!(expected, core::any::type_name::<u64>())
+            assert_eq!(expected, type_name::<u64>())
         }
         Ok(_) => panic!("unexpectedly read devext with the wrong type"),
         Err(other) => panic!("unexpected devext error: {other:?}"),
@@ -105,7 +106,7 @@ fn device_object_links_lower_and_upper_devices_once() {
 fn device_stack_prefers_upper_then_function_then_lower() {
     let runtime = runtime("stack");
     let mk_layer = |name: &str| StackLayer {
-        driver: crate::device::DriverObject::allocate(runtime.clone(), name.into()),
+        driver: DriverObject::allocate(runtime.clone(), name.into()),
         devobj: Some(DeviceObject::new(DeviceInit::new())),
     };
 

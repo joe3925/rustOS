@@ -1,45 +1,43 @@
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::mem;
+use core::ops::Deref;
+use core::ptr::with_exposed_provenance_mut;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::block_dev::{BlockDev, FatIoError};
 use crate::control::ext_mut;
 use crate::reader_pool::{ReaderLease, ReaderPool, ReaderSlot};
-use alloc::{
-    boxed::Box,
-    collections::BTreeMap,
-    string::String,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
-use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fatfs::{
-    CachedFileState, Error as FatError, FileSystem as FatFsT, IoBase, LossyOemCpConverter,
-    NullTimeProvider, SeekFrom, Write,
+    CachedFileState, File, IoBase, IoKind, LossyOemCpConverter, NullTimeProvider, SeekFrom, Write,
 };
+use kernel_api::request_handler;
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, FileErrorKind, KernelError, error};
+use kernel_api::fs::{
+    FileAttribute, FsAppendResult, FsCloseResult, FsCreateResult, FsDeleteResult, FsFlushResult,
+    FsGetInfoResult, FsListDirResult, FsOpenResult, FsReadResult, FsRemoveDirResult, FsRenameResult,
+    FsSeekResult, FsSeekWhence, FsSetLenResult, FsWriteResult, FsZeroRangeResult,
+};
 use kernel_api::kernel_types::dma::{
     IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc, ToDevice,
 };
 use kernel_api::kernel_types::io::{FileSystem, IoTarget};
-use kernel_api::pnp::{DriverStep, io};
+use kernel_api::pnp::DriverStep;
+use kernel_api::pnp::io::send_down_stack;
 use kernel_api::request::{
-    FlushOwner, Fs as FsRequest, FsAppend, FsClose, FsCreate, FsDelete, FsFlush, FsGetInfo, FsOpen,
-    FsRead, FsReadDir, FsRemoveDir, FsRename, FsSeek, FsSetLen, FsWrite, FsZeroRange,
-};
-use kernel_api::{
-    fs::{
-        FileAttribute, FsAppendResult, FsCloseResult, FsCreateResult, FsDeleteResult,
-        FsFlushResult, FsGetInfoResult, FsListDirResult, FsOpenResult, FsReadResult,
-        FsRemoveDirResult, FsRenameResult, FsSeekResult, FsSeekWhence, FsSetLenResult,
-        FsWriteResult, FsZeroRangeResult,
-    },
-    request_handler,
+    FlushOwner, FsAppend, FsClose, FsCreate, FsDelete, FsFlush, FsGetInfo, FsOpen, FsRead,
+    FsReadDir, FsRemoveDir, FsRename, FsSeek, FsSetLen, FsWrite, FsZeroRange,
 };
 use kernel_sync::locks::AsyncRwLock;
 use spin::{Mutex, Once};
 
-type Fs = FatFsT<BlockDev, NullTimeProvider, LossyOemCpConverter>;
-type FatFile<'a> = fatfs::File<'a, BlockDev, NullTimeProvider, LossyOemCpConverter>;
-type FsError = FatError<<BlockDev as IoBase>::Error>;
+type Fs = fatfs::FileSystem<BlockDev, NullTimeProvider, LossyOemCpConverter>;
+type FatFile<'a> = File<'a, BlockDev, NullTimeProvider, LossyOemCpConverter>;
+type FsError = fatfs::Error<<BlockDev as IoBase>::Error>;
 
 pub(crate) const METADATA_OWNER_ID: u64 = 1;
 pub(crate) const FIRST_FILE_OWNER_ID: u64 = METADATA_OWNER_ID + 1;
@@ -259,10 +257,10 @@ impl MountedFat32 {
             pending: false,
         };
         if let Some(slot) = lease.slot.as_mut() {
-            let next = core::mem::take(&mut slot.next);
+            let next = mem::take(&mut slot.next);
             if next != 0 {
                 self.readers
-                    .put(unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut(next)) });
+                    .put(unsafe { Box::from_raw(with_exposed_provenance_mut(next)) });
             }
             slot.reader.owner = owner;
         } else {
@@ -282,13 +280,13 @@ impl MountedFat32 {
 
 fn map_fatfs_err(err: &FsError) -> KernelError {
     match err {
-        FatError::Io(err) => err.0.clone(),
-        FatError::NotFound => error(FileErrorKind::PathNotFound),
-        FatError::AlreadyExists => error(FileErrorKind::AlreadyExists),
-        FatError::InvalidInput => error(FileErrorKind::BadPath),
-        FatError::NotEnoughSpace => error(FileErrorKind::NoSpace),
-        FatError::CorruptedFileSystem => error(FileErrorKind::CorruptFilesystem),
-        FatError::FileTooLarge => error(FileErrorKind::FileTooLarge),
+        fatfs::Error::Io(err) => err.0.clone(),
+        fatfs::Error::NotFound => error(FileErrorKind::PathNotFound),
+        fatfs::Error::AlreadyExists => error(FileErrorKind::AlreadyExists),
+        fatfs::Error::InvalidInput => error(FileErrorKind::BadPath),
+        fatfs::Error::NotEnoughSpace => error(FileErrorKind::NoSpace),
+        fatfs::Error::CorruptedFileSystem => error(FileErrorKind::CorruptFilesystem),
+        fatfs::Error::FileTooLarge => error(FileErrorKind::FileTooLarge),
         _ => error(FileErrorKind::UnknownFailure),
     }
 }
@@ -298,7 +296,7 @@ async fn send_flush_owner(vdx: &MountedFat32, owner: u64) -> Result<(), KernelEr
         owner,
         should_block: true,
     };
-    io::send_down_stack(vdx.volume_target.clone(), &mut request)
+    send_down_stack(vdx.volume_target.clone(), &mut request)
         .await
         .map(|_| ())
 }
@@ -336,7 +334,7 @@ async fn write_file_zeros(
     let map_buffer_error = |cause| {
         FsError::Io(FatIoError(
             error(DriverErrorKind::InsufficientResources)
-                .with_context(alloc::format!("preparing FAT32 zero buffer: {cause:?}")),
+                .with_context(format!("preparing FAT32 zero buffer: {cause:?}")),
         ))
     };
     let backing = IoBufferBacking::new(
@@ -354,7 +352,7 @@ async fn write_file_zeros(
         let take = len.min(buffer_len as u64) as usize;
         let buffer = factory.create(0, take).map_err(map_buffer_error)?;
         let written = file
-            .write_iobuffer_with(block, buffer, fatfs::IoKind::Data)
+            .write_iobuffer_with(block, buffer, IoKind::Data)
             .await?;
         if written != take {
             return Err(FsError::WriteZero);
@@ -422,7 +420,7 @@ async fn write_cached_file<'buffer>(
         } else {
             file.seek_with(block, SeekFrom::Start(offset)).await?;
         }
-        file.write_iobuffer_with(block, buffer, fatfs::IoKind::Data)
+        file.write_iobuffer_with(block, buffer, IoKind::Data)
             .await
     }
     .await;
@@ -458,7 +456,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn open<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsOpen>,
+        req: &'b mut kernel_api::request::Fs<'data, FsOpen>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -466,7 +464,7 @@ impl FileSystem for Fat32Fs {
             let path = req.payload.params.path.as_str();
             let file = match vdx.resolve_file(path).await {
                 Ok(file) => Some(file),
-                Err(FatError::NotFound | FatError::InvalidInput) => {
+                Err(fatfs::Error::NotFound | fatfs::Error::InvalidInput) => {
                     let _metadata = vdx.metadata.write().await;
                     vdx.fs
                         .root_dir()
@@ -513,7 +511,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn close<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsClose>,
+        req: &'b mut kernel_api::request::Fs<'data, FsClose>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -537,7 +535,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn read<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsRead>,
+        req: &'b mut kernel_api::request::Fs<'data, FsRead>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &mut req.payload.params;
@@ -573,7 +571,7 @@ impl FileSystem for Fat32Fs {
             let read = async {
                 file.seek_with(block, SeekFrom::Start(params.offset))
                     .await?;
-                file.read_iobuffer_with(block, buffer, fatfs::IoKind::Data)
+                file.read_iobuffer_with(block, buffer, IoKind::Data)
                     .await
             }
             .await;
@@ -608,7 +606,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn write<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsWrite>,
+        req: &'b mut kernel_api::request::Fs<'data, FsWrite>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &mut req.payload.params;
@@ -644,7 +642,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn flush<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsFlush>,
+        req: &'b mut kernel_api::request::Fs<'data, FsFlush>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -670,7 +668,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn seek<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsSeek>,
+        req: &'b mut kernel_api::request::Fs<'data, FsSeek>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &req.payload.params;
@@ -715,7 +713,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn create<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsCreate>,
+        req: &'b mut kernel_api::request::Fs<'data, FsCreate>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -751,7 +749,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn remove_dir<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsRemoveDir>,
+        req: &'b mut kernel_api::request::Fs<'data, FsRemoveDir>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -782,7 +780,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn delete<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsDelete>,
+        req: &'b mut kernel_api::request::Fs<'data, FsDelete>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -819,7 +817,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn rename<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsRename>,
+        req: &'b mut kernel_api::request::Fs<'data, FsRename>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -828,7 +826,7 @@ impl FileSystem for Fat32Fs {
                 let params = &req.payload.params;
                 let node = match vdx.resolve_file(params.src.as_str()).await {
                     Ok(node) => Some(node),
-                    Err(FatError::NotFound | FatError::InvalidInput) => None,
+                    Err(fatfs::Error::NotFound | fatfs::Error::InvalidInput) => None,
                     Err(err) => return Err(map_fatfs_err(&err)),
                 };
                 let mut state = match &node {
@@ -864,7 +862,7 @@ impl FileSystem for Fat32Fs {
                     Err(err) => {
                         if !matches!(
                             err,
-                            FatError::AlreadyExists | FatError::NotFound | FatError::InvalidInput
+                            fatfs::Error::AlreadyExists | fatfs::Error::NotFound | fatfs::Error::InvalidInput
                         ) {
                             if let Some(state) = state.as_mut() {
                                 state.unavailable = true;
@@ -886,7 +884,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn read_dir<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsReadDir>,
+        req: &'b mut kernel_api::request::Fs<'data, FsReadDir>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -921,7 +919,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn get_info<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsGetInfo>,
+        req: &'b mut kernel_api::request::Fs<'data, FsGetInfo>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let result = async {
@@ -958,7 +956,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn set_len<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsSetLen>,
+        req: &'b mut kernel_api::request::Fs<'data, FsSetLen>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &req.payload.params;
@@ -1007,7 +1005,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn append<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsAppend>,
+        req: &'b mut kernel_api::request::Fs<'data, FsAppend>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &mut req.payload.params;
@@ -1038,7 +1036,7 @@ impl FileSystem for Fat32Fs {
     #[request_handler]
     async fn zero_range<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut FsRequest<'data, FsZeroRange>,
+        req: &'b mut kernel_api::request::Fs<'data, FsZeroRange>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &req.payload.params;

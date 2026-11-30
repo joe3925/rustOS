@@ -1,28 +1,35 @@
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use alloc::format;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::{fmt, mem};
+use core::fmt::{Debug, Formatter};
 use core::future::Future;
+use core::mem::{MaybeUninit, size_of};
+use core::ops::Deref;
 use core::pin::Pin;
+use core::ptr::{copy_nonoverlapping, write_unaligned};
+use core::slice::from_raw_parts_mut;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use kernel_sync::completion::TaskToken;
-
-use kernel_types::dma::{FromDevice, ToDevice};
-use kernel_types::error::{DriverErrorKind, ErrorKind, FileErrorKind, KernelError};
-use kernel_types::fs::{OpenFlags, Path};
-use kernel_types::guid_to_string;
-use kernel_types::object_manager::ObjectTag;
-use spin::{Mutex, RwLock};
-
 use crate::executable::program::{Message, ProgramHandle, QueueHandle, UserHandle};
 use crate::file_system::file::File;
 use crate::memory::io_buffer::OwnedIoBuffer;
+use crate::memory::paging::address_space::{current_address_space_root, switch_address_space_root};
 use crate::memory::paging::layout::{base_page_size, kernel_space_base};
 use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
-use crate::platform;
+use crate::platform::with_interrupts_disabled;
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use crate::util::generate_guid;
-
+use kernel_executor::runtime::runtime::abort_task;
+use kernel_sync::completion::TaskToken;
+use kernel_types::guid_to_string;
+use kernel_types::dma::{FromDevice, ToDevice};
+use kernel_types::error::{DriverErrorKind, ErrorKind, FileErrorKind, KernelError};
+use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::object_manager::ObjectTag;
+use spin::{Mutex, RwLock};
 use super::message::{MessageSendFuture, MqReceiveFuture};
 
 pub type RequestId = u64;
@@ -175,8 +182,8 @@ pub struct FileObject {
     state: Mutex<FileObjectState>,
 }
 
-impl core::fmt::Debug for FileObject {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for FileObject {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileObject").finish_non_exhaustive()
     }
 }
@@ -201,7 +208,7 @@ impl FileObject {
         let waiters = {
             let mut state = self.state.lock();
             state.file = Some(file);
-            core::mem::take(&mut state.waiters)
+            mem::take(&mut state.waiters)
         };
 
         for waiter in waiters {
@@ -411,11 +418,11 @@ impl KernelIoOp {
                 ..
             } => {
                 let buffer = buffer;
-                let mut message = core::mem::MaybeUninit::<Message>::uninit();
+                let mut message = MaybeUninit::<Message>::uninit();
                 let bytes = unsafe {
-                    core::slice::from_raw_parts_mut(
+                    from_raw_parts_mut(
                         message.as_mut_ptr() as *mut u8,
-                        core::mem::size_of::<Message>(),
+                        size_of::<Message>(),
                     )
                 };
                 let result = buffer.copy_to_slice(bytes);
@@ -441,19 +448,19 @@ impl KernelIoOp {
 }
 
 pub struct IoRequestSlot {
-    pub generation: core::sync::atomic::AtomicU32,
-    pub request_id: core::sync::atomic::AtomicU64,
-    pub state: core::sync::atomic::AtomicU8,
-    pub task: core::sync::atomic::AtomicUsize,
+    pub generation: AtomicU32,
+    pub request_id: AtomicU64,
+    pub state: AtomicU8,
+    pub task: AtomicUsize,
 }
 
 impl IoRequestSlot {
     pub fn new() -> Self {
         Self {
-            request_id: core::sync::atomic::AtomicU64::new(0),
-            generation: core::sync::atomic::AtomicU32::new(0),
-            state: core::sync::atomic::AtomicU8::new(IoRequestState::Free as u8),
-            task: core::sync::atomic::AtomicUsize::new(0),
+            request_id: AtomicU64::new(0),
+            generation: AtomicU32::new(0),
+            state: AtomicU8::new(IoRequestState::Free as u8),
+            task: AtomicUsize::new(0),
         }
     }
 }
@@ -462,10 +469,10 @@ pub struct IoRequestTable {
     slots: RwLock<Vec<Arc<IoRequestSlot>>>,
     initial_slots: Box<[Arc<IoRequestSlot>]>,
     initial_capacity: usize,
-    capacity: core::sync::atomic::AtomicUsize,
-    next_generation: core::sync::atomic::AtomicU32,
-    live: core::sync::atomic::AtomicUsize,
-    maintenance: core::sync::atomic::AtomicBool,
+    capacity: AtomicUsize,
+    next_generation: AtomicU32,
+    live: AtomicUsize,
+    maintenance: AtomicBool,
 }
 
 enum IoRequestSlotRef<'a> {
@@ -473,7 +480,7 @@ enum IoRequestSlotRef<'a> {
     Grown(Arc<IoRequestSlot>),
 }
 
-impl core::ops::Deref for IoRequestSlotRef<'_> {
+impl Deref for IoRequestSlotRef<'_> {
     type Target = IoRequestSlot;
 
     fn deref(&self) -> &Self::Target {
@@ -508,19 +515,18 @@ impl IoRequestTable {
             initial_slots: slots.clone().into_boxed_slice(),
             slots: RwLock::new(slots),
             initial_capacity: capacity,
-            capacity: core::sync::atomic::AtomicUsize::new(capacity),
-            next_generation: core::sync::atomic::AtomicU32::new(1),
-            live: core::sync::atomic::AtomicUsize::new(0),
-            maintenance: core::sync::atomic::AtomicBool::new(false),
+            capacity: AtomicUsize::new(capacity),
+            next_generation: AtomicU32::new(1),
+            live: AtomicUsize::new(0),
+            maintenance: AtomicBool::new(false),
         }
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity.load(core::sync::atomic::Ordering::Acquire)
+        self.capacity.load(Ordering::Acquire)
     }
 
     fn allocate_from(&self, slots: &[Arc<IoRequestSlot>], base: usize) -> Option<RequestId> {
-        use core::sync::atomic::Ordering;
 
         for (index, slot) in slots.iter().enumerate() {
             if slot
@@ -548,7 +554,6 @@ impl IoRequestTable {
     }
 
     pub fn allocate(&self) -> Result<RequestId, RequestTableError> {
-        use core::sync::atomic::Ordering;
 
         loop {
             if let Some(request_id) = self.allocate_from(&self.initial_slots, 0) {
@@ -582,7 +587,6 @@ impl IoRequestTable {
         &self,
         request_id: RequestId,
     ) -> Result<CompleteTransition, RequestTableError> {
-        use core::sync::atomic::Ordering;
 
         let slot = self.find_slot(request_id)?;
 
@@ -613,7 +617,6 @@ impl IoRequestTable {
     }
 
     pub fn complete(&self, request_id: RequestId) -> Result<CompleteTransition, RequestTableError> {
-        use core::sync::atomic::Ordering;
 
         let slot = self.find_slot(request_id)?;
         loop {
@@ -643,7 +646,6 @@ impl IoRequestTable {
     }
 
     pub fn cancel(&self, request_id: RequestId) -> Result<(), RequestTableError> {
-        use core::sync::atomic::Ordering;
 
         let slot = self.find_slot(request_id)?;
         loop {
@@ -661,7 +663,7 @@ impl IoRequestTable {
                         .is_ok()
                     {
                         if let Some(task) = TaskToken::from_raw(slot.task.load(Ordering::Acquire)) {
-                            let _ = kernel_executor::runtime::runtime::abort_task::<KernelExecutorPlatform>(task);
+                            let _ = abort_task::<KernelExecutorPlatform>(task);
                         }
                         return Ok(());
                     }
@@ -675,7 +677,6 @@ impl IoRequestTable {
     }
 
     pub fn cancel_all(&self) {
-        use core::sync::atomic::Ordering;
 
         let slots = self.slots.read();
         for slot in slots.iter() {
@@ -696,7 +697,7 @@ impl IoRequestTable {
                             if let Some(task) =
                                 TaskToken::from_raw(slot.task.load(Ordering::Acquire))
                             {
-                                let _ = kernel_executor::runtime::runtime::abort_task::<KernelExecutorPlatform>(task);
+                                let _ = abort_task::<KernelExecutorPlatform>(task);
                             }
                             break;
                         }
@@ -708,19 +709,17 @@ impl IoRequestTable {
     }
 
     pub fn install_task(&self, request_id: RequestId, task: TaskToken) {
-        use core::sync::atomic::Ordering;
         if let Ok(slot) = self.find_slot(request_id) {
             slot.task.store(task.raw(), Ordering::Release);
             if IoRequestState::from_u8(slot.state.load(Ordering::Acquire))
                 == IoRequestState::CancelRequested
             {
-                let _ = kernel_executor::runtime::runtime::abort_task::<KernelExecutorPlatform>(task);
+                let _ = abort_task::<KernelExecutorPlatform>(task);
             }
         }
     }
 
     pub fn reap(&self, request_id: RequestId) {
-        use core::sync::atomic::Ordering;
 
         let Ok(slot) = self.find_slot(request_id) else {
             return;
@@ -746,7 +745,6 @@ impl IoRequestTable {
     }
 
     pub fn reap_submitted(&self, request_id: RequestId) {
-        use core::sync::atomic::Ordering;
         let Ok(slot) = self.find_slot(request_id) else {
             return;
         };
@@ -774,7 +772,6 @@ impl IoRequestTable {
     }
 
     fn shrink_if_underused(&self) {
-        use core::sync::atomic::Ordering;
         let capacity = self.capacity();
         let live = self.live.load(Ordering::Acquire);
         if capacity <= self.initial_capacity || live.saturating_mul(2) > capacity {
@@ -802,7 +799,6 @@ impl IoRequestTable {
     }
 
     fn find_slot(&self, request_id: RequestId) -> Result<IoRequestSlotRef<'_>, RequestTableError> {
-        use core::sync::atomic::Ordering;
 
         let raw_index = request_id as u32;
         if raw_index == 0 {
@@ -874,15 +870,15 @@ fn user_ptr_range_ok(addr: u64, bytes: usize) -> bool {
 
 fn with_process_address_space<T>(owner: &ProgramHandle, f: impl FnOnce() -> T) -> T {
     let process_address_space_root = owner.read().address_space_root;
-    let old_address_space_root = crate::memory::paging::address_space::current_address_space_root();
+    let old_address_space_root = current_address_space_root();
 
-    platform::with_interrupts_disabled(|| {
+    with_interrupts_disabled(|| {
         unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(process_address_space_root);
+            switch_address_space_root(process_address_space_root);
         }
         let result = f();
         unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
+            switch_address_space_root(old_address_space_root);
         }
         result
     })
@@ -894,7 +890,7 @@ fn copy_to_user_bytes(owner: &ProgramHandle, dst: u64, bytes: &[u8]) -> Result<(
     }
 
     with_process_address_space(owner, || unsafe {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+        copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
     });
 
     Ok(())
@@ -905,13 +901,13 @@ pub(super) fn copy_to_user_value<T: Clone>(
     dst: u64,
     value: &T,
 ) -> Result<(), u64> {
-    if !user_ptr_range_ok(dst, core::mem::size_of::<T>()) {
+    if !user_ptr_range_ok(dst, size_of::<T>()) {
         return Err(IO_STATUS_INVALID_PARAMETER);
     }
 
     let cloned = value.clone();
     with_process_address_space(owner, || unsafe {
-        core::ptr::write_unaligned(dst as *mut T, cloned);
+        write_unaligned(dst as *mut T, cloned);
     });
 
     Ok(())
@@ -932,7 +928,7 @@ fn create_file_handle(
     owner: &ProgramHandle,
     file: File,
 ) -> Result<UserHandle, u64> {
-    let dir = alloc::format!("\\Process\\{}\\Resources\\IoEndpoints", owner_pid);
+    let dir = format!("\\Process\\{}\\Resources\\IoEndpoints", owner_pid);
     OBJECT_MANAGER
         .mkdir_p(dir.clone())
         .map_err(|_| IO_STATUS_INVALID_PARAMETER)?;
@@ -940,12 +936,12 @@ fn create_file_handle(
     let name = guid_to_string(&generate_guid());
     let file_object = Arc::new(FileObject::new(file));
     let object = Object::with_name(
-        kernel_types::object_manager::ObjectTag::File,
+        ObjectTag::File,
         name.clone(),
         ObjectPayload::File(file_object),
     );
     OBJECT_MANAGER
-        .link(alloc::format!("{}\\{}", dir, name), &object)
+        .link(format!("{}\\{}", dir, name), &object)
         .map_err(|_| IO_STATUS_INVALID_PARAMETER)?;
 
     Ok(owner.read().create_user_handle_for_object(object))

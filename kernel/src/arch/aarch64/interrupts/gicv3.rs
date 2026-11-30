@@ -1,14 +1,14 @@
-use core::arch::asm;
-
 use aarch64_cpu::asm::barrier::{SY, dsb, isb};
-use kernel_types::arch::PhysAddr;
-use kernel_types::irq::PlatformCpuId;
-use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
-use spin::Mutex;
-
+use core::arch::asm;
+use core::hint::spin_loop;
+use crate::arch::aarch64::cpu::current_hardware_id;
 use crate::machine::machine_info;
 use crate::memory::paging::mmio::map_physical_pages;
-
+use crate::platform::current_platform_cpu_id;
+use kernel_types::arch::PhysAddr;
+use kernel_types::irq::{MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use spin::Mutex;
 use super::controller::{
     PANIC_STOP_SGI, SCHEDULER_SGI, SPI_END, SPI_START, TASK_YIELD_SGI, TLB_SHOOTDOWN_SGI,
     VIRTUAL_TIMER_PPI,
@@ -88,7 +88,7 @@ impl GicV3 {
             waker.write_volatile(waker.read_volatile() & !(1 << 1));
 
             while waker.read_volatile() & (1 << 2) != 0 {
-                core::hint::spin_loop();
+                spin_loop();
             }
 
             let sgi = frame + 0x1_0000;
@@ -122,7 +122,7 @@ impl GicV3 {
             let _ = msi.init_cpu(
                 frame,
                 frame_phys,
-                crate::platform::current_platform_cpu_id(),
+                current_platform_cpu_id(),
             );
         }
     }
@@ -213,9 +213,9 @@ impl GicV3 {
 
     pub(super) fn bind_msi(
         &self,
-        request: &kernel_types::irq::MsiBindingRequest,
+        request: &MsiBindingRequest,
         vector: u8,
-    ) -> Option<kernel_types::irq::MsiMessage> {
+    ) -> Option<MsiMessage> {
         let msi = self.msi.as_ref()?;
         let binding = msi.bind(request, vector)?;
         if let Some((intid, target)) = binding.spi {
@@ -291,14 +291,14 @@ impl GicV3 {
     }
     unsafe fn wait_rwp(&self) {
         while unsafe { self.read32(0) } & (1 << 31) != 0 {
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 }
 #[inline(always)]
 unsafe fn mmio_write32(address: usize, value: u32) {
     unsafe {
-        core::arch::asm!(
+        asm!(
             "str {value:w}, [{address}]",
             address = in(reg) address,
             value = in(reg) value,
@@ -307,7 +307,7 @@ unsafe fn mmio_write32(address: usize, value: u32) {
     }
 }
 fn current_affinity() -> u64 {
-    let mpidr = crate::arch::aarch64::cpu::current_hardware_id();
+    let mpidr = current_hardware_id();
     ((mpidr >> 32) & 0xff) << 24
         | ((mpidr >> 16) & 0xff) << 16
         | ((mpidr >> 8) & 0xff) << 8
@@ -315,7 +315,7 @@ fn current_affinity() -> u64 {
 }
 
 fn current_route_affinity() -> u64 {
-    let mpidr = crate::arch::aarch64::cpu::current_hardware_id();
+    let mpidr = current_hardware_id();
     ((mpidr >> 32) & 0xff) << 32
         | ((mpidr >> 16) & 0xff) << 16
         | ((mpidr >> 8) & 0xff) << 8

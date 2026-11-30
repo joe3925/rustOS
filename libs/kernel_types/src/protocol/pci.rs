@@ -1,6 +1,6 @@
 use crate::device::{DeviceObject, Protocol, ProtocolId};
 use crate::error::KernelError;
-use crate::irq::{IrqHandle, IrqIsrFn, MsiBindingRequest, MsiRequest};
+use crate::irq::{IrqHandle, IrqHandler, IrqHandlerDescriptor, MsiRequest};
 use crate::pci::{Bar, MsixInfo};
 use alloc::sync::Arc;
 
@@ -14,7 +14,7 @@ pub struct PciProtocolVTable {
     pub setup_msix_raw: extern "C" fn(
         &Arc<DeviceObject>,
         MsiRequest,
-        &crate::irq::IrqHandlerDescriptor,
+        &IrqHandlerDescriptor,
         usize,
     ) -> Result<IrqHandle, KernelError>,
 }
@@ -24,7 +24,7 @@ impl PciProtocolVTable {
         &self,
         dev: &Arc<DeviceObject>,
         request: MsiRequest,
-        handler: crate::irq::IrqHandler,
+        handler: IrqHandler,
         ctx: usize,
     ) -> Result<IrqHandle, KernelError> {
         (self.setup_msix_raw)(dev, request, &handler.descriptor(), ctx)

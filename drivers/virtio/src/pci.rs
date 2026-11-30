@@ -1,3 +1,4 @@
+use core::ptr::{read_volatile, write_volatile};
 use kernel_api::memory::VirtAddr;
 
 /// Volatile reads/writes that remain defined on unaligned PCI/virtio registers.
@@ -6,12 +7,12 @@ struct VolatileUnaligned<T>(T);
 
 #[inline]
 unsafe fn read_volatile_unaligned<T: Copy>(ptr: *const u8) -> T {
-    unsafe { core::ptr::read_volatile(ptr as *const VolatileUnaligned<T>).0 }
+    unsafe { read_volatile(ptr as *const VolatileUnaligned<T>).0 }
 }
 
 #[inline]
 unsafe fn write_volatile_unaligned<T: Copy>(ptr: *mut u8, val: T) {
-    unsafe { core::ptr::write_volatile(ptr as *mut VolatileUnaligned<T>, VolatileUnaligned(val)) };
+    unsafe { write_volatile(ptr as *mut VolatileUnaligned<T>, VolatileUnaligned(val)) };
 }
 
 /// Parsed virtio PCI capability pointers (virtual addresses into mapped BARs).
@@ -38,7 +39,7 @@ pub(crate) unsafe fn parse_virtio_caps(
     let base = cfg_base.as_u64() as *const u8;
 
     // Read capability pointer from PCI config offset 0x34
-    let cap_ptr = unsafe { core::ptr::read_volatile(base.add(0x34)) };
+    let cap_ptr = unsafe { read_volatile(base.add(0x34)) };
     if cap_ptr == 0 {
         return None;
     }
@@ -54,12 +55,12 @@ pub(crate) unsafe fn parse_virtio_caps(
 
     while ptr != 0 && iterations < 64 {
         iterations += 1;
-        let vndr = unsafe { core::ptr::read_volatile(base.add(ptr)) };
+        let vndr = unsafe { read_volatile(base.add(ptr)) };
 
         if vndr == 0x09 {
             // This is a virtio capability
-            let cfg_type = unsafe { core::ptr::read_volatile(base.add(ptr + 3)) };
-            let bar = unsafe { core::ptr::read_volatile(base.add(ptr + 4)) };
+            let cfg_type = unsafe { read_volatile(base.add(ptr + 3)) };
+            let bar = unsafe { read_volatile(base.add(ptr + 4)) };
             let offset = unsafe { read_volatile_unaligned::<u32>(base.add(ptr + 8)) };
             let _length = unsafe { read_volatile_unaligned::<u32>(base.add(ptr + 12)) };
 
@@ -84,7 +85,7 @@ pub(crate) unsafe fn parse_virtio_caps(
         }
 
         // Follow the linked list
-        ptr = unsafe { core::ptr::read_volatile(base.add(ptr + 1)) } as usize;
+        ptr = unsafe { read_volatile(base.add(ptr + 1)) } as usize;
     }
 
     Some(VirtioPciCaps {
@@ -97,11 +98,11 @@ pub(crate) unsafe fn parse_virtio_caps(
 }
 
 pub unsafe fn common_read_u8(common: VirtAddr, offset: usize) -> u8 {
-    unsafe { core::ptr::read_volatile((common.as_u64() as *const u8).add(offset)) }
+    unsafe { read_volatile((common.as_u64() as *const u8).add(offset)) }
 }
 
 pub unsafe fn common_write_u8(common: VirtAddr, offset: usize, val: u8) {
-    unsafe { core::ptr::write_volatile((common.as_u64() as *mut u8).add(offset), val) }
+    unsafe { write_volatile((common.as_u64() as *mut u8).add(offset), val) }
 }
 
 pub unsafe fn common_read_u16(common: VirtAddr, offset: usize) -> u16 {

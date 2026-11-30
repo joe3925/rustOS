@@ -1,27 +1,31 @@
 use alloc::vec::Vec;
-
+use crate::memory::paging::types::{
+    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, UserVmLayout,
+};
+use crate::platform::{
+    AddressSpacePlatform, PageTableFrameAllocator, PagingPlatform, with_interrupts_disabled,
+};
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::memory::PhysicalMappingCache;
 use kernel_types::status::{PageMapError, PageMapFailure};
+use super::flags::page_flags_to_x86;
+use super::layout::{
+    HEAP_RANGE_END, HEAP_RANGE_START, KERNEL_SPACE_BASE, LOW_PHYSICAL_RESERVE_BYTES,
+    MANAGED_KERNEL_RANGE_END, MANAGED_KERNEL_RANGE_START, MMIO_BASE,
+};
+use super::mapper::{
+    NoTableFrames, X86TableAccess, X86TableFrames, input_address, mapping_level, page_error,
+    root_table,
+};
+use super::super::super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC, LocalApic};
+use super::super::super::interrupts::vectors::TLB_FLUSH_VECTOR;
+use super::super::super::platform::X86Platform;
+use super::tables::paging_properties;
+use x86_64::instructions::tlb::{flush, flush_all};
 use x86_64::registers::control::{Cr4, Cr4Flags};
 use x86_64_paging::PageTableFlags;
 use x86_64_paging::paging::mapper::{Mapper, MapperError};
 use x86_64_paging::paging::translation::walk::WalkOutputAddr;
-
-use crate::memory::paging::types::{
-    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping,
-};
-use crate::platform::{AddressSpacePlatform, PageTableFrameAllocator, PagingPlatform};
-use crate::util::boot_info;
-
-use super::super::super::interrupts::apic::local::{IpiDest, IpiKind, LocalApic, LAPIC};
-use super::super::super::platform::X86Platform;
-use super::flags::page_flags_to_x86;
-use super::layout;
-use super::mapper::{
-    NoTableFrames,  X86TableAccess, X86TableFrames, input_address,
-    mapping_level, page_error, root_table,
-};
 
 const X86_MAPPING_SIZES_WITH_1G: [MappingSize; 3] = [
     MappingSize { bytes: 0x4000_0000 },
@@ -38,7 +42,7 @@ impl PagingPlatform for X86Platform {
     fn paging_capabilities() -> PagingCapabilities {
         PagingCapabilities {
             base_page_size: 0x1000,
-            leaf_mapping_sizes: if super::tables::paging_properties().supports_1g_pages {
+            leaf_mapping_sizes: if paging_properties().supports_1g_pages {
                 &X86_MAPPING_SIZES_WITH_1G
             } else {
                 &X86_MAPPING_SIZES_WITHOUT_1G
@@ -51,18 +55,18 @@ impl PagingPlatform for X86Platform {
 
     fn kernel_virtual_layout() -> KernelVirtualLayout {
         KernelVirtualLayout {
-            kernel_space_base: VirtAddr::new(layout::KERNEL_SPACE_BASE),
-            managed_kernel_range_start: VirtAddr::new(layout::MANAGED_KERNEL_RANGE_START),
-            managed_kernel_range_end: VirtAddr::new(layout::MANAGED_KERNEL_RANGE_END),
-            heap_range_start: VirtAddr::new(layout::HEAP_RANGE_START),
-            heap_range_end: VirtAddr::new(layout::HEAP_RANGE_END),
-            mmio_base: VirtAddr::new(layout::MMIO_BASE),
-            low_physical_reserve_bytes: layout::LOW_PHYSICAL_RESERVE_BYTES,
+            kernel_space_base: VirtAddr::new(KERNEL_SPACE_BASE),
+            managed_kernel_range_start: VirtAddr::new(MANAGED_KERNEL_RANGE_START),
+            managed_kernel_range_end: VirtAddr::new(MANAGED_KERNEL_RANGE_END),
+            heap_range_start: VirtAddr::new(HEAP_RANGE_START),
+            heap_range_end: VirtAddr::new(HEAP_RANGE_END),
+            mmio_base: VirtAddr::new(MMIO_BASE),
+            low_physical_reserve_bytes: LOW_PHYSICAL_RESERVE_BYTES,
         }
     }
 
-    fn user_virtual_layout() -> crate::memory::paging::types::UserVmLayout {
-        crate::memory::paging::types::UserVmLayout {
+    fn user_virtual_layout() -> UserVmLayout {
+        UserVmLayout {
             start: 0x1000,
             end: 0x0000_8000_0000_0000,
             base_page_size: 0x1000,
@@ -79,7 +83,7 @@ impl PagingPlatform for X86Platform {
         flags: PageFlags,
         cache: Option<PhysicalMappingCache>,
     ) -> Result<(), PageMapError> {
-        crate::platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let mut reclaims = Vec::new();
             let input = input_address(virt)?;
             let level = mapping_level(size)?;
@@ -134,7 +138,7 @@ impl PagingPlatform for X86Platform {
         size: MappingSize,
         table_reclaims: &mut Vec<PhysAddr>,
     ) -> Result<Option<PhysAddr>, PageMapError> {
-        crate::platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let access = X86TableAccess::new(root)?;
             let frames = X86TableFrames {
                 allocator,
@@ -160,7 +164,7 @@ impl PagingPlatform for X86Platform {
     }
 
     fn resolve_mapping(root: AddressSpaceRoot, virt: VirtAddr) -> Option<ResolvedMapping> {
-        crate::platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let access = X86TableAccess::new(root).ok()?;
             let page_mapper =
                 Mapper::new_offline(root_table(root).ok()?, access, NoTableFrames).ok()?;
@@ -187,7 +191,7 @@ impl PagingPlatform for X86Platform {
             unsafe { Cr4::write(cr4) };
         } else {
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-            unsafe { x86_64::instructions::tlb::flush_all() };
+            unsafe { flush_all() };
         }
     }
 
@@ -210,7 +214,7 @@ impl PagingPlatform for X86Platform {
                 return;
             };
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-            unsafe { x86_64::instructions::tlb::flush(virt) };
+            unsafe { flush(virt) };
             let Some(next) = addr.checked_add(stride) else {
                 Self::local_flush_tlb_all(false);
                 return;
@@ -225,7 +229,7 @@ impl PagingPlatform for X86Platform {
                 lapic.send_ipi(
                     IpiDest::AllExcludingSelf,
                     IpiKind::Fixed {
-                        vector: super::super::super::interrupts::vectors::TLB_FLUSH_VECTOR,
+                        vector: TLB_FLUSH_VECTOR,
                     },
                 );
                 return true;

@@ -1,11 +1,13 @@
 use alloc::sync::Arc;
-
-use crate::aml::{McfgSeg, PrtEntry};
+use alloc::vec::Vec;
+use aml::aml::namespace::AmlName;
+use crate::aml::{AmlContext, McfgSeg, PrtEntry};
+use spin::RwLock;
 
 #[repr(C)]
 pub struct AcpiPdoExt {
-    pub acpi_path: aml::aml::namespace::AmlName,
-    pub ctx: Arc<spin::RwLock<crate::aml::AmlContext>>,
-    pub ecam: alloc::vec::Vec<McfgSeg>,
-    pub prt: alloc::vec::Vec<PrtEntry>,
+    pub acpi_path: AmlName,
+    pub ctx: Arc<RwLock<AmlContext>>,
+    pub ecam: Vec<McfgSeg>,
+    pub prt: Vec<PrtEntry>,
 }

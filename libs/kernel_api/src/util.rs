@@ -1,6 +1,6 @@
-use core::time::Duration;
-
 use alloc::boxed::Box;
+use core::panic::PanicInfo;
+use core::time::Duration;
 
 #[inline]
 pub fn print(s: &str) {
@@ -27,7 +27,7 @@ pub fn get_current_platform_cpu_id() -> usize {
     unsafe { kernel_sys::get_current_platform_cpu_id() }
 }
 #[inline]
-pub fn panic_common(mod_name: &'static str, info: &core::panic::PanicInfo) -> ! {
+pub fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
     #[cfg_attr(irq_check, irq::trusted(unsafe))]
     unsafe { kernel_sys::panic_common(mod_name, info) }
 }

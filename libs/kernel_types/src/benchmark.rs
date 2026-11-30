@@ -1,6 +1,7 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::time::Duration;
+use crate::async_ffi::AbiFuture;
 
 /// Logical CPU identifier used by the bench API.
 ///
@@ -251,7 +252,7 @@ pub enum BenchSuiteStatus {
 }
 
 pub type BenchSuiteCallback =
-    extern "C" fn(BenchRunHandle) -> crate::async_ffi::AbiFuture<BenchSuiteStatus>;
+    extern "C" fn(BenchRunHandle) -> AbiFuture<BenchSuiteStatus>;
 
 /// Owned metadata copied into the kernel suite registry.
 #[repr(C)]

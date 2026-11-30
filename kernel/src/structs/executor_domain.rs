@@ -1,7 +1,7 @@
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use alloc::sync::Arc;
+use core::fmt::{Debug, Formatter, Result};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use kernel_executor::global_async::{
     DestroyExecutorDomainError, ExecutorDomain, ExecutorDomainId, ExecutorDomainInfo,
     GlobalAsyncExecutor,
@@ -75,8 +75,8 @@ impl UserExecutorDomain {
     }
 }
 
-impl core::fmt::Debug for UserExecutorDomain {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for UserExecutorDomain {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.debug_struct("UserExecutorDomain")
             .field("owner_pid", &self.owner_pid)
             .field("id", &self.domain.id())

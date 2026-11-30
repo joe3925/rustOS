@@ -1,22 +1,18 @@
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use crate::memory::paging::stack::StackSize;
+use crate::platform::{current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter};
+use crate::scheduling::domain::TaskSchedBinding;
+use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::{Task, TaskHandle};
+use kernel_types::benchmark::{BenchMetricDirection, BenchMetricUnit, BenchRunHandle};
+use super::{bench_case_end, bench_case_start, bench_measure};
+
 pub(super) mod dispatch;
 pub(super) mod handoff;
 pub(super) mod lifecycle;
-
-use alloc::{boxed::Box, vec::Vec};
-use kernel_types::benchmark::{BenchMetricDirection, BenchMetricUnit, BenchRunHandle};
-
-use crate::{
-    memory::paging::stack::StackSize,
-    platform,
-    scheduling::{
-        domain::TaskSchedBinding,
-        runtime::runtime::yield_now,
-        scheduler::scheduler,
-        task::{Task, TaskHandle},
-    },
-};
-
-use super::{bench_case_end, bench_case_start, bench_measure};
 
 const TRIALS: usize = 5;
 const SAMPLES: usize = 256;
@@ -25,10 +21,10 @@ fn clock_cost(handle: BenchRunHandle) {
     assert!(bench_case_start(handle, "clock".into()));
     let mut samples = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
-        let cpu = platform::current_cpu_id();
-        let start = platform::ordered_cycle_counter();
-        let end = platform::ordered_cycle_counter();
-        if platform::current_cpu_id() == cpu && end >= start {
+        let cpu = current_cpu_id();
+        let start = ordered_cycle_counter();
+        let end = ordered_cycle_counter();
+        if current_cpu_id() == cpu && end >= start {
             samples.push(end - start);
         }
     }
@@ -54,11 +50,11 @@ fn thread(work: impl FnOnce() + Send + 'static, binding: TaskSchedBinding) -> Ta
 }
 
 fn retire(tasks: Vec<TaskHandle>) {
-    let deadline = platform::ordered_cycle_counter() + 10 * platform::cycle_counter_frequency_hz();
+    let deadline = ordered_cycle_counter() + 10 * cycle_counter_frequency_hz();
     for task in &tasks {
         while scheduler().get_task_by_id(task.task_id()).is_some() {
             assert!(
-                platform::ordered_cycle_counter() < deadline,
+                ordered_cycle_counter() < deadline,
                 "benchmark thread did not exit"
             );
             yield_now();
@@ -71,7 +67,7 @@ fn retire(tasks: Vec<TaskHandle>) {
 fn distribution(handle: BenchRunHandle, name: &str, cycles: &mut [u64]) {
     bench_measure(
         handle,
-        alloc::format!("{name}.samples"),
+        format!("{name}.samples"),
         cycles.len() as f64,
         BenchMetricUnit::Count,
         BenchMetricDirection::Informational,
@@ -80,7 +76,7 @@ fn distribution(handle: BenchRunHandle, name: &str, cycles: &mut [u64]) {
         return;
     }
     cycles.sort_unstable();
-    let scale = 1e9 / platform::cycle_counter_frequency_hz() as f64;
+    let scale = 1e9 / cycle_counter_frequency_hz() as f64;
     let sum: u128 = cycles.iter().map(|&value| value as u128).sum();
     for (statistic, value) in [
         ("min", cycles[0] as f64),
@@ -92,7 +88,7 @@ fn distribution(handle: BenchRunHandle, name: &str, cycles: &mut [u64]) {
     ] {
         bench_measure(
             handle,
-            alloc::format!("{name}.{statistic}"),
+            format!("{name}.{statistic}"),
             value * scale,
             BenchMetricUnit::Nanoseconds,
             BenchMetricDirection::LowerIsBetter,

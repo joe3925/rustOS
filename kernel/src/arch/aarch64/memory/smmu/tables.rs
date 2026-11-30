@@ -6,16 +6,17 @@ use aarch64_vmsa::table::{
     AccessError, TableAccess, TableAccessLocation, TableAccessMut, TableAddr, TableAllocLayout,
     TableFrameProvider, TableReclaim, TranslationTable, TranslationTableMut,
 };
+use alloc::vec;
 use alloc::boxed::Box;
-use core::ptr::NonNull;
+use alloc::sync::Arc;
+use core::mem::size_of;
+use core::ptr::{NonNull, read_volatile, write_bytes};
+use crate::arch::aarch64::cpu::clean_to_poc;
+use crate::memory::device_mmu::DeviceMmuError;
+use crate::memory::paging::map::{allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys};
 use kernel_types::arch::PageFlags;
 use kernel_types::memory::KernelMapping;
 use spin::Mutex;
-
-use crate::memory::device_mmu::DeviceMmuError;
-use crate::memory::paging::map::{
-    allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys,
-};
 
 pub(super) type Format = Vmsa64<NativeEndian>;
 pub(super) type Granule = Granule4KiB;
@@ -52,14 +53,14 @@ impl TableArena {
             .map_err(|_| DeviceMmuError::NoBackingFrame)?;
         let virt = mapping.address();
         let (_, phys) = kernel_virt_to_phys(virt).ok_or(DeviceMmuError::NoBackingFrame)?;
-        unsafe { core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, size as usize) };
+        unsafe { write_bytes(virt.as_mut_ptr::<u8>(), 0, size as usize) };
         Ok(Self {
             mapping,
             phys: phys.as_u64(),
             virt: virt.as_u64(),
             end: phys.as_u64() + size,
             next: Mutex::new(phys.as_u64()),
-            reclaimed: Mutex::new(alloc::vec![None; MAX_RECLAIMED_TABLES].into_boxed_slice()),
+            reclaimed: Mutex::new(vec![None; MAX_RECLAIMED_TABLES].into_boxed_slice()),
         })
     }
 
@@ -71,7 +72,7 @@ impl TableArena {
         {
             let table = slot.take().unwrap();
             unsafe {
-                core::ptr::write_bytes(
+                write_bytes(
                     self.virtual_address(table.phys) as *mut u8,
                     0,
                     bytes as usize,
@@ -91,7 +92,7 @@ impl TableArena {
         if end > self.end {
             return Err(DeviceMmuError::NoBackingFrame);
         }
-        unsafe { core::ptr::write_bytes(self.virtual_address(base) as *mut u8, 0, bytes as usize) };
+        unsafe { write_bytes(self.virtual_address(base) as *mut u8, 0, bytes as usize) };
         *next = end;
         Ok(base)
     }
@@ -102,7 +103,7 @@ impl TableArena {
 
     pub(super) fn clean_allocated(&self) {
         let bytes = *self.next.lock() - self.phys;
-        crate::arch::aarch64::cpu::clean_to_poc(self.virt, bytes as usize);
+        clean_to_poc(self.virt, bytes as usize);
     }
 
     pub(super) fn reclaim_translation_tree(&self, root: u64) {
@@ -111,8 +112,8 @@ impl TableArena {
                 let virtual_address = arena.virtual_address(table);
                 for index in 0..VMSA64_TABLE_ENTRY_COUNT {
                     let descriptor = unsafe {
-                        core::ptr::read_volatile(
-                            (virtual_address + index * core::mem::size_of::<u64>() as u64)
+                        read_volatile(
+                            (virtual_address + index * size_of::<u64>() as u64)
                                 as *const u64,
                         )
                     };
@@ -149,7 +150,7 @@ impl TableArena {
 }
 
 #[derive(Clone)]
-pub(super) struct TableMemory(pub(super) alloc::sync::Arc<TableArena>);
+pub(super) struct TableMemory(pub(super) Arc<TableArena>);
 
 unsafe impl<G: TranslationGranule> TableFrameProvider<G> for TableMemory {
     type Error = DeviceMmuError;

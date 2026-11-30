@@ -1,36 +1,33 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use core::sync::atomic::AtomicU64;
-
-use fatfs::{Error, FileSystem, FsOptions, IoKind, Read};
-use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
-use kernel_api::{
-    device::{
-        DevExtRef, DeviceInit, DeviceObject, DriverObject, ProtocolHandle,
-        open_protocol_to_next_lower, open_public_protocol,
-    },
-    kernel_types::{
-        async_ffi::{AbiFuture, FutureExt},
-        pnp::{ProbeContext, ProbeOutcome},
-        protocol::volmgr::VolumeProtocol,
-    },
-    pnp::{
-        DriverStep, PnpOp, PnpOps, RemoveDevice, StartDevice, driver_set_evt_device_add,
-        driver_set_evt_probe_device,
-    },
-    request_handler,
+use crate::block_dev::BlockDev;
+use crate::reader_pool::{ReaderPool, ReaderSlot};
+use crate::volume::{
+    FILE_HANDLE_CAPACITY, FIRST_FILE_OWNER_ID, Fat32Fs, FileHandleTable, METADATA_OWNER_ID,
+    MountedFat32, VolCtrlDevExt,
 };
+use fatfs::{Error, FileSystem, FsOptions, IoKind, Read};
+use kernel_api::request_handler;
+use kernel_api::device::{
+    DevExtRef, DeviceInit, DeviceObject, DriverObject, ProtocolHandle, open_protocol_to_next_lower,
+    open_public_protocol,
+};
+use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
+use kernel_api::kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_api::kernel_types::pnp::{ProbeContext, ProbeOutcome};
+use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
+use kernel_api::pnp::{
+    DriverStep, PnpOp, PnpOps, RemoveDevice, StartDevice, driver_set_evt_device_add,
+    driver_set_evt_probe_device,
+};
+use kernel_api::pnp::io::send_down_stack;
+use kernel_api::request::Flush;
 use kernel_sync::locks::AsyncRwLock;
 use portable_atomic::AtomicU128;
 use spin::Mutex;
-
-use crate::{
-    block_dev::BlockDev,
-    reader_pool::{ReaderPool, ReaderSlot},
-    volume::{
-        FILE_HANDLE_CAPACITY, FIRST_FILE_OWNER_ID, Fat32Fs, FileHandleTable, METADATA_OWNER_ID,
-        MountedFat32, VolCtrlDevExt,
-    },
-};
 
 #[inline]
 pub fn ext_mut<'a, T>(dev: &'a Arc<DeviceObject>) -> DevExtRef<'a, T> {
@@ -51,7 +48,7 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
         u16::try_from(info.disk.logical_block_size)
             .map_err(|_| error(DriverErrorKind::InvalidParameter))
             .with_context(|| {
-                alloc::format!(
+                format!(
                     "FAT32 logical block size {} does not fit in u16",
                     info.disk.logical_block_size
                 )
@@ -62,7 +59,7 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
         .checked_sub(entry.first_lba)
         .and_then(|count| count.checked_add(1))
         .ok_or_else(|| {
-            error(DriverErrorKind::InvalidParameter).with_context(alloc::format!(
+            error(DriverErrorKind::InvalidParameter).with_context(format!(
                 "invalid FAT32 GPT LBA range {}..={}",
                 entry.first_lba,
                 entry.last_lba
@@ -142,7 +139,7 @@ extern "C" fn fat32_probe(
             }
             Err(other) => ProbeOutcome::Error(
                 error(DriverErrorKind::DeviceError)
-                    .with_context(alloc::format!("mounting FAT32 during probe: {other:?}")),
+                    .with_context(format!("mounting FAT32 during probe: {other:?}")),
             ),
         }
     }
@@ -152,7 +149,7 @@ extern "C" fn fat32_probe(
 pub extern "C" fn fat32_device_add(
     _driver: &Arc<DriverObject>,
     init: &mut DeviceInit,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
     pnp.start_device.set(fat32_start);
     pnp.remove_device.set(fat32_remove);
@@ -167,7 +164,7 @@ async fn fat32_start(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
     _request: &mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let protocol = match open_protocol_to_next_lower::<VolumeProtocol>(device) {
         Ok(protocol) => protocol,
         Err(kind) => {
@@ -200,7 +197,7 @@ async fn fat32_start(
         Err(Error::Io(err)) => return Err(err.0).with_context(|| "mounting the FAT32 filesystem"),
         Err(other) => {
             return Err(error(DriverErrorKind::DeviceError))
-                .with_context(|| alloc::format!("mounting the FAT32 filesystem: {other:?}"));
+                .with_context(|| format!("mounting the FAT32 filesystem: {other:?}"));
         }
     };
 
@@ -230,7 +227,7 @@ async fn fat32_start(
         volume_target,
         sector_size,
         total_sectors: sectors,
-        files: Mutex::new(alloc::collections::BTreeMap::new()),
+        files: Mutex::new(BTreeMap::new()),
         namespace: AsyncRwLock::new(()),
         next_owner: AtomicU64::new(FIRST_FILE_OWNER_ID),
     };
@@ -246,11 +243,11 @@ async fn fat32_remove(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
     _request: &mut RemoveDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     if device.is_started() {
         let vdx = ext_mut::<VolCtrlDevExt>(device);
-        let mut request = kernel_api::request::Flush { should_block: true };
-        kernel_api::pnp::io::send_down_stack(vdx.volume_target.clone(), &mut request).await?;
+        let mut request = Flush { should_block: true };
+        send_down_stack(vdx.volume_target.clone(), &mut request).await?;
     }
     Ok(DriverStep::Complete)
 }
@@ -258,7 +255,7 @@ async fn fat32_remove(
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(
     driver: &Arc<DriverObject>,
-) -> Result<(), kernel_api::error::KernelError> {
+) -> Result<(), KernelError> {
     driver_set_evt_probe_device(driver, fat32_probe);
     driver_set_evt_device_add(driver, fat32_device_add);
     Ok(())

@@ -1,28 +1,38 @@
-use super::cpu::{self, current_cpu_id, init_percpu_gs, platform_cpu_id};
 use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::arch::global_asm;
+use core::hint::spin_loop;
+use core::mem::{offset_of, size_of, size_of_val};
+use core::ptr::{addr_of, copy_nonoverlapping, read_unaligned, read_volatile, write_unaligned};
+use core::slice::from_raw_parts;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
+use crate::KERNEL_INITIALIZED;
+use crate::machine::machine_info;
+use crate::memory::paging::map::{
+    identity_map_kernel_page, kernel_virt_to_phys, unmap_kernel_range_keep_frames_unchecked,
+};
+use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
+use crate::scheduling::scheduler::scheduler;
+use crate::util::{CORE_LOCK, CPU_ID, INIT_LOCK, boot_info};
+use super::cpu::{current_cpu_id, enable_sse, get_cycles, init_percpu_gs, platform_cpu_id};
 use super::drivers::timer_driver::set_num_cores;
 use super::gdt::PER_CPU_GDT;
 use super::idt::table::load_idt;
 use super::interrupts::apic::controller::ApicImpl;
-use super::interrupts::apic::local::{IpiDest, IpiKind, LocalApic, LAPIC};
+use super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC, LocalApic};
 use super::syscalls::syscall::syscall_init;
 use super::timer::{
     APIC_START_PERIOD, apic_calibrate_ticks_per_ns_via_wait, apic_program_period_ns,
     duration_to_tsc_cycles,
 };
-use crate::KERNEL_INITIALIZED;
-use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
-use crate::scheduling::scheduler::scheduler;
-use crate::util::{CORE_LOCK, CPU_ID, INIT_LOCK, boot_info};
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
-use core::time::Duration;
-use core::{mem, ptr};
+use x86_64::{PhysAddr, VirtAddr};
+use x86_64::instructions::hlt;
+use x86_64::instructions::interrupts::enable;
 use x86_64::instructions::tables::sgdt;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::DescriptorTablePointer;
 use x86_64::structures::paging::{PageTableFlags, PhysFrame};
-use x86_64::{PhysAddr, VirtAddr};
 
 static AP_BOOTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -32,19 +42,19 @@ fn wait_for_ap_booted(expected: usize, timeout: Duration) -> bool {
     }
 
     let target_delta = duration_to_tsc_cycles(timeout);
-    let start = cpu::get_cycles() as u128;
+    let start = get_cycles() as u128;
 
     loop {
         if AP_BOOTED.load(Ordering::Acquire) >= expected {
             return true;
         }
 
-        let elapsed = (cpu::get_cycles() as u128).saturating_sub(start);
+        let elapsed = (get_cycles() as u128).saturating_sub(start);
         if elapsed >= target_delta {
             return false;
         }
 
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
@@ -63,11 +73,11 @@ const START_STACK_OFF: usize = 0x1E;
 const START_ADDR_OFF: usize = 0x26;
 const LONGMODE_GDTR_LIMIT_OFF: usize = 0x2E;
 const LONGMODE_GDTR_BASE_OFF: usize = 0x30;
-const TRAMPOLINE_DATA_END: usize = LONGMODE_GDTR_BASE_OFF + mem::size_of::<u64>();
-core::arch::global_asm!(include_str!("ap_startup.s"));
+const TRAMPOLINE_DATA_END: usize = LONGMODE_GDTR_BASE_OFF + size_of::<u64>();
+global_asm!(include_str!("ap_startup.s"));
 
 fn virt_to_phys(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
-    crate::memory::paging::map::kernel_virt_to_phys(addr.into())
+    kernel_virt_to_phys(addr.into())
         .map(|(size, phys)| (size, phys.into()))
 }
 
@@ -77,11 +87,11 @@ unsafe extern "C" {
 }
 
 pub fn trampoline_blob() -> &'static [u8] {
-    let start = core::ptr::addr_of!(trampoline) as *const u8;
-    let end = core::ptr::addr_of!(trampoline_end) as *const u8;
+    let start = addr_of!(trampoline) as *const u8;
+    let end = addr_of!(trampoline_end) as *const u8;
 
     let len = unsafe { end.offset_from(start) as usize };
-    unsafe { core::slice::from_raw_parts(start, len) }
+    unsafe { from_raw_parts(start, len) }
 }
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone)]
@@ -124,38 +134,38 @@ fn verify_trampoline_static_layout(code: &[u8]) {
     assert_eq!(LONGMODE_GDTR_BASE_OFF, 0x30);
     assert_eq!(
         TRAMPOLINE_DATA_END - PAGEMAP_OFF,
-        mem::size_of::<PassedInfo>()
+        size_of::<PassedInfo>()
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, pagemap),
+        PAGEMAP_OFF + offset_of!(PassedInfo, pagemap),
         PAGEMAP_OFF
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, gdtr_limit),
+        PAGEMAP_OFF + offset_of!(PassedInfo, gdtr_limit),
         GDTR_LIMIT_OFF
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, gdtr_base),
+        PAGEMAP_OFF + offset_of!(PassedInfo, gdtr_base),
         GDTR_BASE_OFF
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, temp_stack),
+        PAGEMAP_OFF + offset_of!(PassedInfo, temp_stack),
         TEMP_STACK_OFF
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, start_stack),
+        PAGEMAP_OFF + offset_of!(PassedInfo, start_stack),
         START_STACK_OFF
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, start_address),
+        PAGEMAP_OFF + offset_of!(PassedInfo, start_address),
         START_ADDR_OFF
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, longmode_gdtr_limit),
+        PAGEMAP_OFF + offset_of!(PassedInfo, longmode_gdtr_limit),
         LONGMODE_GDTR_LIMIT_OFF
     );
     assert_eq!(
-        PAGEMAP_OFF + core::mem::offset_of!(PassedInfo, longmode_gdtr_base),
+        PAGEMAP_OFF + offset_of!(PassedInfo, longmode_gdtr_base),
         LONGMODE_GDTR_BASE_OFF
     );
 }
@@ -223,7 +233,7 @@ fn verify_patched_trampoline(code: &[u8], patch: TrampolinePatch) {
 fn verify_trampoline_bytes(code: &[u8], start: usize, end: usize) {
     let mut idx = start;
     while idx < end {
-        let actual = unsafe { ptr::read_volatile((TRAMPOLINE_BASE as *const u8).add(idx)) };
+        let actual = unsafe { read_volatile((TRAMPOLINE_BASE as *const u8).add(idx)) };
         assert_eq!(
             actual,
             code[idx],
@@ -235,20 +245,20 @@ fn verify_trampoline_bytes(code: &[u8], start: usize, end: usize) {
 }
 
 fn read_trampoline_u16(offset: usize) -> u16 {
-    unsafe { ptr::read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u16) }
+    unsafe { read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u16) }
 }
 
 fn read_trampoline_u32(offset: usize) -> u32 {
-    unsafe { ptr::read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u32) }
+    unsafe { read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u32) }
 }
 
 fn read_trampoline_u64(offset: usize) -> u64 {
-    unsafe { ptr::read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u64) }
+    unsafe { read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u64) }
 }
 
 impl ApicImpl {
     pub fn start_aps(&self) {
-        let topology = crate::machine::machine_info().cpu_topology();
+        let topology = machine_info().cpu_topology();
         let apics: Vec<_> = topology
             .processors
             .iter()
@@ -280,7 +290,7 @@ impl ApicImpl {
         map_len = (map_len + 0x0FFF) & !0x0FFF;
 
         unsafe {
-            crate::memory::paging::map::identity_map_kernel_page(
+            identity_map_kernel_page(
                 PhysAddr::new(map_start).into(),
                 map_len as usize,
                 (PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE)
@@ -290,16 +300,16 @@ impl ApicImpl {
         }
 
         unsafe {
-            ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 GDT.as_ptr() as *const u8,
                 GDT_PHYS as *mut u8,
-                mem::size_of_val(&GDT),
+                size_of_val(&GDT),
             );
         }
 
         let gdtr = DescriptorTablePointer {
             base: VirtAddr::new(GDT_PHYS),
-            limit: (mem::size_of::<[u64; 3]>() - 1) as u16,
+            limit: (size_of::<[u64; 3]>() - 1) as u16,
         };
         let longmode_gdt = sgdt();
         assert!(
@@ -310,7 +320,7 @@ impl ApicImpl {
 
         // Install trampoline code once at the fixed address.
         unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), TRAMPOLINE_BASE as *mut u8, code.len());
+            copy_nonoverlapping(code.as_ptr(), TRAMPOLINE_BASE as *mut u8, code.len());
         }
         verify_trampoline_installed(code);
 
@@ -363,17 +373,17 @@ impl ApicImpl {
                     longmode_gdtr_base: longmode_gdt.base.as_u64(),
                 };
 
-                ptr::write_unaligned(info.add(PAGEMAP_OFF) as *mut u64, patch.pagemap);
-                ptr::write_unaligned(info.add(GDTR_LIMIT_OFF) as *mut u16, patch.gdtr_limit);
-                ptr::write_unaligned(info.add(GDTR_BASE_OFF) as *mut u64, patch.gdtr_base);
-                ptr::write_unaligned(info.add(TEMP_STACK_OFF) as *mut u32, patch.temp_stack);
-                ptr::write_unaligned(info.add(START_STACK_OFF) as *mut u64, patch.start_stack);
-                ptr::write_unaligned(info.add(START_ADDR_OFF) as *mut u64, patch.start_address);
-                ptr::write_unaligned(
+                write_unaligned(info.add(PAGEMAP_OFF) as *mut u64, patch.pagemap);
+                write_unaligned(info.add(GDTR_LIMIT_OFF) as *mut u16, patch.gdtr_limit);
+                write_unaligned(info.add(GDTR_BASE_OFF) as *mut u64, patch.gdtr_base);
+                write_unaligned(info.add(TEMP_STACK_OFF) as *mut u32, patch.temp_stack);
+                write_unaligned(info.add(START_STACK_OFF) as *mut u64, patch.start_stack);
+                write_unaligned(info.add(START_ADDR_OFF) as *mut u64, patch.start_address);
+                write_unaligned(
                     info.add(LONGMODE_GDTR_LIMIT_OFF) as *mut u16,
                     patch.longmode_gdtr_limit,
                 );
-                ptr::write_unaligned(
+                write_unaligned(
                     info.add(LONGMODE_GDTR_BASE_OFF) as *mut u64,
                     patch.longmode_gdtr_base,
                 );
@@ -418,7 +428,7 @@ impl ApicImpl {
         }
 
         unsafe {
-            crate::memory::paging::map::unmap_kernel_range_keep_frames_unchecked(
+            unmap_kernel_range_keep_frames_unchecked(
                 VirtAddr::new(map_start).into(),
                 map_len as u64,
             )
@@ -427,7 +437,7 @@ impl ApicImpl {
 }
 
 extern "C" fn ap_startup() -> ! {
-    cpu::enable_sse();
+    enable_sse();
     CORE_LOCK.fetch_add(1, Ordering::SeqCst);
     // Signal that this AP is past the trampoline and safe to reuse it.
     // CORE_LOCK is already raised so the BSP cannot miss this AP before it
@@ -461,10 +471,10 @@ extern "C" fn ap_startup() -> ! {
     CORE_LOCK.fetch_sub(1, Ordering::SeqCst);
 
     while !KERNEL_INITIALIZED.load(Ordering::SeqCst) {
-        core::hint::spin_loop()
+        spin_loop()
     }
-    x86_64::instructions::interrupts::enable();
+    enable();
     loop {
-        x86_64::instructions::hlt();
+        hlt();
     }
 }

@@ -1,11 +1,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicUsize;
-
-use kernel_types::memory::{
-    RangeAllocationError as ReservationError, RangeManager, RangeReservation,
-};
+use kernel_types::memory::{RangeAllocationError, RangeManager, RangeReservation};
 use lazy_static::lazy_static;
-
 use super::layout::{
     align_up_to_base_page, base_page_size, managed_kernel_range_end, managed_kernel_range_start,
 };
@@ -22,20 +18,20 @@ lazy_static! {
         base_page_size(),
     ));
 }
-pub fn reserve_auto_kernel_range(size: u64) -> Result<RangeReservation, ReservationError> {
-    let size = align_up_to_base_page(size).ok_or(ReservationError::OutOfRange)?;
+pub fn reserve_auto_kernel_range(size: u64) -> Result<RangeReservation, RangeAllocationError> {
+    let size = align_up_to_base_page(size).ok_or(RangeAllocationError::OutOfRange)?;
     KERNEL_RANGE_MANAGER.reserve_auto(size)
 }
 
 pub fn reserve_auto_kernel_range_aligned(
     size: u64,
     alignment: u64,
-) -> Result<RangeReservation, ReservationError> {
-    let size = align_up_to_base_page(size).ok_or(ReservationError::OutOfRange)?;
+) -> Result<RangeReservation, RangeAllocationError> {
+    let size = align_up_to_base_page(size).ok_or(RangeAllocationError::OutOfRange)?;
     KERNEL_RANGE_MANAGER.reserve_auto_aligned(size, alignment)
 }
 
-pub fn reserve_kernel_range(base: u64, size: u64) -> Result<RangeReservation, ReservationError> {
-    let size = align_up_to_base_page(size).ok_or(ReservationError::OutOfRange)?;
+pub fn reserve_kernel_range(base: u64, size: u64) -> Result<RangeReservation, RangeAllocationError> {
+    let size = align_up_to_base_page(size).ok_or(RangeAllocationError::OutOfRange)?;
     KERNEL_RANGE_MANAGER.reserve(base, size)
 }

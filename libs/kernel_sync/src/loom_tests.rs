@@ -1,30 +1,30 @@
 use alloc::string::String;
-
+use crate::channels::mpmc::{
+    BoundedSendError, SendError, TryRecvError, bounded_mpmc_channel, mpmc_channel,
+};
 use crate::completion::{CompletionPermit, TaskCompletion, TaskOutcome, TaskToken};
-use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use loom::sync::Arc;
-use loom::thread;
-
-use crate::queues::async_mpmc::AsyncMpmcQueue;
-use crate::channels::mpmc::{bounded_mpmc_channel, BoundedSendError};
-use crate::queues::bounded_wait_queue::{BoundedWaitQueue, BoundedWaitQueueEnqueue};
 use crate::completion::port::CompletionPort;
-use crate::channels::mpmc::{mpmc_channel, SendError as MpmcSendError, TryRecvError};
 use crate::platform::contract::{Platform, ThreadEntry};
-use crate::sync::model;
+use crate::queues::async_mpmc::AsyncMpmcQueue;
+use crate::queues::bounded_wait_queue::{BoundedWaitQueue, BoundedWaitQueueEnqueue};
 use crate::queues::wait_queue::WaitQueue;
+use crate::sync::model;
+use loom::model::Builder;
+use loom::sync::Arc;
+use loom::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use loom::thread::{spawn, yield_now};
 
 #[test]
 fn async_mpmc_enqueue_racing_shutdown_is_drained_or_rejected() {
-    let mut builder = loom::model::Builder::new();
+    let mut builder = Builder::new();
     builder.preemption_bound = Some(1);
     builder.max_branches = 20_000;
     builder.check(|| {
         let queue = Arc::new(AsyncMpmcQueue::new());
         let producer_queue = queue.clone();
-        let producer = thread::spawn(move || producer_queue.push(7));
+        let producer = spawn(move || producer_queue.push(7));
         let shutdown_queue = queue.clone();
-        let shutdown = thread::spawn(move || shutdown_queue.shutdown());
+        let shutdown = spawn(move || shutdown_queue.shutdown());
 
         let result = producer.join().unwrap();
         shutdown.join().unwrap();
@@ -102,7 +102,7 @@ impl Platform for ModelPlatform {
     }
 
     fn park_current() {
-        thread::yield_now();
+        yield_now();
     }
 
     fn interrupts_enabled() -> bool {
@@ -118,7 +118,7 @@ impl Platform for ModelPlatform {
     }
 
     fn spin_loop() {
-        thread::yield_now();
+        yield_now();
     }
 }
 
@@ -130,10 +130,10 @@ fn bounded_wait_slot_enqueue_and_wake_do_not_lose_ownership() {
 
         let enqueue_queue = queue.clone();
         let enqueue_task = task.clone();
-        let enqueue = thread::spawn(move || enqueue_queue.enqueue(&enqueue_task));
+        let enqueue = spawn(move || enqueue_queue.enqueue(&enqueue_task));
 
         let wake_queue = queue.clone();
-        let wake = thread::spawn(move || wake_queue.wake_one());
+        let wake = spawn(move || wake_queue.wake_one());
 
         let enqueue_result = enqueue.join().unwrap().unwrap();
         let _ = wake.join().unwrap();
@@ -164,9 +164,9 @@ fn bounded_wait_wakers_claim_each_task_at_most_once() {
         );
 
         let one = queue.clone();
-        let wake_one = thread::spawn(move || one.wake_one());
+        let wake_one = spawn(move || one.wake_one());
         let all = queue.clone();
-        let wake_all = thread::spawn(move || all.wake_all());
+        let wake_all = spawn(move || all.wake_all());
         wake_one.join().unwrap();
         wake_all.join().unwrap();
 
@@ -186,9 +186,9 @@ fn wait_queue_dequeue_and_clear_preserve_length() {
         assert!(queue.enqueue(&task));
 
         let first = queue.clone();
-        let a = thread::spawn(move || first.dequeue_one());
+        let a = spawn(move || first.dequeue_one());
         let second = queue.clone();
-        let b = thread::spawn(move || second.dequeue_one());
+        let b = spawn(move || second.dequeue_one());
 
         let claimed =
             usize::from(a.join().unwrap().is_some()) + usize::from(b.join().unwrap().is_some());
@@ -206,8 +206,8 @@ fn completion_port_permit_survives_close_and_completes_once() {
         assert_eq!(port.outstanding(), 1);
 
         let close_port = port.clone();
-        let close = thread::spawn(move || close_port.close());
-        let complete = thread::spawn(move || {
+        let close = spawn(move || close_port.close());
+        let complete = spawn(move || {
             permit.complete(TaskCompletion {
                 task: TaskToken::from_raw(1).unwrap(),
                 key: 7,
@@ -230,8 +230,8 @@ fn completion_port_dropped_permit_returns_capacity_once() {
         let port = CompletionPort::<ModelPlatform, usize>::new(1, 1);
         let permit = port.try_reserve().unwrap();
         let close_port = port.clone();
-        let close = thread::spawn(move || close_port.close());
-        let dropper = thread::spawn(move || drop(permit));
+        let close = spawn(move || close_port.close());
+        let dropper = spawn(move || drop(permit));
         close.join().unwrap();
         dropper.join().unwrap();
         assert_eq!(port.outstanding(), 0);
@@ -242,11 +242,11 @@ fn completion_port_dropped_permit_returns_capacity_once() {
 fn mpmc_receiver_close_and_send_have_consistent_outcome() {
     model(|| {
         let (sender, receiver) = mpmc_channel::<ModelPlatform, usize>();
-        let send = thread::spawn(move || sender.send(1));
-        let close = thread::spawn(move || drop(receiver));
+        let send = spawn(move || sender.send(1));
+        let close = spawn(move || drop(receiver));
         let result = send.join().unwrap();
         close.join().unwrap();
-        assert!(matches!(result, Ok(()) | Err(MpmcSendError(1))));
+        assert!(matches!(result, Ok(()) | Err(SendError(1))));
     });
 }
 
@@ -255,8 +255,8 @@ fn mpmc_competing_senders_are_drained_exactly_once() {
     model(|| {
         let (sender, receiver) = mpmc_channel::<ModelPlatform, usize>();
         let other_sender = sender.clone();
-        let first = thread::spawn(move || sender.send(1));
-        let second = thread::spawn(move || other_sender.send(2));
+        let first = spawn(move || sender.send(1));
+        let second = spawn(move || other_sender.send(2));
 
         first.join().unwrap().unwrap();
         second.join().unwrap().unwrap();
@@ -277,8 +277,8 @@ fn mpmc_competing_senders_are_drained_exactly_once() {
 fn bounded_mpmc_receiver_close_and_send_have_consistent_outcome() {
     model(|| {
         let (sender, receiver) = bounded_mpmc_channel::<ModelPlatform, usize>(1, 1);
-        let send = thread::spawn(move || sender.try_send(1));
-        let close = thread::spawn(move || drop(receiver));
+        let send = spawn(move || sender.try_send(1));
+        let close = spawn(move || drop(receiver));
         let result = send.join().unwrap();
         close.join().unwrap();
         assert!(matches!(

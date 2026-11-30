@@ -1,15 +1,9 @@
-use core::arch::asm;
-use core::convert::Infallible;
-use core::ptr::NonNull;
-
-use alloc::vec::Vec;
-
 use aarch64_vmsa::address::{Level, TranslationGranule};
 use aarch64_vmsa::attrs::{
-    AllocationHints, CachePolicy, Cacheability, DataRights, DeviceMemoryType,
-    DirtyBitManagement, DirtyControl, MemoryAttributes, MemoryTransience, SemanticLeafAttrs,
-    SemanticTableAttrs, SemanticVmsa64Stage1LeafControls, SemanticVmsa64Stage1TableControls,
-    Shareability, SoftwareMetadata, Stage1MemoryConfig, Stage1PermissionConfig, Stage1Permissions,
+    AllocationHints, CachePolicy, Cacheability, DataRights, DeviceMemoryType, DirtyBitManagement,
+    DirtyControl, MemoryAttributes, MemoryTransience, SemanticLeafAttrs, SemanticTableAttrs,
+    SemanticVmsa64Stage1LeafControls, SemanticVmsa64Stage1TableControls, Shareability,
+    SoftwareMetadata, Stage1MemoryConfig, Stage1PermissionConfig, Stage1Permissions,
     TwoPrivilegeTableRestrictions,
 };
 use aarch64_vmsa::config::format::{NativeEndian, Vmsa64};
@@ -18,21 +12,28 @@ use aarch64_vmsa::config::regime::NonSecureEl1Stage1;
 use aarch64_vmsa::mapper::{Mapper, MapperError, SemanticMapperError, decode_semantic_leaf};
 use aarch64_vmsa::table::{
     RootTable, RootTableGeometry, TableAccess, TableAccessLocation, TableAccessMut, TableAddr,
-    TableAllocLayout, TableFrameProvider, TableReclaim, TranslationTable,
-    TranslationTableMut,
+    TableAllocLayout, TableFrameProvider, TableReclaim, TranslationTable, TranslationTableMut,
 };
-use aarch64_vmsa::translation::{WalkInputAddr, WalkOutputAddr};
+use aarch64_vmsa::translation::{WalkInputAddr, WalkOutputAddr, from_canonical};
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::convert::Infallible;
+use core::ptr::NonNull;
+use crate::memory::paging::types::{
+    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, UserVmLayout,
+};
+use crate::platform::{
+    PageTableFrameAllocator, PagingPlatform, tlb_shootdown_vector, with_interrupts_disabled,
+};
+use crate::util::boot_info;
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::memory::PhysicalMappingCache;
 use kernel_types::status::{PageMapError, PageMapFailure};
-
-use crate::memory::paging::types::UserVmLayout;
-use crate::memory::paging::types::{
-    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping,
+use super::layout::{
+    HEAP_RANGE_END, HEAP_RANGE_START, KERNEL_SPACE_BASE, LOW_PHYSICAL_RESERVE_BYTES,
+    MANAGED_KERNEL_RANGE_END, MANAGED_KERNEL_RANGE_START, MMIO_BASE,
 };
-use crate::platform::{PageTableFrameAllocator, PagingPlatform};
-use crate::util::boot_info;
-
+use super::super::interrupts::init::controller;
 use super::super::platform::Aarch64Platform;
 
 type Regime = NonSecureEl1Stage1;
@@ -123,7 +124,7 @@ fn input_address(
     root: RootTable<Format, Regime, Granule>,
     address: u64,
 ) -> Result<WalkInputAddr, PageMapError> {
-    aarch64_vmsa::translation::from_canonical(address, root.addr_bits())
+    from_canonical(address, root.addr_bits())
         .map_err(|_| PageMapError::TranslationFailed())
 }
 
@@ -319,13 +320,13 @@ impl PagingPlatform for Aarch64Platform {
 
     fn kernel_virtual_layout() -> KernelVirtualLayout {
         KernelVirtualLayout {
-            kernel_space_base: VirtAddr::new(super::layout::KERNEL_SPACE_BASE),
-            managed_kernel_range_start: VirtAddr::new(super::layout::MANAGED_KERNEL_RANGE_START),
-            managed_kernel_range_end: VirtAddr::new(super::layout::MANAGED_KERNEL_RANGE_END),
-            heap_range_start: VirtAddr::new(super::layout::HEAP_RANGE_START),
-            heap_range_end: VirtAddr::new(super::layout::HEAP_RANGE_END),
-            mmio_base: VirtAddr::new(super::layout::MMIO_BASE),
-            low_physical_reserve_bytes: super::layout::LOW_PHYSICAL_RESERVE_BYTES,
+            kernel_space_base: VirtAddr::new(KERNEL_SPACE_BASE),
+            managed_kernel_range_start: VirtAddr::new(MANAGED_KERNEL_RANGE_START),
+            managed_kernel_range_end: VirtAddr::new(MANAGED_KERNEL_RANGE_END),
+            heap_range_start: VirtAddr::new(HEAP_RANGE_START),
+            heap_range_end: VirtAddr::new(HEAP_RANGE_END),
+            mmio_base: VirtAddr::new(MMIO_BASE),
+            low_physical_reserve_bytes: LOW_PHYSICAL_RESERVE_BYTES,
         }
     }
 
@@ -347,7 +348,7 @@ impl PagingPlatform for Aarch64Platform {
         flags: PageFlags,
         cache: Option<PhysicalMappingCache>,
     ) -> Result<(), PageMapError> {
-        crate::platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let root = root_table(address_space_root)?;
             let input = input_address(root, virt.as_u64())?;
             let level = mapping_level(size)?;
@@ -420,7 +421,7 @@ impl PagingPlatform for Aarch64Platform {
         size: MappingSize,
         table_reclaims: &mut Vec<PhysAddr>,
     ) -> Result<Option<PhysAddr>, PageMapError> {
-        crate::platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let root = root_table(address_space_root)?;
             let input = input_address(root, virt.as_u64())?;
             let level = mapping_level(size)?;
@@ -452,7 +453,7 @@ impl PagingPlatform for Aarch64Platform {
         address_space_root: AddressSpaceRoot,
         virt: VirtAddr,
     ) -> Option<ResolvedMapping> {
-        crate::platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             resolve_in_root(address_space_root, virt)
         })
     }
@@ -512,8 +513,8 @@ impl PagingPlatform for Aarch64Platform {
     }
 
     fn broadcast_tlb_shootdown() -> bool {
-        super::super::interrupts::init::controller()
-            .broadcast_ipi(crate::platform::tlb_shootdown_vector());
+        controller()
+            .broadcast_ipi(tlb_shootdown_vector());
         true
     }
 }

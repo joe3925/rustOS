@@ -1,14 +1,21 @@
-use spin::Once;
-use x86_64::VirtAddr;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
-
-use super::super::exception_handlers::exception_handlers;
-use super::super::gdt::{
-    DOUBLE_FAULT_IST_INDEX, PAGE_FAULT_IST_INDEX, SCHED_IPI_IST_INDEX, TIMER_IST_INDEX,
-    YIELD_IST_INDEX,
-};
-
+use core::ptr::addr_of_mut;
+use crate::x86_interrupt_entry;
+use crate::arch::x86::scheduling::state::State;
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
+use crate::platform::disable_interrupts;
+use spin::Once;
+use super::super::exception_handlers::exception_handlers::{
+    alignment_check_exception, bound_range_exceeded_exception, breakpoint_exception,
+    debug_exception, device_not_available_exception, divide_by_zero_fault, double_fault,
+    general_protection_fault, invalid_opcode_exception, invalid_tss_exception,
+    machine_check_exception, non_maskable_interrupt, overflow_exception, page_fault,
+    segment_not_present_exception, simd_floating_point_exception, stack_segment_fault,
+    virtualization_exception, x87_floating_point_exception,
+};
+use super::super::gdt::{DOUBLE_FAULT_IST_INDEX, PAGE_FAULT_IST_INDEX};
+use super::super::interrupts::vectors::DYNAMIC_VECTOR_END;
+use x86_64::{PrivilegeLevel, VirtAddr};
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 pub type InterruptFrame = InterruptStackFrame;
 
@@ -20,21 +27,21 @@ pub type InterruptFrame = InterruptStackFrame;
 #[unsafe(no_mangle)]
 extern "C" fn irq_interrupt_handler_c(
     vector: u8,
-    state: *mut crate::arch::x86::scheduling::state::State,
+    state: *mut State,
 ) {
     {
         let _interrupt_guard = InterruptGuard::for_irq();
         let frame =
-            unsafe { &mut *core::ptr::addr_of_mut!((*state).rip).cast::<InterruptStackFrame>() };
+            unsafe { &mut *addr_of_mut!((*state).rip).cast::<InterruptStackFrame>() };
         irq_dispatch(vector as u32, frame);
-        crate::platform::disable_interrupts();
+        disable_interrupts();
     }
 }
 
-crate::x86_interrupt_entry!(@irq [] irq_entry, irq_interrupt_handler_c, 0, 1);
-crate::x86_interrupt_entry!(@irq [] irq_ist_entry, irq_interrupt_handler_c, 1, 1);
-crate::x86_interrupt_entry!(@irq [] software_entry, irq_interrupt_handler_c, 0, 0);
-crate::x86_interrupt_entry!(@irq [] software_ist_entry, irq_interrupt_handler_c, 1, 0);
+x86_interrupt_entry!(@irq [] irq_entry, irq_interrupt_handler_c, 0, 1);
+x86_interrupt_entry!(@irq [] irq_ist_entry, irq_interrupt_handler_c, 1, 1);
+x86_interrupt_entry!(@irq [] software_entry, irq_interrupt_handler_c, 0, 0);
+x86_interrupt_entry!(@irq [] software_ist_entry, irq_interrupt_handler_c, 1, 0);
 
 macro_rules! gen_irq_stub {
     ($name:ident, $vec:expr, $entry:path) => {
@@ -310,78 +317,78 @@ fn init_idt() -> InterruptDescriptorTable {
 
     unsafe {
         idt.divide_error.set_handler_addr(exception_handler_addr(
-            exception_handlers::divide_by_zero_fault,
+            divide_by_zero_fault,
         ));
         idt.debug
-            .set_handler_addr(exception_handler_addr(exception_handlers::debug_exception));
+            .set_handler_addr(exception_handler_addr(debug_exception));
         idt.non_maskable_interrupt
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::non_maskable_interrupt,
+                non_maskable_interrupt,
             ));
         idt.breakpoint
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::breakpoint_exception,
+                breakpoint_exception,
             ))
-            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            .set_privilege_level(PrivilegeLevel::Ring3);
         idt.overflow.set_handler_addr(exception_handler_addr(
-            exception_handlers::overflow_exception,
+            overflow_exception,
         ));
         idt.bound_range_exceeded
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::bound_range_exceeded_exception,
+                bound_range_exceeded_exception,
             ));
         idt.invalid_opcode.set_handler_addr(exception_handler_addr(
-            exception_handlers::invalid_opcode_exception,
+            invalid_opcode_exception,
         ));
         idt.device_not_available
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::device_not_available_exception,
+                device_not_available_exception,
             ));
         idt.double_fault
-            .set_handler_addr(exception_handler_addr(exception_handlers::double_fault))
+            .set_handler_addr(exception_handler_addr(double_fault))
             .set_stack_index(DOUBLE_FAULT_IST_INDEX);
         idt.invalid_tss.set_handler_addr(exception_handler_addr(
-            exception_handlers::invalid_tss_exception,
+            invalid_tss_exception,
         ));
         idt.segment_not_present
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::segment_not_present_exception,
+                segment_not_present_exception,
             ));
         idt.stack_segment_fault
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::stack_segment_fault,
+                stack_segment_fault,
             ));
         idt.general_protection_fault
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::general_protection_fault,
+                general_protection_fault,
             ));
         idt.page_fault
-            .set_handler_addr(exception_handler_addr(exception_handlers::page_fault))
+            .set_handler_addr(exception_handler_addr(page_fault))
             .set_stack_index(PAGE_FAULT_IST_INDEX);
         idt.x87_floating_point
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::x87_floating_point_exception,
+                x87_floating_point_exception,
             ));
         idt.alignment_check.set_handler_addr(exception_handler_addr(
-            exception_handlers::alignment_check_exception,
+            alignment_check_exception,
         ));
         idt.machine_check.set_handler_addr(exception_handler_addr(
-            exception_handlers::machine_check_exception,
+            machine_check_exception,
         ));
         idt.simd_floating_point
             .set_handler_addr(exception_handler_addr(
-                exception_handlers::simd_floating_point_exception,
+                simd_floating_point_exception,
             ));
         idt.virtualization.set_handler_addr(exception_handler_addr(
-            exception_handlers::virtualization_exception,
+            virtualization_exception,
         ));
     }
 
-    for vector in 32..=super::super::interrupts::vectors::DYNAMIC_VECTOR_END {
+    for vector in 32..=DYNAMIC_VECTOR_END {
         let stub = IRQ_VECTOR_STUBS[vector as usize - 32][0];
-    unsafe {
+        unsafe {
             idt[vector].set_handler_addr(VirtAddr::new(stub as *const () as u64));
-    }
+        }
     }
 
     idt

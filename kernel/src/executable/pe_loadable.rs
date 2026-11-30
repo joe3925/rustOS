@@ -1,27 +1,33 @@
-use core::mem::transmute;
-use core::ptr::{copy_nonoverlapping, read_unaligned, write_unaligned};
-
-use crate::file_system::file::File;
-use crate::memory::paging::layout::base_page_size;
-use crate::platform;
-use crate::println;
-use crate::scheduling::task::Task;
-use kernel_types::memory::RangeManager;
+use alloc::vec;
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::convert::TryFrom;
+use core::iter::from_fn;
+use core::mem::transmute;
+use core::ptr::{copy_nonoverlapping, read_unaligned, write_unaligned};
+use core::str::from_utf8;
+use crate::println;
+use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
+use crate::file_system::file::File;
+use crate::memory::paging::address_space::{
+    create_user_address_space, current_address_space_root, switch_address_space_root,
+};
+use crate::memory::paging::layout::base_page_size;
+use crate::platform::with_interrupts_disabled;
+use crate::scheduling::task::Task;
 use goblin::pe::PE;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
 use kernel_types::arch::VirtAddr;
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::memory::{
-    Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo,
+    Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo, RangeManager,
 };
 use kernel_types::status::LoadError;
 use spin::rwlock::RwLock;
-
 use super::program::{PROGRAM_MANAGER, Program};
 
 pub struct PELoader {
@@ -57,7 +63,7 @@ impl PELoader {
     pub async fn new(path: &Path) -> Option<Self> {
         let open_flags = [OpenFlags::Open, OpenFlags::ReadOnly];
         let file_handle = File::open(path, &open_flags).await.ok()?;
-        let mut file_data = alloc::vec![0u8; file_handle.size as usize];
+        let mut file_data = vec![0u8; file_handle.size as usize];
         let n = file_handle.read(&mut file_data).await.ok()?;
         file_data.truncate(n);
 
@@ -250,17 +256,17 @@ impl PELoader {
 
         {
             let path_str = self.path.to_string();
-            let debug_sections: Vec<crate::debug_metadata::DebugLoadedSection<'_>> = pe_info
+            let debug_sections: Vec<DebugLoadedSection<'_>> = pe_info
                 .sections
                 .iter()
-                .map(|s| crate::debug_metadata::DebugLoadedSection {
+                .map(|s| DebugLoadedSection {
                     name: s.name.as_str(),
                     runtime_addr: base + s.virtual_address as u64,
                     size: s.virtual_size as u64,
                 })
                 .collect();
 
-            crate::debug_metadata::module_loaded(&crate::debug_metadata::DebugLoadedModule {
+            module_loaded(&DebugLoadedModule {
                 name: title.as_str(),
                 path: Some(path_str.as_str()),
                 preferred_image_base: preferred_base,
@@ -301,32 +307,32 @@ impl PELoader {
         }
 
         let new_address_space_root = program.address_space_root;
-        platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let old_address_space_root =
-                crate::memory::paging::address_space::current_address_space_root();
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(new_address_space_root);
-        }
-        let result = self.map_into_program(program).map(|(handle, _, _)| handle);
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
-        }
-        result
+                current_address_space_root();
+            unsafe {
+                switch_address_space_root(new_address_space_root);
+            }
+            let result = self.map_into_program(program).map(|(handle, _, _)| handle);
+            unsafe {
+                switch_address_space_root(old_address_space_root);
+            }
+            result
         })
     }
 
     pub(crate) fn patch_mapped_dll(&mut self, program: &mut Program) -> Result<(), LoadError> {
-        platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let old_address_space_root =
-                crate::memory::paging::address_space::current_address_space_root();
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(program.address_space_root);
-        }
-        let result = self.patch_imports_sync(program);
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
-        }
-        result
+                current_address_space_root();
+            unsafe {
+                switch_address_space_root(program.address_space_root);
+            }
+            let result = self.patch_imports_sync(program);
+            unsafe {
+                switch_address_space_root(old_address_space_root);
+            }
+            result
         })
     }
 
@@ -391,7 +397,7 @@ impl PELoader {
             self.current_base = VirtAddr::new(preferred_image_base);
         }
 
-        let new_frame = crate::memory::paging::address_space::create_user_address_space()?;
+        let new_frame = create_user_address_space()?;
 
         let stack_base = layout.stack_base(self.current_base);
         let stack_top = layout.stack_top(self.current_base);
@@ -410,36 +416,36 @@ impl PELoader {
         program.pe_info =
             Some(self.collect_pe_info(self.current_base.as_u64() != preferred_image_base)?);
 
-        platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let old_address_space_root =
-                crate::memory::paging::address_space::current_address_space_root();
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(new_frame);
-        }
-
-        let map_result = (|| -> Result<(), LoadError> {
+                current_address_space_root();
             unsafe {
-                program.virtual_map(program.image_base, layout.image_size as usize)?;
+                switch_address_space_root(new_frame);
             }
 
-            if stack_heap_size != 0 {
+            let map_result = (|| -> Result<(), LoadError> {
                 unsafe {
-                    program.virtual_map(stack_base, stack_heap_size as usize)?;
+                    program.virtual_map(program.image_base, layout.image_size as usize)?;
                 }
+
+                if stack_heap_size != 0 {
+                    unsafe {
+                        program.virtual_map(stack_base, stack_heap_size as usize)?;
+                    }
+                }
+
+                self.load_sections()?;
+
+                if self.current_base.as_u64() != preferred_image_base {
+                    self.relocate()?;
+                }
+
+                Ok(())
+            })();
+
+            unsafe {
+                switch_address_space_root(old_address_space_root);
             }
-
-            self.load_sections()?;
-
-            if self.current_base.as_u64() != preferred_image_base {
-                self.relocate()?;
-            }
-
-            Ok(())
-        })();
-
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
-        }
             map_result
         })?;
 
@@ -467,16 +473,16 @@ impl PELoader {
 
         self.resolve_imports(&mut program).await?;
 
-        platform::with_interrupts_disabled(|| {
+        with_interrupts_disabled(|| {
             let old_address_space_root =
-                crate::memory::paging::address_space::current_address_space_root();
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(new_frame);
-        }
-        let patch_result = self.patch_imports(&mut program);
-        unsafe {
-            crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
-        }
+                current_address_space_root();
+            unsafe {
+                switch_address_space_root(new_frame);
+            }
+            let patch_result = self.patch_imports(&mut program);
+            unsafe {
+                switch_address_space_root(old_address_space_root);
+            }
             patch_result
         })?;
 
@@ -490,7 +496,7 @@ impl PELoader {
         loop {
             let mut added = false;
 
-            let (dlls, present): (Vec<String>, alloc::collections::BTreeSet<String>) = {
+            let (dlls, present): (Vec<String>, BTreeSet<String>) = {
                 let snapshot = program.modules.read();
                 let dlls = self.list_import_dlls();
                 let present = snapshot.iter().map(|m| m.read().title.clone()).collect();
@@ -761,7 +767,7 @@ impl PELoader {
 fn pdb_path_to_string(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
 
-    core::str::from_utf8(&bytes[..end])
+    from_utf8(&bytes[..end])
         .unwrap_or("")
         .to_string()
 }
@@ -774,7 +780,7 @@ pub struct RelocationEntry {
 pub fn parse_base_relocations(reloc_data: &[u8]) -> impl Iterator<Item = RelocationEntry> + '_ {
     let mut offset = 0;
 
-    core::iter::from_fn(move || {
+    from_fn(move || {
         if offset + 8 > reloc_data.len() {
             return None;
         }
@@ -822,7 +828,7 @@ pub enum BaseRelocType {
     Dir64 = 0x000A,
 }
 
-impl core::convert::TryFrom<u16> for BaseRelocType {
+impl TryFrom<u16> for BaseRelocType {
     type Error = ();
 
     fn try_from(v: u16) -> Result<Self, Self::Error> {

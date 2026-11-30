@@ -1,10 +1,13 @@
 use core::arch::asm;
-use kernel_types::memory::KernelMapping;
-use spin::Once;
-use x86_64::registers::model_specific::Msr;
-use x86_64::{PhysAddr, VirtAddr};
-
+use core::hint::spin_loop;
+use crate::arch::x86::cpu::get_cpu_info;
 use crate::arch::x86::timer::TIMER_FREQ;
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::platform::with_interrupts_disabled;
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use spin::Once;
+use x86_64::{PhysAddr, VirtAddr};
+use x86_64::registers::model_specific::Msr;
 
 pub(crate) static LAPIC: Once<Lapic> = Once::new();
 
@@ -22,16 +25,16 @@ pub(crate) struct Lapic {
 
 impl Lapic {
     pub(crate) fn new(phys: PhysAddr) -> Result<Self, ()> {
-        let mapping = crate::memory::paging::mmio::map_physical_pages(
+        let mapping = map_physical_pages(
             phys.into(),
             0x1000,
-            kernel_types::memory::PhysicalMappingCache::Uncached,
+            PhysicalMappingCache::Uncached,
         )
         .map_err(|_| ())?;
         Ok(Self {
             base_addr: mapping.address().into(),
             mapping,
-            x2apic: crate::arch::x86::cpu::get_cpu_info()
+            x2apic: get_cpu_info()
                 .get_feature_info()
                 .is_some_and(|features| features.has_x2apic()),
         })
@@ -72,7 +75,7 @@ impl Lapic {
             return;
         }
         while (self.read(APICOffset::Icr1) & (1 << 12)) != 0 {
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 }
@@ -86,7 +89,7 @@ impl LocalApic for Lapic {
             apic_base.write(value);
         }
         if self.x2apic {
-            assert!(crate::arch::x86::cpu::get_cpu_info()
+            assert!(get_cpu_info()
                 .get_feature_info()
                 .is_some_and(|features| features.has_x2apic()));
             apic_base.write(value | (1 << 10));
@@ -142,7 +145,7 @@ impl LocalApic for Lapic {
                 options(nostack, preserves_flags),
             ) };
         } else {
-            crate::platform::with_interrupts_disabled(|| {
+            with_interrupts_disabled(|| {
                 self.wait_for_delivery();
                 self.write(APICOffset::Icr2, hi << 24);
                 self.write(APICOffset::Icr1, lo);

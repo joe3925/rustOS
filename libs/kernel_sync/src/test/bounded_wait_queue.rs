@@ -1,10 +1,10 @@
-use std::sync::Arc;
-
-use crate::queues::bounded_wait_queue::BoundedWaitQueueError;
-
 use crate::platform::contract::Platform;
-use crate::test::support::{recv_timeout, P};
 use crate::queues::BoundedWaitQueue;
+use crate::queues::bounded_wait_queue::BoundedWaitQueueError;
+use crate::test::support::{P, recv_timeout};
+use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::thread::spawn;
 
 #[test]
 fn enqueue_clear_and_already_queued() {
@@ -28,11 +28,11 @@ fn enqueue_clear_and_already_queued() {
 #[test]
 fn capacity_grows_across_tasks() {
     let queue = Arc::new(BoundedWaitQueue::<P>::new(1));
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = channel();
+    let (result_tx, result_rx) = channel();
 
     let first_queue = queue.clone();
-    let first = std::thread::spawn(move || {
+    let first = spawn(move || {
         assert_eq!(first_queue.enqueue_current().is_ok(), true);
         ready_tx.send(()).unwrap();
         <P as Platform>::park_current();
@@ -42,7 +42,7 @@ fn capacity_grows_across_tasks() {
     assert_eq!(queue.len(), 1);
 
     let second_queue = queue.clone();
-    let second = std::thread::spawn(move || {
+    let second = spawn(move || {
         result_tx.send(second_queue.enqueue_current()).unwrap();
         second_queue.clear_current_if_queued();
     });
@@ -59,15 +59,15 @@ fn capacity_grows_across_tasks() {
 #[test]
 fn wake_one_then_wake_all_unparks_waiters() {
     let queue = Arc::new(BoundedWaitQueue::<P>::new(3));
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
     let mut handles = Vec::new();
 
     for _ in 0..3 {
         let worker_queue = queue.clone();
         let ready_tx = ready_tx.clone();
         let done_tx = done_tx.clone();
-        handles.push(std::thread::spawn(move || {
+        handles.push(spawn(move || {
             assert_eq!(worker_queue.enqueue_current().is_ok(), true);
             ready_tx.send(()).unwrap();
             <P as Platform>::park_current();

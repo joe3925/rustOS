@@ -1,23 +1,27 @@
 use alloc::sync::Arc;
 use core::arch::global_asm;
+use core::mem::size_of;
+use core::ptr::copy_nonoverlapping;
 use core::sync::atomic::Ordering;
-
-use kernel_types::arch::VirtAddr;
-use kernel_types::runtime::BlockOnThreadState;
-
 use crate::memory::paging::layout::base_page_size;
-use crate::platform::{self, CpuPlatform, PagingPlatform, TaskPlatform};
+use crate::platform::{
+    CpuPlatform, PagingPlatform, TaskPlatform, current_platform_cpu_id, enable_interrupts_and_halt,
+    send_ipi,
+};
 use crate::scheduling::scheduler::kernel_task_end;
 use crate::scheduling::task::{IDLE_MAGIC_LOWER, IDLE_UUID_UPPER};
-
-use super::super::platform::Aarch64Platform;
+use kernel_types::arch::VirtAddr;
+use kernel_types::runtime::BlockOnThreadState;
+use super::tls;
 use super::state::{FpuState, TaskContext, TaskEntry};
-use super::tls::{self, KernelTls};
+use super::super::interrupts::controller::TASK_YIELD_SGI;
+use super::super::platform::Aarch64Platform;
+use super::tls::{KernelTls, activate, for_kernel_thread};
 
 const SPSR_M_EL0T: u64 = 0b0000;
 const SPSR_M_EL1T: u64 = 0b0100;
 const STACK_ALIGNMENT: u64 = 16;
-const EXCEPTION_FRAME_SIZE: u64 = core::mem::size_of::<TaskContext>() as u64;
+const EXCEPTION_FRAME_SIZE: u64 = size_of::<TaskContext>() as u64;
 
 global_asm!(
     r#"
@@ -81,7 +85,7 @@ unsafe extern "C" {
 
 extern "C" fn idle_task(_context: usize) {
     loop {
-        platform::enable_interrupts_and_halt();
+        enable_interrupts_and_halt();
     }
 }
 
@@ -168,7 +172,7 @@ impl TaskPlatform for Aarch64Platform {
 
         if active_exception_fpu != 0 {
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                copy_nonoverlapping(
                     active_exception_fpu as *const FpuState,
                     state as *mut FpuState,
                     1,
@@ -191,7 +195,7 @@ impl TaskPlatform for Aarch64Platform {
 
         if active_exception_fpu != 0 {
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                copy_nonoverlapping(
                     state as *const FpuState,
                     active_exception_fpu as *mut FpuState,
                     1,
@@ -208,7 +212,7 @@ impl TaskPlatform for Aarch64Platform {
     }
 
     fn new_kernel_tls() -> Option<Self::KernelTls> {
-        tls::for_kernel_thread()
+        for_kernel_thread()
     }
 
     fn kernel_tls_thread_pointer(tls: &Self::KernelTls) -> u64 {
@@ -217,7 +221,7 @@ impl TaskPlatform for Aarch64Platform {
 
     unsafe fn activate_kernel_tls(thread_pointer: u64) {
         unsafe {
-            tls::activate(thread_pointer);
+            activate(thread_pointer);
         }
     }
 
@@ -230,8 +234,8 @@ impl TaskPlatform for Aarch64Platform {
     }
 
     fn request_task_yield() {
-        let target = platform::current_platform_cpu_id();
+        let target = current_platform_cpu_id();
 
-        let _ = platform::send_ipi(target, super::super::interrupts::controller::TASK_YIELD_SGI);
+        let _ = send_ipi(target, TASK_YIELD_SGI);
     }
 }

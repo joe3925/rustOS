@@ -1,15 +1,18 @@
 use crate::machine::MachineInfo;
 use crate::memory::device_mmu::{DeviceMmuDiscoveryResult, DeviceMmuSystem};
+use crate::memory::dma::map_persistent_mmio;
 use crate::platform::DeviceMmuPlatform;
-
-use super::super::platform::Aarch64Platform;
-use super::smmu;
 use kernel_types::irq::{MsiBindingRequest, MsiMessage};
+use super::smmu::{SmmuV3, discover};
+use super::super::platform::Aarch64Platform;
+
 impl DeviceMmuPlatform for Aarch64Platform {
+    type Backend = SmmuV3;
+
     fn discover_device_mmu(
         machine: &MachineInfo,
     ) -> DeviceMmuDiscoveryResult<Option<DeviceMmuSystem>> {
-        smmu::discover(machine)
+        discover(machine)
     }
 }
 pub(crate) fn prepare_msi_message(
@@ -20,7 +23,7 @@ pub(crate) fn prepare_msi_message(
         return Some(message);
     };
 
-    let address = crate::memory::dma::map_persistent_mmio(device, message.address).ok()?;
+    let address = map_persistent_mmio(device, message.address).ok()?;
 
     Some(MsiMessage { address, ..message })
 }

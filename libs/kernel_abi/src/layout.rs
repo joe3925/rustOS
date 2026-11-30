@@ -1,3 +1,5 @@
+use aarch64::BOOT_VIRTUAL_LAYOUT;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootVirtualLayout {
     pub kernel_image_base: u64,
@@ -39,7 +41,7 @@ pub mod aarch64 {
 pub fn boot_virtual_layout(target_arch: &str) -> Option<BootVirtualLayout> {
     match target_arch {
         "x86_64" => Some(x86_64::BOOT_VIRTUAL_LAYOUT),
-        "aarch64" => Some(aarch64::BOOT_VIRTUAL_LAYOUT),
+        "aarch64" => Some(BOOT_VIRTUAL_LAYOUT),
         _ => None,
     }
 }

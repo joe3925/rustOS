@@ -1,32 +1,35 @@
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem;
+use core::cmp::min;
+use core::future::{Future, poll_fn};
+use core::hint::{cold_path, likely, unlikely};
+use core::marker::PhantomData;
+use core::mem::transmute;
+use core::ops::Range;
+use core::pin::Pin;
+use core::ptr::write_bytes;
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Context, Poll};
 use crate::cache::{CacheIndex, CacheIndexFactory, DefaultIndexFactory};
 use crate::cache_core::flush::{
-    FlushFilter, FlushRunScratchLease, FlushScratch, FlushSnapshotLease, MAX_WRITE_CHAIN, PreparedFlushExtent,
-    PreparedRun,
+    FlushFilter, FlushRunScratchLease, FlushScratch, FlushSnapshotLease, MAX_WRITE_CHAIN,
+    PreparedFlushExtent, PreparedRun,
 };
 use crate::cache_core::page::CachePage;
 use crate::cache_traits::{CacheConfig, CacheError, VolumeCacheBackend, VolumeCacheOps};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::cmp::min;
-use core::future::Future;
-use core::hint::{cold_path, likely, unlikely};
-use core::marker::PhantomData;
-use core::ops::Range;
-use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use core::task::{Context, Poll};
+use kernel_api::println;
 use kernel_api::kernel_types::dma::{
     FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc, ToDevice,
 };
 use kernel_api::memory::{
     KernelMapping, PageTableFlags, VirtAddr, allocate_auto_contiguous_kernel_mapping,
 };
-use kernel_api::println;
-use kernel_api::request::Read;
-use kernel_api::request::Write;
-use kernel_api::runtime::spawn_detached;
+use kernel_api::request::{Read, Write};
+use kernel_api::runtime::{spawn, spawn_detached};
 use spin::Mutex;
-
 use super::notify::WritebackNotifier;
 
 const FLUSH_WRITE_CHAIN: usize = MAX_WRITE_CHAIN;
@@ -288,11 +291,11 @@ where
         let cache_base = cache_mapping.address();
 
         unsafe {
-            core::ptr::write_bytes(cache_base.as_u64() as *mut u8, 0, cache_bytes);
+            write_bytes(cache_base.as_u64() as *mut u8, 0, cache_bytes);
         }
 
         let cache_slice: &'static mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(cache_base.as_u64() as *mut u8, cache_bytes) };
+            unsafe { from_raw_parts_mut(cache_base.as_u64() as *mut u8, cache_bytes) };
 
         let mut backing_cfg = IoBufferBackingConfig::worst_case_for_len(cache_bytes);
         backing_cfg.lease_capacity = backing_cfg.lease_capacity.max(backing_blocks);
@@ -489,7 +492,7 @@ where
     #[inline]
     unsafe fn page_slice(&self, page: &CachePage) -> &[u8] {
         let ptr = (self.cache_base.as_u64() as usize + Self::page_offset(page.slot)) as *const u8;
-        unsafe { core::slice::from_raw_parts(ptr, BLOCK_SIZE) }
+        unsafe { from_raw_parts(ptr, BLOCK_SIZE) }
     }
 
     #[inline]
@@ -813,8 +816,8 @@ where
         let (mut runs, mut extents) = {
             let mut scratch = self.flush_scratch.lock();
             (
-                core::mem::take(&mut scratch.runs),
-                core::mem::take(&mut scratch.extents),
+                mem::take(&mut scratch.runs),
+                mem::take(&mut scratch.extents),
             )
         };
         runs.clear();
@@ -868,7 +871,7 @@ where
         if self.dirty_pages.load(Ordering::Acquire) != 0
             || self.flush_active.load(Ordering::Acquire)
         {
-            let reclaimed = core::future::poll_fn(|cx| {
+            let reclaimed = poll_fn(|cx| {
                 loop {
                     let epoch = self.writeback_notifier.epoch();
                     if let Some(page) =
@@ -930,7 +933,7 @@ where
                 continue;
             }
             let mut yielded = false;
-            core::future::poll_fn(|cx| {
+            poll_fn(|cx| {
                 if yielded {
                     Poll::Ready(())
                 } else {
@@ -1045,7 +1048,7 @@ where
         if self.read_ahead_active.load(Ordering::Acquire) == 0 {
             return;
         }
-        core::future::poll_fn(|cx| loop {
+        poll_fn(|cx| loop {
             let epoch = self.writeback_notifier.epoch();
             let pending = self.read_ahead.lock().pending.iter().flatten().any(|pending| {
                 pending.start < range.end && range.start < pending.end
@@ -1233,7 +1236,7 @@ where
 
         let next = lba.saturating_add(1);
         if self.read_miss_next.swap(next, Ordering::Relaxed) == lba {
-            core::future::poll_fn(|cx| {
+            poll_fn(|cx| {
                 loop {
                     let epoch = self.writeback_notifier.epoch();
                     let pending = {
@@ -1341,7 +1344,7 @@ where
                 None => page.data_lock.write().await,
             };
             unsafe {
-                core::slice::from_raw_parts_mut(self.page_ptr(page), BLOCK_SIZE)[bytes_read..]
+                from_raw_parts_mut(self.page_ptr(page), BLOCK_SIZE)[bytes_read..]
                     .fill(0);
             }
         }
@@ -1519,7 +1522,7 @@ where
                 };
                 let destination =
                     unsafe {
-                        &mut core::slice::from_raw_parts_mut(self.page_ptr(&page), BLOCK_SIZE)
+                        &mut from_raw_parts_mut(self.page_ptr(&page), BLOCK_SIZE)
                             [block_off..block_off + take]
                     };
                 if let Err(err) = remaining
@@ -1834,7 +1837,7 @@ where
                     Some(buffer),
                 );
 
-                let write_static: Write<'static> = unsafe { core::mem::transmute(write) };
+                let write_static: Write<'static> = unsafe { transmute(write) };
 
                 let slot = chain_idx - 1;
                 writes[slot] = Some(write_static);
@@ -2032,7 +2035,7 @@ where
             return Ok(0);
         }
 
-        let workers: Vec<FlushScratch> = core::future::poll_fn(|cx| loop {
+        let workers: Vec<FlushScratch> = poll_fn(|cx| loop {
             let epoch = self.writeback_notifier.epoch();
             let mut workers = self.flush_workers.lock();
             if !workers.is_empty() {
@@ -2107,7 +2110,7 @@ where
                         }
                     };
                     let Some(has_chain) = has_chain else {
-                        core::future::poll_fn(|cx| {
+                        poll_fn(|cx| {
                             if cache.writeback_notifier.register_if_unchanged(observed_epoch, cx.waker()) {
                                 Poll::Pending
                             } else {
@@ -2153,12 +2156,12 @@ where
                 completed.lock().push(result.map(|()| total_flushed));
                 cache.writeback_notifier.notify_all();
             };
-            let mut task = alloc::boxed::Box::pin(task);
-            let ready = core::future::poll_fn(|cx| {
+            let mut task = Box::pin(task);
+            let ready = poll_fn(|cx| {
                 Poll::Ready(task.as_mut().poll(cx).is_ready())
             }).await;
             if !ready {
-                joins.push(kernel_api::runtime::spawn(task));
+                joins.push(spawn(task));
             }
         }
         for join in joins { join.await; }
@@ -2182,7 +2185,7 @@ where
     ) -> Result<(usize, usize), CacheError<B::Error>> {
         let mut keys = {
             let mut scratch = self.flush_scratch.lock();
-            core::mem::take(&mut scratch.keys)
+            mem::take(&mut scratch.keys)
         };
 
         keys.clear();
@@ -2264,7 +2267,7 @@ where
         self: &Arc<Self>,
         filter: &FlushFilter,
     ) -> Result<(), CacheError<B::Error>> {
-        let targets = core::mem::take(&mut self.flush_scratch.lock().targets);
+        let targets = mem::take(&mut self.flush_scratch.lock().targets);
         let mut snapshot = FlushSnapshotLease {
             scratch: &self.flush_scratch,
             targets,
@@ -2541,7 +2544,7 @@ where
                         };
                         if page.writeback_mask.load(Ordering::Acquire) & bits != 0 {
                             drop(guard);
-                            core::future::poll_fn(|cx| loop {
+                            poll_fn(|cx| loop {
                                 let epoch = cache.writeback_notifier.epoch();
                                 if page.writeback_mask.load(Ordering::Acquire) & bits == 0 {
                                     return Poll::Ready(());
@@ -2554,7 +2557,7 @@ where
                         }
                         page.dirty_lock.lock().owner(owner).map_err(|_| CacheError::InsufficientResources)?;
                         let destination = unsafe {
-                            &mut core::slice::from_raw_parts_mut(
+                            &mut from_raw_parts_mut(
                                 cache.page_ptr(&page),
                                 BLOCK_SIZE,
                             )[block_off..block_off + take]
@@ -2722,7 +2725,7 @@ where
                 let len = if no_buffer {
                     len_req
                 } else {
-                    core::cmp::min(len_req, req_data_len)
+                    min(len_req, req_data_len)
                 };
 
                 req.len = len;
@@ -2782,7 +2785,7 @@ where
                     .and_then(|buffer| buffer.try_as_mut_slice())
                     .map(|slice| slice.as_mut_ptr() as usize);
                 if let Some(dst) = contiguous_dst {
-                    let dst = unsafe { core::slice::from_raw_parts_mut(dst as *mut u8, len) };
+                    let dst = unsafe { from_raw_parts_mut(dst as *mut u8, len) };
                     return self.read_at(offset, dst).await;
                 }
 
@@ -2833,7 +2836,7 @@ where
                 let len = if no_buffer {
                     len_req
                 } else {
-                    core::cmp::min(len_req, req_data_len)
+                    min(len_req, req_data_len)
                 };
 
                 req.len = len;

@@ -1,9 +1,9 @@
-use crate::dma::DmaDeviceHandle;
 use core::cell::UnsafeCell;
+use core::fmt::{Debug, Formatter, Result};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
-
+use crate::dma::DmaDeviceHandle;
 use spin::Mutex;
 
 pub type IrqContextQuery = extern "C" fn() -> bool;
@@ -785,8 +785,8 @@ impl DropHook {
     }
 }
 
-impl core::fmt::Debug for DropHook {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for DropHook {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.debug_struct("DropHook")
             .field("func", &(self.func as usize))
             .field("arg", &self.arg)

@@ -1,24 +1,23 @@
-use crate::panic_exception;
 use alloc::format;
-
+use core::arch::asm;
+use crate::panic_exception;
 use crate::scheduling::state::State;
 use crate::scheduling::task::{KernelStackFaultResolution, resolve_current_kernel_stack_fault};
 use crate::util::exception_panic;
-
-use super::syndrome::*;
 use super::{Aarch64ExceptionInfo, Aarch64ExceptionOrigin};
+use super::syndrome::*;
 
 pub(crate) fn dispatch_sync(state: &mut State, origin: Aarch64ExceptionOrigin) {
     let syndrome: u64;
     let fault_address: u64;
 
     unsafe {
-        core::arch::asm!(
+        asm!(
             "mrs {value}, esr_el1",
             value = out(reg) syndrome,
             options(nomem, nostack, preserves_flags)
         );
-        core::arch::asm!(
+        asm!(
             "mrs {value}, far_el1",
             value = out(reg) fault_address,
             options(nomem, nostack, preserves_flags)
@@ -61,7 +60,7 @@ pub(crate) fn dispatch_serror(state: &mut State, origin: Aarch64ExceptionOrigin)
     let syndrome: u64;
 
     unsafe {
-        core::arch::asm!(
+        asm!(
             "mrs {value}, esr_el1",
             value = out(reg) syndrome,
             options(nomem, nostack, preserves_flags)

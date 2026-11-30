@@ -1,6 +1,6 @@
 use core::arch::naked_asm;
 
-use crate::scheduling::scheduler::{kernel_task_end};
+use crate::scheduling::scheduler::kernel_task_end;
 
 #[unsafe(naked)]
 pub extern "C" fn task_return_trampoline() -> ! {

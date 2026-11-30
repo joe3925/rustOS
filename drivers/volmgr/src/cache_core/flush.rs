@@ -1,10 +1,12 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::array::from_fn;
+use core::mem::take;
 use core::sync::atomic::Ordering;
 use kernel_api::request::Write;
 use spin::Mutex;
-
+use super::notify::WritebackNotifier;
 use super::page::CachePage;
 
 pub(super) const MAX_WRITE_CHAIN: usize = 64;
@@ -84,7 +86,7 @@ impl FlushScratch {
             prepared,
             runs,
             extents,
-            writes: Some(Box::new(core::array::from_fn(|_| None))),
+            writes: Some(Box::new(from_fn(|_| None))),
         })
     }
 }
@@ -92,7 +94,7 @@ impl FlushScratch {
 pub(super) struct FlushSnapshotLease<'a> {
     pub(super) scratch: &'a Mutex<FlushScratch>,
     pub(super) targets: Vec<(Arc<CachePage>, u64, u64)>,
-    pub(super) notifier: &'a super::notify::WritebackNotifier,
+    pub(super) notifier: &'a WritebackNotifier,
 }
 
 impl Drop for FlushSnapshotLease<'_> {
@@ -100,7 +102,7 @@ impl Drop for FlushSnapshotLease<'_> {
         self.targets.clear();
         let mut scratch = self.scratch.lock();
         if scratch.targets.capacity() < self.targets.capacity() {
-            scratch.targets = core::mem::take(&mut self.targets);
+            scratch.targets = take(&mut self.targets);
         }
         drop(scratch);
         self.notifier.notify_all();
@@ -119,7 +121,7 @@ impl<'a> FlushRunScratchLease<'a> {
             scratch
                 .writes
                 .take()
-                .unwrap_or_else(|| Box::new(core::array::from_fn(|_| None)))
+                .unwrap_or_else(|| Box::new(from_fn(|_| None)))
         };
 
         Self {

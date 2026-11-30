@@ -1,13 +1,12 @@
-use crate::scheduling::state::State;
+use alloc::{fmt, format};
+use alloc::fmt::{Display, Formatter, Result};
 use core::hint::black_box;
 use core::sync::atomic::Ordering;
-
-use super::super::memory::paging::tables::kernel_cr3;
-use crate::panic_exception;
-use crate::println;
+use crate::{panic_exception, println};
+use crate::scheduling::state::State;
 use crate::scheduling::task::{KernelStackFaultResolution, resolve_current_kernel_stack_fault};
 use crate::util::{PANIC_ACTIVE, exception_panic};
-use alloc::{fmt, format};
+use super::super::memory::paging::tables::kernel_cr3;
 use x86_64::registers::control::{Cr2, Cr3};
 use x86_64::structures::idt::{InterruptStackFrame, PageFaultErrorCode};
 
@@ -251,8 +250,8 @@ struct DecodedGpfErrorCode {
     index: u64,
 }
 
-impl fmt::Display for DecodedGpfErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for DecodedGpfErrorCode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let source = match self.source_bits {
             0 => "GDT",
             1 => "IDT",

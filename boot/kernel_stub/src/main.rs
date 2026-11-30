@@ -2,29 +2,32 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-mod arch;
-mod platform;
-
 use alloc::alloc::{GlobalAlloc, Layout};
-use core::fmt::{self, Write};
+use core::{fmt, slice};
+use core::cmp::max;
+use core::fmt::{Arguments, Write};
 use core::panic::PanicInfo;
-use core::ptr::{addr_of_mut, copy_nonoverlapping};
+use core::ptr::{addr_of_mut, copy_nonoverlapping, null_mut, write_bytes};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use goblin::pe::PE;
 use goblin::pe::data_directories::DataDirectory;
 use goblin::pe::optional_header::MAGIC_64;
-use goblin::pe::section_table::{SectionTable, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE};
-use goblin::pe::PE;
+use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, SectionTable};
 use kernel_abi::{
     BootInfo, BootPackages, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
-    KernelSymbols, KernelTextSection, MemoryRegion, MemoryRegionKind, MemoryRegions, Optional,
-    MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS, MAX_KERNEL_IMPORT_SYMBOLS,
-    MAX_KERNEL_SECTIONS, MAX_KERNEL_SYMBOL_STRING_BYTES,
+    KernelSymbols, KernelTextSection, MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS,
+    MAX_KERNEL_IMPORT_SYMBOLS, MAX_KERNEL_SECTIONS, MAX_KERNEL_SYMBOL_STRING_BYTES, MemoryRegion,
+    MemoryRegionKind, MemoryRegions, Optional,
 };
 use platform::{
     ActivePlatform, BootInfoParts, BootloaderMemoryRegion, BootloaderPlatform,
     KernelImagePermissions, KernelImagePlatform, LoadedKernel, PhysRange, Platform,
 };
+
+extern crate alloc;
+
+mod arch;
+mod platform;
 
 type ActiveBootInfo = BootInfo<<ActivePlatform as Platform>::BootArchInfo>;
 
@@ -42,7 +45,7 @@ struct BumpAllocator;
 static ALLOCATOR: BumpAllocator = BumpAllocator;
 
 static mut HEAP: Heap = Heap([0; STUB_HEAP_SIZE]);
-static NEXT_HEAP_OFFSET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static NEXT_HEAP_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 { unsafe {
@@ -50,23 +53,23 @@ unsafe impl GlobalAlloc for BumpAllocator {
         let align_mask = layout.align().saturating_sub(1);
         let size = layout.size();
 
-        let mut current = NEXT_HEAP_OFFSET.load(core::sync::atomic::Ordering::Relaxed);
+        let mut current = NEXT_HEAP_OFFSET.load(Ordering::Relaxed);
         loop {
             let aligned = (heap_start + current + align_mask) & !align_mask;
             let next = aligned
                 .checked_add(size)
                 .and_then(|end| end.checked_sub(heap_start));
             let Some(next) = next else {
-                return core::ptr::null_mut();
+                return null_mut();
             };
             if next > STUB_HEAP_SIZE {
-                return core::ptr::null_mut();
+                return null_mut();
             }
             match NEXT_HEAP_OFFSET.compare_exchange(
                 current,
                 next,
-                core::sync::atomic::Ordering::SeqCst,
-                core::sync::atomic::Ordering::SeqCst,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => return aligned as *mut u8,
                 Err(actual) => current = actual,
@@ -144,7 +147,7 @@ where
     P::map_kernel_image_range(mapper, frame_allocator, image_base, image_size)?;
 
     unsafe {
-        core::ptr::write_bytes(image_base as *mut u8, 0, image_size as usize);
+        write_bytes(image_base as *mut u8, 0, image_size as usize);
         let header_copy_len = headers_size.min(KERNEL_PE.len()).min(image_size as usize);
         copy_nonoverlapping(KERNEL_PE.as_ptr(), image_base as *mut u8, header_copy_len);
     }
@@ -276,7 +279,7 @@ where
     )?;
 
     for section in sections {
-        let section_size = core::cmp::max(section.virtual_size, section.size_of_raw_data) as u64;
+        let section_size = max(section.virtual_size, section.size_of_raw_data) as u64;
         if section_size == 0 {
             continue;
         }
@@ -451,7 +454,7 @@ fn translate_kernel_text_section(
 
     for section in &pe.sections {
         if section.name == *b".text\0\0\0" {
-            let size = core::cmp::max(section.virtual_size, section.size_of_raw_data) as u64;
+            let size = max(section.virtual_size, section.size_of_raw_data) as u64;
             return Ok(Optional::Some(KernelTextSection {
                 base: image_base + section.virtual_address as u64,
                 size,
@@ -570,7 +573,7 @@ pub(crate) fn record_allocated_frame_range(phys: u64, size: u64) -> Result<(), &
 
 fn allocated_ranges() -> &'static [PhysRange] {
     unsafe {
-        core::slice::from_raw_parts(
+        slice::from_raw_parts(
             addr_of_mut!(ALLOCATED_RANGES).cast::<PhysRange>(),
             ALLOCATED_RANGE_COUNT,
         )
@@ -599,7 +602,7 @@ fn serial_println(message: &str) {
     let _ = serial.write_str("\r\n");
 }
 
-fn serial_println_fmt(args: fmt::Arguments) {
+fn serial_println_fmt(args: Arguments) {
     let mut serial = Serial;
     let _ = serial.write_fmt(args);
     let _ = serial.write_str("\r\n");

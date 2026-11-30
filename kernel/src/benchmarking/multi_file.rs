@@ -1,17 +1,24 @@
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use alloc::{format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{format, vec};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use async_lock::Barrier;
+use core::array::from_fn;
 use core::sync::atomic::{AtomicU64, Ordering};
+use crate::println;
+use crate::file_system::file::File;
+use crate::platform::{current_cpu_id, cycle_counter};
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::structs::stopwatch::Stopwatch;
 use kernel_executor::runtime::runtime::spawn_join_owned;
-use kernel_types::{
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus},
-    dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc},
-    fs::{OpenFlags, Path},
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{
+    BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
 };
-
-use crate::{file_system::file::File, platform, println, structs::stopwatch::Stopwatch};
+use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
+use kernel_types::fs::{OpenFlags, Path};
 use super::{bench_case_end, bench_case_fail, bench_case_start, bench_measure};
+use super::task_batch::yield_once;
 
 const WORKERS: usize = 4;
 const FILES_PER_WORKER: usize = 2;
@@ -56,7 +63,7 @@ async fn run_worker(mut input: WorkerInput, shared: Arc<Shared>) -> WorkerResult
         drain_ns: 0,
         cpu_mask: 0,
         verified_bytes: 0,
-        latencies: core::array::from_fn(|_| Vec::with_capacity(65_536)),
+        latencies: from_fn(|_| Vec::with_capacity(65_536)),
         error: None,
     };
     let mut buffer = vec![0xa5; BUFFER_BYTES];
@@ -73,10 +80,10 @@ async fn run_worker(mut input: WorkerInput, shared: Arc<Shared>) -> WorkerResult
     let start = shared.start_cycles.load(Ordering::Acquire);
     let io_result: Result<(), String> = async {
         let backing = backing.as_ref().map_err(|error| format!("backing: {error:?}"))?;
-        while Stopwatch::from_cycles(platform::cycle_counter() - start).as_nanos()
+        while Stopwatch::from_cycles(cycle_counter() - start).as_nanos()
             < DURATION_NS as u128
         {
-            let cpu = platform::current_cpu_id();
+            let cpu = current_cpu_id();
             if cpu < 64 {
                 result.cpu_mask |= 1u64 << cpu;
             }
@@ -165,11 +172,11 @@ async fn run_worker(mut input: WorkerInput, shared: Arc<Shared>) -> WorkerResult
             // Cached I/O can stay Ready for the entire timed window. Return to
             // the executor so every worker gets polled, even on a single CPU.
             // Keep this outside the per-operation latency measurements.
-            super::task_batch::yield_once().await;
+            yield_once().await;
         }
         Ok(())
     }.await;
-    result.io_ns = Stopwatch::from_cycles(platform::cycle_counter() - start).as_nanos() as u64;
+    result.io_ns = Stopwatch::from_cycles(cycle_counter() - start).as_nanos() as u64;
     result.error = io_result.err();
     let drain = Stopwatch::start();
     for file in &input.files {
@@ -295,7 +302,7 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<B
         println!("[multi-file-ready] workers={} files={} file_bytes={} duration_ns={}",
             WORKERS, WORKERS * FILES_PER_WORKER, FILE_BYTES, DURATION_NS);
         let timer = Stopwatch::start();
-        shared.start_cycles.store(platform::cycle_counter(), Ordering::Release);
+        shared.start_cycles.store(cycle_counter(), Ordering::Release);
         shared.barrier.wait().await;
         shared.barrier.wait().await;
         let elapsed_ns = timer.elapsed_nanos();

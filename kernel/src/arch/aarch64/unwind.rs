@@ -1,7 +1,5 @@
 use core::arch::asm;
-
-use kernel_types::arch::VirtAddr;
-
+use core::mem::offset_of;
 use crate::arch::unwind::{
     PeUnwindModule, STATUS_BAD_STACK_READ, STATUS_BAD_UNWIND_INFO, STATUS_LEAF_FALLBACK,
     STATUS_NO_UNWIND_INFO, STATUS_PE_UNWIND, STATUS_UNKNOWN_FRAME, STATUS_UNSUPPORTED_OPCODE,
@@ -9,7 +7,7 @@ use crate::arch::unwind::{
 };
 use crate::platform::UnwindPlatform;
 use crate::profiling::backtrace::{BacktraceStatus, StackBounds, UnwindStart, UnwindStep};
-
+use kernel_types::arch::VirtAddr;
 use super::platform::Aarch64Platform;
 use super::scheduling::state::TaskContext;
 
@@ -81,20 +79,20 @@ impl UnwindPlatform for Aarch64Platform {
                 "str x30, [x17, {lr}]",
                 "2:",
                 in("x17") pointer,
-                pc = const core::mem::offset_of!(UnwindContext, pc),
-                sp = const core::mem::offset_of!(UnwindContext, sp),
-                x19 = const core::mem::offset_of!(UnwindContext, registers),
-                x20 = const core::mem::offset_of!(UnwindContext, registers) + 8,
-                x21 = const core::mem::offset_of!(UnwindContext, registers) + 16,
-                x22 = const core::mem::offset_of!(UnwindContext, registers) + 24,
-                x23 = const core::mem::offset_of!(UnwindContext, registers) + 32,
-                x24 = const core::mem::offset_of!(UnwindContext, registers) + 40,
-                x25 = const core::mem::offset_of!(UnwindContext, registers) + 48,
-                x26 = const core::mem::offset_of!(UnwindContext, registers) + 56,
-                x27 = const core::mem::offset_of!(UnwindContext, registers) + 64,
-                x28 = const core::mem::offset_of!(UnwindContext, registers) + 72,
-                fp = const core::mem::offset_of!(UnwindContext, fp),
-                lr = const core::mem::offset_of!(UnwindContext, lr),
+                pc = const offset_of!(UnwindContext, pc),
+                sp = const offset_of!(UnwindContext, sp),
+                x19 = const offset_of!(UnwindContext, registers),
+                x20 = const offset_of!(UnwindContext, registers) + 8,
+                x21 = const offset_of!(UnwindContext, registers) + 16,
+                x22 = const offset_of!(UnwindContext, registers) + 24,
+                x23 = const offset_of!(UnwindContext, registers) + 32,
+                x24 = const offset_of!(UnwindContext, registers) + 40,
+                x25 = const offset_of!(UnwindContext, registers) + 48,
+                x26 = const offset_of!(UnwindContext, registers) + 56,
+                x27 = const offset_of!(UnwindContext, registers) + 64,
+                x28 = const offset_of!(UnwindContext, registers) + 72,
+                fp = const offset_of!(UnwindContext, fp),
+                lr = const offset_of!(UnwindContext, lr),
                 lateout("x16") _,
                 options(nostack, preserves_flags),
             );

@@ -1,36 +1,33 @@
-mod workload;
-
-use alloc::{
-    alloc::{alloc, dealloc},
-    boxed::Box,
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::format;
+use alloc::alloc::{alloc, dealloc};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use kernel_types::{
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus},
-};
-
-use super::{
-    bench_case_end, bench_case_start, bench_measure, bench_measure_with_tolerance,
-    suites::THROUGHPUT_TOLERANCE_PERCENT,
-};
 use crate::memory::heap::mimalloc::{MIMALLOC_INITIAL_COMMITTED, committed_heap_bytes};
 use crate::memory::paging::stack::StackSize;
-use crate::platform;
-use crate::scheduling::{
-    scheduler::scheduler,
-    task::{Task, TaskHandle},
+use crate::platform::{
+    current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
 };
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::{Task, TaskHandle};
 use crate::sync_platform::{MpmcSender, mpmc_channel};
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{
+    BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
+};
+use spin::Mutex;
+use super::{bench_case_end, bench_case_start, bench_measure, bench_measure_with_tolerance};
+use super::suites::THROUGHPUT_TOLERANCE_PERCENT;
 use workload::{CASES, PAIRS_PER_WORKER, SAMPLES, Sample, run_worker, sample_window};
+
+mod workload;
 
 struct Run {
     workers: usize,
     sizes: &'static [usize],
     round: AtomicUsize,
-    waiters: spin::Mutex<Vec<TaskHandle>>,
+    waiters: Mutex<Vec<TaskHandle>>,
 }
 
 struct Worker {
@@ -64,8 +61,8 @@ extern "C" fn worker_entry(context: usize) {
             },
             |layout| alloc(layout),
             |ptr, layout| dealloc(ptr, layout),
-            platform::ordered_cycle_counter,
-            || platform::current_cpu_id() as u32,
+            ordered_cycle_counter,
+            || current_cpu_id() as u32,
         )
     };
     worker.result.send(samples).unwrap();
@@ -73,8 +70,8 @@ extern "C" fn worker_entry(context: usize) {
 
 pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
     async move {
-        let workers = platform::processor_count();
-        let hz = platform::cycle_counter_frequency_hz();
+        let workers = processor_count();
+        let hz = cycle_counter_frequency_hz();
         let before = committed_heap_bytes();
         bench_case_start(handle, "physical-heap".into());
         for (metric, bytes) in [
@@ -99,7 +96,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 workers,
                 sizes,
                 round: 0.into(),
-                waiters: spin::Mutex::new(Vec::with_capacity(workers - 1)),
+                waiters: Mutex::new(Vec::with_capacity(workers - 1)),
             });
             let (result, receiver) = mpmc_channel();
             for index in 0..workers {
@@ -112,7 +109,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                     worker_entry,
                     Box::into_raw(worker) as usize,
                     StackSize::Large,
-                    alloc::format!("heap-bench-{index}"),
+                    format!("heap-bench-{index}"),
                     0,
                 );
                 scheduler().add_task(task);

@@ -1,26 +1,25 @@
-use crate::DriverErrorKind;
-use crate::KernelError;
 use alloc::sync::Arc;
 use core::ptr::{read_volatile, write_volatile};
+use crate::{DriverErrorKind, KernelError};
+use crate::dev_ext::PciPdoExt;
 use kernel_api::device::DeviceObject;
 use kernel_api::dma::open_device_handle;
 use kernel_api::error::error_with_message;
-use kernel_api::irq::MsiRequest;
-use kernel_api::irq::{IrqHandleExt, bind_msi_interrupt};
+use kernel_api::irq::{IrqHandleExt, MsiRequest, bind_msi_interrupt_raw};
 use kernel_api::kernel_types::irq::{
-    IrqHandle, IrqIsrFn, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU, MsiBindingRequest,
-    MsiRequester,
+    IrqHandle, IrqHandlerDescriptor, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
+    MsiBindingRequest, MsiRequester,
 };
-use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
-
-use crate::dev_ext::PciPdoExt;
 use kernel_api::kernel_types::pci::BarKind;
+use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use core::arch::asm;
 
 #[inline]
 unsafe fn write_mmio_u32(address: u64, value: u32) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        core::arch::asm!(
+        asm!(
             "mov dword ptr [{address}], {value:e}",
             address = in(reg) address,
             value = in(reg) value,
@@ -30,7 +29,7 @@ unsafe fn write_mmio_u32(address: u64, value: u32) {
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        core::arch::asm!(
+        asm!(
             "str {value:w}, [{address}]",
             address = in(reg) address,
             value = in(reg) value,
@@ -61,7 +60,7 @@ unsafe fn cfg_write16(base: VirtAddr, offset: u16, value: u16) {
 pub extern "C" fn pci_setup_msix(
     dev: &Arc<DeviceObject>,
     request: MsiRequest,
-    handler: &kernel_api::kernel_types::irq::IrqHandlerDescriptor,
+    handler: &IrqHandlerDescriptor,
     context: usize,
 ) -> Result<IrqHandle, KernelError> {
     let ext = dev.try_devext::<PciPdoExt>().map_err(|err| {
@@ -189,7 +188,7 @@ pub extern "C" fn pci_setup_msix(
         })?;
     let table_va = table_mapping.address();
 
-    let binding = match kernel_api::irq::bind_msi_interrupt_raw(&request, handler, context) {
+    let binding = match bind_msi_interrupt_raw(&request, handler, context) {
         Some(binding) => binding,
 
         None => {

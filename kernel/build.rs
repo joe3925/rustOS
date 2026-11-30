@@ -1,8 +1,11 @@
-use std::env;
+use cc::Build;
+use kernel_abi::layout::boot_virtual_layout;
+use std::io;
+use std::env::{split_paths, var, var_os};
 use std::error::Error;
-use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::fs::read_dir;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 
 struct MimallocTarget {
     clang_target: String,
@@ -22,7 +25,7 @@ fn mimalloc_target(arch: &str) -> Result<MimallocTarget, Box<dyn Error>> {
 }
 
 fn compile_mimalloc(
-    manifest_dir: &std::path::Path,
+    manifest_dir: &Path,
     arch: &str,
     out_dir: &PathBuf,
 ) -> Result<(), Box<dyn Error>> {
@@ -43,7 +46,7 @@ fn compile_mimalloc(
 
     let mimalloc_target = mimalloc_target(arch)?;
 
-    let mut build = cc::Build::new();
+    let mut build = Build::new();
     let clang_target_flag = format!("--target={}", mimalloc_target.clang_target);
 
     build
@@ -126,7 +129,7 @@ impl MsvcLibTool {
         self,
         objects: &[PathBuf],
         lib_out: &PathBuf,
-    ) -> Result<std::process::ExitStatus, std::io::Error> {
+    ) -> Result<ExitStatus, io::Error> {
         let mut command = tool_command(self.name());
 
         match self {
@@ -150,10 +153,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RUSTOS_BENCH_AUTORUN");
     println!("cargo:rerun-if-env-changed=RUSTOS_CORRECTNESS_SUITES");
     println!("cargo:rerun-if-env-changed=RUSTOS_CORRECTNESS_TAGS");
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let manifest_dir = PathBuf::from(var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(var("OUT_DIR").unwrap());
+    let target_arch = var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let target_os = var("CARGO_CFG_TARGET_OS").unwrap();
 
     emit_kernel_pe_link_args(&target_os, &target_arch);
     compile_mimalloc(&manifest_dir, &target_arch, &out_dir)
@@ -173,7 +176,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         return Some(path);
     }
 
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let output = Command::new(rustc)
         .args(["--print", "sysroot"])
         .output()
@@ -184,7 +187,7 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 
     let sysroot = String::from_utf8_lossy(&output.stdout);
     let rustlib = PathBuf::from(sysroot.trim()).join("lib").join("rustlib");
-    let entries = fs::read_dir(rustlib).ok()?;
+    let entries = read_dir(rustlib).ok()?;
 
     for entry in entries.flatten() {
         let bin = entry.path().join("bin");
@@ -203,8 +206,8 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 }
 
 fn find_tool_in_path(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    for dir in env::split_paths(&path) {
+    let path = var_os("PATH")?;
+    for dir in split_paths(&path) {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -219,7 +222,7 @@ fn emit_kernel_pe_link_args(target_os: &str, target_arch: &str) {
         return;
     }
 
-    let layout = kernel_abi::layout::boot_virtual_layout(target_arch).unwrap_or_else(|| {
+    let layout = boot_virtual_layout(target_arch).unwrap_or_else(|| {
         panic!("no kernel image layout for target architecture `{target_arch}`")
     });
     let image_base = format!("/BASE:{:#X}", layout.kernel_image_base);

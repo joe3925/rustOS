@@ -1,17 +1,20 @@
 use alloc::sync::Arc;
 use core::arch::asm;
+use core::ptr::copy_nonoverlapping;
 use core::sync::atomic::Ordering;
+use crate::arch::tls::mimalloc_heap_for_thread;
+use crate::platform::{CpuPlatform, TaskPlatform};
+use crate::scheduling::task::{IDLE_MAGIC_LOWER, IDLE_UUID_UPPER};
+use crate::structs::per_cpu::{PERCPU_MIMALLOC_HEAP_OFF, PERCPU_TLS_ARRAY_POINTER_OFF};
 use kernel_types::arch::VirtAddr;
 use kernel_types::runtime::BlockOnThreadState;
 use spin::Mutex;
-
-use crate::platform::{CpuPlatform, TaskPlatform};
-use crate::structs::per_cpu::{PERCPU_MIMALLOC_HEAP_OFF, PERCPU_TLS_ARRAY_POINTER_OFF};
-
-use super::state::{FpuState, State};
 use super::tls;
+use super::state::{FpuState, State};
 use super::super::gdt::PER_CPU_GDT;
 use super::super::platform::X86Platform;
+use super::super::syscalls::yield_interrupt::task_yield_interrupt;
+use super::tls::for_kernel_thread;
 
 pub(crate) use super::entry::{idle_task, task_return_trampoline};
 
@@ -75,8 +78,8 @@ impl TaskPlatform for X86Platform {
     }
 
     fn mark_idle_task_context(context: &mut Self::TaskContext) {
-        context.r10 = crate::scheduling::task::IDLE_UUID_UPPER;
-        context.r11 = crate::scheduling::task::IDLE_MAGIC_LOWER;
+        context.r10 = IDLE_UUID_UPPER;
+        context.r11 = IDLE_MAGIC_LOWER;
     }
 
     unsafe fn restore_task_context(context: &Self::TaskContext, target: *mut Self::TaskContext) {
@@ -90,7 +93,7 @@ impl TaskPlatform for X86Platform {
 
         if active_exception_fpu != 0 {
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                copy_nonoverlapping(
                     active_exception_fpu as *const FpuState,
                     state as *mut FpuState,
                     1,
@@ -109,7 +112,7 @@ impl TaskPlatform for X86Platform {
 
         if active_exception_fpu != 0 {
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                copy_nonoverlapping(
                     state as *const FpuState,
                     active_exception_fpu as *mut FpuState,
                     1,
@@ -122,7 +125,7 @@ impl TaskPlatform for X86Platform {
     }
 
     fn new_kernel_tls() -> Option<Self::KernelTls> {
-        tls::for_kernel_thread()
+        for_kernel_thread()
     }
 
     fn kernel_tls_thread_pointer(tls: &Self::KernelTls) -> u64 {
@@ -132,7 +135,7 @@ impl TaskPlatform for X86Platform {
     unsafe fn activate_kernel_tls(thread_pointer: u64) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
-            let heap = crate::arch::tls::mimalloc_heap_for_thread(thread_pointer);
+            let heap = mimalloc_heap_for_thread(thread_pointer);
             asm!(
                 "mov qword ptr gs:[{off}], {tls}",
                 "mov qword ptr gs:[{heap_off}], {heap}",
@@ -161,7 +164,7 @@ impl TaskPlatform for X86Platform {
     }
 
     fn request_task_yield() {
-        unsafe { super::super::syscalls::yield_interrupt::task_yield_interrupt() };
+        unsafe { task_yield_interrupt() };
     }
 }
 

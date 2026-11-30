@@ -1,5 +1,6 @@
-use alloc::{string::String, vec::Vec};
-
+use alloc::vec;
+use alloc::string::String;
+use alloc::vec::Vec;
 use crate::fs::{Components64, FileAttribute, OpenFlags, OpenFlagsMask, Path, Span};
 
 #[test]
@@ -52,7 +53,7 @@ fn path_from_string_normalizes_separators_and_tracks_components() {
     let spans: Vec<Span> = path.components.into_iter().collect();
     assert_eq!(
         spans,
-        alloc::vec![
+        vec![
             Span { start: 3, end: 8 },
             Span { start: 9, end: 13 },
             Span { start: 14, end: 19 },

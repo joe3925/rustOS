@@ -1,12 +1,10 @@
 use buddy_system_allocator::LockedHeap;
 use core::alloc::{GlobalAlloc, Layout};
-use core::ptr::NonNull;
+use core::ptr::{NonNull, write_bytes};
 use core::sync::atomic::{AtomicBool, Ordering};
-
+use crate::memory::heap::heap::BOOTSTRAP_HEAP_SIZE;
 use crate::memory::paging::layout::heap_range_start;
 use crate::platform::with_interrupts_disabled;
-
-use crate::memory::heap::heap::BOOTSTRAP_HEAP_SIZE;
 
 pub struct BootstrapAllocator {
     inner: LockedHeap<32>,
@@ -58,7 +56,7 @@ unsafe impl GlobalAlloc for BootstrapAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 { unsafe {
         let ptr = self.alloc(layout);
         if !ptr.is_null() {
-            core::ptr::write_bytes(ptr, 0, layout.size());
+            write_bytes(ptr, 0, layout.size());
         }
         ptr
     }}

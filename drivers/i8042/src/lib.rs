@@ -3,33 +3,29 @@
 #![no_main]
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
-extern crate alloc;
-
-use alloc::{sync::Arc, vec::Vec};
-use core::{
-    panic::PanicInfo,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
 use i8042::probe_i8042;
-use kernel_api::pnp::QueryDeviceRelations;
-use kernel_api::pnp::QueryId;
-use kernel_api::pnp::StartDevice;
-use kernel_api::{
-    device::{DevNode, DeviceInit, DeviceObject, DriverObject},
-    kernel_types::pnp::DeviceIds,
-    pnp::{
-        DriverStep, PnpOp, PnpOps, QueryIdType, driver_set_evt_device_add,
-        pnp_create_child_devnode_and_pdo_with_init,
-    },
-    request_handler,
+use kernel_api::request_handler;
+use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
+use kernel_api::error::{DriverErrorKind, KernelError, error};
+use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::pnp::{
+    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
+    StartDevice, driver_set_evt_device_add, pnp_create_child_devnode_and_pdo_with_init,
 };
+#[cfg(not(test))]
+use kernel_api::util::panic_common;
+
+extern crate alloc;
 
 pub mod i8042;
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
 #[panic_handler]
 #[cfg(not(test))]
 fn panic(info: &PanicInfo) -> ! {
-    use kernel_api::util::panic_common;
     panic_common(MOD_NAME, info)
 }
 #[repr(C)]
@@ -47,7 +43,7 @@ pub struct Ps2ChildExt {
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(
     driver: &Arc<DriverObject>,
-) -> Result<(), kernel_api::error::KernelError> {
+) -> Result<(), KernelError> {
     driver_set_evt_device_add(driver, ps2_device_add);
     Ok(())
 }
@@ -55,7 +51,7 @@ pub extern "C" fn DriverEntry(
 pub extern "C" fn ps2_device_add(
     _driver: &Arc<DriverObject>,
     dev_init: &mut DeviceInit,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
     pnp.start_device.set(ps2_start);
     pnp.query_device_relations.set(ps2_query_devrels);
@@ -74,7 +70,7 @@ pub async fn ps2_start<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     if let Ok(ext) = dev.try_devext::<DevExt>() {
         if !ext.probed.swap(true, Ordering::Release) {
             let (have_kbd, have_mouse) = unsafe { probe_i8042() };
@@ -82,8 +78,8 @@ pub async fn ps2_start<'req, 'data, 'b>(
             ext.have_mouse.store(have_mouse, Ordering::Release);
         }
     } else {
-        return Err(kernel_api::error::error(
-            kernel_api::error::DriverErrorKind::NoSuchDevice,
+        return Err(error(
+            DriverErrorKind::NoSuchDevice,
         ));
     }
     Ok(DriverStep::Continue)
@@ -94,20 +90,19 @@ pub async fn ps2_query_devrels<'req, 'data, 'b>(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryDeviceRelations,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
-    use kernel_api::pnp::DeviceRelationType;
+) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
     if relation != DeviceRelationType::BusRelations {
-        return Err(kernel_api::error::error(
-            kernel_api::error::DriverErrorKind::NotImplemented,
+        return Err(error(
+            DriverErrorKind::NotImplemented,
         ));
     }
 
     let devnode: Arc<DevNode> = match device.dev_node.get().unwrap().upgrade() {
         Some(dn) => dn,
         None => {
-            return Err(kernel_api::error::error(
-                kernel_api::error::DriverErrorKind::NoSuchDevice,
+            return Err(error(
+                DriverErrorKind::NoSuchDevice,
             ));
         }
     };
@@ -115,8 +110,8 @@ pub async fn ps2_query_devrels<'req, 'data, 'b>(
     let ext = match device.try_devext::<DevExt>() {
         Ok(g) => g,
         Err(_) => {
-            return Err(kernel_api::error::error(
-                kernel_api::error::DriverErrorKind::NoSuchDevice,
+            return Err(error(
+                DriverErrorKind::NoSuchDevice,
             ));
         }
     };
@@ -190,12 +185,12 @@ async fn ps2_child_query_id<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryId,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let is_kbd = match dev.try_devext::<Ps2ChildExt>() {
         Ok(ext) => ext.is_kbd,
         Err(_) => {
-            return Err(kernel_api::error::error(
-                kernel_api::error::DriverErrorKind::NoSuchDevice,
+            return Err(error(
+                DriverErrorKind::NoSuchDevice,
             ));
         }
     };
@@ -248,6 +243,6 @@ async fn ps2_child_start<'req, 'data, 'b>(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
 }

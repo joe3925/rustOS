@@ -1,5 +1,9 @@
 use alloc::sync::Arc;
-
+use kernel_sys::{
+    kernel_dma_base_page_size, kernel_dma_map_buffer, kernel_dma_map_persistent_contiguous_backing,
+    kernel_dma_open_device_handle, kernel_dma_query_device_state, kernel_dma_register_pci_pdo,
+    kernel_dma_register_platform_pdo,
+};
 use kernel_types::device::DeviceObject;
 use kernel_types::dma::{
     DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
@@ -9,31 +13,31 @@ use kernel_types::dma::{
 use kernel_types::error::DriverErrorKind;
 
 pub fn dma_base_page_size() -> usize {
-    unsafe { kernel_sys::kernel_dma_base_page_size() as usize }
+    unsafe { kernel_dma_base_page_size() as usize }
 }
 
 pub fn register_pci_pdo(
     pdo: &Arc<DeviceObject>,
     identity: DmaPciDeviceIdentity,
 ) -> Result<(), DriverErrorKind> {
-    unsafe { kernel_sys::kernel_dma_register_pci_pdo(pdo, identity) }
+    unsafe { kernel_dma_register_pci_pdo(pdo, identity) }
 }
 
 pub fn register_platform_pdo(
     pdo: &Arc<DeviceObject>,
     identity: DeviceMmuPlatformDeviceIdentity,
 ) -> Result<(), DriverErrorKind> {
-    unsafe { kernel_sys::kernel_dma_register_platform_pdo(pdo, identity) }
+    unsafe { kernel_dma_register_platform_pdo(pdo, identity) }
 }
 
 pub fn open_device_handle(
     device: &Arc<DeviceObject>,
 ) -> Result<DmaDeviceHandle, DriverErrorKind> {
-    unsafe { kernel_sys::kernel_dma_open_device_handle(device) }
+    unsafe { kernel_dma_open_device_handle(device) }
 }
 
 pub fn query_device_state(device: &Arc<DeviceObject>) -> Option<DmaDeviceState> {
-    unsafe { kernel_sys::kernel_dma_query_device_state(device) }
+    unsafe { kernel_dma_query_device_state(device) }
 }
 
 pub fn map_buffer<'backing, 'data, A>(
@@ -53,7 +57,7 @@ where
         Err(err) => return Err((buffer, err)),
     };
 
-    let mapped = match unsafe { kernel_sys::kernel_dma_map_buffer(device, &view, strategy) } {
+    let mapped = match unsafe { kernel_dma_map_buffer(device, &view, strategy) } {
         Ok(mapped) => mapped,
         Err(err) => {
             drop(view);
@@ -136,5 +140,5 @@ pub fn map_persistent_contiguous_backing(
     device: &Arc<DeviceObject>,
     backing: &IoBufferBacking<'_>,
 ) -> Result<(), DmaMapError> {
-    unsafe { kernel_sys::kernel_dma_map_persistent_contiguous_backing(device, backing) }
+    unsafe { kernel_dma_map_persistent_contiguous_backing(device, backing) }
 }

@@ -1,20 +1,20 @@
 use aarch64_cpu::asm::barrier::{SY, dsb};
+use alloc::vec;
 use alloc::vec::Vec;
-use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
+use core::hint::spin_loop;
+use core::ptr::write_bytes;
+use crate::arch::aarch64::cpu::clean_to_poc;
+use crate::memory::paging::map::{allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys};
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::platform::CpuPlatform;
 use crate::sync_platform::IrqSafeMutex;
+use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
 use kernel_types::irq::{
-    MSI_KIND_MSI, MSI_KIND_MSIX, MSI_REQUESTER_PCI, MSI_TARGET_ANY,
-    MSI_TARGET_PLATFORM_CPU, MsiBindingRequest, MsiMessage,
+    MSI_KIND_MSI, MSI_KIND_MSIX, MSI_REQUESTER_PCI, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
+    MsiBindingRequest, MsiMessage,
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
-
-use crate::memory::paging::map::{
-    allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys,
-};
-use crate::memory::paging::mmio::map_physical_pages;
-use crate::platform::CpuPlatform;
-
 use super::super::platform::Aarch64Platform;
 
 const ITS_REGISTER_SIZE: u64 = 0x20_000;
@@ -118,18 +118,18 @@ impl Its {
         let (property_table, property_table_mapping) =
             allocate_memory_aligned(LPI_PROPERTY_SIZE, 0x1_0000)?;
         unsafe {
-            core::ptr::write_bytes(
+            write_bytes(
                 property_table.virt as *mut u8,
                 0xa3,
                 LPI_PROPERTY_SIZE as usize,
             )
         };
-        crate::arch::aarch64::cpu::clean_to_poc(property_table.virt, LPI_PROPERTY_SIZE as usize);
+        clean_to_poc(property_table.virt, LPI_PROPERTY_SIZE as usize);
         let typer = unsafe { ((registers + GITS_TYPER) as *const u64).read_volatile() };
         let itt_entry_size = ((typer >> 4) & 0xf) + 1;
         let its = Self {
             register_mapping,
-            mapping_owners: Mutex::new(alloc::vec![command_queue_mapping, property_table_mapping]),
+            mapping_owners: Mutex::new(vec![command_queue_mapping, property_table_mapping]),
             registers,
             physical_base,
             command_queue,
@@ -157,7 +157,7 @@ impl Its {
                 quiescent = true;
                 break;
             }
-            core::hint::spin_loop();
+            spin_loop();
         }
         if !quiescent {
             return None;
@@ -239,7 +239,7 @@ impl Its {
             let ctlr = (redistributor as *mut u32).read_volatile();
             (redistributor as *mut u32).write_volatile(ctlr | GICR_CTLR_ENABLE_LPIS);
             while (redistributor as *const u32).read_volatile() & GICR_CTLR_RWP != 0 {
-                core::hint::spin_loop();
+                spin_loop();
             }
         }
         true
@@ -379,7 +379,7 @@ impl Its {
                 ((address + index as u64 * 8) as *mut u64).write_volatile(word);
             }
         }
-        crate::arch::aarch64::cpu::clean_to_poc(address, GITS_CMD_SIZE as usize);
+        clean_to_poc(address, GITS_CMD_SIZE as usize);
         dsb(SY);
         state.writer = (state.writer + GITS_CMD_SIZE) % GITS_CMD_QUEUE_SIZE;
         self.write64(GITS_CWRITER, state.writer);
@@ -387,7 +387,7 @@ impl Its {
             if self.read64(GITS_CREADR) & (GITS_CMD_QUEUE_SIZE - 1) == state.writer {
                 return Some(());
             }
-            core::hint::spin_loop();
+            spin_loop();
         }
         None
     }
@@ -417,8 +417,8 @@ fn allocate_memory_aligned(bytes: u64, alignment: u64) -> Option<(Memory, Kernel
     let (_, phys) = kernel_virt_to_phys(virt)?;
     let aligned_phys = phys.as_u64().checked_add(alignment - 1)? & !(alignment - 1);
     let aligned_virt = virt.as_u64() + aligned_phys - phys.as_u64();
-    unsafe { core::ptr::write_bytes(aligned_virt as *mut u8, 0, bytes as usize) };
-    crate::arch::aarch64::cpu::clean_to_poc(aligned_virt, bytes as usize);
+    unsafe { write_bytes(aligned_virt as *mut u8, 0, bytes as usize) };
+    clean_to_poc(aligned_virt, bytes as usize);
     Some((
         Memory {
             virt: aligned_virt,

@@ -1,17 +1,11 @@
+use aarch64_cpu::asm::barrier::{SY, isb};
 use core::arch::asm;
+use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-
-use aarch64_cpu::asm::barrier::{SY, isb};
-
-use crate::benchmarking::bench_submit_interrupt_sample_current_core;
-use crate::idt::interrupt_impl::InterruptGuard;
-use crate::platform::{self, TimerPlatform};
-use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::state::State;
-use crate::structs::stopwatch::Stopwatch;
+use crate::platform::{MAX_CPUS, TimerPlatform, current_percpu};
 use crate::util::KERNEL_INITIALIZED;
-
+use kernel_types::irq::{IrqBorrowedHandle, IrqFrame};
 use super::platform::Aarch64Platform;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
@@ -21,10 +15,10 @@ const CNTV_CTL_IMASK: u64 = 1 << 1;
 
 static COUNTER_FREQUENCY_HZ: AtomicU64 = AtomicU64::new(0);
 static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
-pub(crate) static TIMER_TIME_SCHED: [AtomicUsize; platform::MAX_CPUS] =
-    [const { AtomicUsize::new(0) }; platform::MAX_CPUS];
-pub(crate) static PER_CORE_SWITCHES: [AtomicUsize; platform::MAX_CPUS] =
-    [const { AtomicUsize::new(0) }; platform::MAX_CPUS];
+pub(crate) static TIMER_TIME_SCHED: [AtomicUsize; MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_CPUS];
+pub(crate) static PER_CORE_SWITCHES: [AtomicUsize; MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; MAX_CPUS];
 
 fn counter_frequency_hz() -> u64 {
     let cached = COUNTER_FREQUENCY_HZ.load(Ordering::Acquire);
@@ -65,8 +59,8 @@ fn program_period() {
 pub(crate) extern "C" fn timer_interrupt(
     _: u32,
     _: u32,
-    _: &mut kernel_types::irq::IrqFrame,
-    _: kernel_types::irq::IrqBorrowedHandle,
+    _: &mut IrqFrame,
+    _: IrqBorrowedHandle,
     _: usize,
 ) -> bool {
     program_period();
@@ -75,7 +69,7 @@ pub(crate) extern "C" fn timer_interrupt(
     }
 
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
-    platform::current_percpu()
+    current_percpu()
         .timer_reschedule_pending
         .store(true, Ordering::Relaxed);
     true
@@ -86,7 +80,7 @@ impl TimerPlatform for Aarch64Platform {
         let start = Self::cycle_counter();
         let ticks = duration_ticks(time);
         while Self::cycle_counter().wrapping_sub(start) < ticks {
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 

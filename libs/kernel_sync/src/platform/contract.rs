@@ -1,4 +1,5 @@
 use alloc::string::String;
+use core::hint;
 
 pub type ThreadEntry = extern "C" fn(usize);
 
@@ -40,6 +41,6 @@ pub trait Platform: Sized + 'static {
 
     #[inline]
     fn spin_loop() {
-        core::hint::spin_loop();
+        hint::spin_loop();
     }
 }

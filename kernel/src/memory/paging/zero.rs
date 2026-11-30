@@ -1,16 +1,15 @@
 use alloc::string::ToString;
-use spin::Once;
-
-use kernel_types::arch::PhysAddr;
-use kernel_types::status::PageMapError;
-
+use core::ptr::write_bytes;
 use crate::memory::paging::frame_alloc::KernelFrameAllocator;
 use crate::memory::paging::stack::StackSize;
 use crate::scheduling::fifo_scheduler::{FifoPriority, fifo_task_sched_binding};
 use crate::scheduling::runtime::runtime::yield_now;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
-
+use crate::util::boot_info;
+use kernel_types::arch::PhysAddr;
+use kernel_types::status::PageMapError;
+use spin::Once;
 use super::layout::base_page_size;
 
 static ZERO_PAGE_WORKER: Once<TaskHandle> = Once::new();
@@ -20,7 +19,7 @@ pub fn zero_physical_frame(physical_address: PhysAddr) -> Result<(), PageMapErro
     if physical_address.as_u64() % page_size != 0 {
         return Err(PageMapError::TranslationFailed());
     }
-    let info = &crate::util::boot_info().arch_info;
+    let info = &boot_info().arch_info;
     let end = physical_address
         .as_u64()
         .checked_add(page_size)
@@ -32,7 +31,7 @@ pub fn zero_physical_frame(physical_address: PhysAddr) -> Result<(), PageMapErro
         .physical_memory_offset
         .checked_add(physical_address.as_u64())
         .ok_or(PageMapError::TranslationFailed())?;
-    unsafe { core::ptr::write_bytes(address as *mut u8, 0, page_size as usize) };
+    unsafe { write_bytes(address as *mut u8, 0, page_size as usize) };
     Ok(())
 }
 

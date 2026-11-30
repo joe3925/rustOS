@@ -1,5 +1,10 @@
+use alloc::vec;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::idt::interrupt_impl::InterruptGuard;
-use crate::platform;
+use crate::platform::current_is_in_interrupt;
 use crate::scheduling::domain::{
     CpuSet, Domain, DomainOps, EnqueueReason, KERNEL_DOMAIN_ID, SchedulerClass, SwitchOutOutcome,
     TaskSchedBinding,
@@ -7,10 +12,6 @@ use crate::scheduling::domain::{
 use crate::scheduling::scheduler::{RunQueueAccess, scheduler};
 use crate::scheduling::state::SchedState;
 use crate::scheduling::task::{TaskHandle, TaskUpdate};
-use alloc::boxed::Box;
-use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_sync::queues::bounded_mpmc::BoundedMpmcQueue;
 use spin::Mutex;
 
@@ -84,7 +85,7 @@ impl FifoCpuState {
         Self {
             cpu_id,
             run_queue: UnsafeCell::new(FifoRunQueue {
-                slots: alloc::vec![None; RUNQ_CAP].into_boxed_slice(),
+                slots: vec![None; RUNQ_CAP].into_boxed_slice(),
                 head: 0,
                 len: 0,
             }),
@@ -117,7 +118,7 @@ pub fn build_fifo_domain(name: &'static str, cpus: CpuSet, cpu_count: usize) -> 
 }
 
 fn enqueue_inbound(cpu: usize, cpu_state: &FifoCpuState, task: &mut TaskUpdate) {
-    let _guard = (!platform::current_is_in_interrupt()).then(InterruptGuard::new);
+    let _guard = (!current_is_in_interrupt()).then(InterruptGuard::new);
     assert_eq!(cpu, cpu_state.cpu_id);
     cpu_state.load.fetch_add(1, Ordering::AcqRel);
     if cpu_state.inbound_queue.try_push((**task).clone()).is_err() {

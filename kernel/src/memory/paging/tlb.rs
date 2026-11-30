@@ -1,23 +1,28 @@
+use core::hint::spin_loop;
 use core::ptr::null_mut;
+use core::slice::{from_raw_parts, from_ref};
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-
-use kernel_types::arch::{AddressSpaceRoot, VirtAddr};
-
 use crate::KERNEL_INITIALIZED;
-use crate::platform::{ActivePlatform, PagingPlatform};
-
+use crate::memory::paging::layout::kernel_space_base;
+use crate::platform::{
+    ActivePlatform, AddressSpacePlatform, MAX_CPUS, PagingPlatform, current_cpu_id,
+    interrupts_enabled, processor_count,
+};
+use kernel_types::arch::{AddressSpaceRoot, VirtAddr};
+use kernel_types::irq::{IrqBorrowedHandle, IrqFrame};
+use spin::Mutex;
 use super::layout::base_page_size;
 use super::types::TlbShootdownRange;
 
 const TLB_SHOOTDOWN_MODE_FULL: usize = 0;
 const TLB_SHOOTDOWN_MODE_RANGES: usize = 1;
 const TLB_SHOOTDOWN_RANGE_FLUSH_LIMIT: u64 =
-    crate::platform::MAX_CPUS as u64 * u64::BITS as u64 / 4;
+    MAX_CPUS as u64 * u64::BITS as u64 / 4;
 
-static TLB_SHOOTDOWN_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+static TLB_SHOOTDOWN_LOCK: Mutex<()> = Mutex::new(());
 static TLB_SHOOTDOWN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static TLB_SHOOTDOWN_ACKS: [AtomicU64; crate::platform::MAX_CPUS] =
-    [const { AtomicU64::new(0) }; crate::platform::MAX_CPUS];
+static TLB_SHOOTDOWN_ACKS: [AtomicU64; MAX_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_CPUS];
 static TLB_SHOOTDOWN_MODE: AtomicUsize = AtomicUsize::new(TLB_SHOOTDOWN_MODE_FULL);
 static TLB_SHOOTDOWN_RANGES: AtomicPtr<TlbShootdownRange> = AtomicPtr::new(null_mut());
 static TLB_SHOOTDOWN_RANGE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -30,7 +35,7 @@ pub fn trigger_tlb_shootdown(root: AddressSpaceRoot) {
 
 pub fn trigger_tlb_shootdown_range(root: AddressSpaceRoot, start: VirtAddr, size: u64) {
     let range = TlbShootdownRange::new(start, size);
-    trigger_tlb_shootdown_ranges(root, core::slice::from_ref(&range));
+    trigger_tlb_shootdown_ranges(root, from_ref(&range));
 }
 
 pub fn trigger_tlb_shootdown_ranges(root: AddressSpaceRoot, ranges: &[TlbShootdownRange]) {
@@ -43,14 +48,14 @@ pub fn trigger_tlb_shootdown_ranges(root: AddressSpaceRoot, ranges: &[TlbShootdo
 pub extern "C" fn handle_remote_tlb_shootdown(
     _: u32,
     _: u32,
-    _: &mut kernel_types::irq::IrqFrame,
-    _: kernel_types::irq::IrqBorrowedHandle,
+    _: &mut IrqFrame,
+    _: IrqBorrowedHandle,
     _: usize,
 ) -> bool {
     flush_current_tlb_shootdown_request();
 
-    let cpu = crate::platform::current_cpu_id();
-    if cpu < crate::platform::MAX_CPUS {
+    let cpu = current_cpu_id();
+    if cpu < MAX_CPUS {
         let sequence = TLB_SHOOTDOWN_SEQUENCE.load(Ordering::SeqCst);
         TLB_SHOOTDOWN_ACKS[cpu].store(sequence, Ordering::SeqCst);
     }
@@ -60,23 +65,23 @@ pub extern "C" fn handle_remote_tlb_shootdown(
 fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbShootdownRange]>) {
     let kernel_shared = ranges.is_some_and(|ranges| {
         ranges.iter().any(|range| {
-            range.start.as_u64() >= crate::memory::paging::layout::kernel_space_base().as_u64()
+            range.start.as_u64() >= kernel_space_base().as_u64()
         })
     });
-    let cpu_count = crate::platform::processor_count();
+    let cpu_count = processor_count();
     if cpu_count <= 1 || !KERNEL_INITIALIZED.load(Ordering::Acquire) {
         flush_tlb_shootdown_request(root, kernel_shared, ranges);
         return;
     }
 
     assert!(
-        cpu_count <= crate::platform::MAX_CPUS,
+        cpu_count <= MAX_CPUS,
         "TLB shootdown CPU count {} exceeds ack table size {}",
         cpu_count,
-        crate::platform::MAX_CPUS
+        MAX_CPUS
     );
     assert!(
-        crate::platform::interrupts_enabled(),
+        interrupts_enabled(),
         "synchronous TLB shootdown attempted with interrupts disabled"
     );
 
@@ -97,11 +102,11 @@ fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbSho
     }
 
     let sequence = TLB_SHOOTDOWN_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
-    let current_cpu = crate::platform::current_cpu_id();
+    let current_cpu = current_cpu_id();
 
     let sent = <ActivePlatform as PagingPlatform>::broadcast_tlb_shootdown();
     flush_tlb_shootdown_request(root, kernel_shared, ranges);
-    if current_cpu < crate::platform::MAX_CPUS {
+    if current_cpu < MAX_CPUS {
         TLB_SHOOTDOWN_ACKS[current_cpu].store(sequence, Ordering::SeqCst);
     }
 
@@ -116,7 +121,7 @@ fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbSho
         }
 
         while TLB_SHOOTDOWN_ACKS[cpu].load(Ordering::SeqCst) < sequence {
-            core::hint::spin_loop();
+            spin_loop();
         }
     }
 
@@ -129,7 +134,7 @@ fn flush_tlb_shootdown_request(
     ranges: Option<&[TlbShootdownRange]>,
 ) {
     if !kernel_shared
-        && <ActivePlatform as crate::platform::AddressSpacePlatform>::current_root() != root
+        && <ActivePlatform as AddressSpacePlatform>::current_root() != root
     {
         return;
     }
@@ -145,7 +150,7 @@ fn flush_current_tlb_shootdown_request() {
     let root = unsafe { AddressSpaceRoot::from_raw(root_raw) };
     let kernel_shared = TLB_SHOOTDOWN_KERNEL_SHARED.load(Ordering::SeqCst) != 0;
     if !kernel_shared
-        && <ActivePlatform as crate::platform::AddressSpacePlatform>::current_root() != root
+        && <ActivePlatform as AddressSpacePlatform>::current_root() != root
     {
         return;
     }
@@ -166,7 +171,7 @@ fn flush_current_tlb_shootdown_request() {
         return;
     }
 
-    let ranges = unsafe { core::slice::from_raw_parts(ptr as *const TlbShootdownRange, count) };
+    let ranges = unsafe { from_raw_parts(ptr as *const TlbShootdownRange, count) };
     flush_tlb_ranges_or_all(ranges, kernel_shared);
 }
 

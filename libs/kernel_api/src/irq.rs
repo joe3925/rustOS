@@ -1,18 +1,18 @@
+use alloc::vec::Vec;
+use crate::println;
 use kernel_sys::{
     irq_handle_get_user_ctx, irq_handle_is_closed, irq_handle_set_user_ctx, irq_handle_unregister,
     irq_handle_wait_abi, kernel_interrupt_bind_msi, kernel_interrupt_bind_wired,
     kernel_platform_cpu_ids,
 };
-use kernel_types::irq::IRQ_RESCUE_WAKEUP;
-pub use kernel_types::irq::{
-    HardwareInterruptId, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqBorrowedHandle, IrqHandle,
-    IrqIsrFn, IrqMeta, IrqWaitResult, MsiBinding, MsiBindingRequest, MsiMessage, MsiRequest,
-    MsiRequester, MsiTarget, IrqAction, IrqHandler, IrqHandlerDescriptor, IrqSoftFn, IrqTopFn,
-};
-
 use kernel_types::async_ffi::AbiFuture;
+use kernel_types::irq::{IRQ_RESCUE_WAKEUP, PlatformCpuId};
 
-use crate::println;
+pub use kernel_types::irq::{
+    HardwareInterruptId, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqBorrowedHandle,
+    IrqHandle, IrqHandler, IrqHandlerDescriptor, IrqIsrFn, IrqMeta, IrqSoftFn, IrqTopFn, IrqWaitResult,
+    MsiBinding, MsiBindingRequest, MsiMessage, MsiRequest, MsiRequester, MsiTarget,
+};
 
 pub trait IrqHandleExt {
     fn unregister(&self);
@@ -103,7 +103,7 @@ impl IrqBorrowedHandleExt for IrqBorrowedHandle {
 
 pub fn bind_wired_interrupt(
     source: HardwareInterruptId,
-    handler: kernel_types::irq::IrqHandler,
+    handler: IrqHandler,
     ctx: usize,
 ) -> Option<IrqHandle> {
     let h = unsafe { kernel_interrupt_bind_wired(source, &handler.descriptor(), ctx) };
@@ -113,7 +113,7 @@ pub fn bind_wired_interrupt(
 
 pub fn bind_msi_interrupt(
     request: &MsiBindingRequest,
-    handler: kernel_types::irq::IrqHandler,
+    handler: IrqHandler,
     ctx: usize,
 ) -> Option<MsiBinding> {
     bind_msi_interrupt_raw(request, &handler.descriptor(), ctx)
@@ -121,7 +121,7 @@ pub fn bind_msi_interrupt(
 
 pub fn bind_msi_interrupt_raw(
     request: &MsiBindingRequest,
-    handler: &kernel_types::irq::IrqHandlerDescriptor,
+    handler: &IrqHandlerDescriptor,
     ctx: usize,
 ) -> Option<MsiBinding> {
     let mut binding = MsiBinding {
@@ -135,7 +135,7 @@ pub fn bind_msi_interrupt_raw(
     }
 }
 
-pub fn platform_cpu_ids() -> alloc::vec::Vec<kernel_types::irq::PlatformCpuId> {
+pub fn platform_cpu_ids() -> Vec<PlatformCpuId> {
     unsafe { kernel_platform_cpu_ids() }
 }
 

@@ -4,29 +4,26 @@
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
 
-extern crate alloc;
-
-mod dev_ext;
-
-use alloc::sync::Weak;
-use alloc::vec;
-use alloc::{
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{format, vec};
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::ptr;
+use core::cmp::min;
 use core::panic::PanicInfo;
+use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
+use dev_ext::{ControllerState, DevExt, Ports};
+use kernel_api::request_handler;
 use kernel_api::device::{
     DeviceInit, DeviceObject, DriverObject, ProtocolHandle, open_protocol_to_next_lower,
     publish_stack_protocol, register_protocol,
 };
 use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
-use kernel_api::irq::IrqBorrowedHandleExt;
 use kernel_api::irq::{
-    HardwareInterruptId, IrqBorrowedHandle, IrqHandle, IrqHandleExt, bind_wired_interrupt,
-    irq_wait_ok,
+    HardwareInterruptId, IrqAction, IrqBorrowedHandle, IrqBorrowedHandleExt, IrqHandle,
+    IrqHandleExt, IrqHandler, bind_wired_interrupt, irq_wait_ok,
 };
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, ToDevice};
 use kernel_api::kernel_types::io::{
@@ -39,27 +36,26 @@ use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::port::Port;
 use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtocolVTable};
 use kernel_api::kernel_types::protocol::pci::PciProtocol;
-use kernel_api::pnp::InitComplete;
-use kernel_api::pnp::QueryDeviceRelations;
-use kernel_api::pnp::QueryId;
-use kernel_api::pnp::QueryResources;
-use kernel_api::pnp::StartDevice;
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryIdType, ResourceKind, ResourceSet,
-    driver_set_evt_device_add, pnp, pnp_create_child_devnode_and_pdo_with_init,
+    DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
+    QueryIdType, QueryResources, ResourceKind, ResourceSet, StartDevice, driver_set_evt_device_add,
+    pnp_create_child_devnode_and_pdo_with_init,
 };
+use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::request::{DeviceControl, Read, Write};
-use kernel_api::request_handler;
 use kernel_api::util::wait_duration;
+#[cfg(not(test))]
+use kernel_api::util::panic_common;
 
-use dev_ext::{ControllerState, DevExt, Ports};
+extern crate alloc;
+
+mod dev_ext;
 
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
 
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    use kernel_api::util::panic_common;
     panic_common(MOD_NAME, info)
 }
 
@@ -76,7 +72,7 @@ const ATA_SR_ERR: u8 = 1 << 0;
 
 const TIMEOUT_MS: u64 = 10000;
 
-fn continue_req<K>(_req: &mut K) -> Result<DriverStep, kernel_api::error::KernelError> {
+fn continue_req<K>(_req: &mut K) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Continue)
 }
 
@@ -113,7 +109,7 @@ impl PhysCursor {
                 break;
             }
 
-            let mut region_remaining = core::cmp::min(region.len(), remaining);
+            let mut region_remaining = min(region.len(), remaining);
             let mut frame_offset = region.frame_offset();
 
             for frame in region.page_frames() {
@@ -133,7 +129,7 @@ impl PhysCursor {
                     return None;
                 }
 
-                let take = core::cmp::min(region_remaining, frame_len - frame_offset);
+                let take = min(region_remaining, frame_len - frame_offset);
                 let cpu_addr = cpu_base.checked_add(frame_offset)?;
 
                 runs.push(PhysRun {
@@ -198,7 +194,7 @@ impl PhysCursor {
         }
 
         let ptr = self.byte_ptr()? as *const u8;
-        let value = unsafe { core::ptr::read(ptr) };
+        let value = unsafe { ptr::read(ptr) };
 
         self.advance().then_some(value)
     }
@@ -213,7 +209,7 @@ impl PhysCursor {
         };
 
         unsafe {
-            core::ptr::write(ptr, value);
+            ptr::write(ptr, value);
         }
 
         self.advance()
@@ -251,12 +247,12 @@ extern "C" fn ide_isr(
     _frame: &mut IrqFrame,
     _handle: IrqBorrowedHandle,
     ctx: usize,
-) -> kernel_api::irq::IrqAction {
+) -> IrqAction {
     let io_base = ctx as u16;
     let mut status_port: Port<u8> = Port::new(io_base + 7);
     let _status = unsafe { status_port.read() };
 
-    kernel_api::irq::IrqAction::RunSoft
+    IrqAction::RunSoft
 }
 
 #[cfg_attr(irq_check, irq::context)]
@@ -435,7 +431,7 @@ impl DeviceRead for IdePdoIo {
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
         req: &'b mut Read<'data>,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
+    ) -> Result<DriverStep, KernelError> {
         let cdx = match pdo.try_devext::<ChildExt>() {
             Ok(x) => x,
             Err(_) => {
@@ -471,7 +467,7 @@ impl DeviceRead for IdePdoIo {
                 Ok(any) => any,
                 Err(validation) => {
                     return Err(error(validation.kind)).with_context(|| {
-                        alloc::format!(
+                        format!(
                             "validating IDE read at offset {} with length {}: {}",
                             validation.offset,
                             validation.len,
@@ -544,7 +540,7 @@ impl DeviceRead for IdePdoIo {
             let Some((lba, sectors, cursor)) = (match next {
                 Ok(v) => v,
                 Err(validation) => {
-                    read_error = Some(error(validation.kind).with_context(alloc::format!(
+                    read_error = Some(error(validation.kind).with_context(format!(
                         "preparing IDE read at offset {} with length {}: {}",
                         validation.offset,
                         validation.len,
@@ -558,7 +554,7 @@ impl DeviceRead for IdePdoIo {
 
             if !ata_pio_read_phys_async(&mut ctrl, irq, dh, lba, sectors, cursor).await {
                 read_error = Some(error(DriverErrorKind::DeviceError).with_context(
-                    alloc::format!("IDE PIO read failed at LBA {lba} for {sectors} sectors"),
+                    format!("IDE PIO read failed at LBA {lba} for {sectors} sectors"),
                 ));
                 break;
             }
@@ -578,7 +574,7 @@ impl DeviceWrite for IdePdoIo {
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
         req: &'b mut Write<'data>,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
+    ) -> Result<DriverStep, KernelError> {
         let cdx = match pdo.try_devext::<ChildExt>() {
             Ok(x) => x,
             Err(_) => {
@@ -614,7 +610,7 @@ impl DeviceWrite for IdePdoIo {
                 Ok(any) => any,
                 Err(validation) => {
                     return Err(error(validation.kind)).with_context(|| {
-                        alloc::format!(
+                        format!(
                             "validating IDE write at offset {} with length {}: {}",
                             validation.offset,
                             validation.len,
@@ -687,7 +683,7 @@ impl DeviceWrite for IdePdoIo {
             let Some((lba, sectors, cursor)) = (match next {
                 Ok(v) => v,
                 Err(validation) => {
-                    write_error = Some(error(validation.kind).with_context(alloc::format!(
+                    write_error = Some(error(validation.kind).with_context(format!(
                         "preparing IDE write at offset {} with length {}: {}",
                         validation.offset,
                         validation.len,
@@ -701,7 +697,7 @@ impl DeviceWrite for IdePdoIo {
 
             if !ata_pio_write_phys_async(&mut ctrl, irq, dh, lba, sectors, cursor).await {
                 write_error = Some(error(DriverErrorKind::DeviceError).with_context(
-                    alloc::format!("IDE PIO write failed at LBA {lba} for {sectors} sectors"),
+                    format!("IDE PIO write failed at LBA {lba} for {sectors} sectors"),
                 ));
                 break;
             }
@@ -721,7 +717,7 @@ impl DeviceControlHandler for IdePdoIo {
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
         req: &'b mut DeviceControl<'data>,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
+    ) -> Result<DriverStep, KernelError> {
         let cdx = match pdo.try_devext::<ChildExt>() {
             Ok(x) => x,
             Err(_) => {
@@ -773,7 +769,7 @@ impl DeviceControlHandler for IdePdoIo {
                 }
             }
             _ => Err(error(DriverErrorKind::NotImplemented))
-                .with_context(|| alloc::format!("handling IDE device-control code {code:#010x}")),
+                .with_context(|| format!("handling IDE device-control code {code:#010x}")),
         }
     }
 }
@@ -781,7 +777,7 @@ impl DeviceControlHandler for IdePdoIo {
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(
     driver: &Arc<DriverObject>,
-) -> Result<(), kernel_api::error::KernelError> {
+) -> Result<(), KernelError> {
     driver_set_evt_device_add(driver, ide_device_add);
     Ok(())
 }
@@ -789,7 +785,7 @@ pub extern "C" fn DriverEntry(
 pub extern "C" fn ide_device_add(
     _driver: &Arc<DriverObject>,
     dev_init: &mut DeviceInit,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let mut vt = PnpOps::new();
 
     vt.init_complete.set(ide_init_complete);
@@ -808,7 +804,7 @@ async fn ide_init_complete<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut InitComplete,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let proto = match open_protocol_to_next_lower::<PciProtocol>(dev) {
         Ok(proto) => Some(proto),
         Err(DriverErrorKind::NoSuchDevice) => None,
@@ -821,7 +817,7 @@ async fn ide_init_complete<'req, 'data, 'b>(
     let use_pci_resources = if proto.is_some() {
         true
     } else {
-        match pnp::send_next_lower(
+        match send_next_lower(
             dev.clone(),
             &mut QueryResources {
                 resources: ResourceSet::default(),
@@ -855,7 +851,7 @@ async fn ide_init_complete<'req, 'data, 'b>(
         let irq_handle = if let Some(gsi) = bars.gsi {
             bind_wired_interrupt(
                 HardwareInterruptId(gsi as u32),
-                kernel_api::irq::IrqHandler::Split {
+                IrqHandler::Split {
                     hard: ide_isr,
                     soft: ide_signal_interrupt,
                 },
@@ -892,7 +888,7 @@ async fn ide_pnp_query_devrels<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryDeviceRelations,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
 
     if relation == DeviceRelationType::BusRelations {
@@ -943,17 +939,17 @@ fn create_child_pdo(
         let mut hw = vec![];
 
         if !model.is_empty() && !fw.is_empty() {
-            hw.push(alloc::format!("IDE\\Disk{model}_{fw}"));
+            hw.push(format!("IDE\\Disk{model}_{fw}"));
         } else if !model.is_empty() {
-            hw.push(alloc::format!("IDE\\Disk{model}"));
+            hw.push(format!("IDE\\Disk{model}"));
         }
 
-        hw.push(alloc::format!("IDE\\Disk&DRV_{:02}", drive));
+        hw.push(format!("IDE\\Disk&DRV_{:02}", drive));
 
         (hw, vec!["IDE\\Disk".into(), "GenDisk".into()])
     } else {
         (
-            vec![alloc::format!("IDE\\Disk&DRV_{:02}", drive)],
+            vec![format!("IDE\\Disk&DRV_{:02}", drive)],
             vec!["IDE\\Disk".into(), "GenDisk".into()],
         )
     };
@@ -993,8 +989,8 @@ fn create_child_pdo(
         },
     });
 
-    let short_name = alloc::format!("IDE_Disk_{}_{}", channel, drive);
-    let instance = alloc::format!("IDE\\DRV_{:02}", drive);
+    let short_name = format!("IDE_Disk_{}_{}", channel, drive);
+    let instance = format!("IDE\\DRV_{:02}", drive);
 
     let (_dn, pdo) = pnp_create_child_devnode_and_pdo_with_init(
         &parent_dn, short_name, instance, ids, class, child_init,
@@ -1071,7 +1067,7 @@ fn id_string(words: &[u16]) -> String {
         bytes.push((w & 0xFF) as u8);
     }
 
-    let s = core::str::from_utf8(&bytes)
+    let s = from_utf8(&bytes)
         .unwrap_or("")
         .trim_matches(|c| c == '\0' || c == ' ');
 
@@ -1243,7 +1239,7 @@ async fn ata_issue_pio(
     sectors: u32,
     command: u8,
 ) -> Option<u32> {
-    let chunk = core::cmp::min(sectors, 256);
+    let chunk = min(sectors, 256);
     if !wait_ready_async(ports, irq, TIMEOUT_MS).await {
         return None;
     }
@@ -1475,22 +1471,20 @@ pub async fn ide_pdo_query_id<'req, 'data, 'b>(
     pdo: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryId,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
-    use QueryIdType::*;
-
+) -> Result<DriverStep, KernelError> {
     match req.id_type {
-        HardwareIds => {
+        QueryIdType::HardwareIds => {
             req.ids.push("IDE\\Disk".into());
             req.ids.push("GenDisk".into());
         }
-        CompatibleIds => {
+        QueryIdType::CompatibleIds => {
             req.ids.push("IDE\\Disk".into());
             req.ids.push("GenDisk".into());
         }
-        DeviceId => {
+        QueryIdType::DeviceId => {
             req.ids.push("IDE\\Disk".into());
         }
-        InstanceId => {
+        QueryIdType::InstanceId => {
             req.ids.push(
                 pdo.dev_node
                     .get()
@@ -1511,7 +1505,7 @@ pub async fn ide_pdo_start<'req, 'data, 'b>(
     _pdo: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     if let Some(dn) = _pdo.dev_node.get() {
         if let Some(dn) = dn.upgrade() {
             register_protocol::<DiskInfoProtocol>(_pdo, &DISK_INFO_VTABLE)

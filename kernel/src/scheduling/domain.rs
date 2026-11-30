@@ -1,13 +1,12 @@
-use crate::scheduling::scheduler::RunQueueAccess;
-use crate::scheduling::reclaim::{self, ReclaimNode};
-use crate::{
-    platform::MAX_CPUS,
-    scheduling::task::{TaskHandle, TaskUpdate},
-};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ptr::NonNull;
+use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::platform::MAX_CPUS;
+use crate::scheduling::reclaim;
+use crate::scheduling::reclaim::ReclaimNode;
+use crate::scheduling::scheduler::RunQueueAccess;
+use crate::scheduling::task::{TaskHandle, TaskUpdate};
 
 const CPU_SET_WORD_BITS: usize = u64::BITS as usize;
 const CPU_SET_WORDS: usize = (MAX_CPUS + CPU_SET_WORD_BITS - 1) / CPU_SET_WORD_BITS;
@@ -437,7 +436,7 @@ impl TaskSchedBinding {
             value: class_state,
         }));
         let class_state = unsafe {
-            NonNull::new_unchecked(core::ptr::addr_of_mut!((*allocation).value)).cast()
+            NonNull::new_unchecked(addr_of_mut!((*allocation).value)).cast()
         };
         let allocation = unsafe { NonNull::new_unchecked(allocation.cast()) };
 

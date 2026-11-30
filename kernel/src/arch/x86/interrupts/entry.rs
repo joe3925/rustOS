@@ -1,6 +1,7 @@
 use core::mem::{align_of, size_of};
-
 use super::super::scheduling::state::FpuState;
+#[cfg(feature = "kernel-bench")]
+use crate::scheduling::state::State;
 
 #[derive(Clone, Copy, Default)]
 pub enum EntryStack {
@@ -21,7 +22,7 @@ pub struct EntryOptions {
     pub(crate) stack: EntryStack,
     pub(crate) completion: InterruptCompletion,
     #[cfg(feature = "kernel-bench")]
-    pub(crate) before_dispatch: Option<unsafe extern "C" fn(*mut crate::scheduling::state::State)>,
+    pub(crate) before_dispatch: Option<unsafe extern "C" fn(*mut State)>,
 }
 
 #[macro_export]
@@ -328,7 +329,7 @@ macro_rules! x86_interrupt_entry {
                 local_schedule_pending_offset = const $crate::structs::per_cpu::PERCPU_LOCAL_SCHEDULE_PENDING_OFF,
                 timer_reschedule_pending_offset = const $crate::structs::per_cpu::PERCPU_TIMER_RESCHEDULE_PENDING_OFF,
                 yield_reschedule_pending_offset = const $crate::structs::per_cpu::PERCPU_YIELD_RESCHEDULE_PENDING_OFF,
-                state_size = const size_of::<$crate::arch::x86::scheduling::state::State>(),
+                state_size = const core::mem::size_of::<$crate::arch::x86::scheduling::state::State>(),
                 softirq_eligible = sym $crate::idt::interrupt_impl::softirq_eligible,
                 irq_tail = sym $crate::scheduling::scheduler::irq_return_tail,
                 handler = sym $handler,

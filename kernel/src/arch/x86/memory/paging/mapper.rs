@@ -1,19 +1,19 @@
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::ptr::NonNull;
-
+use crate::memory::paging::types::MappingSize;
+use crate::platform::PageTableFrameAllocator;
+use crate::util::boot_info;
 use kernel_types::arch::{AddressSpaceRoot, PhysAddr, VirtAddr};
-use kernel_types::status::PageMapError;
+use kernel_types::status::{PageMapError, PageMapFailure};
+use super::tables::paging_properties;
+use x86_64_paging::{Amd64, Granule4KiB, LongMode4Level, PageTableFlags, from_canonical};
 use x86_64_paging::paging::address::{Level, TranslationGranule};
 use x86_64_paging::paging::table::{
     RootTable, RootTableGeometry, TableAccess, TableAccessLocation, TableAccessMut, TableAddr,
     TableAllocLayout, TableFrameProvider, TableReclaim, TranslationTable, TranslationTableMut,
 };
-use x86_64_paging::{Amd64, Granule4KiB, LongMode4Level, PageTableFlags, from_canonical};
-
-use crate::memory::paging::types::MappingSize;
-use crate::platform::PageTableFrameAllocator;
-use crate::util::boot_info;
+use x86_64_paging::paging::translation::walk::WalkInputAddr;
 
 pub(super) type X86RootTable = RootTable<Amd64, LongMode4Level, Granule4KiB>;
 
@@ -23,7 +23,7 @@ pub(super) fn root_table(root: AddressSpaceRoot) -> Result<X86RootTable, PageMap
     RootTableGeometry::<Amd64, Granule4KiB>::new(
         address,
         48,
-        super::tables::paging_properties().output_address_bits,
+        paging_properties().output_address_bits,
     )
         .map(|geometry| geometry.with_regime())
         .map_err(|_| PageMapError::TranslationFailed())
@@ -31,7 +31,7 @@ pub(super) fn root_table(root: AddressSpaceRoot) -> Result<X86RootTable, PageMap
 
 pub(super) fn input_address(
     address: VirtAddr,
-) -> Result<x86_64_paging::paging::translation::walk::WalkInputAddr, PageMapError> {
+) -> Result<WalkInputAddr, PageMapError> {
     from_canonical(address.as_u64(), 48).map_err(|_| PageMapError::TranslationFailed())
 }
 
@@ -46,7 +46,7 @@ pub(super) fn mapping_level(size: MappingSize) -> Result<Level, PageMapError> {
 
 pub(super) fn page_error(
     size: MappingSize,
-    failure: kernel_types::status::PageMapFailure,
+    failure: PageMapFailure,
 ) -> PageMapError {
     match size.bytes {
         0x4000_0000 => PageMapError::Page1GiB(failure),

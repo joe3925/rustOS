@@ -1,8 +1,16 @@
-use crate::dma::{FromDevice, IoBuffer, ToDevice};
-use crate::error::KernelError;
+use kernel_macros;
+use alloc::vec;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use kernel_macros;
+use core::fmt;
+use core::fmt::{Debug, Formatter};
+use core::iter::FusedIterator;
+use core::mem::take;
+use core::ops::{BitOr, Deref};
+use core::slice::Iter;
+use crate::dma::{FromDevice, IoBuffer, ToDevice};
+use crate::error::KernelError;
+
 #[repr(C)]
 pub struct File {
     _private: [u8; 0],
@@ -90,14 +98,14 @@ impl From<&[OpenFlags]> for OpenFlagsMask {
     }
 }
 
-impl core::ops::BitOr for OpenFlags {
+impl BitOr for OpenFlags {
     type Output = OpenFlagsMask;
     fn bitor(self, rhs: Self) -> OpenFlagsMask {
         OpenFlagsMask::from_flag(self).with(rhs)
     }
 }
 
-impl core::ops::BitOr<OpenFlags> for OpenFlagsMask {
+impl BitOr<OpenFlags> for OpenFlagsMask {
     type Output = OpenFlagsMask;
     fn bitor(self, rhs: OpenFlags) -> OpenFlagsMask {
         self.with(rhs)
@@ -375,7 +383,7 @@ impl Default for Components64 {
     }
 }
 
-impl core::ops::Deref for Components64 {
+impl Deref for Components64 {
     type Target = [Span];
 
     fn deref(&self) -> &Self::Target {
@@ -383,15 +391,15 @@ impl core::ops::Deref for Components64 {
     }
 }
 
-impl core::fmt::Debug for Components64 {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for Components64 {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.buf.iter()).finish()
     }
 }
 
 impl<'a> IntoIterator for &'a Components64 {
     type Item = &'a Span;
-    type IntoIter = core::slice::Iter<'a, Span>;
+    type IntoIter = Iter<'a, Span>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.buf.iter()
@@ -399,7 +407,7 @@ impl<'a> IntoIterator for &'a Components64 {
 }
 
 pub struct Components64IntoIter {
-    inner: alloc::vec::IntoIter<Span>,
+    inner: vec::IntoIter<Span>,
 }
 
 impl Iterator for Components64IntoIter {
@@ -416,7 +424,7 @@ impl Iterator for Components64IntoIter {
 
 impl ExactSizeIterator for Components64IntoIter {}
 
-impl core::iter::FusedIterator for Components64IntoIter {}
+impl FusedIterator for Components64IntoIter {}
 
 impl IntoIterator for Components64 {
     type Item = Span;
@@ -583,8 +591,8 @@ impl Path {
             return;
         }
 
-        let old_raw = core::mem::take(&mut self.raw);
-        let old_components = core::mem::take(&mut self.components);
+        let old_raw = take(&mut self.raw);
+        let old_components = take(&mut self.components);
 
         let mut kept = Components64::new();
 
@@ -687,8 +695,8 @@ impl Path {
             return;
         }
 
-        let old_raw = core::mem::take(&mut self.raw);
-        let old_components = core::mem::take(&mut self.components);
+        let old_raw = take(&mut self.raw);
+        let old_components = take(&mut self.components);
 
         self.symlink = symlink;
         self.write_prefix();

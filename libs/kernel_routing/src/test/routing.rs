@@ -1,9 +1,11 @@
-extern crate std;
-
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
+use core::ptr::null;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use crate::{io, pnp};
+use crate::io::{send_down_stack, send_to_device};
 use kernel_types::arch::{PhysAddr, VirtAddr};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::device::{DeviceInit, DeviceObject};
@@ -13,7 +15,7 @@ use kernel_types::io::{DeviceOps, DeviceRead, DeviceReadOp};
 use kernel_types::pnp::{DriverStep, PnpOps, QueryId, QueryIdType, StartDevice};
 use kernel_types::request::Read;
 
-use crate::{io, pnp};
+extern crate std;
 
 #[unsafe(export_name = "resolve_virtual_range_frame")]
 extern "C" fn hosted_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
@@ -22,13 +24,13 @@ extern "C" fn hosted_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64,
 
 fn noop_waker() -> Waker {
     unsafe fn clone(_: *const ()) -> RawWaker {
-        RawWaker::new(core::ptr::null(), &VTABLE)
+        RawWaker::new(null(), &VTABLE)
     }
     unsafe fn wake(_: *const ()) {}
     unsafe fn wake_by_ref(_: *const ()) {}
     unsafe fn drop(_: *const ()) {}
     static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-    unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+    unsafe { Waker::from_raw(RawWaker::new(null(), &VTABLE)) }
 }
 
 fn block_on_ready<F: Future>(mut future: F) -> F::Output {
@@ -101,7 +103,7 @@ fn typed_read_updates_buffer() {
         .unwrap();
         let buffer = backing.create_from_device(0, 1).unwrap();
         let mut request = Read::new(0, 7, false, Some(buffer));
-        block_on_ready(io::send_to_device(device, &mut request))
+        block_on_ready(send_to_device(device, &mut request))
     };
     assert!(matches!(status, Ok(DriverStep::Complete)));
     assert_eq!(out, [7]);
@@ -126,7 +128,7 @@ fn continue_traverses_to_lower_device() {
         .unwrap();
         let buffer = backing.create_from_device(0, 1).unwrap();
         let mut request = Read::new(0, 3, false, Some(buffer));
-        block_on_ready(io::send_down_stack(upper, &mut request))
+        block_on_ready(send_down_stack(upper, &mut request))
     };
     assert!(matches!(status, Ok(DriverStep::Complete)));
     assert_eq!(out, [3]);

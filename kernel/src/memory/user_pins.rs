@@ -1,14 +1,15 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use kernel_types::{
-    arch::{PageFlags, VirtAddr},
-    dma::PhysicalFrameExtent,
-    status::PageMapError,
-};
+use crate::memory::paging::address_space::AddressSpaceRoot;
+use crate::memory::paging::map::{map_user_range_locked, unmap_user_range_locked};
+use crate::memory::paging::types::PhysicalMemoryIter;
+use kernel_types::arch::{PageFlags, VirtAddr};
+use kernel_types::dma::PhysicalFrameExtent;
+use kernel_types::memory::RangeManager;
+use kernel_types::status::PageMapError;
 use spin::{Mutex, MutexGuard};
 use toml::map::IntoIter;
-
-use crate::memory::paging::{address_space::AddressSpaceRoot, types::PhysicalMemoryIter};
 
 #[derive(Debug)]
 struct PinNode {
@@ -169,7 +170,7 @@ impl Default for PinTree {
 #[derive(Debug)]
 struct DeferredTeardown {
     root: AddressSpaceRoot,
-    tracker: Arc<kernel_types::memory::RangeManager>,
+    tracker: Arc<RangeManager>,
 }
 
 impl PinTree {
@@ -218,7 +219,7 @@ impl UserMemoryPins {
     pub fn teardown_or_defer(
         &self,
         root: AddressSpaceRoot,
-        tracker: Arc<kernel_types::memory::RangeManager>,
+        tracker: Arc<RangeManager>,
     ) {
         let mut tree = self.tree.lock();
         if tree.root.is_some() {
@@ -260,7 +261,7 @@ impl UserMemoryLock<'_> {
         flags: PageFlags,
     ) -> Result<(), PageMapError> {
         unsafe {
-            crate::memory::paging::map::map_user_range_locked(
+            map_user_range_locked(
                 self.owner.address_space_root,
                 addr,
                 size,
@@ -276,7 +277,7 @@ impl UserMemoryLock<'_> {
         size: u64,
     ) -> Result<(), PageMapError> {
         unsafe {
-            crate::memory::paging::map::unmap_user_range_locked(
+            unmap_user_range_locked(
                 self.owner.address_space_root,
                 addr,
                 size,
@@ -338,10 +339,10 @@ impl Drop for UserRangePin {
     }
 }
 
-fn teardown_user_mappings(root: AddressSpaceRoot, tracker: &kernel_types::memory::RangeManager) {
+fn teardown_user_mappings(root: AddressSpaceRoot, tracker: &RangeManager) {
     unsafe {
         for (start, size) in tracker.get_allocations() {
-            crate::memory::paging::map::unmap_user_range_locked(root, VirtAddr::new(start), size)
+            unmap_user_range_locked(root, VirtAddr::new(start), size)
                 .expect("failed to tear down user mapping");
         }
     }

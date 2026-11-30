@@ -1,18 +1,17 @@
-use core::sync::atomic::Ordering;
-
-use aarch64_cpu::asm::barrier::{SY, isb};
 use aarch64_cpu::asm::wfi;
-use aarch64_cpu::registers::{DAIF, Readable, Writeable};
-use kernel_types::irq::{HardwareInterruptId, MsiBindingRequest, MsiMessage, PlatformCpuId};
-
+use aarch64_cpu::asm::barrier::{SY, isb};
+use aarch64_cpu::registers::{DAIF, Readable};
+use core::arch::asm;
+use core::sync::atomic::Ordering;
+use crate::arch::aarch64::memory::device_mmu::prepare_msi_message;
+use crate::arch::aarch64::platform::Aarch64Platform;
 use crate::platform::{CpuPlatform, InterruptPlatform};
-
+use kernel_types::irq::{HardwareInterruptId, MsiBindingRequest, MsiMessage, PlatformCpuId};
 use super::controller::{
     PANIC_STOP_SGI, SCHEDULER_SGI, SPI_END, SPI_START, TLB_SHOOTDOWN_SGI, VIRTUAL_TIMER_PPI,
 };
 use super::entry::InterruptFrame;
 use super::init::controller;
-use crate::arch::aarch64::platform::Aarch64Platform;
 
 impl InterruptPlatform for Aarch64Platform {
     type InterruptFrame = InterruptFrame;
@@ -43,13 +42,13 @@ impl InterruptPlatform for Aarch64Platform {
     fn disable_interrupts() {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
-            core::arch::asm!("msr daifset, #2", options(nostack, preserves_flags));
+            asm!("msr daifset, #2", options(nostack, preserves_flags));
         }
     }
     fn enable_interrupts() {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
-            core::arch::asm!("msr daifclr, #2", options(nostack, preserves_flags));
+            asm!("msr daifclr, #2", options(nostack, preserves_flags));
         }
     }
     fn with_interrupts_disabled<T>(f: impl FnOnce() -> T) -> T {
@@ -78,7 +77,7 @@ impl InterruptPlatform for Aarch64Platform {
     fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage> {
         let message = controller().bind_msi(request, vector)?;
 
-        crate::arch::aarch64::memory::device_mmu::prepare_msi_message(request, message)
+        prepare_msi_message(request, message)
     }
     fn unbind_msi(vector: u8) {
         controller().unbind_msi(vector);

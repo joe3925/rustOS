@@ -1,29 +1,44 @@
+use alloc::vec;
+use alloc::boxed::Box;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use crate::executable::program::PROGRAM_MANAGER;
-use crate::idt::interrupt_impl::InterruptGuard;
+use crate::idt::interrupt_impl::{InterruptGuard, drain_softirqs, run_irq_maintenance};
 use crate::memory::heap::heap::mimalloc_thread_done;
 use crate::memory::paging::address_space::{
     current_address_space_root, kernel_address_space_root, switch_address_space_root,
 };
 use crate::memory::paging::stack::StackSize;
-use crate::platform;
+use crate::platform::{
+    MAX_CPUS, current_cpu_id, current_is_in_interrupt, current_percpu, current_platform_cpu_id,
+    cycle_counter, idle_task_entry, interrupts_enabled, mark_idle_task_context, restore_fpu_state,
+    restore_task_context, scheduler_ipi_vector, send_ipi, timer_tick_count,
+};
 use crate::scheduling::domain::{
     CpuSet, DomainEntry, DomainMaster, EnqueueReason, KERNEL_DOMAIN_ID, RoundRobinDomainAlgorithm,
     SwitchOutOutcome, TaskSchedBinding, USER_DOMAIN_ID,
 };
-use crate::scheduling::fifo_scheduler::{FifoPriority, build_fifo_domain, fifo_task_sched_binding};
-use crate::scheduling::reclaim;
+use crate::scheduling::fifo_scheduler::{
+    FifoPriority, FifoTaskState, build_fifo_domain, fifo_task_sched_binding,
+};
+use crate::scheduling::reclaim::{drain, has_pending};
 use crate::scheduling::runtime::runtime::yield_now;
 use crate::scheduling::state::{SchedState, State};
-use crate::scheduling::task::Task;
-use crate::scheduling::task::TaskError;
-use crate::scheduling::task::TaskHandle;
-use crate::scheduling::task::{TaskTable, TaskUpdate};
-use crate::scheduling::tls;
+use crate::scheduling::task::{Task, TaskError, TaskHandle, TaskTable, TaskUpdate};
+use crate::scheduling::tls::{CURRENT_PROCESS_ID, activate};
+use crate::structs::per_cpu::PerCpu;
+use crate::structs::stopwatch::Stopwatch;
 use crate::util::KERNEL_INITIALIZED;
-use alloc::boxed::Box;
-use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use kernel_types::irq::{IrqBorrowedHandle, IrqFrame, PlatformCpuId};
 use spin::{Mutex, MutexGuard, Once};
+#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
+use crate::benchmarking::scheduler_wake::{ORDER_SELECTED, ORDER_TASK};
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::timer;
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::timer::PER_CORE_SWITCHES;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::x86::drivers::timer_driver::TIMER_TIME_SCHED;
 
 const TASK_TABLE_INITIAL_SLOTS: usize = 4096;
 
@@ -34,7 +49,7 @@ pub(crate) fn kernel_task_sched_binding() -> TaskSchedBinding {
 pub(crate) fn user_task_sched_binding() -> TaskSchedBinding {
     TaskSchedBinding::new(
         USER_DOMAIN_ID,
-        crate::scheduling::fifo_scheduler::FifoTaskState::new(FifoPriority::Normal),
+        FifoTaskState::new(FifoPriority::Normal),
     )
 }
 
@@ -50,7 +65,7 @@ pub struct CoreScheduler {
     current_task_id: AtomicU64,
     idle_task: TaskHandle,
     current_is_idle: AtomicBool,
-    platform_cpu_id: kernel_types::irq::PlatformCpuId,
+    platform_cpu_id: PlatformCpuId,
 }
 
 struct SchedulerState {
@@ -82,7 +97,7 @@ impl Drop for LocalScheduler<'_> {
 
 pub struct Scheduler {
     all_tasks: TaskTable,
-    cores: [AtomicPtr<CoreScheduler>; platform::MAX_CPUS],
+    cores: [AtomicPtr<CoreScheduler>; MAX_CPUS],
     domains: DomainMaster<RoundRobinDomainAlgorithm>,
     next_task_id: AtomicU64,
     num_cores: AtomicUsize,
@@ -108,7 +123,7 @@ pub(crate) fn start_reaper() {
 extern "C" fn reaper_entry(_: usize) {
     loop {
         scheduler().reap_retired_tasks();
-        if reclaim::has_pending() || scheduler().all_tasks.has_retired() {
+        if has_pending() || scheduler().all_tasks.has_retired() {
             yield_now();
         } else {
             scheduler().park_current();
@@ -130,9 +145,9 @@ impl Scheduler {
     pub(crate) fn new(cpu_count: usize) -> Self {
         Self {
             all_tasks: TaskTable::new(TASK_TABLE_INITIAL_SLOTS),
-            cores: [const { AtomicPtr::new(ptr::null_mut()) }; platform::MAX_CPUS],
+            cores: [const { AtomicPtr::new(null_mut()) }; MAX_CPUS],
             domains: DomainMaster::new(
-                alloc::vec![
+                vec![
                     DomainEntry::new(
                         KERNEL_DOMAIN_ID,
                         build_fifo_domain("kernel", CpuSet::all(), cpu_count),
@@ -161,17 +176,17 @@ impl Scheduler {
     fn build_core(
         &self,
         cpu_id: usize,
-        platform_cpu_id: kernel_types::irq::PlatformCpuId,
+        platform_cpu_id: PlatformCpuId,
     ) -> Box<CoreScheduler> {
         let idle = Task::new_kernel_mode(
-            platform::idle_task_entry(),
+            idle_task_entry(),
             0,
             StackSize::Tiny,
             "".into(),
             0,
         );
 
-        platform::mark_idle_task_context(&mut idle.inner.write().context);
+        mark_idle_task_context(&mut idle.inner.write().context);
 
         let _idle_id = self.register_task_no_reap(idle.clone());
         idle.try_update().unwrap().set_target_cpu(cpu_id);
@@ -187,10 +202,10 @@ impl Scheduler {
 
     pub fn init_core(&self, cpu_id: usize) {
         assert!(
-            cpu_id < platform::MAX_CPUS,
+            cpu_id < MAX_CPUS,
             "cpu id {} exceeds scheduler domain cpu capacity {}",
             cpu_id,
-            platform::MAX_CPUS
+            MAX_CPUS
         );
 
         if self.core(cpu_id).is_some() {
@@ -205,14 +220,14 @@ impl Scheduler {
             expected
         );
 
-        let platform_cpu_id = platform::current_platform_cpu_id();
+        let platform_cpu_id = current_platform_cpu_id();
         let core = self.build_core(cpu_id, platform_cpu_id);
         self.cores[cpu_id].store(Box::into_raw(core), Ordering::Release);
         self.num_cores();
     }
 
     fn register_task(&self, task: TaskHandle) -> u64 {
-        if platform::current_is_in_interrupt() {
+        if current_is_in_interrupt() {
             panic!("attempted to register task from interrupt context");
         }
 
@@ -235,7 +250,7 @@ impl Scheduler {
     }
 
     fn register_task_no_reap(&self, task: TaskHandle) -> u64 {
-        if platform::current_is_in_interrupt() {
+        if current_is_in_interrupt() {
             panic!("attempted to register task from interrupt context");
         }
 
@@ -250,12 +265,12 @@ impl Scheduler {
 
     #[inline(always)]
     pub fn reap_retired_tasks(&self) {
-        if platform::current_is_in_interrupt() {
+        if current_is_in_interrupt() {
             return;
         }
 
         self.all_tasks.reap_retired();
-        reclaim::drain();
+        drain();
     }
 
     #[inline(always)]
@@ -297,9 +312,9 @@ impl Scheduler {
     }
 
     pub(crate) fn kick_remote_core(&self, cpu: usize) {
-        let current = platform::current_percpu();
+        let current = current_percpu();
         if cpu == current.cpu_id as usize {
-            if platform::current_is_in_interrupt() {
+            if current_is_in_interrupt() {
                 current.local_schedule_pending
                     .store(true, Ordering::Relaxed);
             }
@@ -310,7 +325,7 @@ impl Scheduler {
         }
 
         if let Some(core) = self.core(cpu) {
-            let _ = platform::send_ipi(core.platform_cpu_id, platform::scheduler_ipi_vector());
+            let _ = send_ipi(core.platform_cpu_id, scheduler_ipi_vector());
         }
     }
 
@@ -332,9 +347,9 @@ impl Scheduler {
 
     pub fn get_local_current_task(&self) -> Option<TaskHandle> {
         loop {
-            let cpu_id = platform::current_cpu_id();
+            let cpu_id = current_cpu_id();
             let task = self.get_current_task(cpu_id);
-            if platform::current_cpu_id() == cpu_id {
+            if current_cpu_id() == cpu_id {
                 return task;
             }
         }
@@ -390,8 +405,8 @@ impl Scheduler {
         if update.sched_state() == SchedState::Blocked {
             self.commit_pending_migration(
                 &mut update,
-                platform::current_cpu_id(),
-                platform::cycle_counter(),
+                current_cpu_id(),
+                cycle_counter(),
             );
         }
         let target_cpu = update.target_cpu();
@@ -411,7 +426,7 @@ impl Scheduler {
     }
 
     pub fn park_current(&self) {
-        if !platform::interrupts_enabled() || platform::current_is_in_interrupt() {
+        if !interrupts_enabled() || current_is_in_interrupt() {
             panic!("cannot park in interrupt context");
         }
         let Some(current) = self.get_local_current_task() else {
@@ -423,7 +438,7 @@ impl Scheduler {
             }
             yield_now();
         };
-        let cpu_id = platform::current_cpu_id();
+        let cpu_id = current_cpu_id();
         if self
             .core(cpu_id)
             .is_some_and(|core| TaskHandle::ptr_eq(&current, &core.idle_task))
@@ -450,7 +465,7 @@ impl Scheduler {
         let access = &mut local.access;
         let cpu_id = access.cpu_id();
         let core = self.core(cpu_id)?;
-        let now_cycles = platform::cycle_counter();
+        let now_cycles = cycle_counter();
         let previous_present = local.current.as_ref().map(|_| ());
         let previous_is_idle = local
             .current
@@ -625,17 +640,17 @@ impl Scheduler {
         }
         self.restore_thread_local_storage(&next);
         if next.tls_thread_pointer.load(Ordering::Relaxed) != 0 {
-            tls::CURRENT_PROCESS_ID.set(selected_pid);
+            CURRENT_PROCESS_ID.set(selected_pid);
         }
-        unsafe { platform::restore_task_context(selected_context.as_ref().unwrap(), state) };
-        platform::restore_fpu_state(selected_fpu.as_ref().unwrap());
+        unsafe { restore_task_context(selected_context.as_ref().unwrap(), state) };
+        restore_fpu_state(selected_fpu.as_ref().unwrap());
         core.current_is_idle
             .store(TaskHandle::ptr_eq(&next, &core.idle_task), Ordering::Release);
         core.current_task_id
             .store(next.task_id(), Ordering::Release);
         #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-        if crate::benchmarking::scheduler_wake::ORDER_TASK.load(Ordering::Acquire) == next.task_id() {
-            crate::benchmarking::scheduler_wake::ORDER_SELECTED.store(true, Ordering::Release);
+        if ORDER_TASK.load(Ordering::Acquire) == next.task_id() {
+            ORDER_SELECTED.store(true, Ordering::Release);
         }
         local.current = Some(next);
         if let Some(prev) = previous.as_ref() {
@@ -722,11 +737,11 @@ impl Scheduler {
 
         // SAFETY: kernel tasks retain their KernelTls allocation in TaskInner
         // for as long as this thread pointer can be scheduled.
-        unsafe { tls::activate(thread_pointer) };
+        unsafe { activate(thread_pointer) };
     }
 
     pub fn maybe_balance(&self) {
-        let current_tick = platform::timer_tick_count();
+        let current_tick = timer_tick_count();
         self.domains.maybe_balance(current_tick);
     }
 
@@ -774,10 +789,10 @@ impl Scheduler {
 #[inline(never)]
 pub(crate) unsafe extern "C" fn irq_return_tail(
     state: *mut State,
-    current: &'static crate::structs::per_cpu::PerCpu,
+    current: &'static PerCpu,
 ) {
     if !current.soft_irq_queue.is_empty() {
-        crate::idt::interrupt_impl::drain_softirqs();
+        drain_softirqs();
     }
     if !KERNEL_INITIALIZED.load(Ordering::Relaxed) {
         return;
@@ -787,13 +802,13 @@ pub(crate) unsafe extern "C" fn irq_return_tail(
     let yield_pending = current.yield_reschedule_pending.load(Ordering::Relaxed);
     if !timer_pending && !yield_pending {
         if !current.local_schedule_pending.load(Ordering::Relaxed) {
-        return;
-    }
+            return;
+        }
         if !scheduler().cpu_is_idle(current.cpu_id as usize) {
             current.local_schedule_pending.store(false, Ordering::Relaxed);
-        return;
+            return;
+        }
     }
-}
 
     let _guard = InterruptGuard::for_irq();
     let scheduler = scheduler();
@@ -818,23 +833,23 @@ pub(crate) unsafe extern "C" fn irq_return_tail(
     current.yield_reschedule_pending.store(false, Ordering::Relaxed);
     current.local_schedule_pending.store(false, Ordering::Relaxed);
 
-    let stopwatch = timer_pending.then(crate::structs::stopwatch::Stopwatch::start);
+    let stopwatch = timer_pending.then(Stopwatch::start);
     let previous = unsafe { scheduler.schedule_next(&mut local, state) };
     if let Some(stopwatch) = stopwatch {
         let elapsed = stopwatch.elapsed_nanos() as usize;
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            crate::arch::x86::drivers::timer_driver::TIMER_TIME_SCHED
+            TIMER_TIME_SCHED
                 .get()
                 .fetch_add(elapsed, Ordering::Relaxed);
         }
         #[cfg(target_arch = "aarch64")]
         {
-            let cpu = platform::current_cpu_id();
-            crate::arch::aarch64::timer::TIMER_TIME_SCHED[cpu]
+            let cpu = current_cpu_id();
+            timer::TIMER_TIME_SCHED[cpu]
                 .fetch_add(elapsed, Ordering::Relaxed);
             if previous.is_some() {
-                crate::arch::aarch64::timer::PER_CORE_SWITCHES[cpu]
+                PER_CORE_SWITCHES[cpu]
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -850,13 +865,13 @@ pub(crate) unsafe extern "C" fn irq_return_tail(
 pub(crate) extern "C" fn ipi_handler(
     _: u32,
     _: u32,
-    _: &mut kernel_types::irq::IrqFrame,
-    _: kernel_types::irq::IrqBorrowedHandle,
+    _: &mut IrqFrame,
+    _: IrqBorrowedHandle,
     _: usize,
 ) -> bool {
-    crate::idt::interrupt_impl::run_irq_maintenance();
+    run_irq_maintenance();
     if KERNEL_INITIALIZED.load(Ordering::Relaxed) {
-        platform::current_percpu()
+        current_percpu()
             .local_schedule_pending
             .store(true, Ordering::Relaxed);
     }
@@ -867,12 +882,12 @@ pub(crate) extern "C" fn ipi_handler(
 pub(crate) extern "C" fn yield_interrupt(
     _: u32,
     _: u32,
-    _: &mut kernel_types::irq::IrqFrame,
-    _: kernel_types::irq::IrqBorrowedHandle,
+    _: &mut IrqFrame,
+    _: IrqBorrowedHandle,
     _: usize,
 ) -> bool {
     if KERNEL_INITIALIZED.load(Ordering::Relaxed) {
-        platform::current_percpu()
+        current_percpu()
             .yield_reschedule_pending
             .store(true, Ordering::Relaxed);
     }

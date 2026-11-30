@@ -1,5 +1,7 @@
 use core::arch::asm;
-use core::fmt;
+use core::fmt::{Debug, Formatter, Result};
+use core::mem::MaybeUninit;
+use core::ptr::write;
 use x86_64::VirtAddr;
 use x86_64::registers::rflags::RFlags;
 use x86_64::structures::gdt::SegmentSelector;
@@ -8,14 +10,14 @@ use x86_64::structures::idt::InterruptStackFrame;
 #[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct FpuState {
-    area: core::mem::MaybeUninit<[u8; 512]>,
+    area: MaybeUninit<[u8; 512]>,
 }
 
 impl FpuState {
     /// Capture the default FX state while preserving the current CPU state.
     pub fn new() -> Self {
-        let mut current = FpuState { area: core::mem::MaybeUninit::zeroed() };
-        let mut init = FpuState { area: core::mem::MaybeUninit::zeroed() };
+        let mut current = FpuState { area: MaybeUninit::zeroed() };
+        let mut init = FpuState { area: MaybeUninit::zeroed() };
 
         unsafe {
             asm!(
@@ -173,7 +175,7 @@ impl State {
     }
     #[inline(always)]
     pub unsafe extern "C" fn restore(&self, state: *mut State) { unsafe {
-        core::ptr::write(state, *self);
+        write(state, *self);
     }}
     #[inline(always)]
     pub fn into_interrupt_stack_frame(self) -> InterruptStackFrame {
@@ -186,8 +188,8 @@ impl State {
         )
     }
 }
-impl fmt::Debug for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for State {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.debug_struct("State")
             .field("rax", &format_args!("0x{:016x}", self.rax))
             .field("rcx", &format_args!("0x{:016x}", self.rcx))

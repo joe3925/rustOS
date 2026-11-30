@@ -1,11 +1,14 @@
+use core::arch::asm;
 use crate::arch::{
     AddressSpaceRoot, PageFlags, PagingPlatform, PhysAddr, PlatformInfo, TranslatedBlock, VirtAddr,
 };
 use crate::port::PortAccess;
 use crate::status::{PageMapError, PageMapFailure};
+use x86_64::instructions::port::Port;
+use x86_64::structures::paging::{PageTableFlags, Size1GiB, Size2MiB, Size4KiB, page};
+use x86_64::structures::paging::mapper::MapToError;
 #[cfg(any(test, feature = "hosted-tests"))]
 use x86_64::structures::paging::PageSize;
-use x86_64::structures::paging::{PageTableFlags, Size1GiB, Size2MiB, Size4KiB};
 
 pub struct Platform;
 
@@ -18,7 +21,7 @@ impl PlatformInfo for Platform {
         let lo: u32;
         let hi: u32;
         unsafe {
-            core::arch::asm!(
+            asm!(
                 "rdtsc",
                 out("eax") lo,
                 out("edx") hi,
@@ -59,42 +62,42 @@ fn sys_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
 impl PortAccess for Platform {
     #[inline]
     unsafe fn read_u8(port: u16) -> u8 {
-        let mut port = x86_64::instructions::port::Port::<u8>::new(port);
+        let mut port = Port::<u8>::new(port);
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe { port.read() }
     }
 
     #[inline]
     unsafe fn read_u16(port: u16) -> u16 {
-        let mut port = x86_64::instructions::port::Port::<u16>::new(port);
+        let mut port = Port::<u16>::new(port);
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe { port.read() }
     }
 
     #[inline]
     unsafe fn read_u32(port: u16) -> u32 {
-        let mut port = x86_64::instructions::port::Port::<u32>::new(port);
+        let mut port = Port::<u32>::new(port);
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe { port.read() }
     }
 
     #[inline]
     unsafe fn write_u8(port: u16, value: u8) {
-        let mut port = x86_64::instructions::port::Port::<u8>::new(port);
+        let mut port = Port::<u8>::new(port);
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe { port.write(value) }
     }
 
     #[inline]
     unsafe fn write_u16(port: u16, value: u16) {
-        let mut port = x86_64::instructions::port::Port::<u16>::new(port);
+        let mut port = Port::<u16>::new(port);
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe { port.write(value) }
     }
 
     #[inline]
     unsafe fn write_u32(port: u16, value: u32) {
-        let mut port = x86_64::instructions::port::Port::<u32>::new(port);
+        let mut port = Port::<u32>::new(port);
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe { port.write(value) }
     }
@@ -136,37 +139,37 @@ impl From<PageFlags> for PageTableFlags {
     }
 }
 
-impl From<x86_64::structures::paging::mapper::MapToError<Size4KiB>> for PageMapError {
-    fn from(e: x86_64::structures::paging::mapper::MapToError<Size4KiB>) -> Self {
+impl From<MapToError<Size4KiB>> for PageMapError {
+    fn from(e: MapToError<Size4KiB>) -> Self {
         PageMapError::Page4KiB(PageMapFailure::from(e))
     }
 }
 
-impl From<x86_64::structures::paging::mapper::MapToError<Size2MiB>> for PageMapError {
-    fn from(e: x86_64::structures::paging::mapper::MapToError<Size2MiB>) -> Self {
+impl From<MapToError<Size2MiB>> for PageMapError {
+    fn from(e: MapToError<Size2MiB>) -> Self {
         PageMapError::Page2MiB(PageMapFailure::from(e))
     }
 }
 
-impl From<x86_64::structures::paging::mapper::MapToError<Size1GiB>> for PageMapError {
-    fn from(e: x86_64::structures::paging::mapper::MapToError<Size1GiB>) -> Self {
+impl From<MapToError<Size1GiB>> for PageMapError {
+    fn from(e: MapToError<Size1GiB>) -> Self {
         PageMapError::Page1GiB(PageMapFailure::from(e))
     }
 }
 
-impl<S> From<x86_64::structures::paging::mapper::MapToError<S>> for PageMapFailure
+impl<S> From<MapToError<S>> for PageMapFailure
 where
-    S: x86_64::structures::paging::page::PageSize,
+    S: page::PageSize,
 {
-    fn from(e: x86_64::structures::paging::mapper::MapToError<S>) -> Self {
+    fn from(e: MapToError<S>) -> Self {
         match e {
-            x86_64::structures::paging::mapper::MapToError::FrameAllocationFailed => {
+            MapToError::FrameAllocationFailed => {
                 PageMapFailure::FrameAllocationFailed
             }
-            x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_) => {
+            MapToError::PageAlreadyMapped(_) => {
                 PageMapFailure::PageAlreadyMapped
             }
-            x86_64::structures::paging::mapper::MapToError::ParentEntryHugePage => {
+            MapToError::ParentEntryHugePage => {
                 PageMapFailure::ParentEntryHugePage
             }
         }

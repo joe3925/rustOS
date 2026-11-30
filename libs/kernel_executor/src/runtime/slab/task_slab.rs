@@ -1,8 +1,9 @@
+use core::hint::{cold_path, spin_loop};
+use core::ptr::eq;
 use crate::global_async::GlobalAsyncExecutor;
 use crate::growable_slab::{GrowableSlab, MAX_LOCAL_SLOTS, SLAB_GENERATION_MASK, SlabHandle};
-use crate::platform::ExecutorPlatform;
+use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, with_executor_local};
 use crate::sync::atomic::{AtomicUsize, Ordering};
-
 use super::config::{SlabConfig, SlabConfigBuilder};
 use super::constants::{MAX_SLOTS_PER_SHARD, MIN_SLOTS_PER_SHARD, NUM_SHARDS};
 use super::ptr::{decode_slab_task_ptr, encode_slab_task_ptr};
@@ -57,7 +58,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
         if E::in_interrupt_context() {
             self.allocate_with_refs::<false>(1, None).map(|(handle, _)| handle)
         } else {
-            crate::platform::with_executor_local::<E, _>(|local| {
+            with_executor_local::<E, _>(|local| {
                 self.allocate_with_refs::<false>(1, Some(local)).map(|(handle, _)| handle)
             })
         }
@@ -67,7 +68,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
     pub(crate) fn allocate_with_refs<const GLOBAL: bool>(
         &self,
         refs: u32,
-        local: Option<&crate::platform::ExecutorThreadLocal<E>>,
+        local: Option<&ExecutorThreadLocal<E>>,
     ) -> Option<(SlotHandle, &TaskSlot)> {
         assert!(refs != 0 && refs <= REF_MASK);
         let (handle, slot) = if local.is_some()
@@ -75,7 +76,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
                 || GlobalAsyncExecutor::<E>::global()
                     .task_table
                     .get()
-                    .is_some_and(|table| core::ptr::eq(table, self)))
+                    .is_some_and(|table| eq(table, self)))
         {
             unsafe { self.slab.reserve_cached(local.unwrap(), 0, 8)? }
         } else {
@@ -147,7 +148,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
             ) {
                 Ok(_) => return true,
                 Err(next) if unpack_gen(next) != expected_gen => return false,
-                Err(_) => core::hint::spin_loop(),
+                Err(_) => spin_loop(),
             }
         }
     }
@@ -223,7 +224,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
                     return;
                 }
                 Err(next) if unpack_gen(next) != expected_gen => return,
-                Err(_) => core::hint::spin_loop(),
+                Err(_) => spin_loop(),
             }
         }
     }
@@ -257,7 +258,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
         unsafe {
             if GlobalAsyncExecutor::<E>::global().task_table
                 .get()
-                .is_some_and(|table| core::ptr::eq(table, self))
+                .is_some_and(|table| eq(table, self))
             {
                 let _ = self.slab.release_cached(handle, 0, 8);
             } else {
@@ -275,7 +276,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
         if !self.has_retired() {
             return;
         }
-        core::hint::cold_path();
+        cold_path();
         let mut retired = self.retired_head.swap(0, Ordering::Acquire);
         while retired != 0 {
             let (shard, local, generation) =

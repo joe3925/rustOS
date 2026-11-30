@@ -1,13 +1,9 @@
 use alloc::string::String;
-use core::fmt;
-
-use kernel_types::arch::VirtAddr;
-use kernel_types::error::{
-    BacktraceStatus as SharedBacktraceStatus, ErrorBacktrace, ErrorKind, KernelError,
-};
-
+use core::fmt::Arguments;
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::profiling::backtrace::{Backtrace, BacktraceStatus};
+use kernel_types::arch::VirtAddr;
+use kernel_types::error::{ErrorBacktrace, ErrorKind, KernelError, MAX_ERROR_BACKTRACE_DEPTH};
 
 pub(crate) fn error<K>(kind: K) -> KernelError
 where
@@ -17,7 +13,7 @@ where
 }
 
 #[track_caller]
-pub(crate) fn error_with_message<K>(kind: K, message: fmt::Arguments<'_>) -> KernelError
+pub(crate) fn error_with_message<K>(kind: K, message: Arguments<'_>) -> KernelError
 where
     K: Into<ErrorKind>,
 {
@@ -36,7 +32,7 @@ pub(crate) fn capture() -> ErrorBacktrace {
 }
 
 fn shared_backtrace(backtrace: Backtrace) -> ErrorBacktrace {
-    let mut frames = [0usize; kernel_types::error::MAX_ERROR_BACKTRACE_DEPTH];
+    let mut frames = [0usize; MAX_ERROR_BACKTRACE_DEPTH];
     let depth = backtrace.frames().len().min(frames.len());
     for (output, frame) in frames.iter_mut().zip(backtrace.frames()).take(depth) {
         *output = frame.instruction_pointer().as_u64() as usize;
@@ -45,38 +41,38 @@ fn shared_backtrace(backtrace: Backtrace) -> ErrorBacktrace {
     let source = backtrace.status();
     let mut bits = 0;
     for (source_flag, shared_flag) in [
-        (BacktraceStatus::TRUNCATED, SharedBacktraceStatus::TRUNCATED),
+        (BacktraceStatus::TRUNCATED, kernel_types::error::BacktraceStatus::TRUNCATED),
         (
             BacktraceStatus::NO_UNWIND_INFO,
-            SharedBacktraceStatus::NO_UNWIND_INFO,
+            kernel_types::error::BacktraceStatus::NO_UNWIND_INFO,
         ),
         (
             BacktraceStatus::BAD_STACK_READ,
-            SharedBacktraceStatus::BAD_STACK_READ,
+            kernel_types::error::BacktraceStatus::BAD_STACK_READ,
         ),
         (
             BacktraceStatus::BAD_UNWIND_INFO,
-            SharedBacktraceStatus::BAD_UNWIND_INFO,
+            kernel_types::error::BacktraceStatus::BAD_UNWIND_INFO,
         ),
         (
             BacktraceStatus::UNSUPPORTED_OPERATION,
-            SharedBacktraceStatus::UNSUPPORTED_OPERATION,
+            kernel_types::error::BacktraceStatus::UNSUPPORTED_OPERATION,
         ),
         (
             BacktraceStatus::LEAF_FALLBACK,
-            SharedBacktraceStatus::LEAF_FALLBACK,
+            kernel_types::error::BacktraceStatus::LEAF_FALLBACK,
         ),
         (
             BacktraceStatus::UNKNOWN_FRAME,
-            SharedBacktraceStatus::UNKNOWN_FRAME,
+            kernel_types::error::BacktraceStatus::UNKNOWN_FRAME,
         ),
         (
             BacktraceStatus::STACK_BOUNDS_MISSING,
-            SharedBacktraceStatus::STACK_BOUNDS_MISSING,
+            kernel_types::error::BacktraceStatus::STACK_BOUNDS_MISSING,
         ),
         (
             BacktraceStatus::MODULE_LOOKUP_UNAVAILABLE,
-            SharedBacktraceStatus::MODULE_LOOKUP_UNAVAILABLE,
+            kernel_types::error::BacktraceStatus::MODULE_LOOKUP_UNAVAILABLE,
         ),
     ] {
         if source.contains(source_flag) {
@@ -84,7 +80,7 @@ fn shared_backtrace(backtrace: Backtrace) -> ErrorBacktrace {
         }
     }
 
-    ErrorBacktrace::from_frames(&frames[..depth], SharedBacktraceStatus::from_bits(bits))
+    ErrorBacktrace::from_frames(&frames[..depth], kernel_types::error::BacktraceStatus::from_bits(bits))
 }
 
 #[unsafe(no_mangle)]

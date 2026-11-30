@@ -1,9 +1,12 @@
 use alloc::alloc::{Layout, alloc, dealloc};
-use core::ptr;
+use core::fmt;
+use core::array::from_fn;
+use core::fmt::{Debug, Formatter};
+use core::hint::spin_loop;
+use core::ptr::drop_in_place;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use portable_atomic::AtomicU128;
-
 use crate::state_map::AtomicStateMap;
+use portable_atomic::AtomicU128;
 
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("SparseRangeRadix requires 64-bit pointers");
@@ -155,7 +158,7 @@ impl AtomicRangeEntry {
             let adjusted = i32::from(occupancy) + delta;
             assert!(adjusted >= 0);
             if adjusted > u16::MAX as i32 {
-                core::hint::spin_loop();
+                spin_loop();
                 continue;
             }
             let next = if adjusted == 0 {
@@ -186,7 +189,7 @@ struct RangeRadixNode {
 impl RangeRadixNode {
     fn new(full: bool) -> Self {
         Self {
-            entries: core::array::from_fn(|_| {
+            entries: from_fn(|_| {
                 AtomicRangeEntry::new(if full {
                     RangeEntry::Full
                 } else {
@@ -223,8 +226,8 @@ pub struct SparseRangeRadix {
     levels: u8,
 }
 
-impl core::fmt::Debug for SparseRangeRadix {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for SparseRangeRadix {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("SparseRangeRadix")
             .field("units", &self.units)
             .field("levels", &self.levels)
@@ -915,13 +918,13 @@ unsafe fn free_child(ptr: *mut (), terminal: bool) {
     if terminal {
         let ptr = ptr as *mut RangeTerminalNode;
         unsafe {
-            ptr::drop_in_place(ptr);
+            drop_in_place(ptr);
             dealloc(ptr.cast(), Layout::new::<RangeTerminalNode>());
         }
     } else {
         let ptr = ptr as *mut RangeRadixNode;
         unsafe {
-            ptr::drop_in_place(ptr);
+            drop_in_place(ptr);
             dealloc(ptr.cast(), Layout::new::<RangeRadixNode>());
         }
     }

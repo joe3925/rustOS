@@ -1,35 +1,35 @@
 use proc_macro::TokenStream;
-use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::format_ident;
-use quote::quote;
-use syn::Data;
-use syn::DeriveInput;
-use syn::parse::{Parse, ParseStream};
-use syn::visit::Visit;
+use proc_macro2::Span;
+use quote::{format_ident, quote};
+use std::collections::BTreeSet;
 use syn::{
-    FnArg, GenericParam, ImplItemFn, ItemFn, Pat, ReturnType, Token, Type, WhereClause,
-    parse_macro_input,
+    Attribute, Data, DeriveInput, Error, FnArg, GenericParam, Generics, ImplItemFn, ItemFn, Pat,
+    ReturnType, Signature, Token, Type, TypePath, WhereClause, WherePredicate, parse2,
+    parse_macro_input, parse_quote, parse_str, visit,
 };
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
+use syn::visit::Visit;
 
 #[derive(Default)]
 struct GenericUseCollector {
-    idents: std::collections::BTreeSet<String>,
-    lifetimes: std::collections::BTreeSet<String>,
+    idents: BTreeSet<String>,
+    lifetimes: BTreeSet<String>,
 }
 
 impl<'ast> Visit<'ast> for GenericUseCollector {
-    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+    fn visit_type_path(&mut self, node: &'ast TypePath) {
         for segment in &node.path.segments {
             self.idents.insert(segment.ident.to_string());
         }
-        syn::visit::visit_type_path(self, node);
+        visit::visit_type_path(self, node);
     }
 
     fn visit_path(&mut self, node: &'ast syn::Path) {
         for segment in &node.segments {
             self.idents.insert(segment.ident.to_string());
         }
-        syn::visit::visit_path(self, node);
+        visit::visit_path(self, node);
     }
 
     fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
@@ -82,7 +82,7 @@ impl Parse for RequestViewArgs {
     }
 }
 
-fn request_view_attrs(attrs: &[syn::Attribute]) -> syn::Result<Vec<RequestViewSpec>> {
+fn request_view_attrs(attrs: &[Attribute]) -> syn::Result<Vec<RequestViewSpec>> {
     let mut specs = Vec::new();
 
     for attr in attrs {
@@ -111,7 +111,7 @@ fn request_view_attrs(attrs: &[syn::Attribute]) -> syn::Result<Vec<RequestViewSp
 fn where_predicates(
     base: Option<&WhereClause>,
     extra: Option<&WhereClause>,
-) -> Vec<syn::WherePredicate> {
+) -> Vec<WherePredicate> {
     let mut predicates = Vec::new();
 
     if let Some(where_clause) = base {
@@ -124,7 +124,7 @@ fn where_predicates(
     predicates
 }
 
-fn check_where_clause(predicates: &[syn::WherePredicate]) -> TokenStream2 {
+fn check_where_clause(predicates: &[WherePredicate]) -> proc_macro2::TokenStream {
     if predicates.is_empty() {
         quote! {}
     } else {
@@ -138,20 +138,20 @@ fn collect_type_uses(ty: &Type) -> GenericUseCollector {
     collector
 }
 
-fn collect_predicate_uses(predicate: &syn::WherePredicate) -> GenericUseCollector {
+fn collect_predicate_uses(predicate: &WherePredicate) -> GenericUseCollector {
     let mut collector = GenericUseCollector::default();
     collector.visit_where_predicate(predicate);
     collector
 }
 
 fn original_generic_names(
-    generics: &syn::Generics,
+    generics: &Generics,
 ) -> (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeSet<String>,
+    BTreeSet<String>,
+    BTreeSet<String>,
 ) {
-    let mut idents = std::collections::BTreeSet::new();
-    let mut lifetimes = std::collections::BTreeSet::new();
+    let mut idents = BTreeSet::new();
+    let mut lifetimes = BTreeSet::new();
 
     for param in &generics.params {
         match param {
@@ -171,18 +171,18 @@ fn original_generic_names(
 }
 
 fn filtered_impl_generics_and_predicates(
-    generics: &syn::Generics,
+    generics: &Generics,
     source: &Type,
-    predicates: &[syn::WherePredicate],
-) -> (TokenStream2, Vec<syn::WherePredicate>) {
+    predicates: &[WherePredicate],
+) -> (proc_macro2::TokenStream, Vec<WherePredicate>) {
     let source_uses = collect_type_uses(source);
     let (generic_idents, generic_lifetimes) = original_generic_names(generics);
-    let used_idents: std::collections::BTreeSet<_> = source_uses
+    let used_idents: BTreeSet<_> = source_uses
         .idents
         .intersection(&generic_idents)
         .cloned()
         .collect();
-    let used_lifetimes: std::collections::BTreeSet<_> = source_uses
+    let used_lifetimes: BTreeSet<_> = source_uses
         .lifetimes
         .intersection(&generic_lifetimes)
         .cloned()
@@ -212,9 +212,9 @@ fn filtered_impl_generics_and_predicates(
         .iter()
         .filter(|predicate| {
             let uses = collect_predicate_uses(predicate);
-            let predicate_generic_idents: std::collections::BTreeSet<_> =
+            let predicate_generic_idents: BTreeSet<_> =
                 uses.idents.intersection(&generic_idents).collect();
-            let predicate_generic_lifetimes: std::collections::BTreeSet<_> =
+            let predicate_generic_lifetimes: BTreeSet<_> =
                 uses.lifetimes.intersection(&generic_lifetimes).collect();
 
             predicate_generic_idents
@@ -232,14 +232,14 @@ fn filtered_impl_generics_and_predicates(
 
 fn request_view_case_items(
     ident: &syn::Ident,
-    generics: &syn::Generics,
+    generics: &Generics,
     spec: &RequestViewSpec,
     index: usize,
-) -> (syn::Ident, TokenStream2) {
+) -> (syn::Ident, proc_macro2::TokenStream) {
     let mut generics_with_data = generics.clone();
     generics_with_data
         .params
-        .insert(0, syn::parse_quote!('__request_payload_data));
+        .insert(0, parse_quote!('__request_payload_data));
     let (impl_generics_with_data, _, _) = generics_with_data.split_for_impl();
     let (impl_generics, ty_generics, base_where_clause) = generics.split_for_impl();
 
@@ -358,14 +358,14 @@ fn request_view_case_items(
 
 fn request_into_case_items(
     ident: &syn::Ident,
-    generics: &syn::Generics,
+    generics: &Generics,
     spec: &RequestViewSpec,
     index: usize,
-) -> (syn::Ident, TokenStream2) {
+) -> (syn::Ident, proc_macro2::TokenStream) {
     let mut generics_with_data = generics.clone();
     generics_with_data
         .params
-        .insert(0, syn::parse_quote!('__request_payload_data));
+        .insert(0, parse_quote!('__request_payload_data));
     let (impl_generics_with_data, _, _) = generics_with_data.split_for_impl();
     let (impl_generics, ty_generics, base_where_clause) = generics.split_for_impl();
 
@@ -466,7 +466,7 @@ fn request_into_case_items(
     (case_ident, items)
 }
 
-fn repr_kinds(attrs: &[syn::Attribute]) -> Vec<String> {
+fn repr_kinds(attrs: &[Attribute]) -> Vec<String> {
     let mut out = Vec::new();
 
     for attr in attrs {
@@ -485,7 +485,7 @@ fn repr_kinds(attrs: &[syn::Attribute]) -> Vec<String> {
     out
 }
 
-fn has_struct_layout_repr(attrs: &[syn::Attribute]) -> bool {
+fn has_struct_layout_repr(attrs: &[Attribute]) -> bool {
     let reprs = repr_kinds(attrs);
 
     for repr in reprs {
@@ -497,7 +497,7 @@ fn has_struct_layout_repr(attrs: &[syn::Attribute]) -> bool {
     false
 }
 
-fn has_enum_layout_repr(attrs: &[syn::Attribute]) -> bool {
+fn has_enum_layout_repr(attrs: &[Attribute]) -> bool {
     let reprs = repr_kinds(attrs);
 
     for repr in reprs {
@@ -524,7 +524,7 @@ pub fn derive_request_payload(input: TokenStream) -> TokenStream {
 
     let needs_ffi_safe = match &input.data {
         Data::Union(_) => {
-            return syn::Error::new_spanned(
+            return Error::new_spanned(
                 &input.ident,
                 "RequestPayload derive does not support unions",
             )
@@ -577,15 +577,15 @@ pub fn derive_request_payload(input: TokenStream) -> TokenStream {
     let mut generics_with_data = generics.clone();
     generics_with_data
         .params
-        .insert(0, syn::parse_quote!('__request_payload_data));
+        .insert(0, parse_quote!('__request_payload_data));
     let (impl_generics_with_data, _, _) = generics_with_data.split_for_impl();
-    let mut where_clause_with_data = where_clause.cloned().unwrap_or_else(|| syn::WhereClause {
-        where_token: syn::parse_quote!(where),
-        predicates: syn::punctuated::Punctuated::new(),
+    let mut where_clause_with_data = where_clause.cloned().unwrap_or_else(|| WhereClause {
+        where_token: parse_quote!(where),
+        predicates: Punctuated::new(),
     });
     where_clause_with_data
         .predicates
-        .push(syn::parse_quote!(Self: '__request_payload_data));
+        .push(parse_quote!(Self: '__request_payload_data));
 
     let shared_view_method = if shared_case_idents.is_empty() {
         quote! {}
@@ -743,7 +743,7 @@ pub fn derive_request_payload(input: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
     if !args.is_empty() {
-        return syn::Error::new(
+        return Error::new(
             Span::call_site(),
             "#[request_handler] does not accept arguments",
         )
@@ -751,8 +751,8 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
         .into();
     }
 
-    let input2 = TokenStream2::from(input);
-    if let Ok(mut func) = syn::parse2::<ItemFn>(input2.clone()) {
+    let input2 = proc_macro2::TokenStream::from(input);
+    if let Ok(mut func) = parse2::<ItemFn>(input2.clone()) {
         if let Err(e) = validate_function(&func.sig) {
             return e.to_compile_error().into();
         }
@@ -760,7 +760,7 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
         return transform_function(&mut func).into();
     }
 
-    if let Ok(mut func) = syn::parse2::<ImplItemFn>(input2) {
+    if let Ok(mut func) = parse2::<ImplItemFn>(input2) {
         if let Err(e) = validate_function(&func.sig) {
             return e.to_compile_error().into();
         }
@@ -768,7 +768,7 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
         return transform_impl_function(&mut func).into();
     }
 
-    syn::Error::new(
+    Error::new(
         Span::call_site(),
         "#[request_handler] expects a free function or associated function",
     )
@@ -785,23 +785,23 @@ fn type_is_mut_ref(ty: &Type) -> bool {
     }
 }
 
-fn validate_function(sig: &syn::Signature) -> syn::Result<()> {
+fn validate_function(sig: &Signature) -> syn::Result<()> {
     if sig.asyncness.is_none() {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             sig.fn_token,
             "#[request_handler] expects an async fn",
         ));
     }
 
     if let Some(abi) = &sig.abi {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             abi,
             "#[request_handler] applies the ABI automatically; remove the explicit 'extern' declaration",
         ));
     }
 
     if let Some(variadic) = &sig.variadic {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             variadic,
             "#[request_handler] does not support variadic parameters",
         ));
@@ -811,7 +811,7 @@ fn validate_function(sig: &syn::Signature) -> syn::Result<()> {
         FnArg::Typed(pat_ty) => type_is_mut_ref(&pat_ty.ty),
         FnArg::Receiver(_) => false,
     }) {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             sig,
             "#[request_handler] requires a mutable typed request parameter",
         ));
@@ -820,7 +820,7 @@ fn validate_function(sig: &syn::Signature) -> syn::Result<()> {
     for input in &sig.inputs {
         match input {
             FnArg::Receiver(rec) => {
-                return Err(syn::Error::new_spanned(
+                return Err(Error::new_spanned(
                     rec,
                     "#[request_handler] only supports free functions (no self receiver)",
                 ));
@@ -834,14 +834,14 @@ fn validate_function(sig: &syn::Signature) -> syn::Result<()> {
                     if type_is_arc(&ty_ref.elem) {
                         continue;
                     }
-                    return Err(syn::Error::new_spanned(
+                    return Err(Error::new_spanned(
                         ty_ref,
                         "#[request_handler] only permits &Arc<T>, &mut TypedRequest, and owned parameters",
                     ));
                 }
 
                 if !matches!(*pat_ty.pat, Pat::Ident(_)) {
-                    return Err(syn::Error::new_spanned(
+                    return Err(Error::new_spanned(
                         &pat_ty.pat,
                         "#[request_handler] parameters must be simple identifiers",
                     ));
@@ -852,18 +852,18 @@ fn validate_function(sig: &syn::Signature) -> syn::Result<()> {
 
     match &sig.output {
         ReturnType::Default => {
-            return Err(syn::Error::new_spanned(
+            return Err(Error::new_spanned(
                 sig,
                 "#[request_handler] function must return Result<DriverStep, KernelError>",
             ));
         }
         ReturnType::Type(_, ty) => {
-            let type_str = quote::quote!(#ty).to_string();
+            let type_str = quote!(#ty).to_string();
             if !type_str.contains("Result")
                 || !type_str.contains("DriverStep")
                 || !type_str.contains("KernelError")
             {
-                return Err(syn::Error::new_spanned(
+                return Err(Error::new_spanned(
                     ty,
                     "#[request_handler] function must return Result<DriverStep, KernelError>",
                 ));
@@ -874,7 +874,7 @@ fn validate_function(sig: &syn::Signature) -> syn::Result<()> {
     Ok(())
 }
 
-fn transform_function(func: &mut ItemFn) -> TokenStream2 {
+fn transform_function(func: &mut ItemFn) -> proc_macro2::TokenStream {
     let attrs = &func.attrs;
     let vis = &func.vis;
     let sig = &mut func.sig;
@@ -885,10 +885,10 @@ fn transform_function(func: &mut ItemFn) -> TokenStream2 {
 
     // Remove async keyword
     sig.asyncness = None;
-    sig.abi = Some(syn::parse_str("extern \"C\"").expect("Failed to parse C ABI"));
+    sig.abi = Some(parse_str("extern \"C\"").expect("Failed to parse C ABI"));
 
     // Set the return type to AbiFuture<Result<DriverStep, KernelError>>.
-    sig.output = syn::parse_quote!(
+    sig.output = parse_quote!(
         -> ::kernel_api::async_ffi::AbiFuture<
             Result<::kernel_api::pnp::DriverStep, ::kernel_api::error::KernelError>
         >
@@ -920,7 +920,7 @@ fn transform_function(func: &mut ItemFn) -> TokenStream2 {
     }
 }
 
-fn transform_impl_function(func: &mut ImplItemFn) -> TokenStream2 {
+fn transform_impl_function(func: &mut ImplItemFn) -> proc_macro2::TokenStream {
     let attrs = &func.attrs;
     let vis = &func.vis;
     let sig = &mut func.sig;
@@ -930,8 +930,8 @@ fn transform_impl_function(func: &mut ImplItemFn) -> TokenStream2 {
     let obj_expr = choose_object_id_expr(sig);
 
     sig.asyncness = None;
-    sig.abi = Some(syn::parse_str("extern \"C\"").expect("Failed to parse C ABI"));
-    sig.output = syn::parse_quote!(
+    sig.abi = Some(parse_str("extern \"C\"").expect("Failed to parse C ABI"));
+    sig.output = parse_quote!(
         -> ::kernel_api::async_ffi::AbiFuture<
             Result<::kernel_api::pnp::DriverStep, ::kernel_api::error::KernelError>
         >
@@ -963,7 +963,7 @@ fn transform_impl_function(func: &mut ImplItemFn) -> TokenStream2 {
     }
 }
 
-fn choose_object_id_expr(sig: &syn::Signature) -> TokenStream2 {
+fn choose_object_id_expr(sig: &Signature) -> proc_macro2::TokenStream {
     for arg in sig.inputs.iter() {
         let FnArg::Typed(pat_ty) = arg else { continue };
         let Pat::Ident(pat_ident) = &*pat_ty.pat else {
@@ -999,7 +999,7 @@ fn type_is_arc(ty: &Type) -> bool {
 #[proc_macro_attribute]
 pub fn exception_handler(args: TokenStream, input: TokenStream) -> TokenStream {
     if !args.is_empty() {
-        return syn::Error::new(
+        return Error::new(
             Span::call_site(),
             "#[exception_handler] does not accept arguments",
         )
@@ -1020,35 +1020,35 @@ fn validate_exception_handler(func: &ItemFn) -> syn::Result<()> {
     let sig = &func.sig;
 
     if sig.constness.is_some() {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             sig.constness,
             "#[exception_handler] does not support const functions",
         ));
     }
 
     if sig.asyncness.is_some() {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             sig.asyncness,
             "#[exception_handler] does not support async functions",
         ));
     }
 
     if !sig.generics.params.is_empty() || sig.generics.where_clause.is_some() {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             &sig.generics,
             "#[exception_handler] does not support generic functions",
         ));
     }
 
     if let Some(abi) = &sig.abi {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             abi,
             "#[exception_handler] applies the ABI automatically; remove the explicit 'extern' declaration",
         ));
     }
 
     if let Some(variadic) = &sig.variadic {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             variadic,
             "#[exception_handler] does not support variadic parameters",
         ));
@@ -1056,7 +1056,7 @@ fn validate_exception_handler(func: &ItemFn) -> syn::Result<()> {
 
     let param_count = sig.inputs.len();
     if param_count != 1 && param_count != 2 {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             &sig.inputs,
             "#[exception_handler] expects either (State) or (State, error_code)",
         ));
@@ -1064,7 +1064,7 @@ fn validate_exception_handler(func: &ItemFn) -> syn::Result<()> {
 
     for input in &sig.inputs {
         if let FnArg::Receiver(rec) = input {
-            return Err(syn::Error::new_spanned(
+            return Err(Error::new_spanned(
                 rec,
                 "#[exception_handler] only supports free functions (no self receiver)",
             ));
@@ -1072,21 +1072,21 @@ fn validate_exception_handler(func: &ItemFn) -> syn::Result<()> {
     }
 
     let Some(FnArg::Typed(state_arg)) = sig.inputs.first() else {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             &sig.inputs,
             "#[exception_handler] expects a State parameter",
         ));
     };
 
     if !matches!(*state_arg.pat, Pat::Ident(_)) {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             &state_arg.pat,
             "#[exception_handler] parameters must be simple identifiers",
         ));
     }
 
     if !type_is_exception_state(&state_arg.ty) {
-        return Err(syn::Error::new_spanned(
+        return Err(Error::new_spanned(
             &state_arg.ty,
             "#[exception_handler] first parameter must be State, &State, or &mut State",
         ));
@@ -1094,21 +1094,21 @@ fn validate_exception_handler(func: &ItemFn) -> syn::Result<()> {
 
     if param_count == 2 {
         let Some(FnArg::Typed(error_arg)) = sig.inputs.iter().nth(1) else {
-            return Err(syn::Error::new_spanned(
+            return Err(Error::new_spanned(
                 &sig.inputs,
                 "#[exception_handler] error-code parameter must be a typed argument",
             ));
         };
 
         if !matches!(*error_arg.pat, Pat::Ident(_)) {
-            return Err(syn::Error::new_spanned(
+            return Err(Error::new_spanned(
                 &error_arg.pat,
                 "#[exception_handler] parameters must be simple identifiers",
             ));
         }
 
         if !type_is_exception_context(&error_arg.ty) {
-            return Err(syn::Error::new_spanned(
+            return Err(Error::new_spanned(
                 &error_arg.ty,
                 "#[exception_handler] second parameter must be u64, PageFaultErrorCode, or Aarch64ExceptionInfo",
             ));
@@ -1119,7 +1119,7 @@ fn validate_exception_handler(func: &ItemFn) -> syn::Result<()> {
         ReturnType::Default => {}
         ReturnType::Type(_, ty) if matches!(&**ty, Type::Never(_)) => {}
         ReturnType::Type(_, ty) => {
-            return Err(syn::Error::new_spanned(
+            return Err(Error::new_spanned(
                 ty,
                 "#[exception_handler] functions must return () or !",
             ));
@@ -1129,7 +1129,7 @@ fn validate_exception_handler(func: &ItemFn) -> syn::Result<()> {
     Ok(())
 }
 
-fn transform_exception_handler(func: &mut ItemFn) -> TokenStream2 {
+fn transform_exception_handler(func: &mut ItemFn) -> proc_macro2::TokenStream {
     let attrs = func.attrs.clone();
     let wrapper_attrs: Vec<_> = attrs
         .iter()
@@ -1154,7 +1154,7 @@ fn transform_exception_handler(func: &mut ItemFn) -> TokenStream2 {
 
     normalize_exception_state_param(&mut func.sig);
     func.sig.ident = inner_ident.clone();
-    func.sig.abi = Some(syn::parse_quote!(extern "C"));
+    func.sig.abi = Some(parse_quote!(extern "C"));
 
     let inner_sig = &func.sig;
     let body = &func.block;
@@ -1178,7 +1178,7 @@ fn transform_exception_handler(func: &mut ItemFn) -> TokenStream2 {
     }
 }
 
-fn normalize_exception_state_param(sig: &mut syn::Signature) {
+fn normalize_exception_state_param(sig: &mut Signature) {
     let Some(FnArg::Typed(state_arg)) = sig.inputs.iter_mut().next() else {
         return;
     };
@@ -1188,7 +1188,7 @@ fn normalize_exception_state_param(sig: &mut syn::Signature) {
     }
 
     let state_ty = state_arg.ty.clone();
-    state_arg.ty = Box::new(syn::parse_quote!(&mut #state_ty));
+    state_arg.ty = Box::new(parse_quote!(&mut #state_ty));
 }
 
 fn type_is_exception_state(ty: &Type) -> bool {

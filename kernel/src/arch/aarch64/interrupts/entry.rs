@@ -1,22 +1,28 @@
 use core::arch::global_asm;
-
+use core::mem::size_of;
 use crate::arch::aarch64::exception_handlers::{
     Aarch64ExceptionOrigin, dispatch_serror, dispatch_sync, handle_fiq,
 };
 use crate::arch::aarch64::scheduling::state::{FpuState, TaskContext};
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
-use crate::structs::per_cpu::PERCPU_ACTIVE_EXCEPTION_FPU_OFF;
-
-use super::super::timer;
-use super::controller::{
-    PANIC_STOP_SGI, SCHEDULER_SGI, TASK_YIELD_SGI, TLB_SHOOTDOWN_SGI, VIRTUAL_TIMER_PPI,
+use crate::platform::{disable_interrupts, halt};
+use crate::scheduling::scheduler::irq_return_tail;
+use crate::structs::per_cpu::{
+    PERCPU_ACTIVE_EXCEPTION_FPU_OFF, PERCPU_IRQ_DEPTH_OFF, PERCPU_IS_IN_INTERRUPT_OFF,
 };
+use super::controller::PANIC_STOP_SGI;
 use super::init::controller;
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::bench_submit_interrupt_sample_current_core;
+#[cfg(feature = "kernel-bench")]
+use crate::platform::current_is_in_interrupt;
+#[cfg(feature = "kernel-bench")]
+use super::controller::VIRTUAL_TIMER_PPI;
 
 pub type InterruptFrame = TaskContext;
 
-const TASK_CONTEXT_SIZE: usize = core::mem::size_of::<InterruptFrame>();
-const FPU_STATE_SIZE: usize = core::mem::size_of::<FpuState>();
+const TASK_CONTEXT_SIZE: usize = size_of::<InterruptFrame>();
+const FPU_STATE_SIZE: usize = size_of::<FpuState>();
 
 const FPU_STATE_OFFSET: usize = TASK_CONTEXT_SIZE;
 const FPCR_OFFSET: usize = FPU_STATE_OFFSET + 512;
@@ -309,9 +315,9 @@ aarch64_exception_restore:
     fpsr_offset = const FPSR_OFFSET,
     previous_fpu_frame_offset = const PREVIOUS_FPU_FRAME_OFFSET,
     active_fpu_off = const PERCPU_ACTIVE_EXCEPTION_FPU_OFF,
-    irq_depth_off = const crate::structs::per_cpu::PERCPU_IRQ_DEPTH_OFF,
-    interrupt_context_off = const crate::structs::per_cpu::PERCPU_IS_IN_INTERRUPT_OFF,
-    irq_tail = sym crate::scheduling::scheduler::irq_return_tail,
+    irq_depth_off = const PERCPU_IRQ_DEPTH_OFF,
+    interrupt_context_off = const PERCPU_IS_IN_INTERRUPT_OFF,
+    irq_tail = sym irq_return_tail,
     origin_current_sp0 = const EXCEPTION_ORIGIN_CURRENT_EL_SP0,
     origin_current_spx = const EXCEPTION_ORIGIN_CURRENT_EL_SPX,
     origin_lower_aarch64 = const EXCEPTION_ORIGIN_LOWER_EL_AARCH64,
@@ -335,19 +341,19 @@ extern "C" fn aarch64_irq_handler(frame: &mut InterruptFrame, _origin: u64) {
     };
 
     if token.interrupt_id == PANIC_STOP_SGI as u32 {
-        crate::platform::halt();
+        halt();
     }
 
     #[cfg(feature = "kernel-bench")]
     if token.interrupt_id == VIRTUAL_TIMER_PPI as u32
-        && !crate::platform::current_is_in_interrupt()
+        && !current_is_in_interrupt()
     {
-        crate::benchmarking::bench_submit_interrupt_sample_current_core(frame);
+        bench_submit_interrupt_sample_current_core(frame);
     }
 
     let _interrupt_guard = InterruptGuard::for_irq();
     irq_dispatch(token.interrupt_id, frame);
-    crate::platform::disable_interrupts();
+    disable_interrupts();
 
     controller().end_interrupt(token);
 }

@@ -1,8 +1,9 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::hint::spin_loop;
 use core::mem::MaybeUninit;
-use core::ptr;
+use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +213,7 @@ const SEGMENT_CLOSED: usize = 1 << (usize::BITS - 1);
 #[inline]
 #[cfg_attr(irq_check, irq::forbidden)]
 pub(crate) fn wait_for_segment_writer() {
-    core::hint::spin_loop();
+    spin_loop();
 }
 
 struct QueueSegment<T> {
@@ -239,7 +240,7 @@ impl<T> MpmcQueue<T> {
     pub fn with_growth(capacity: usize, growable: bool) -> Self {
         let first = Box::into_raw(Box::new(QueueSegment {
             ring: MpmcRing::new(capacity),
-            next: AtomicPtr::new(ptr::null_mut()),
+            next: AtomicPtr::new(null_mut()),
             writers: AtomicUsize::new(0),
         }));
         Self {
@@ -294,7 +295,7 @@ impl<T> MpmcQueue<T> {
                 }
                 Err(BoundedMpmcPushError::Contended(next_value)) => {
                     value = next_value;
-                    core::hint::spin_loop();
+                    spin_loop();
                 }
             }
         }
@@ -317,11 +318,11 @@ impl<T> MpmcQueue<T> {
                 .expect("MPMC queue capacity overflow");
             let allocated = Box::into_raw(Box::new(QueueSegment {
                 ring: MpmcRing::new(capacity),
-                next: AtomicPtr::new(ptr::null_mut()),
+                next: AtomicPtr::new(null_mut()),
                 writers: AtomicUsize::new(0),
             }));
             next = match segment.next.compare_exchange(
-                ptr::null_mut(),
+                null_mut(),
                 allocated,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -379,7 +380,7 @@ impl<T> MpmcQueue<T> {
                 Ok(value) => return Some(value),
                 Err(BoundedMpmcPopError::Empty) => return None,
                 Err(BoundedMpmcPopError::Contended) if self.growable => wait_for_segment_writer(),
-                Err(BoundedMpmcPopError::Contended) => core::hint::spin_loop(),
+                Err(BoundedMpmcPopError::Contended) => spin_loop(),
             }
         }
     }

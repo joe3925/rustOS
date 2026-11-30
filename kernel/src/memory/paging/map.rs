@@ -1,11 +1,9 @@
+
 use alloc::vec::Vec;
-use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
-use kernel_types::memory::PhysicalMappingCache;
-use kernel_types::memory::{KernelMapping, RangeReservation};
-use kernel_types::status::{PageMapError, PageMapFailure};
-
 use crate::platform::{ActivePlatform, PageTableFrameAllocator, PagingPlatform};
-
+use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache, RangeReservation};
+use kernel_types::status::{PageMapError, PageMapFailure};
 use super::address_space::{AddressSpaceRoot, kernel_address_space_root};
 use super::frame_alloc::{KernelFrameAllocator, KernelPageTableFrameAllocator};
 use super::layout::{

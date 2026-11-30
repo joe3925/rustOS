@@ -1,14 +1,18 @@
 use alloc::sync::Arc;
 use core::hint::{cold_path, unlikely};
+use core::mem::{offset_of, size_of};
+use core::ptr::{read_volatile, write_volatile};
+use crate::dma_region::ContiguousDmaRegion;
+use crate::pci::{
+    COMMON_DEVICE_FEATURE, COMMON_DEVICE_FEATURE_SELECT, COMMON_DEVICE_STATUS,
+    COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT, common_read_u32, common_read_u8,
+    common_write_u32, common_write_u8,
+};
+use crate::virtqueue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtqDesc, Virtqueue};
 use kernel_api::device::DeviceObject;
 use kernel_api::error::KernelError;
 use kernel_api::kernel_types::dma::IoBufferDmaSegment;
 use kernel_api::memory::VirtAddr;
-use kernel_api::println;
-
-use crate::dma_region::ContiguousDmaRegion;
-use crate::pci;
-use crate::virtqueue::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtqDesc, Virtqueue};
 
 pub const BLK_INDIRECT_DESC_CAPACITY: usize = 256;
 pub const BLK_MAX_DATA_SEGMENTS_PER_REQUEST: usize = BLK_INDIRECT_DESC_CAPACITY - 2;
@@ -63,35 +67,35 @@ pub(crate) unsafe fn init_device(
     common_cfg: VirtAddr,
     device_cfg: VirtAddr,
 ) -> Result<DeviceInitResult, &'static str> {
-    unsafe { pci::common_write_u8(common_cfg, pci::COMMON_DEVICE_STATUS, 0) };
+    unsafe { common_write_u8(common_cfg, COMMON_DEVICE_STATUS, 0) };
 
     unsafe {
-        pci::common_write_u8(
+        common_write_u8(
             common_cfg,
-            pci::COMMON_DEVICE_STATUS,
+            COMMON_DEVICE_STATUS,
             VIRTIO_STATUS_ACKNOWLEDGE,
         )
     };
 
     unsafe {
-        pci::common_write_u8(
+        common_write_u8(
             common_cfg,
-            pci::COMMON_DEVICE_STATUS,
+            COMMON_DEVICE_STATUS,
             VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER,
         )
     };
 
     // Read 64-bit device feature set.
-    unsafe { pci::common_write_u32(common_cfg, pci::COMMON_DEVICE_FEATURE_SELECT, 0) };
-    let dev_features_lo = unsafe { pci::common_read_u32(common_cfg, pci::COMMON_DEVICE_FEATURE) };
-    unsafe { pci::common_write_u32(common_cfg, pci::COMMON_DEVICE_FEATURE_SELECT, 1) };
-    let dev_features_hi = unsafe { pci::common_read_u32(common_cfg, pci::COMMON_DEVICE_FEATURE) };
+    unsafe { common_write_u32(common_cfg, COMMON_DEVICE_FEATURE_SELECT, 0) };
+    let dev_features_lo = unsafe { common_read_u32(common_cfg, COMMON_DEVICE_FEATURE) };
+    unsafe { common_write_u32(common_cfg, COMMON_DEVICE_FEATURE_SELECT, 1) };
+    let dev_features_hi = unsafe { common_read_u32(common_cfg, COMMON_DEVICE_FEATURE) };
     let dev_features = (dev_features_hi as u64) << 32 | dev_features_lo as u64;
     // Modern virtio-pci requires VERSION_1; fail early if missing.
     if unlikely(dev_features & VIRTIO_F_VERSION_1 == 0) {
         cold_path();
         unsafe {
-            pci::common_write_u8(common_cfg, pci::COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
+            common_write_u8(common_cfg, COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
         };
         return Err("device does not advertise VIRTIO_F_VERSION_1");
     }
@@ -105,14 +109,14 @@ pub(crate) unsafe fn init_device(
     if unlikely(!access_platform_supported) {
         cold_path();
         unsafe {
-            pci::common_write_u8(common_cfg, pci::COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
+            common_write_u8(common_cfg, COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
         };
         return Err("device does not advertise VIRTIO_F_ACCESS_PLATFORM");
     }
     if unlikely(!indirect_supported) {
         cold_path();
         unsafe {
-            pci::common_write_u8(common_cfg, pci::COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
+            common_write_u8(common_cfg, COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
         };
         return Err("device does not advertise VIRTIO_F_INDIRECT_DESC");
     }
@@ -128,36 +132,36 @@ pub(crate) unsafe fn init_device(
     }
     let driver_features = dev_features & supported_features;
 
-    unsafe { pci::common_write_u32(common_cfg, pci::COMMON_DRIVER_FEATURE_SELECT, 0) };
+    unsafe { common_write_u32(common_cfg, COMMON_DRIVER_FEATURE_SELECT, 0) };
     unsafe {
-        pci::common_write_u32(
+        common_write_u32(
             common_cfg,
-            pci::COMMON_DRIVER_FEATURE,
+            COMMON_DRIVER_FEATURE,
             driver_features as u32,
         )
     };
-    unsafe { pci::common_write_u32(common_cfg, pci::COMMON_DRIVER_FEATURE_SELECT, 1) };
+    unsafe { common_write_u32(common_cfg, COMMON_DRIVER_FEATURE_SELECT, 1) };
     unsafe {
-        pci::common_write_u32(
+        common_write_u32(
             common_cfg,
-            pci::COMMON_DRIVER_FEATURE,
+            COMMON_DRIVER_FEATURE,
             (driver_features >> 32) as u32,
         )
     };
 
     unsafe {
-        pci::common_write_u8(
+        common_write_u8(
             common_cfg,
-            pci::COMMON_DEVICE_STATUS,
+            COMMON_DEVICE_STATUS,
             VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK,
         )
     };
 
-    let status = unsafe { pci::common_read_u8(common_cfg, pci::COMMON_DEVICE_STATUS) };
+    let status = unsafe { common_read_u8(common_cfg, COMMON_DEVICE_STATUS) };
     if unlikely(status & VIRTIO_STATUS_FEATURES_OK == 0) {
         cold_path();
         unsafe {
-            pci::common_write_u8(common_cfg, pci::COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
+            common_write_u8(common_cfg, COMMON_DEVICE_STATUS, VIRTIO_STATUS_FAILED)
         };
         return Err("device rejected negotiated feature set");
     }
@@ -165,7 +169,7 @@ pub(crate) unsafe fn init_device(
     // Check if features were actually negotiated
     let mq_negotiated = mq_supported && (driver_features & VIRTIO_BLK_F_MQ) != 0;
     let capacity = unsafe {
-        core::ptr::read_volatile(
+        read_volatile(
             (device_cfg.as_u64() as *const u8).add(DEVCFG_CAPACITY) as *const u64
         )
     };
@@ -173,7 +177,7 @@ pub(crate) unsafe fn init_device(
     // Read num_queues if MQ was negotiated, otherwise default to 1
     let num_queues = if mq_negotiated {
         let nq = unsafe {
-            core::ptr::read_volatile(
+            read_volatile(
                 (device_cfg.as_u64() as *const u8).add(DEVCFG_NUM_QUEUES) as *const u16
             )
         };
@@ -191,9 +195,9 @@ pub(crate) unsafe fn init_device(
 /// Set the DRIVER_OK status bit, completing device initialization.
 pub(crate) unsafe fn set_driver_ok(common_cfg: VirtAddr) {
     unsafe {
-        pci::common_write_u8(
+        common_write_u8(
             common_cfg,
-            pci::COMMON_DEVICE_STATUS,
+            COMMON_DEVICE_STATUS,
             VIRTIO_STATUS_ACKNOWLEDGE
                 | VIRTIO_STATUS_DRIVER
                 | VIRTIO_STATUS_FEATURES_OK
@@ -204,7 +208,7 @@ pub(crate) unsafe fn set_driver_ok(common_cfg: VirtAddr) {
 
 /// Reset the device by writing 0 to device_status.
 pub(crate) unsafe fn reset_device(common_cfg: VirtAddr) {
-    unsafe { pci::common_write_u8(common_cfg, pci::COMMON_DEVICE_STATUS, 0) };
+    unsafe { common_write_u8(common_cfg, COMMON_DEVICE_STATUS, 0) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +235,7 @@ unsafe impl Sync for BlkIoSlots {}
 
 impl BlkIoSlots {
     pub fn new(slot_count: usize, device: &Arc<DeviceObject>) -> Result<Self, KernelError> {
-        let slot_bytes = core::mem::size_of::<BlkSlot>();
+        let slot_bytes = size_of::<BlkSlot>();
         let mapped_bytes = slot_count * slot_bytes;
         let alloc_bytes = mapped_bytes.div_ceil(4096) * 4096;
         let pool =
@@ -271,25 +275,25 @@ impl BlkIoSlots {
 
         let slot_dma_base = self
             .pool
-            .dma_addr_at(head as usize * core::mem::size_of::<BlkSlot>())
+            .dma_addr_at(head as usize * size_of::<BlkSlot>())
             .expect("virtio-blk: slot offset fell outside mapped DMA pool");
 
-        let header_phys = slot_dma_base + core::mem::offset_of!(BlkSlot, header) as u64;
-        let status_phys = slot_dma_base + core::mem::offset_of!(BlkSlot, status) as u64;
-        let indirect_phys = slot_dma_base + core::mem::offset_of!(BlkSlot, indirect_table) as u64;
+        let header_phys = slot_dma_base + offset_of!(BlkSlot, header) as u64;
+        let status_phys = slot_dma_base + offset_of!(BlkSlot, status) as u64;
+        let indirect_phys = slot_dma_base + offset_of!(BlkSlot, indirect_table) as u64;
 
         unsafe {
             (*slot_ptr).header.req_type = req_type;
             (*slot_ptr).header.reserved = 0;
             (*slot_ptr).header.sector = sector;
 
-            core::ptr::write_volatile(&mut (*slot_ptr).status, 0xFF);
+            write_volatile(&mut (*slot_ptr).status, 0xFF);
 
             let mut desc_count = 0usize;
             let table_ptr = (*slot_ptr).indirect_table.as_mut_ptr();
 
             (*table_ptr.add(desc_count)).addr = header_phys;
-            (*table_ptr.add(desc_count)).len = core::mem::size_of::<VirtioBlkReqHeader>() as u32;
+            (*table_ptr.add(desc_count)).len = size_of::<VirtioBlkReqHeader>() as u32;
             (*table_ptr.add(desc_count)).flags = VRING_DESC_F_NEXT;
             (*table_ptr.add(desc_count)).next = (desc_count + 1) as u16;
             desc_count += 1;
@@ -330,7 +334,7 @@ impl BlkIoSlots {
             (*table_ptr.add(desc_count)).next = 0;
             desc_count += 1;
 
-            let total_table_len = (desc_count * core::mem::size_of::<VirtqDesc>()) as u32;
+            let total_table_len = (desc_count * size_of::<VirtqDesc>()) as u32;
             vq.push_allocated_indirect(head, indirect_phys, total_table_len);
         }
 
@@ -343,7 +347,7 @@ impl BlkIoSlots {
 
     pub fn get_status(&self, head: u16) -> u8 {
         let slot_ptr = self.get_slot_ptr(head);
-        unsafe { core::ptr::read_volatile(&(*slot_ptr).status) }
+        unsafe { read_volatile(&(*slot_ptr).status) }
     }
 }
 

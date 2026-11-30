@@ -1,15 +1,19 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use crate::runtime::runtime::{
+    JoinAll, TaskOutcome, block_on, spawn_blocking, spawn_blocking_many, spawn_join_owned,
+};
+use crate::test_support::{
+    TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, stress_task_count, wait_until,
+};
 use std::sync::{Condvar, Mutex};
 use std::task::Wake;
-use std::time::Duration;
-
-use crate::runtime::runtime::{
-    block_on, spawn_blocking, spawn_blocking_many, spawn_join_owned as spawn, JoinAll,
-};
+use std::thread::yield_now;
+use std::time::{Duration, Instant};
 
 struct DropMarker {
     drops: Arc<AtomicUsize>,
@@ -45,11 +49,11 @@ impl WakeSignal {
     }
 
     fn wait_for_wakes(&self, expected: usize, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let mut guard = self.lock.lock().expect("blocking wake signal lock");
 
         while self.wake_count() < expected {
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 return false;
             }
@@ -95,12 +99,12 @@ fn poll_once<F: Future + Unpin>(future: &mut F, waker: &Waker) -> Poll<F::Output
 // consumed exactly once through BlockingJoin.
 #[test]
 fn spawn_blocking_runs_job_and_join_consumes_result() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let join = spawn_blocking::<crate::test_support::TestExecutorPlatform, _, _>(|| 21usize * 2);
+    let join = spawn_blocking::<TestExecutorPlatform, _, _>(|| 21usize * 2);
     assert_eq!(
-        block_on::<crate::test_support::TestExecutorPlatform, _>(join)
+        block_on::<TestExecutorPlatform, _>(join)
             .expect("blocking task cancelled"),
         42
     );
@@ -111,22 +115,22 @@ fn spawn_blocking_runs_job_and_join_consumes_result() {
 // the test polls the join again.
 #[test]
 fn blocking_join_pending_poll_wakes_registered_waiter_on_completion() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let release = Arc::new(AtomicBool::new(false));
     let started = Arc::new(AtomicUsize::new(0));
     let release_for_worker = release.clone();
     let started_for_worker = started.clone();
-    let mut join = spawn_blocking::<crate::test_support::TestExecutorPlatform, _, _>(move || {
+    let mut join = spawn_blocking::<TestExecutorPlatform, _, _>(move || {
         started_for_worker.fetch_add(1, Ordering::AcqRel);
         while !release_for_worker.load(Ordering::Acquire) {
-            std::thread::yield_now();
+            yield_now();
         }
         123usize
     });
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         started.load(Ordering::Acquire) == 1
     });
 
@@ -143,7 +147,7 @@ fn blocking_join_pending_poll_wakes_registered_waiter_on_completion() {
     );
     assert!(matches!(
         poll_once(&mut join, &waiter.waker()),
-        Poll::Ready(crate::runtime::runtime::TaskOutcome::Completed(123))
+        Poll::Ready(TaskOutcome::Completed(123))
     ));
 }
 
@@ -152,22 +156,22 @@ fn blocking_join_pending_poll_wakes_registered_waiter_on_completion() {
 // task rather than a stale one.
 #[test]
 fn blocking_join_completion_uses_latest_registered_waiter() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let release = Arc::new(AtomicBool::new(false));
     let started = Arc::new(AtomicUsize::new(0));
     let release_for_worker = release.clone();
     let started_for_worker = started.clone();
-    let mut join = spawn_blocking::<crate::test_support::TestExecutorPlatform, _, _>(move || {
+    let mut join = spawn_blocking::<TestExecutorPlatform, _, _>(move || {
         started_for_worker.fetch_add(1, Ordering::AcqRel);
         while !release_for_worker.load(Ordering::Acquire) {
-            std::thread::yield_now();
+            yield_now();
         }
         456usize
     });
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         started.load(Ordering::Acquire) == 1
     });
 
@@ -194,7 +198,7 @@ fn blocking_join_completion_uses_latest_registered_waiter() {
     );
     assert!(matches!(
         poll_once(&mut join, &latest_waiter.waker()),
-        Poll::Ready(crate::runtime::runtime::TaskOutcome::Completed(456))
+        Poll::Ready(TaskOutcome::Completed(456))
     ));
 }
 
@@ -202,23 +206,23 @@ fn blocking_join_completion_uses_latest_registered_waiter() {
 // verifies that parallel execution does not change the public join/result order.
 #[test]
 fn spawn_blocking_many_preserves_join_order_under_thread_pool_load() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let count = super::support::stress_task_count(256);
+    let count = stress_task_count(256);
     let funcs: Vec<_> = (0..count)
         .map(|i| {
             move || {
-                std::thread::yield_now();
+                yield_now();
                 i.wrapping_mul(3)
             }
         })
         .collect();
 
-    let joins = spawn_blocking_many::<crate::test_support::TestExecutorPlatform, _, _>(funcs);
+    let joins = spawn_blocking_many::<TestExecutorPlatform, _, _>(funcs);
     let results: Vec<_> = joins
         .into_iter()
-        .map(block_on::<crate::test_support::TestExecutorPlatform, _>)
+        .map(block_on::<TestExecutorPlatform, _>)
         .collect();
 
     assert_eq!(results.len(), count);
@@ -231,7 +235,7 @@ fn spawn_blocking_many_preserves_join_order_under_thread_pool_load() {
 // should allocate no joins and should not require any worker jobs to run.
 #[test]
 fn spawn_blocking_many_empty_returns_empty_join_list() {
-    let joins = spawn_blocking_many::<crate::test_support::TestExecutorPlatform, _, _>(Vec::<
+    let joins = spawn_blocking_many::<TestExecutorPlatform, _, _>(Vec::<
         fn() -> usize,
     >::new(
     ));
@@ -243,16 +247,16 @@ fn spawn_blocking_many_empty_returns_empty_join_list() {
 // complete through JoinAll.
 #[test]
 fn runtime_tasks_can_await_blocking_work_under_load() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
-    let count = super::support::stress_task_count(128);
-    let results = block_on::<crate::test_support::TestExecutorPlatform, _>(async {
+    let count = stress_task_count(128);
+    let results = block_on::<TestExecutorPlatform, _>(async {
         let handles = (0..count)
             .map(|i| {
-                spawn::<crate::test_support::TestExecutorPlatform, _, _>(async move {
-                    let blocking = spawn_blocking::<crate::test_support::TestExecutorPlatform, _, _>(move || {
-                        std::thread::yield_now();
+                spawn_join_owned::<TestExecutorPlatform, _, _>(async move {
+                    let blocking = spawn_blocking::<TestExecutorPlatform, _, _>(move || {
+                        yield_now();
                         i + 1
                     });
                     blocking.await.expect("blocking task cancelled") * 2
@@ -273,8 +277,8 @@ fn runtime_tasks_can_await_blocking_work_under_load() {
 // when the shared blocking task is released.
 #[test]
 fn dropping_blocking_join_before_completion_does_not_leak_result() {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let drops = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(AtomicUsize::new(0));
@@ -282,10 +286,10 @@ fn dropping_blocking_join_before_completion_does_not_leak_result() {
     let join = {
         let drops = drops.clone();
         let started = started.clone();
-        spawn_blocking::<crate::test_support::TestExecutorPlatform, _, _>(move || {
+        spawn_blocking::<TestExecutorPlatform, _, _>(move || {
             started.fetch_add(1, Ordering::AcqRel);
             for _ in 0..256 {
-                std::thread::yield_now();
+                yield_now();
             }
             DropMarker { drops }
         })
@@ -293,7 +297,7 @@ fn dropping_blocking_join_before_completion_does_not_leak_result() {
 
     drop(join);
 
-    super::support::wait_until(Duration::from_secs(10), || {
+    wait_until(Duration::from_secs(10), || {
         started.load(Ordering::Acquire) == 1 && drops.load(Ordering::Acquire) == 1
     });
 }

@@ -3,7 +3,7 @@ use kernel_types::dma::DeviceMmuPlatformDeviceIdentity;
 use kernel_types::dma::DmaPciDeviceIdentity;
 use spin::Mutex;
 
-use crate::arch::ArchDeviceMmuBackend;
+use crate::platform::{ActivePlatform, DeviceMmuPlatform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceMmuError {
@@ -315,15 +315,15 @@ pub trait DeviceMmuBackend: Send + Sync {
 #[derive(Clone)]
 pub struct DeviceMmuSystem {
     // The architecture fixes the backend type, so calls use static dispatch.
-    backend: Arc<ArchDeviceMmuBackend>,
+    backend: Arc<<ActivePlatform as DeviceMmuPlatform>::Backend>,
 }
 
 impl DeviceMmuSystem {
-    pub fn new(backend: Arc<ArchDeviceMmuBackend>) -> Self {
+    pub fn new(backend: Arc<<ActivePlatform as DeviceMmuPlatform>::Backend>) -> Self {
         Self { backend }
     }
 
-    pub fn from_backend(backend: ArchDeviceMmuBackend) -> Self {
+    pub fn from_backend(backend: <ActivePlatform as DeviceMmuPlatform>::Backend) -> Self {
         Self::new(Arc::new(backend))
     }
 

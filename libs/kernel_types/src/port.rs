@@ -1,4 +1,5 @@
 use core::marker::PhantomData;
+use crate::arch::Platform;
 
 pub trait PortAccess {
     unsafe fn read_u8(port: u16) -> u8;
@@ -51,7 +52,7 @@ impl PortValue for u32 {
     }
 }
 
-pub type NativePortAccess = crate::arch::Platform;
+pub type NativePortAccess = Platform;
 
 #[repr(transparent)]
 pub struct Port<T, A = NativePortAccess> {

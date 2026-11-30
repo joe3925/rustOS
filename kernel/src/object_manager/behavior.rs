@@ -1,3 +1,5 @@
+use core::mem::size_of;
+use core::ptr::copy_nonoverlapping;
 use kernel_types::object_manager::ObjectTag;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +76,12 @@ impl ObjectQueryBuffer {
     }
 
     pub fn write<T: ObjectQueryInfo>(&mut self, value: &T) -> Result<(), ObjectQueryError> {
-        let len = core::mem::size_of::<T>();
+        let len = size_of::<T>();
         if len > self.bytes.len() {
             return Err(ObjectQueryError::ResultTooLarge);
         }
         unsafe {
-            core::ptr::copy_nonoverlapping(
+            copy_nonoverlapping(
                 (value as *const T).cast::<u8>(),
                 self.bytes.as_mut_ptr(),
                 len,

@@ -1,15 +1,14 @@
 use core::arch::asm;
+use core::cmp::min;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use x86_64::instructions::port::Port;
-
 use crate::platform::TimerPlatform;
-
-use super::cpu;
+use crate::structs::per_cpu_vec::PerCpuVec;
+use super::cpu::{get_cycles, wait_cycle, wait_cycle_idle};
 use super::drivers::timer_driver::{PER_CORE_SWITCHES, TIMER, TIMER_TIME_SCHED};
 use super::interrupts::apic::local::{APICOffset, LAPIC};
 use super::platform::X86Platform;
-use crate::structs::per_cpu_vec::PerCpuVec;
+use x86_64::instructions::port::Port;
 
 const PIT_FREQUENCY_HZ: u32 = 1_193_182;
 const PIT_CONTROL_PORT: u16 = 0x43;
@@ -31,7 +30,7 @@ pub fn wait_duration(d: Duration) {
 
     let target_delta = nanos.saturating_mul(hz).saturating_add(999_999_999) / 1_000_000_000;
 
-    cpu::wait_cycle(target_delta);
+    wait_cycle(target_delta);
 }
 
 pub fn wait_duration_idle(d: Duration) {
@@ -45,7 +44,7 @@ pub fn wait_duration_idle(d: Duration) {
 
     let target_delta = nanos.saturating_mul(hz).saturating_add(999_999_999) / 1_000_000_000;
 
-    cpu::wait_cycle_idle(target_delta);
+    wait_cycle_idle(target_delta);
 }
 pub(crate) fn duration_to_tsc_cycles(d: Duration) -> u128 {
     let tsc_hz = TSC_HZ.load(Ordering::SeqCst);
@@ -96,7 +95,7 @@ pub fn apic_ticr_for_ns(ns: u64) -> u32 {
         return 0;
     }
     let prod = ((ns as u128) * (fp as u128) + ((1u128 << 32) - 1)) >> 32; // ceil
-    core::cmp::min(prod as u64, u32::MAX as u64) as u32
+    min(prod as u64, u32::MAX as u64) as u32
 }
 
 pub fn apic_program_period_ns(ns: u64) {
@@ -119,7 +118,7 @@ impl TimerPlatform for X86Platform {
     }
 
     fn calibrate_boot_timer() {
-        let tsc_start = super::cpu::get_cycles();
+        let tsc_start = get_cycles();
         let counts_for_50ms: u16 = (PIT_FREQUENCY_HZ / 20) as u16;
 
         unsafe {
@@ -143,9 +142,9 @@ impl TimerPlatform for X86Platform {
             }
         }
 
-        let tsc_end = super::cpu::get_cycles();
+        let tsc_end = get_cycles();
         let tsc_freq = (tsc_end - tsc_start) * 1000 / 50;
-        TSC_HZ.store(tsc_freq, core::sync::atomic::Ordering::SeqCst);
+        TSC_HZ.store(tsc_freq, Ordering::SeqCst);
     }
 
     fn init_periodic_timer() {
@@ -154,7 +153,7 @@ impl TimerPlatform for X86Platform {
     }
 
     fn cycle_counter() -> u64 {
-        super::cpu::get_cycles()
+        get_cycles()
     }
 
     fn ordered_cycle_counter() -> u64 {
@@ -175,24 +174,24 @@ impl TimerPlatform for X86Platform {
     }
 
     fn cycle_counter_frequency_hz() -> u64 {
-        TSC_HZ.load(core::sync::atomic::Ordering::SeqCst)
+        TSC_HZ.load(Ordering::SeqCst)
     }
 
     fn timer_tick_count() -> usize {
-        TIMER.load(core::sync::atomic::Ordering::Relaxed)
+        TIMER.load(Ordering::Relaxed)
     }
 
     fn scheduler_time_ns(cpu_id: usize) -> u64 {
         unsafe { TIMER_TIME_SCHED.iter() }
             .nth(cpu_id)
-            .map(|value| value.load(core::sync::atomic::Ordering::SeqCst) as u64)
+            .map(|value| value.load(Ordering::SeqCst) as u64)
             .unwrap_or(0)
     }
 
     fn context_switch_count(cpu_id: usize) -> u64 {
         unsafe { PER_CORE_SWITCHES.iter() }
             .nth(cpu_id)
-            .map(|value| value.load(core::sync::atomic::Ordering::SeqCst) as u64)
+            .map(|value| value.load(Ordering::SeqCst) as u64)
             .unwrap_or(0)
     }
 }

@@ -1,9 +1,9 @@
-use core::slice;
-
-use kernel_types::memory::Module;
-
+use core::cmp::{max, min};
+use core::ptr::read_unaligned;
+use core::slice::from_raw_parts;
 use crate::profiling::backtrace::{BacktraceStatus, StackBounds};
 use crate::util::boot_info;
+use kernel_types::memory::Module;
 
 pub const STATUS_BAD_STACK_READ: u32 = 1 << 0;
 pub const STATUS_BAD_UNWIND_INFO: u32 = 1 << 1;
@@ -31,7 +31,7 @@ impl PeUnwindModule {
         let image_base = module.image_base.as_u64();
         let image_end = image_base.checked_add(module.image_size)?;
         let pdata_base = image_base.checked_add(pdata.virtual_address as u64)?;
-        let pdata_len = core::cmp::min(pdata.virtual_size, pdata.raw_size) as usize;
+        let pdata_len = min(pdata.virtual_size, pdata.raw_size) as usize;
         let pdata_end = pdata_base.checked_add(pdata_len as u64)?;
 
         (pdata_end <= image_end).then_some(Self {
@@ -53,7 +53,7 @@ impl PeUnwindModule {
             .iter()
             .find(|section| section.name == *b".pdata\0\0")?;
 
-        let pdata_len = core::cmp::max(pdata.virtual_size, pdata.raw_size) as usize;
+        let pdata_len = max(pdata.virtual_size, pdata.raw_size) as usize;
 
         if pdata_len < 8 {
             return None;
@@ -108,7 +108,7 @@ pub fn read_image_bytes(module: &PeUnwindModule, addr: u64, len: usize) -> Optio
     if addr < module.image_base || end > module.image_end {
         return None;
     }
-    Some(unsafe { slice::from_raw_parts(addr as *const u8, len) })
+    Some(unsafe { from_raw_parts(addr as *const u8, len) })
 }
 
 pub fn read_stack_u64(bounds: StackBounds, addr: u64) -> Option<u64> {
@@ -116,5 +116,5 @@ pub fn read_stack_u64(bounds: StackBounds, addr: u64) -> Option<u64> {
     if addr < bounds.low.as_u64() || end > bounds.high.as_u64() || (addr & 0x7) != 0 {
         return None;
     }
-    Some(unsafe { core::ptr::read_unaligned(addr as *const u64) })
+    Some(unsafe { read_unaligned(addr as *const u64) })
 }

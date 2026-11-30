@@ -1,6 +1,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
+use arrayfmt::ArrayFmt;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::platform::sync_debug_module_load;
 use spin::Mutex;
 
 #[derive(Clone, Copy)]
@@ -103,13 +106,13 @@ fn poll_sink() {
     }
 }
 
-fn write_quoted(buf: &mut impl core::fmt::Write, value: &str) {
+fn write_quoted(buf: &mut impl Write, value: &str) {
     debug_assert!(
         !value.contains('"') && !value.contains('\\'),
         "debug_metadata: name/path requires escaping: {value:?}"
     );
 
-    let _ = core::fmt::Write::write_fmt(buf, format_args!("\"{}\"", value));
+    let _ = Write::write_fmt(buf, format_args!("\"{}\"", value));
 }
 
 fn emit_module<'a>(
@@ -124,25 +127,25 @@ fn emit_module<'a>(
     let _emit_guard = MODULE_EMIT_LOCK.lock();
 
     {
-        let mut buf = arrayfmt::ArrayFmt::<512>::new();
+        let mut buf = ArrayFmt::<512>::new();
 
-        let _ = core::fmt::Write::write_fmt(
+        let _ = Write::write_fmt(
             &mut buf,
             format_args!("RUSTOS_MODULE_BEGIN id={} name=", id),
         );
 
         write_quoted(&mut buf, module.name);
 
-        let _ = core::fmt::Write::write_str(&mut buf, " path=");
+        let _ = Write::write_str(&mut buf, " path=");
 
         match module.path {
             Some(path) => write_quoted(&mut buf, path),
             None => {
-                let _ = core::fmt::Write::write_str(&mut buf, "\"\"");
+                let _ = Write::write_str(&mut buf, "\"\"");
             }
         }
 
-        let _ = core::fmt::Write::write_fmt(
+        let _ = Write::write_fmt(
             &mut buf,
             format_args!(
                 " preferred={:#018x} loaded={:#018x}\n",
@@ -154,16 +157,16 @@ fn emit_module<'a>(
     }
 
     for section in sections {
-        let mut buf = arrayfmt::ArrayFmt::<256>::new();
+        let mut buf = ArrayFmt::<256>::new();
 
-        let _ = core::fmt::Write::write_fmt(
+        let _ = Write::write_fmt(
             &mut buf,
             format_args!("RUSTOS_MODULE_SECTION id={} name=", id),
         );
 
         write_quoted(&mut buf, section.name);
 
-        let _ = core::fmt::Write::write_fmt(
+        let _ = Write::write_fmt(
             &mut buf,
             format_args!(
                 " addr={:#018x} size={:#018x}\n",
@@ -175,10 +178,10 @@ fn emit_module<'a>(
     }
 
     {
-        let mut buf = arrayfmt::ArrayFmt::<64>::new();
+        let mut buf = ArrayFmt::<64>::new();
 
         let _ =
-            core::fmt::Write::write_fmt(&mut buf, format_args!("RUSTOS_MODULE_END id={}\n", id));
+            Write::write_fmt(&mut buf, format_args!("RUSTOS_MODULE_END id={}\n", id));
 
         sink_write(buf.as_bytes());
     }
@@ -219,7 +222,7 @@ pub fn module_loaded(module: &DebugLoadedModule<'_>) {
     }
 
     if debug_metadata_host_ready() {
-        crate::platform::sync_debug_module_load(id);
+        sync_debug_module_load(id);
     }
 }
 
@@ -255,7 +258,7 @@ pub fn replay_snapshot() {
 }
 
 mod arrayfmt {
-    use core::fmt;
+    use core::fmt::{Result, Write};
 
     pub struct ArrayFmt<const N: usize> {
         buf: [u8; N],
@@ -275,8 +278,8 @@ mod arrayfmt {
         }
     }
 
-    impl<const N: usize> fmt::Write for ArrayFmt<N> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
+    impl<const N: usize> Write for ArrayFmt<N> {
+        fn write_str(&mut self, s: &str) -> Result {
             let remaining = N.saturating_sub(self.len);
             let to_copy = s.len().min(remaining);
 

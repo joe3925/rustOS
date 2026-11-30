@@ -1,34 +1,36 @@
-use super::driver_index::{self, HwIndex};
+use alloc::{format, vec};
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::transmute;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use crate::println;
 use crate::drivers::pnp::device::DevNodeExt;
 use crate::error::error_with_message;
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::object_manager::manager::{OBJECT_MANAGER, ObjRef, Object, ObjectPayload};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use kernel_types::error::{DriverErrorKind, KernelError, ResultErrorContext};
-use kernel_types::object_manager::ObjectTag;
-use kernel_types::object_manager::OmError;
-
-use crate::println;
 use crate::registry::reg::{create_key, get_key, get_value, list_keys, set_value};
-use alloc::string::ToString;
-use alloc::vec;
-use alloc::{collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use kernel_executor::runtime::runtime::spawn_detached;
-use kernel_routing::pnp;
+use kernel_routing::pnp::{send_down_stack, send_to_device};
 use kernel_types::ClassEventCallback;
 use kernel_types::device::{
     DevNode, DevNodeState, DeviceInit, DeviceObject, DeviceStack, DriverObject, DriverPackage,
     DriverRuntime, DriverState, StackLayer,
 };
+use kernel_types::error::{DriverErrorKind, KernelError, ResultErrorContext};
 use kernel_types::fs::Path;
 use kernel_types::io::IoTarget;
+use kernel_types::object_manager::{ObjectTag, OmError};
 use kernel_types::pnp::{
     BootType, DeviceEvent, DeviceIds, DeviceRelationType, DriverRole, DriverStep, InitComplete,
     ProbeContext, ProbeOutcome, QueryDeviceRelations, RemoveDevice, StartDevice,
 };
 use kernel_types::status::Data;
+use lazy_static::lazy_static;
 use spin::{Mutex, RwLock};
+use super::driver_index::{HwIndex, build_hw_index, escape_key};
 
 #[derive(Clone)]
 struct FilterItem {
@@ -61,7 +63,7 @@ fn ordered_services(mut items: Vec<FilterItem>) -> Vec<String> {
             .cmp(&b.order)
             .then_with(|| a.service.cmp(&b.service))
     });
-    let mut seen = alloc::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     items
         .into_iter()
         .filter_map(|item| seen.insert(item.service.clone()).then_some(item.service))
@@ -80,7 +82,7 @@ fn device_link_path(path: &str) -> String {
                 .map(|_| &trimmed[14..])
         })
         .unwrap_or(trimmed);
-    alloc::format!("\\Links\\Devices\\{}", relative)
+    format!("\\Links\\Devices\\{}", relative)
 }
 
 fn device_link_path_if_public(path: &str) -> String {
@@ -148,14 +150,14 @@ impl PnpManager {
             let pdo = DeviceObject::new(DeviceInit::new());
             pdo.attach_devnode(&root);
             root.set_pdo(pdo.clone());
-            let base = alloc::format!("\\Device\\{}", root.instance_path);
+            let base = format!("\\Device\\{}", root.instance_path);
             let _ = OBJECT_MANAGER.mkdir_p(base.clone());
             let object = Object::with_name(
                 ObjectTag::Device,
                 "PDO".to_string(),
                 ObjectPayload::Device(pdo),
             );
-            let _ = OBJECT_MANAGER.link(alloc::format!("{base}\\PDO"), &object);
+            let _ = OBJECT_MANAGER.link(format!("{base}\\PDO"), &object);
         }
         if let Err(error) = self.bind_and_start(&root).await {
             println!("-> bind/start root failed: {:?}", error);
@@ -174,7 +176,7 @@ impl PnpManager {
     }
 
     pub async fn rebuild_index(&self) -> Result<(), KernelError> {
-        let hw = driver_index::build_hw_index().await?;
+        let hw = build_hw_index().await?;
         *self.hw.write() = Arc::new(hw);
         Ok(())
     }
@@ -305,7 +307,7 @@ impl PnpManager {
 
         dev_node.set_pdo(pdo.clone());
 
-        let base = alloc::format!("\\Device\\{}", dev_node.instance_path);
+        let base = format!("\\Device\\{}", dev_node.instance_path);
         let _ = OBJECT_MANAGER.mkdir_p("\\Device");
         let _ = OBJECT_MANAGER.mkdir_p(base.clone());
         let pdo_obj = Object::with_name(
@@ -313,7 +315,7 @@ impl PnpManager {
             "PDO".into(),
             ObjectPayload::Device(pdo.clone()),
         );
-        let _ = OBJECT_MANAGER.link(alloc::format!("{}\\PDO", base), &pdo_obj);
+        let _ = OBJECT_MANAGER.link(format!("{}\\PDO", base), &pdo_obj);
         self.notify_class_listeners(&dev_node, DeviceEvent::Created);
         (dev_node, pdo)
     }
@@ -350,11 +352,11 @@ impl PnpManager {
         let mut start = StartDevice {
             resources: Vec::new(),
         };
-        pnp::send_to_device(device.clone(), &mut start)
+        send_to_device(device.clone(), &mut start)
             .await
             .with_context(|| "sending StartDevice")?;
         let mut init = InitComplete;
-        pnp::send_to_device(device.clone(), &mut init)
+        send_to_device(device.clone(), &mut init)
             .await
             .with_context(|| "sending InitComplete")?;
         device.set_started(true);
@@ -453,10 +455,10 @@ impl PnpManager {
         }
     }
     fn binding_key(instance_path: &str) -> String {
-        alloc::format!(
+        format!(
             "{}/{}",
             Self::BINDINGS_KEY,
-            driver_index::escape_key(instance_path)
+            escape_key(instance_path)
         )
     }
 
@@ -541,7 +543,7 @@ impl PnpManager {
             return Ok(None);
         };
 
-        let class_key = alloc::format!("SYSTEM/CurrentControlSet/Class/{}", class);
+        let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
         let svc = match get_value(&class_key, "Class").await {
             Some(Data::Str(s)) if !s.is_empty() => s,
             _ => return Ok(None),
@@ -551,7 +553,7 @@ impl PnpManager {
             return Ok(Some(pkg.clone()));
         }
 
-        let svc_key = alloc::format!("SYSTEM/CurrentControlSet/Services/{svc}");
+        let svc_key = format!("SYSTEM/CurrentControlSet/Services/{svc}");
 
         let image = match get_value(&svc_key, "ImagePath").await {
             Some(Data::Str(s)) => Path::from_string(&s),
@@ -598,33 +600,33 @@ impl PnpManager {
         let mut bases = Vec::new();
 
         for id in ids {
-            let key = driver_index::escape_key(id);
+            let key = escape_key(id);
             bases.push((
-                alloc::format!("SYSTEM/CurrentControlSet/Filters/hwid/{key}/lower"),
+                format!("SYSTEM/CurrentControlSet/Filters/hwid/{key}/lower"),
                 false,
             ));
             bases.push((
-                alloc::format!("SYSTEM/CurrentControlSet/Filters/hwid/{key}/upper"),
+                format!("SYSTEM/CurrentControlSet/Filters/hwid/{key}/upper"),
                 true,
             ));
         }
 
         if let Some(class) = class_opt {
-            let key = driver_index::escape_key(class);
+            let key = escape_key(class);
             bases.push((
-                alloc::format!("SYSTEM/CurrentControlSet/Filters/class/{key}/lower"),
+                format!("SYSTEM/CurrentControlSet/Filters/class/{key}/lower"),
                 false,
             ));
             bases.push((
-                alloc::format!("SYSTEM/CurrentControlSet/Filters/class/{key}/upper"),
+                format!("SYSTEM/CurrentControlSet/Filters/class/{key}/upper"),
                 true,
             ));
 
-            let class_key = alloc::format!("SYSTEM/CurrentControlSet/Class/{class}");
+            let class_key = format!("SYSTEM/CurrentControlSet/Class/{class}");
             for (list_name, target_vec) in
                 [("LowerFilters", &mut lowers), ("UpperFilters", &mut uppers)]
             {
-                let list_key = alloc::format!("{class_key}/{list_name}");
+                let list_key = format!("{class_key}/{list_name}");
                 if let Some(k) = get_key(&list_key).await {
                     let base_order = if list_name == "LowerFilters" {
                         10_000
@@ -632,7 +634,7 @@ impl PnpManager {
                         20_000
                     };
                     for i in 0..k.values.len() {
-                        let idxs = alloc::format!("{}", i);
+                        let idxs = format!("{}", i);
                         if let Some(Data::Str(svc)) = get_value(&list_key, &idxs).await {
                             target_vec.push(FilterItem {
                                 order: base_order + (i as u32),
@@ -644,13 +646,13 @@ impl PnpManager {
             }
         }
 
-        let function_key = driver_index::escape_key(function_service);
+        let function_key = escape_key(function_service);
         bases.push((
-            alloc::format!("SYSTEM/CurrentControlSet/Filters/driver/{function_key}/lower"),
+            format!("SYSTEM/CurrentControlSet/Filters/driver/{function_key}/lower"),
             false,
         ));
         bases.push((
-            alloc::format!("SYSTEM/CurrentControlSet/Filters/driver/{function_key}/upper"),
+            format!("SYSTEM/CurrentControlSet/Filters/driver/{function_key}/upper"),
             true,
         ));
         for (base, upper) in bases {
@@ -686,7 +688,7 @@ impl PnpManager {
             return Some(p.clone());
         }
 
-        let key = alloc::format!("SYSTEM/CurrentControlSet/Services/{svc}");
+        let key = format!("SYSTEM/CurrentControlSet/Services/{svc}");
 
         let image = match get_value(&key, "ImagePath").await {
             Some(Data::Str(s)) => Path::from_string(&s),
@@ -743,7 +745,7 @@ impl PnpManager {
         let m = rt.module.read();
         if let Some((_, rva)) = m.exports.iter().find(|(s, _)| s == "DriverEntry") {
             let entry: unsafe extern "C" fn(&Arc<DriverObject>) -> Result<(), KernelError> =
-                unsafe { core::mem::transmute((m.image_base.as_u64() + *rva as u64) as *const ()) };
+                unsafe { transmute((m.image_base.as_u64() + *rva as u64) as *const ()) };
             match unsafe { entry(drv) } {
                 Ok(()) => {
                     rt.set_state(DriverState::Started);
@@ -788,16 +790,16 @@ impl PnpManager {
             DeviceObject::set_lower_upper(&devobj, lower);
         }
 
-        let stack_dir = alloc::format!("\\Device\\{}\\Stack", dn.instance_path);
+        let stack_dir = format!("\\Device\\{}\\Stack", dn.instance_path);
         let _ = OBJECT_MANAGER.mkdir_p(stack_dir.clone());
         let uniq = (Arc::as_ptr(&devobj) as usize) as u64;
-        let leaf = alloc::format!("{}-{:x}", drv.driver_name, uniq);
+        let leaf = format!("{}-{:x}", drv.driver_name, uniq);
         let obj = Object::with_name(
             ObjectTag::Device,
             leaf.clone(),
             ObjectPayload::Device(devobj.clone()),
         );
-        let _ = OBJECT_MANAGER.link(alloc::format!("{}\\{}", stack_dir, leaf), &obj);
+        let _ = OBJECT_MANAGER.link(format!("{}\\{}", stack_dir, leaf), &obj);
 
         Ok(Some(devobj))
     }
@@ -827,10 +829,10 @@ impl PnpManager {
         dn: &Arc<DevNode>,
         attached: &[(Arc<DriverObject>, Arc<DeviceObject>)],
     ) {
-        let stack_dir = alloc::format!("\\Device\\{}\\Stack", dn.instance_path);
+        let stack_dir = format!("\\Device\\{}\\Stack", dn.instance_path);
         for (driver, device) in attached.iter().rev() {
             let mut remove = RemoveDevice;
-            if let Err(error) = pnp::send_to_device(device.clone(), &mut remove).await {
+            if let Err(error) = send_to_device(device.clone(), &mut remove).await {
                 println!(
                     "[MANAGER] Rollback remove failed for driver `{}`: {}",
                     driver.driver_name, error
@@ -838,8 +840,8 @@ impl PnpManager {
             }
             device.set_started(false);
             DeviceObject::detach(device);
-            let leaf = alloc::format!("{}-{:x}", driver.driver_name, Arc::as_ptr(device) as usize);
-            let _ = OBJECT_MANAGER.unlink(alloc::format!("{stack_dir}\\{leaf}"));
+            let leaf = format!("{}-{:x}", driver.driver_name, Arc::as_ptr(device) as usize);
+            let _ = OBJECT_MANAGER.unlink(format!("{stack_dir}\\{leaf}"));
         }
     }
 
@@ -1009,15 +1011,15 @@ impl PnpManager {
         };
 
         if let Some(top_device) = top_of_stack {
-            let base = alloc::format!("\\Device\\{}", dn.instance_path);
+            let base = format!("\\Device\\{}", dn.instance_path);
             let _ = OBJECT_MANAGER.mkdir_p(base.clone());
-            let _ = OBJECT_MANAGER.unlink(alloc::format!("{}\\Top", base));
+            let _ = OBJECT_MANAGER.unlink(format!("{}\\Top", base));
             let top_obj = Object::with_name(
                 ObjectTag::Device,
                 "Top".into(),
                 ObjectPayload::Device(top_device.clone()),
             );
-            let _ = OBJECT_MANAGER.link(alloc::format!("{}\\Top", base), &top_obj);
+            let _ = OBJECT_MANAGER.link(format!("{}\\Top", base), &top_obj);
 
             let layers = {
                 let stack = dn.stack.read();
@@ -1058,7 +1060,7 @@ impl PnpManager {
                     relation: DeviceRelationType::BusRelations,
                     devices: Vec::new(),
                 };
-                let result = pnp::send_down_stack(top_device, &mut bus_enum_request).await;
+                let result = send_down_stack(top_device, &mut bus_enum_request).await;
                 Self::process_enumerated_children(&dev_node, result);
             }
         } else {
@@ -1138,7 +1140,7 @@ impl PnpManager {
             pkg.name.clone(),
             ObjectPayload::Module(module.clone()),
         );
-        let _ = OBJECT_MANAGER.link(alloc::format!("\\Modules\\{}", pkg.name), &mod_obj);
+        let _ = OBJECT_MANAGER.link(format!("\\Modules\\{}", pkg.name), &mod_obj);
 
         let rt = Arc::new(DriverRuntime {
             pkg: pkg.clone(),
@@ -1155,7 +1157,7 @@ impl PnpManager {
             pkg.name.clone(),
             ObjectPayload::Generic(any),
         );
-        let _ = OBJECT_MANAGER.link(alloc::format!("\\Drivers\\{}", pkg.name), &drv_om);
+        let _ = OBJECT_MANAGER.link(format!("\\Drivers\\{}", pkg.name), &drv_om);
 
         map.insert(pkg.name.clone(), drv_obj.clone());
         Ok(drv_obj)
@@ -1186,7 +1188,7 @@ impl PnpManager {
             relation,
             devices: Vec::new(),
         };
-        let result = pnp::send_down_stack(top, &mut req).await;
+        let result = send_down_stack(top, &mut req).await;
         match result {
             Ok(step) => {
                 Self::process_enumerated_children(dev_node, Ok(step));
@@ -1221,7 +1223,7 @@ impl PnpManager {
         instance_path: String,
         link_path: String,
     ) -> Result<(), OmError> {
-        let target = alloc::format!("\\Device\\{}\\Top", instance_path);
+        let target = format!("\\Device\\{}\\Top", instance_path);
         let link_path = device_link_path(&link_path);
         OBJECT_MANAGER.symlink(&link_path, target, true).map(|_| ())
     }
@@ -1260,7 +1262,7 @@ impl PnpManager {
             match &o.payload {
                 ObjectPayload::Device(d) => return Some(d.clone()),
                 ObjectPayload::Directory(_) => {
-                    p = ResolvePath::Owned(alloc::format!("{}\\Top", p.as_str()));
+                    p = ResolvePath::Owned(format!("{}\\Top", p.as_str()));
                 }
                 ObjectPayload::Symlink(_) => return None,
                 _ => return None,
@@ -1338,8 +1340,8 @@ impl PnpManager {
                 DevNodeState::Empty => 0,
             }
         }
-        fn make_indent(depth: usize) -> alloc::string::String {
-            let mut s = alloc::string::String::new();
+        fn make_indent(depth: usize) -> String {
+            let mut s = String::new();
             for _ in 0..depth {
                 s.push_str("  ");
             }
@@ -1350,7 +1352,7 @@ impl PnpManager {
             let state = dn.get_state();
             let class = dn.class.as_deref().unwrap_or("-");
             let hwid = dn.ids.hardware.first().map(|s| s.as_str()).unwrap_or("-");
-            crate::println!(
+            println!(
                 "{}{}  [{}]  class={}  inst={}  hwid={}",
                 indent,
                 dn.name,
@@ -1369,7 +1371,7 @@ impl PnpManager {
                 hwid
             );
             if let Some(stk) = dn.stack.read().as_ref() {
-                let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+                let mut parts: Vec<&str> = Vec::new();
                 if !stk.lower.is_empty() {
                     parts.push("lower");
                 }
@@ -1381,7 +1383,7 @@ impl PnpManager {
                 }
                 if !parts.is_empty() {
                     let sub = make_indent(depth + 1);
-                    crate::println!("{}stack: {}", sub, parts.join("/"));
+                    println!("{}stack: {}", sub, parts.join("/"));
                 }
             }
         }
@@ -1389,7 +1391,7 @@ impl PnpManager {
             print_node_line(dn, depth);
             let mut kids = {
                 let g = dn.children.read();
-                g.iter().cloned().collect::<alloc::vec::Vec<_>>()
+                g.iter().cloned().collect::<Vec<_>>()
             };
             kids.sort_by(|a, b| {
                 state_rank(a.get_state())
@@ -1405,7 +1407,7 @@ impl PnpManager {
     }
 
     pub fn get_device_target(&self, instance_path: &str) -> Option<IoTarget> {
-        let om_path = alloc::format!("\\Device\\{}\\Top", instance_path);
+        let om_path = format!("\\Device\\{}\\Top", instance_path);
         if let Ok(o) = OBJECT_MANAGER.open(om_path) {
             if let ObjectPayload::Device(d) = &o.payload {
                 return Some(d.clone());
@@ -1430,7 +1432,7 @@ impl PnpManager {
 
         let dev = DeviceObject::new(init);
 
-        let base = alloc::format!("\\Device\\Control\\{}", name);
+        let base = format!("\\Device\\Control\\{}", name);
         let _ = OBJECT_MANAGER.mkdir_p("\\Device\\Control");
         let _ = OBJECT_MANAGER.mkdir_p(base.clone());
 
@@ -1439,7 +1441,7 @@ impl PnpManager {
             "Device".to_string(),
             ObjectPayload::Device(dev.clone()),
         );
-        let dev_path = alloc::format!("{}\\Device", base);
+        let dev_path = format!("{}\\Device", base);
         let _ = OBJECT_MANAGER.link(dev_path.clone(), &obj);
 
         (dev, dev_path)
@@ -1457,6 +1459,6 @@ impl PnpManager {
     }
 }
 
-lazy_static::lazy_static! {
+lazy_static! {
     pub static ref PNP_MANAGER: PnpManager = PnpManager::new();
 }

@@ -1,11 +1,15 @@
+use bitflags::bitflags;
+use core::fmt;
+use core::fmt::{Formatter, Result};
+use core::slice::Iter;
 use core::sync::atomic::Ordering;
-
 use crate::arch::unwind::PeUnwindModule;
 use crate::executable::program::PROGRAM_MANAGER;
-use crate::platform::{ActivePlatform, UnwindPlatform};
+use crate::platform::{ActivePlatform, UnwindPlatform, current_cpu_id};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::State;
 use crate::scheduling::task::TaskRef;
+use crate::util::boot_info;
 use kernel_types::arch::VirtAddr;
 
 pub const MAX_BACKTRACE_DEPTH: usize = 64;
@@ -21,7 +25,7 @@ impl BacktraceFrame {
     }
 }
 
-bitflags::bitflags! {
+bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct BacktraceStatus: u16 {
         const TRUNCATED = 1 << 0;
@@ -61,8 +65,8 @@ pub struct Backtrace {
     stack_bounds: Option<StackBounds>,
 }
 
-impl core::fmt::Debug for Backtrace {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Backtrace {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result {
         formatter
             .debug_struct("Backtrace")
             .field("frames", &self.frames())
@@ -75,7 +79,7 @@ impl core::fmt::Debug for Backtrace {
 
 impl Backtrace {
     pub fn capture() -> Self {
-        let task = scheduler().get_current_task(crate::platform::current_cpu_id());
+        let task = scheduler().get_current_task(current_cpu_id());
         Self::capture_with_task(task.as_deref())
     }
 
@@ -119,7 +123,7 @@ impl Backtrace {
 
         let kernel_module = PeUnwindModule::kernel();
 
-        let boot = crate::util::boot_info();
+        let boot = boot_info();
 
         let kernel_start = boot.kernel_image_base;
         let kernel_end = kernel_start
@@ -213,7 +217,7 @@ impl Backtrace {
         &self.frames[..self.depth as usize]
     }
 
-    pub fn iter(&self) -> core::slice::Iter<'_, BacktraceFrame> {
+    pub fn iter(&self) -> Iter<'_, BacktraceFrame> {
         self.frames().iter()
     }
 
@@ -238,7 +242,7 @@ impl Backtrace {
 
 impl<'a> IntoIterator for &'a Backtrace {
     type Item = &'a BacktraceFrame;
-    type IntoIter = core::slice::Iter<'a, BacktraceFrame>;
+    type IntoIter = Iter<'a, BacktraceFrame>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()

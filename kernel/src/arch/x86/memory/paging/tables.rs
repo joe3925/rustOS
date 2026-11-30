@@ -1,6 +1,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
-
 use spin::Once;
+use super::super::super::cpu::get_cpu_info;
+use x86_64::PhysAddr;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{PhysFrame, Size4KiB};
 
@@ -14,7 +15,7 @@ pub(super) struct PagingProperties {
 
 pub(super) fn paging_properties() -> &'static PagingProperties {
     PAGING_PROPERTIES.call_once(|| {
-        let cpu = super::super::super::cpu::get_cpu_info();
+        let cpu = get_cpu_info();
         let capacity = {
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
             unsafe { cpu.get_processor_capacity_feature_info() }
@@ -43,5 +44,5 @@ pub fn init_kernel_cr3() {
 }
 
 pub fn kernel_cr3() -> PhysFrame<Size4KiB> {
-    PhysFrame::containing_address(x86_64::PhysAddr::new(KERNEL_CR3_U64.load(Ordering::SeqCst)))
+    PhysFrame::containing_address(PhysAddr::new(KERNEL_CR3_U64.load(Ordering::SeqCst)))
 }

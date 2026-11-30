@@ -1,42 +1,52 @@
-use crate::alloc::format;
-use crate::drivers::pnp::manager::PNP_MANAGER;
-use crate::executable::program::PROGRAM_MANAGER;
-use crate::file_system::file::File;
-use crate::memory::{
-    heap::heap::heap_capacity_bytes,
-    paging::frame_alloc::{total_usable_bytes, used_bytes as physical_used_bytes},
-};
-use crate::profiling::backtrace::{Backtrace, BacktraceStatus, MAX_BACKTRACE_DEPTH};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::state::State;
-use crate::static_handlers::{pnp_get_device_target, wait_duration};
-use crate::structs::bench_archive::{BenchArchive, BenchArchiveRecord, bench_archive_for_path};
-use crate::structs::stopwatch::Stopwatch;
-use crate::util::{TOTAL_TIME, boot_info};
-use crate::{platform, print, println, vec};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::min;
+use core::f64::EPSILON;
 use core::fmt::Write;
 use core::future::Future;
 use core::hint::black_box;
+use core::mem::{replace, take};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use core::task::Waker;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use kernel_executor::runtime::runtime::{
-    JoinAll, block_on, spawn_blocking, spawn_blocking_many, spawn_detached,
-    spawn_join_owned as spawn,
+use crate::{platform, println, vec};
+use crate::alloc::format;
+use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::executable::program::PROGRAM_MANAGER;
+use crate::file_system::file::File;
+use crate::memory::heap::heap::{
+    ALLOCATOR, BOOTSTRAP_HEAP_SIZE, heap_capacity_bytes, mimalloc_os_heap_size,
 };
+use crate::memory::heap::mimalloc::MIMALLOC_ARENA_COMMITTED;
+use crate::memory::paging::frame_alloc;
+use crate::memory::paging::frame_alloc::total_usable_bytes;
+use crate::memory::paging::stack::StackSize;
+use crate::platform::{
+    context_switch_count, current_cpu_id, processor_count, scheduler_time_ns,
+    with_interrupts_disabled,
+};
+use crate::profiling::backtrace::{Backtrace, BacktraceStatus, MAX_BACKTRACE_DEPTH};
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::state::State;
+use crate::scheduling::task::{Task, TaskHandle};
+use crate::structs::bench_archive::{BenchArchive, BenchArchiveRecord, bench_archive_for_path};
+use crate::structs::stopwatch::Stopwatch;
+use crate::util::{TOTAL_TIME, boot_info};
+use kernel_executor::runtime::runtime::{JoinAll, block_on, spawn_blocking, spawn_detached};
 use kernel_types::Message;
 use kernel_types::bench_archive::BENCH_ARCHIVE_EXTENSION;
 use kernel_types::benchmark::{
-    BENCH_SAMPLE_PROTO_SCHEMA_VERSION, BenchDroppedSampleCounterProto, BenchOverflowPolicy,
+    BENCH_FRAME_KIND_PE_X64, BENCH_FRAME_KIND_UNKNOWN, BENCH_SAMPLE_PROTO_SCHEMA_VERSION,
+    BENCH_UNWIND_STATUS_BAD_STACK_READ, BENCH_UNWIND_STATUS_BAD_UNWIND_INFO,
+    BENCH_UNWIND_STATUS_LEAF_FALLBACK, BENCH_UNWIND_STATUS_NO_UNWIND_INFO, BENCH_UNWIND_STATUS_OK,
+    BENCH_UNWIND_STATUS_PE_UNWIND, BENCH_UNWIND_STATUS_STACK_BOUNDS_MISSING,
+    BENCH_UNWIND_STATUS_TRUNCATED, BENCH_UNWIND_STATUS_UNKNOWN_FRAME,
+    BENCH_UNWIND_STATUS_UNSUPPORTED_OPCODE, BenchDroppedSampleCounterProto, BenchOverflowPolicy,
     BenchSampleChunkProto, BenchSampleProto, BenchWindowConfig,
 };
 use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
@@ -44,7 +54,7 @@ use kernel_types::error::KernelError;
 use kernel_types::fs::{FsSeekWhence, OpenFlags, Path};
 use kernel_types::memory::{PePdbFormat, PePdbInfo};
 use kernel_types::request::DeviceControl;
-use serde_json::{Value, json};
+use serde_json::{Value, json, to_string_pretty};
 use spin::{Mutex, Once};
 
 const MAX_CALLCHAIN_DEPTH: usize = MAX_BACKTRACE_DEPTH;
@@ -63,9 +73,9 @@ impl Default for BenchCallchain {
     fn default() -> Self {
         Self {
             frames: [0; MAX_CALLCHAIN_DEPTH],
-            frame_kinds: [kernel_types::benchmark::BENCH_FRAME_KIND_UNKNOWN; MAX_CALLCHAIN_DEPTH],
+            frame_kinds: [BENCH_FRAME_KIND_UNKNOWN; MAX_CALLCHAIN_DEPTH],
             depth: 0,
-            status: kernel_types::benchmark::BENCH_UNWIND_STATUS_OK,
+            status: BENCH_UNWIND_STATUS_OK,
             stack_low: 0,
             stack_high: 0,
         }
@@ -91,43 +101,43 @@ impl From<Backtrace> for BenchCallchain {
 }
 
 fn bench_unwind_status(status: BacktraceStatus) -> u32 {
-    let mut wire = kernel_types::benchmark::BENCH_UNWIND_STATUS_OK;
+    let mut wire = BENCH_UNWIND_STATUS_OK;
     for (semantic, encoded) in [
         (
             BacktraceStatus::TRUNCATED,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_TRUNCATED,
+            BENCH_UNWIND_STATUS_TRUNCATED,
         ),
         (
             BacktraceStatus::NO_UNWIND_INFO,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_NO_UNWIND_INFO,
+            BENCH_UNWIND_STATUS_NO_UNWIND_INFO,
         ),
         (
             BacktraceStatus::BAD_STACK_READ,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_BAD_STACK_READ,
+            BENCH_UNWIND_STATUS_BAD_STACK_READ,
         ),
         (
             BacktraceStatus::BAD_UNWIND_INFO,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_BAD_UNWIND_INFO,
+            BENCH_UNWIND_STATUS_BAD_UNWIND_INFO,
         ),
         (
             BacktraceStatus::UNSUPPORTED_OPERATION,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_UNSUPPORTED_OPCODE,
+            BENCH_UNWIND_STATUS_UNSUPPORTED_OPCODE,
         ),
         (
             BacktraceStatus::LEAF_FALLBACK,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_LEAF_FALLBACK,
+            BENCH_UNWIND_STATUS_LEAF_FALLBACK,
         ),
         (
             BacktraceStatus::PE_UNWIND,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_PE_UNWIND,
+            BENCH_UNWIND_STATUS_PE_UNWIND,
         ),
         (
             BacktraceStatus::UNKNOWN_FRAME,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_UNKNOWN_FRAME,
+            BENCH_UNWIND_STATUS_UNKNOWN_FRAME,
         ),
         (
             BacktraceStatus::STACK_BOUNDS_MISSING,
-            kernel_types::benchmark::BENCH_UNWIND_STATUS_STACK_BOUNDS_MISSING,
+            BENCH_UNWIND_STATUS_STACK_BOUNDS_MISSING,
         ),
     ] {
         if status.contains(semantic) {
@@ -139,7 +149,7 @@ fn bench_unwind_status(status: BacktraceStatus) -> u32 {
 
 fn bench_frame_kind(ip: u64) -> u32 {
     let Some(programs) = PROGRAM_MANAGER.programs.try_read() else {
-        return kernel_types::benchmark::BENCH_FRAME_KIND_UNKNOWN;
+        return BENCH_FRAME_KIND_UNKNOWN;
     };
     for program in programs.values() {
         let Some(program) = program.try_read() else {
@@ -157,11 +167,11 @@ fn bench_frame_kind(ip: u64) -> u32 {
                 continue;
             };
             if ip >= start && ip < end && module.pe_info.as_ref().is_some_and(|pe| pe.is_64) {
-                return kernel_types::benchmark::BENCH_FRAME_KIND_PE_X64;
+                return BENCH_FRAME_KIND_PE_X64;
             }
         }
     }
-    kernel_types::benchmark::BENCH_FRAME_KIND_UNKNOWN
+    BENCH_FRAME_KIND_UNKNOWN
 }
 
 //pub const BENCH_ENABLED: bool = cfg!(feature = "kernel-bench");
@@ -383,7 +393,7 @@ impl BenchRing {
     ) -> BenchPushOutcome {
         if callchain.depth as usize > max_unwind_depth {
             callchain.depth = max_unwind_depth as u8;
-            callchain.status |= kernel_types::benchmark::BENCH_UNWIND_STATUS_TRUNCATED;
+            callchain.status |= BENCH_UNWIND_STATUS_TRUNCATED;
         }
         let event = BenchEvent {
             seq: 0,
@@ -488,7 +498,7 @@ struct BenchState {
 
 impl BenchState {
     fn new() -> Self {
-        let cores = platform::processor_count().max(1);
+        let cores = processor_count().max(1);
         let mut rings = Vec::with_capacity(cores);
         let mut drained_events = Vec::with_capacity(cores);
         let mut sample_drops = Vec::with_capacity(cores);
@@ -575,7 +585,7 @@ impl BenchState {
         let mut out = if let Some(spill) = self.drained_events.get(core) {
             let mut spill = spill.lock();
             let capacity = spill.capacity();
-            core::mem::replace(&mut *spill, Vec::with_capacity(capacity))
+            replace(&mut *spill, Vec::with_capacity(capacity))
         } else {
             Vec::new()
         };
@@ -606,7 +616,7 @@ static ACTIVE_PAUSE_POLICY: AtomicU32 =
 static ACTIVE_PAUSE_START_NS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_SAMPLING_STOPPED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PERTURBED_BY_WORKER: AtomicBool = AtomicBool::new(false);
-static OVERFLOW_WORKER: Once<crate::scheduling::task::TaskHandle> = Once::new();
+static OVERFLOW_WORKER: Once<TaskHandle> = Once::new();
 static ACTIVE_OVERFLOW_WINDOW: Once<Mutex<Option<BenchWindow>>> = Once::new();
 
 fn bench_policy_from_raw(raw: u32) -> BenchOverflowPolicy {
@@ -654,10 +664,10 @@ fn active_overflow_window() -> &'static Mutex<Option<BenchWindow>> {
 
 fn set_active_overflow_window(window: BenchWindow) {
     OVERFLOW_WORKER.call_once(|| {
-        let task = crate::scheduling::task::Task::new_kernel_mode(
+        let task = Task::new_kernel_mode(
             bench_overflow_worker,
             0,
-            crate::memory::paging::stack::StackSize::Tiny,
+            StackSize::Tiny,
             "benchmark overflow".into(),
             0,
         );
@@ -727,8 +737,8 @@ fn bench_spans_enabled() -> bool {
 }
 
 fn bench_metrics_event(core_id: usize, timestamp_ns: u64) -> BenchEvent {
-    let heap_used_bytes = platform::with_interrupts_disabled(used_memory) as u64;
-    let used_bytes = physical_used_bytes().saturating_add(boot_info().kernel_len as u64);
+    let heap_used_bytes = with_interrupts_disabled(used_memory) as u64;
+    let used_bytes = frame_alloc::used_bytes().saturating_add(boot_info().kernel_len as u64);
     BenchEvent {
         seq: 0,
         timestamp_ns,
@@ -739,8 +749,8 @@ fn bench_metrics_event(core_id: usize, timestamp_ns: u64) -> BenchEvent {
             total_bytes: total_usable_bytes(),
             heap_used_bytes,
             heap_total_bytes: heap_capacity_bytes(),
-            core_sched_ns: platform::scheduler_time_ns(core_id),
-            core_switches: platform::context_switch_count(core_id),
+            core_sched_ns: scheduler_time_ns(core_id),
+            core_switches: context_switch_count(core_id),
         }),
     }
 }
@@ -777,7 +787,7 @@ fn callchain_from_external_stack(rip: u64, stack: &[u64]) -> BenchCallchain {
         return out;
     }
 
-    let limit = core::cmp::min(stack.len(), max_depth);
+    let limit = min(stack.len(), max_depth);
     let mut i = 0usize;
     while i < limit {
         out.frames[i] = stack[i];
@@ -785,7 +795,7 @@ fn callchain_from_external_stack(rip: u64, stack: &[u64]) -> BenchCallchain {
     }
     out.depth = limit as u8;
     if stack.len() > max_depth {
-        out.status |= kernel_types::benchmark::BENCH_UNWIND_STATUS_TRUNCATED;
+        out.status |= BENCH_UNWIND_STATUS_TRUNCATED;
     }
     out
 }
@@ -1036,7 +1046,7 @@ pub fn bench_submit_rip_sample_current_core(rip: u64) {
         return;
     }
 
-    let core_id = platform::current_cpu_id();
+    let core_id = current_cpu_id();
     let ts = bench_now_ns();
     let callchain = callchain_from_external_stack(rip, &[]);
 
@@ -1052,7 +1062,7 @@ pub fn bench_submit_interrupt_sample_current_core(state: &State) {
         return;
     }
 
-    let core_id = platform::current_cpu_id();
+    let core_id = current_cpu_id();
     let task = scheduler().get_current_task(core_id);
     if task.is_none() {
         if let Some(state) = bench_state_get() {
@@ -1066,9 +1076,9 @@ pub fn bench_submit_interrupt_sample_current_core(state: &State) {
     let callchain: BenchCallchain =
         Backtrace::from_state_limited(state, task.as_deref(), max_unwind_depth).into();
     if callchain.status
-        & (kernel_types::benchmark::BENCH_UNWIND_STATUS_BAD_STACK_READ
-            | kernel_types::benchmark::BENCH_UNWIND_STATUS_BAD_UNWIND_INFO
-            | kernel_types::benchmark::BENCH_UNWIND_STATUS_UNSUPPORTED_OPCODE)
+        & (BENCH_UNWIND_STATUS_BAD_STACK_READ
+            | BENCH_UNWIND_STATUS_BAD_UNWIND_INFO
+            | BENCH_UNWIND_STATUS_UNSUPPORTED_OPCODE)
         != 0
     {
         if let Some(state) = bench_state_get() {
@@ -1098,7 +1108,7 @@ fn bench_log_span_begin(span_id: u32, tag: &'static str, object_id: u64) {
         return;
     }
 
-    let core_id = platform::current_cpu_id();
+    let core_id = current_cpu_id();
     let ts = bench_now_ns();
 
     let event = BenchEvent {
@@ -1122,7 +1132,7 @@ pub fn bench_log_span_end(span_id: u32, tag: &'static str, object_id: u64) {
         return;
     }
 
-    let core_id = platform::current_cpu_id();
+    let core_id = current_cpu_id();
     let ts = bench_now_ns();
 
     let event = BenchEvent {
@@ -1593,7 +1603,7 @@ fn sample_proto_from_event(
     sample: BenchSampleEvent,
     pause_intervals: &[BenchPauseInterval],
 ) -> BenchSampleProto {
-    let depth = core::cmp::min(sample.depth as usize, MAX_CALLCHAIN_DEPTH);
+    let depth = min(sample.depth as usize, MAX_CALLCHAIN_DEPTH);
     BenchSampleProto {
         seq: ev.seq,
         timestamp_ns: ev.timestamp_ns,
@@ -1740,7 +1750,7 @@ fn build_krnl_debug_metadata_json(run_id: u32, start_ns: u64, to_ns: u64) -> Opt
         "modules": modules_json,
     });
 
-    serde_json::to_string_pretty(&root).ok()
+    to_string_pretty(&root).ok()
 }
 
 async fn build_exports_for_window(
@@ -1783,7 +1793,7 @@ async fn build_exports_for_window(
             if self.index < self.events.len() {
                 let idx = self.index;
                 self.index += 1;
-                Some(core::mem::take(&mut self.events[idx]))
+                Some(take(&mut self.events[idx]))
             } else {
                 None
             }
@@ -1803,7 +1813,7 @@ async fn build_exports_for_window(
         let st = state;
         let last_seq = *last_export_seq.get(core).unwrap_or(&0);
 
-        gather_joins.push(kernel_executor::runtime::runtime::spawn_blocking::<KernelExecutorPlatform, _, _>(
+        gather_joins.push(spawn_blocking::<KernelExecutorPlatform, _, _>(
             move || -> Vec<BenchEvent> {
                 let events = st.drain_core_events(core);
 
@@ -1898,7 +1908,7 @@ async fn build_exports_for_window(
             iter.shrink_consumed();
         }
 
-        let chunk_idx = core::cmp::min(global_idx / chunk_size, chunks - 1);
+        let chunk_idx = min(global_idx / chunk_size, chunks - 1);
         let bundle = &mut out[chunk_idx];
 
         if scan_core < ncores && ev.seq > bundle.max_seq_seen[scan_core] {
@@ -2437,7 +2447,7 @@ impl BenchWindow {
                 }
 
                 if cfg.log_samples {
-                    let samples = core::mem::take(&mut b.samples[target]);
+                    let samples = take(&mut b.samples[target]);
                     if let Some(bytes) = encode_sample_chunk_proto(
                         run_id,
                         chunk_idx,
@@ -2464,7 +2474,7 @@ impl BenchWindow {
                 }
 
                 if cfg.log_spans {
-                    let rows = core::mem::take(&mut b.spans_rows[target]);
+                    let rows = take(&mut b.spans_rows[target]);
                     if !rows.is_empty() {
                         let path = archive_stream_entry_path(
                             &window_dir,
@@ -2481,7 +2491,7 @@ impl BenchWindow {
                 }
 
                 if cfg.log_mem_on_persist {
-                    let rows = core::mem::take(&mut b.mem_rows[target]);
+                    let rows = take(&mut b.mem_rows[target]);
                     if !rows.is_empty() {
                         let path = archive_stream_entry_path(
                             &window_dir,
@@ -2707,11 +2717,11 @@ pub async fn write_named_file(path: &str, file_name: &str, data: &[u8]) -> Resul
 }
 
 pub fn used_memory() -> usize {
-    let capacity = crate::memory::heap::heap::BOOTSTRAP_HEAP_SIZE as usize
-        + crate::memory::heap::heap::mimalloc_os_heap_size();
-    let used_non_arena = capacity - crate::memory::heap::heap::ALLOCATOR.free_memory();
-    let used_arena = crate::memory::heap::mimalloc::MIMALLOC_ARENA_COMMITTED
-        .load(core::sync::atomic::Ordering::Relaxed);
+    let capacity = BOOTSTRAP_HEAP_SIZE as usize
+        + mimalloc_os_heap_size();
+    let used_non_arena = capacity - ALLOCATOR.free_memory();
+    let used_arena = MIMALLOC_ARENA_COMMITTED
+        .load(Ordering::Relaxed);
     used_non_arena + used_arena
 }
 
@@ -2766,7 +2776,7 @@ fn lin_regress_overhead(bytes: &[u64], ns_per_op: &[u128]) -> Option<(f64, f64)>
     }
 
     let denom = n * sum_xx - sum_x * sum_x;
-    if denom.abs() < core::f64::EPSILON {
+    if denom.abs() < EPSILON {
         return None;
     }
 
@@ -2976,7 +2986,7 @@ pub async fn bench_c_drive_io_inner(
         let initialize_timer = Stopwatch::start();
         let mut offset = 0;
         while offset < bench_len {
-            let len = core::cmp::min(max_size, (bench_len - offset) as usize);
+            let len = min(max_size, (bench_len - offset) as usize);
             let buffer = match io_backing.create_to_device(0, len) {
                 Ok(buffer) => buffer,
                 Err(e) => {
@@ -3092,9 +3102,9 @@ pub async fn bench_c_drive_io_inner(
 
             while offset < bench_len {
                 let remaining = (bench_len - offset) as usize;
-                let len = core::cmp::min(if cache_resident { 64 * 1024 } else { size }, remaining);
+                let len = min(if cache_resident { 64 * 1024 } else { size }, remaining);
                 let tag = (ops ^ offset ^ 0xfeed_beef).to_le_bytes();
-                let tag_len = core::cmp::min(tag.len(), len);
+                let tag_len = min(tag.len(), len);
 
                 let mut edit = match io_backing.create_bidirectional(0, len) {
                     Ok(buffer) => buffer,
@@ -3141,9 +3151,9 @@ pub async fn bench_c_drive_io_inner(
 
             while offset < pass_len {
                 let remaining = (pass_len - offset) as usize;
-                let len = core::cmp::min(size, remaining);
+                let len = min(size, remaining);
                 let tag = (ops ^ offset ^ ((pass as u64 + 1) << 32)).to_le_bytes();
-                let tag_len = core::cmp::min(tag.len(), len);
+                let tag_len = min(tag.len(), len);
 
                 let mut edit = match io_backing.create_bidirectional(0, len) {
                     Ok(buffer) => buffer,
@@ -3206,7 +3216,7 @@ pub async fn bench_c_drive_io_inner(
 
             while offset < pass_len {
                 let remaining = (pass_len - offset) as usize;
-                let len = core::cmp::min(size, remaining);
+                let len = min(size, remaining);
 
                 let io_buffer = match io_backing.create_from_device(0, len) {
                     Ok(buffer) => buffer,
@@ -3242,7 +3252,7 @@ pub async fn bench_c_drive_io_inner(
                 ops += 1;
             }
 
-            core::hint::black_box(checksum);
+            black_box(checksum);
 
             let pass_read_ns = read_timer.elapsed_nanos() as u128;
             if !valid {

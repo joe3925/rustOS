@@ -1,74 +1,85 @@
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use core::{
-    alloc::{GlobalAlloc, Layout},
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
-};
-use kernel_executor::runtime::runtime::{
-    block_on_waker, spawn_blocking as kernel_spawn_blocking,
-    spawn_detached as kernel_spawn_detached, spawn_join_owned as kernel_spawn,
-};
-use kernel_types::dma::DeviceMmuPlatformDeviceIdentity;
-use kernel_types::dma::IoBufferBacking;
-use kernel_types::object_manager::OmError;
-
-use crate::memory::heap::allocator::KernelAllocator;
-use crate::scheduling::task::TaskError;
-use crate::{
-    benchmarking::{
-        BenchSpanGuard, BenchWindow, bench_log_span_end, bench_span_guard, bench_submit_rip_sample,
-    },
-    console::CONSOLE,
-    drivers::{
-        ACPI::ACPIImpl,
-        pnp::{manager::PNP_MANAGER, request::DpcFn},
-    },
-    file_system::{
-        file::{self, File},
-        file_provider::VFS_PROVIDER,
-    },
-    idt::interrupt_impl::{
-        bind_msi_interrupt, bind_wired_interrupt,
-    },
-    memory::{dma, paging::stack::StackSize},
-    registry::reg,
-    scheduling::{self, scheduler::scheduler, task::Task},
-    util::boot_info,
-};
 use acpi::AcpiTables;
-use alloc::{
-    collections::btree_map::BTreeMap,
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
+use alloc::collections::btree_map::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use core::mem::ManuallyDrop;
+use core::slice::from_raw_parts;
+use core::str::from_utf8;
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
+use crate::platform;
+use crate::benchmarking::{
+    BenchSpanGuard, BenchWindow, bench_log_span_end, bench_span_guard, bench_submit_rip_sample,
 };
+use crate::console::CONSOLE;
+use crate::drivers::ACPI::ACPIImpl;
+use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::drivers::pnp::request::DpcFn;
+use crate::error::error;
+use crate::file_system::file::{File, switch_to_vfs};
+use crate::file_system::file_provider::VFS_PROVIDER;
+use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
+use crate::machine::machine_info;
+use crate::memory::dma::{
+    get_info, map_buffer, map_persistent_contiguous_backing, open_device_handle, query_device_state,
+    register_pci_pdo, register_platform_pdo,
+};
+use crate::memory::heap::allocator::KernelAllocator;
+use crate::memory::heap::heap::ALLOCATOR;
+use crate::memory::paging::{address_space, map, mmio};
+use crate::memory::paging::map::{
+    unmap_kernel_range_keep_frames_unchecked, unmap_kernel_range_unchecked, virt_to_phys,
+};
+use crate::memory::paging::stack::StackSize;
+use crate::platform::{
+    current_cpu_id, current_platform_cpu_id, cycle_counter_frequency_hz, platform_cpu_ids,
+    read_pci_config_u32, serial_write_bytes, write_pci_config_u32,
+};
+use crate::registry::reg::{
+    create_key, delete_key, delete_value, get_value, list_keys, list_values, set_value,
+};
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::{Task, TaskError};
+use crate::scheduling::tls::current_block_on_thread_state;
+use crate::util::boot_info;
+use kernel_executor::runtime::runtime::{
+    block_on_waker, spawn_blocking, spawn_detached, spawn_join_owned, task_cancellation_guard,
+};
+use kernel_sync::completion::TaskOutcome;
+use kernel_types::ClassEventCallback;
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
-use kernel_types::{
-    ClassEventCallback,
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{
-        BenchCoreId, BenchMetricDirection, BenchMetricUnit, BenchObjectId, BenchRunHandle,
-        BenchSpanId, BenchSuiteDescriptor, BenchTag, BenchWindowConfig, BenchWindowHandle,
-    },
-    device::{DevNode, DeviceInit, DeviceObject},
-    dma::{
-        DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError, DmaMappedBuffer,
-        DmaMappingStrategy, DmaPciDeviceIdentity,
-    },
-    error::{DriverErrorKind, KernelError},
-    fdt::FdtHeader,
-    fs::{OpenFlags, Path},
-    io::IoTarget,
-    irq::{
-        HardwareInterruptId, IrqHandle, IrqIsrFn, MsiBinding,
-        MsiBindingRequest,
-    },
-    pci::PciConfigAddress,
-    pnp::{DeviceIds, DeviceRelationType},
-    runtime::BlockOnContext,
-    status::{Data, PageMapError},
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{
+    BenchCoreId, BenchMetricDirection, BenchMetricUnit, BenchObjectId, BenchRunHandle, BenchSpanId,
+    BenchSuiteDescriptor, BenchTag, BenchWindowConfig, BenchWindowHandle,
 };
+use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
+use kernel_types::dma::{
+    DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
+    DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBufferBacking,
+};
+use kernel_types::error::{DriverErrorKind, KernelError};
+use kernel_types::fdt::FdtHeader;
+use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::io::IoTarget;
+use kernel_types::irq::{
+    HardwareInterruptId, IrqHandle, IrqHandlerDescriptor, MsiBinding, MsiBindingRequest,
+    PlatformCpuId,
+};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use kernel_types::object_manager::OmError;
+use kernel_types::pci::PciConfigAddress;
+use kernel_types::pnp::{DeviceIds, DeviceRelationType};
+use kernel_types::runtime::{BlockOnContext, TaskCancellationGuard};
+use kernel_types::status::{Data, PageMapError};
 use spin::{Mutex, Once};
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::{
+    bench_case_end, bench_case_fail, bench_case_start, bench_measure_with_tolerance, register_suite,
+};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: String) -> u64 {
@@ -81,7 +92,7 @@ pub unsafe extern "C" fn park_self_and_yield() {
 }
 #[cfg_attr(irq_check, irq::context)]
 pub extern "C" fn get_current_platform_cpu_id() -> usize {
-    crate::platform::current_platform_cpu_id() as usize
+    current_platform_cpu_id() as usize
 }
 
 #[cfg_attr(irq_check, irq::context)]
@@ -98,19 +109,19 @@ pub extern "C" fn kill_kernel_task_by_id(id: u64) -> Result<(), TaskError> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_alloc(layout: Layout) -> *mut u8 {
-    unsafe { GlobalAlloc::alloc(&crate::memory::heap::heap::ALLOCATOR, layout) }
+    unsafe { GlobalAlloc::alloc(&ALLOCATOR, layout) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kernel_free(ptr: *mut u8, layout: Layout) {
     unsafe {
-        GlobalAlloc::dealloc(&crate::memory::heap::heap::ALLOCATOR, ptr, layout);
+        GlobalAlloc::dealloc(&ALLOCATOR, ptr, layout);
     };
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_interrupt_bind_wired(
     source: HardwareInterruptId,
-    handler: &kernel_types::irq::IrqHandlerDescriptor,
+    handler: &IrqHandlerDescriptor,
     ctx: usize,
 ) -> IrqHandle {
     bind_wired_interrupt(source, handler, ctx)
@@ -119,7 +130,7 @@ pub extern "C" fn kernel_interrupt_bind_wired(
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_interrupt_bind_msi(
     request: &MsiBindingRequest,
-    handler: &kernel_types::irq::IrqHandlerDescriptor,
+    handler: &IrqHandlerDescriptor,
     ctx: usize,
     out: &mut MsiBinding,
 ) -> bool {
@@ -134,7 +145,7 @@ pub extern "C" fn kernel_interrupt_bind_msi(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_pci_read_config_u32(address: PciConfigAddress, out: &mut u32) -> bool {
-    match crate::platform::read_pci_config_u32(address) {
+    match read_pci_config_u32(address) {
         Some(value) => {
             *out = value;
             true
@@ -145,12 +156,12 @@ pub extern "C" fn kernel_pci_read_config_u32(address: PciConfigAddress, out: &mu
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_pci_write_config_u32(address: PciConfigAddress, value: u32) -> bool {
-    crate::platform::write_pci_config_u32(address, value)
+    write_pci_config_u32(address, value)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_base_page_size() -> u64 {
-    dma::get_info()
+    get_info()
         .capabilities
         .base_page_size()
         .expect("expected a valid base page size")
@@ -160,27 +171,27 @@ pub extern "C" fn kernel_dma_register_pci_pdo(
     pdo: &Arc<DeviceObject>,
     identity: DmaPciDeviceIdentity,
 ) -> Result<(), DriverErrorKind> {
-    dma::register_pci_pdo(pdo, identity)
+    register_pci_pdo(pdo, identity)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_register_platform_pdo(
     pdo: &Arc<DeviceObject>,
     identity: DeviceMmuPlatformDeviceIdentity,
 ) -> Result<(), DriverErrorKind> {
-    dma::register_platform_pdo(pdo, identity)
+    register_platform_pdo(pdo, identity)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_open_device_handle(
     device: &Arc<DeviceObject>,
 ) -> Result<DmaDeviceHandle, DriverErrorKind> {
-    dma::open_device_handle(device)
+    open_device_handle(device)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_query_device_state(
     device: &Arc<DeviceObject>,
 ) -> Option<DmaDeviceState> {
-    dma::query_device_state(device)
+    query_device_state(device)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_map_buffer<'regions, 'frames>(
@@ -188,22 +199,22 @@ pub extern "C" fn kernel_dma_map_buffer<'regions, 'frames>(
     buffer: &DmaBufferView<'regions>,
     strategy: DmaMappingStrategy,
 ) -> Result<DmaMappedBuffer, DmaMapError> {
-    dma::map_buffer(device, buffer, strategy)
+    map_buffer(device, buffer, strategy)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_map_persistent_contiguous_backing(
     device: &Arc<DeviceObject>,
     backing: &IoBufferBacking<'_>,
 ) -> Result<(), DmaMapError> {
-    crate::memory::dma::map_persistent_contiguous_backing(device, backing)
+    map_persistent_contiguous_backing(device, backing)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_platform_cpu_ids() -> Vec<kernel_types::irq::PlatformCpuId> {
-    crate::platform::platform_cpu_ids()
+pub extern "C" fn kernel_platform_cpu_ids() -> Vec<PlatformCpuId> {
+    platform_cpu_ids()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn print(str: &str) {
-    crate::platform::serial_write_bytes(str.as_bytes());
+    serial_write_bytes(str.as_bytes());
     if let Some(console) = CONSOLE.lock().as_mut() {
         console.print(str.as_bytes());
     }
@@ -211,13 +222,13 @@ pub extern "C" fn print(str: &str) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wait_duration(time: Duration) {
-    crate::platform::wait_duration(time);
+    platform::wait_duration(time);
 }
 
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::context)]
 pub extern "C" fn kernel_cycle_counter_frequency_hz() -> u64 {
-    crate::platform::cycle_counter_frequency_hz()
+    cycle_counter_frequency_hz()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn file_open(
@@ -256,7 +267,7 @@ pub extern "C" fn reg_get_value(key_path: &str, name: &str) -> AbiFuture<Option<
     let key_path = key_path.to_string();
     let name = name.to_string();
 
-    async move { reg::get_value(key_path.as_str(), name.as_str()).await }.into_abi()
+    async move { get_value(key_path.as_str(), name.as_str()).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
@@ -268,21 +279,21 @@ pub extern "C" fn reg_set_value(
     let key_path = key_path.to_string();
     let name = name.to_string();
 
-    async move { reg::set_value(key_path.as_str(), name.as_str(), data).await }.into_abi()
+    async move { set_value(key_path.as_str(), name.as_str(), data).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reg_create_key(path: &str) -> AbiFuture<Result<(), KernelError>> {
     let path = path.to_string();
 
-    async move { reg::create_key(path).await }.into_abi()
+    async move { create_key(path).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reg_delete_key(path: &str) -> AbiFuture<Result<bool, KernelError>> {
     let path = path.to_string();
 
-    async move { reg::delete_key(path.as_str()).await }.into_abi()
+    async move { delete_key(path.as_str()).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
@@ -293,32 +304,32 @@ pub extern "C" fn reg_delete_value(
     let key_path = key_path.to_string();
     let name = name.to_string();
 
-    async move { reg::delete_value(key_path.as_str(), name.as_str()).await }.into_abi()
+    async move { delete_value(key_path.as_str(), name.as_str()).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reg_list_keys(base_path: &str) -> AbiFuture<Result<Vec<String>, KernelError>> {
     let base_path = base_path.to_string();
 
-    async move { reg::list_keys(base_path.as_str()).await }.into_abi()
+    async move { list_keys(base_path.as_str()).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reg_list_values(base_path: &str) -> AbiFuture<Result<Vec<String>, KernelError>> {
     let base_path = base_path.to_string();
 
-    async move { reg::list_values(base_path.as_str()).await }.into_abi()
+    async move { list_values(base_path.as_str()).await }.into_abi()
 }
 
 pub extern "C" fn get_acpi_tables() -> Arc<AcpiTables<ACPIImpl>> {
-    crate::machine::machine_info()
+    machine_info()
         .firmware()
         .acpi_tables()
         .expect("ACPI tables were not supplied by bootloader")
 }
 
 pub extern "C" fn get_device_tree_blob() -> Option<*const FdtHeader> {
-    crate::machine::machine_info().firmware().fdt_header()
+    machine_info().firmware().fdt_header()
 }
 
 pub extern "C" fn pnp_create_pdo(
@@ -389,10 +400,10 @@ pub extern "C" fn pnp_invalidate_device_relations(
     let device = device.clone();
     async move {
         let Some(dn) = device.dev_node.get() else {
-            return Err(crate::error::error(DriverErrorKind::NoSuchDevice));
+            return Err(error(DriverErrorKind::NoSuchDevice));
         };
         let Some(up) = dn.upgrade() else {
-            return Err(crate::error::error(DriverErrorKind::NoSuchDevice));
+            return Err(error(DriverErrorKind::NoSuchDevice));
         };
         PNP_MANAGER
             .invalidate_device_relations_for_node(&up, relation)
@@ -462,7 +473,7 @@ pub extern "C" fn pnp_add_class_listener(
 static BLOCKING_INIT: Once = Once::new();
 
 pub unsafe extern "C" fn switch_to_vfs_async() -> AbiFuture<Result<(), KernelError>> {
-    file::switch_to_vfs().into_abi()
+    switch_to_vfs().into_abi()
 }
 
 /// Notify VFS that a drive label has been published.
@@ -477,13 +488,13 @@ pub extern "C" fn vfs_notify_label_published(
     if label_ptr.is_null() || symlink_ptr.is_null() {
         return;
     }
-    let label = unsafe { core::slice::from_raw_parts(label_ptr, label_len) };
-    let symlink = unsafe { core::slice::from_raw_parts(symlink_ptr, symlink_len) };
+    let label = unsafe { from_raw_parts(label_ptr, label_len) };
+    let symlink = unsafe { from_raw_parts(symlink_ptr, symlink_len) };
 
-    let Ok(label_str) = core::str::from_utf8(label) else {
+    let Ok(label_str) = from_utf8(label) else {
         return;
     };
-    let Ok(symlink_str) = core::str::from_utf8(symlink) else {
+    let Ok(symlink_str) = from_utf8(symlink) else {
         return;
     };
 
@@ -497,9 +508,9 @@ pub extern "C" fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: 
     if label_ptr.is_null() {
         return;
     }
-    let label = unsafe { core::slice::from_raw_parts(label_ptr, label_len) };
+    let label = unsafe { from_raw_parts(label_ptr, label_len) };
 
-    let Ok(label_str) = core::str::from_utf8(label) else {
+    let Ok(label_str) = from_utf8(label) else {
         return;
     };
 
@@ -508,11 +519,11 @@ pub extern "C" fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<()>) -> AbiFuture<bool> {
-    let handle = kernel_spawn::<KernelExecutorPlatform, _, _>(fut);
+    let handle = spawn_join_owned::<KernelExecutorPlatform, _, _>(fut);
     async move {
         matches!(
             handle.await,
-            kernel_sync::completion::TaskOutcome::Completed(())
+            TaskOutcome::Completed(())
         )
     }
     .into_abi()
@@ -520,20 +531,20 @@ pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<()>) -> AbiFuture<boo
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_detached_abi(fut: AbiFuture<()>) {
-    kernel_spawn_detached::<KernelExecutorPlatform, _>(fut);
+    spawn_detached::<KernelExecutorPlatform, _>(fut);
 }
 
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::forbidden)]
 pub extern "C" fn kernel_block_on_context() -> BlockOnContext {
-    let state = scheduling::tls::current_block_on_thread_state();
+    let state = current_block_on_thread_state();
     let waker = block_on_waker::<KernelExecutorPlatform>(Some(state.clone()));
     BlockOnContext { state, waker }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_task_cancellation_guard() -> kernel_types::runtime::TaskCancellationGuard {
-    kernel_executor::runtime::runtime::task_cancellation_guard::<KernelExecutorPlatform>()
+pub extern "C" fn kernel_task_cancellation_guard() -> TaskCancellationGuard {
+    task_cancellation_guard::<KernelExecutorPlatform>()
 }
 
 struct RawBlockingJob {
@@ -550,8 +561,8 @@ impl Drop for RawBlockingJob {
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_blocking_raw(trampoline: extern "C" fn(usize, bool), ctx: usize) {
     let job = RawBlockingJob { trampoline, ctx };
-    kernel_spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
-        let job = core::mem::ManuallyDrop::new(job);
+    spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
+        let job = ManuallyDrop::new(job);
         (job.trampoline)(job.ctx, true);
     });
 }
@@ -616,7 +627,7 @@ pub extern "C" fn bench_kernel_window_persist(handle: BenchWindowHandle) -> AbiF
 pub extern "C" fn bench_kernel_suite_register(descriptor: BenchSuiteDescriptor) -> bool {
     #[cfg(feature = "kernel-bench")]
     {
-        crate::benchmarking::register_suite(descriptor)
+        register_suite(descriptor)
     }
     #[cfg(not(feature = "kernel-bench"))]
     {
@@ -629,7 +640,7 @@ pub extern "C" fn bench_kernel_suite_register(descriptor: BenchSuiteDescriptor) 
 pub extern "C" fn bench_kernel_case_start(handle: BenchRunHandle, case: String) -> bool {
     #[cfg(feature = "kernel-bench")]
     {
-        crate::benchmarking::bench_case_start(handle, case)
+        bench_case_start(handle, case)
     }
     #[cfg(not(feature = "kernel-bench"))]
     {
@@ -642,7 +653,7 @@ pub extern "C" fn bench_kernel_case_start(handle: BenchRunHandle, case: String) 
 pub extern "C" fn bench_kernel_case_end(handle: BenchRunHandle) -> bool {
     #[cfg(feature = "kernel-bench")]
     {
-        crate::benchmarking::bench_case_end(handle)
+        bench_case_end(handle)
     }
     #[cfg(not(feature = "kernel-bench"))]
     {
@@ -655,7 +666,7 @@ pub extern "C" fn bench_kernel_case_end(handle: BenchRunHandle) -> bool {
 pub extern "C" fn bench_kernel_case_fail(handle: BenchRunHandle, reason: String) -> bool {
     #[cfg(feature = "kernel-bench")]
     {
-        crate::benchmarking::bench_case_fail(handle, reason)
+        bench_case_fail(handle, reason)
     }
     #[cfg(not(feature = "kernel-bench"))]
     {
@@ -676,7 +687,7 @@ pub extern "C" fn bench_kernel_measure(
     let tolerance = tolerance_percent.is_finite().then_some(tolerance_percent);
     #[cfg(feature = "kernel-bench")]
     {
-        crate::benchmarking::bench_measure_with_tolerance(
+        bench_measure_with_tolerance(
             handle, metric, value, unit, direction, tolerance,
         )
     }
@@ -697,7 +708,7 @@ pub extern "C" fn bench_kernel_submit_rip_sample(
     let stack = if stack_ptr.is_null() || stack_len == 0 {
         &[]
     } else {
-        unsafe { core::slice::from_raw_parts(stack_ptr, stack_len) }
+        unsafe { from_raw_parts(stack_ptr, stack_len) }
     };
 
     bench_submit_rip_sample(core.0 as usize, rip, stack);
@@ -723,42 +734,42 @@ pub extern "C" fn bench_kernel_span_end(
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::context)]
 pub extern "C" fn get_current_cpu_id() -> usize {
-    crate::platform::current_cpu_id()
+    current_cpu_id()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn allocate_auto_kernel_mapping(
     size: u64,
     flags: PageFlags,
-) -> Result<kernel_types::memory::KernelMapping, PageMapError> {
-    crate::memory::paging::map::allocate_auto_kernel_mapping(size, flags)
+) -> Result<KernelMapping, PageMapError> {
+    map::allocate_auto_kernel_mapping(size, flags)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn allocate_auto_contiguous_kernel_mapping(
     size: u64,
     flags: PageFlags,
-) -> Result<kernel_types::memory::KernelMapping, PageMapError> {
-    crate::memory::paging::map::allocate_auto_contiguous_kernel_mapping(size, flags)
+) -> Result<KernelMapping, PageMapError> {
+    map::allocate_auto_contiguous_kernel_mapping(size, flags)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn map_physical_pages(
     phys: PhysAddr,
     size: u64,
-    cache: kernel_types::memory::PhysicalMappingCache,
-) -> Result<kernel_types::memory::KernelMapping, PageMapError> {
-    crate::memory::paging::mmio::map_physical_pages(phys, size, cache)
+    cache: PhysicalMappingCache,
+) -> Result<KernelMapping, PageMapError> {
+    mmio::map_physical_pages(phys, size, cache)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kernel_mapping_drop(base: VirtAddr, size: u64, owns_frames: bool) {
     if owns_frames {
         unsafe {
-            crate::memory::paging::map::unmap_kernel_range_unchecked(base, size);
+            unmap_kernel_range_unchecked(base, size);
         }
     } else {
         unsafe {
-            crate::memory::paging::map::unmap_kernel_range_keep_frames_unchecked(base, size);
+            unmap_kernel_range_keep_frames_unchecked(base, size);
         }
     }
 }
@@ -768,12 +779,12 @@ pub extern "C" fn resolve_virtual_range_frame(
     root: AddressSpaceRoot,
     addr: VirtAddr,
 ) -> Option<(u64, PhysAddr)> {
-    crate::memory::paging::map::virt_to_phys(root, addr)
+    virt_to_phys(root, addr)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_address_space_root() -> AddressSpaceRoot {
-    crate::memory::paging::address_space::kernel_address_space_root()
+    address_space::kernel_address_space_root()
 }
 
 #[unsafe(no_mangle)]

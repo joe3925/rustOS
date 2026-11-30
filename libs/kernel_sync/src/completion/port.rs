@@ -1,14 +1,15 @@
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-
-use crate::sync::RwLock;
-use crate::queues::bounded_mpmc::{BoundedMpmcPopError, BoundedMpmcPushError, MpmcRing};
-use crate::completion::{CompletionPermit, TaskCompletion};
-
-use crate::queues::bounded_wait_queue::{BoundedWaitQueue, BoundedWaitQueueEnqueue, BoundedWaitQueueError};
+use core::hint;
 use crate::channels::mpmc::{RecvError, TryRecvError};
+use crate::completion::{CompletionPermit, TaskCompletion};
 use crate::platform::contract::Platform;
+use crate::queues::bounded_mpmc::{BoundedMpmcPopError, BoundedMpmcPushError, MpmcRing};
+use crate::queues::bounded_wait_queue::{
+    BoundedWaitQueue, BoundedWaitQueueEnqueue, BoundedWaitQueueError,
+};
+use crate::sync::RwLock;
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 struct PortChunk<T> {
     queue: MpmcRing<TaskCompletion<T>>,
@@ -198,7 +199,7 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
                         return Ok(value);
                     }
                     Err(BoundedMpmcPopError::Empty) => break,
-                    Err(BoundedMpmcPopError::Contended) => core::hint::spin_loop(),
+                    Err(BoundedMpmcPopError::Contended) => hint::spin_loop(),
                 }
             }
         }
@@ -278,7 +279,7 @@ impl<P: Platform, T: Send + 'static> CompletionPermit<T> for PortPermit<P, T> {
                 Ok(()) => break,
                 Err(BoundedMpmcPushError::Contended(value) | BoundedMpmcPushError::Full(value)) => {
                     completion = value;
-                    core::hint::spin_loop();
+                    hint::spin_loop();
                 }
             }
         }

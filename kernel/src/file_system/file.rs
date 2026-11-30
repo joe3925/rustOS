@@ -1,24 +1,24 @@
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::mem::take;
+use crate::{error, println};
 use crate::benchmarking::{bench_c_drive_io_inner, used_memory};
+use crate::file_system::file_provider;
+use crate::file_system::file_provider::Provider;
+use crate::memory::paging::frame_alloc::used_bytes;
+use crate::registry::rebind_and_persist_after_provider_switch;
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use crate::{
-    file_system::file_provider, memory::paging::frame_alloc::used_bytes, println,
-    registry::rebind_and_persist_after_provider_switch, util::TOTAL_TIME,
-};
-use alloc::{
-    string::{String, ToString},
-    vec::Vec,
-};
-use kernel_executor::runtime::runtime::block_on;
-use kernel_executor::runtime::runtime::spawn_detached;
-use kernel_types::{
-    dma::{FromDevice, IoBuffer, ToDevice},
-    error::{ErrorKind, FileErrorKind, KernelError},
-    fs::{OpenFlags, Path},
-};
+use crate::util::TOTAL_TIME;
+use kernel_executor::runtime::runtime::{block_on, spawn_detached};
+use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
+use kernel_types::error::{ErrorKind, FileErrorKind, KernelError};
+use kernel_types::fs::{FsSeekWhence, OpenFlags, Path};
+#[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
 
 #[derive(Debug)]
 pub struct File {
-    provider: file_provider::Provider,
+    provider: Provider,
     fs_file_id: u64,
     path: Path,
     pub(crate) size: u64,
@@ -88,7 +88,7 @@ impl File {
     }
 
     pub(crate) async fn open_on(
-        provider: file_provider::Provider,
+        provider: Provider,
         path: &Path,
         flags: &[OpenFlags],
     ) -> Result<Self, KernelError> {
@@ -134,7 +134,7 @@ impl File {
     pub async fn make_dir(path: &Path) -> Result<(), KernelError> {
         let drive = match path.symlink {
             Some(d) => d,
-            None => return Err(crate::error::error(FileErrorKind::BadPath)),
+            None => return Err(error::error(FileErrorKind::BadPath)),
         };
 
         if path.components.is_empty() {
@@ -240,7 +240,7 @@ impl File {
     pub async fn seek(
         &self,
         offset: i64,
-        origin: kernel_types::fs::FsSeekWhence,
+        origin: FsSeekWhence,
     ) -> Result<u64, KernelError> {
         let res = self
             .provider
@@ -261,7 +261,7 @@ impl File {
     }
 
     pub async fn close(mut self) -> Result<(), KernelError> {
-        let id = core::mem::take(&mut self.fs_file_id);
+        let id = take(&mut self.fs_file_id);
         if id == 0 {
             return Ok(());
         }
@@ -334,7 +334,7 @@ impl File {
 }
 impl Drop for File {
     fn drop(&mut self) {
-        let id = core::mem::take(&mut self.fs_file_id);
+        let id = take(&mut self.fs_file_id);
         if id == 0 {
             return;
         }
@@ -364,9 +364,9 @@ pub async fn switch_to_vfs() -> Result<(), KernelError> {
     #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
     if option_env!("RUSTOS_BENCH_AUTORUN") != Some("0") {
         spawn_detached::<KernelExecutorPlatform, _>(async {
-            crate::benchmarking::register_builtin_suites();
-            let passed = crate::benchmarking::run_configured_suites().await;
-            crate::benchmarking::exit_benchmark_vm(passed);
+            register_builtin_suites();
+            let passed = run_configured_suites().await;
+            exit_benchmark_vm(passed);
         });
         return Ok(());
     }

@@ -1,7 +1,8 @@
+use crate::radix_map::{RadixMap, RadixMapError};
+use ptr::read;
+use super::*;
 use super::construction::{build_backing_into, validate_dma_mapping_layout, validate_snapshot};
 use super::descriptors::{DmaDropContext, DmaRecord, DmaRecordPayload};
-use super::*;
-use crate::radix_map::{RadixMap, RadixMapError};
 
 const LEASE_FREE: u8 = 0;
 const LEASE_ACTIVE: u8 = 1;
@@ -363,11 +364,11 @@ impl<'data> IoBufferBacking<'data> {
         let this = ManuallyDrop::new(self);
 
         unsafe {
-            let mut extents = ptr::read(&this.extents);
-            let mut frames = ptr::read(&this.frames);
-            let leases = ptr::read(&this.leases);
-            let dma_records = ptr::read(&this.dma_records);
-            let overlap = ptr::read(&this.overlap);
+            let mut extents = read(&this.extents);
+            let mut frames = read(&this.frames);
+            let leases = read(&this.leases);
+            let dma_records = read(&this.dma_records);
+            let overlap = read(&this.overlap);
 
             extents.clear();
             frames.clear();

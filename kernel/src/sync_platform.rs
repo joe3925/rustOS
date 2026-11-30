@@ -1,11 +1,14 @@
 use alloc::string::String;
-use kernel_sync::{Platform, ThreadEntry};
-
-use crate::memory::paging::stack::StackSize;
 use crate::platform;
+use crate::memory::paging::stack::StackSize;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
-use crate::scheduling::tls;
+use crate::scheduling::tls::ensure_current_thread_runtime_initialized;
+use kernel_sync::{Platform, ThreadEntry, completion, locks, queues};
+use kernel_sync::channels::mpmc;
+use kernel_sync::channels::mpmc::{BoundedReceiver, BoundedSender, Receiver, Sender};
+use kernel_sync::completion::PortPermit;
+use kernel_sync::workers::thread_pool;
 
 pub enum KernelPlatform {}
 
@@ -84,26 +87,26 @@ impl Platform for KernelPlatform {
 
     #[inline]
     fn prepare_blocking_worker() {
-        tls::ensure_current_thread_runtime_initialized();
+        ensure_current_thread_runtime_initialized();
     }
 }
 
-pub type WaitQueue = kernel_sync::queues::WaitQueue<KernelPlatform>;
-pub type BoundedWaitQueue = kernel_sync::queues::BoundedWaitQueue<KernelPlatform>;
-pub type MpmcSender<T> = kernel_sync::channels::mpmc::Sender<KernelPlatform, T>;
-pub type MpmcReceiver<T> = kernel_sync::channels::mpmc::Receiver<KernelPlatform, T>;
-pub type BoundedMpmcSender<T> = kernel_sync::channels::mpmc::BoundedSender<KernelPlatform, T>;
-pub type BoundedMpmcReceiver<T> = kernel_sync::channels::mpmc::BoundedReceiver<KernelPlatform, T>;
-pub type CompletionPort<T> = kernel_sync::completion::CompletionPort<KernelPlatform, T>;
-pub type CompletionPortPermit<T> = kernel_sync::completion::PortPermit<KernelPlatform, T>;
-pub type ThreadPool = kernel_sync::workers::thread_pool::ThreadPool<KernelPlatform>;
-pub type BoundedThreadPool = kernel_sync::workers::thread_pool::BoundedThreadPool<KernelPlatform>;
-pub type IrqSafeMutex<T> = kernel_sync::locks::IrqSafeMutex<KernelPlatform, T>;
-pub type IrqSafeRwLock<T> = kernel_sync::locks::IrqSafeRwLock<KernelPlatform, T>;
+pub type WaitQueue = queues::WaitQueue<KernelPlatform>;
+pub type BoundedWaitQueue = queues::BoundedWaitQueue<KernelPlatform>;
+pub type MpmcSender<T> = Sender<KernelPlatform, T>;
+pub type MpmcReceiver<T> = Receiver<KernelPlatform, T>;
+pub type BoundedMpmcSender<T> = BoundedSender<KernelPlatform, T>;
+pub type BoundedMpmcReceiver<T> = BoundedReceiver<KernelPlatform, T>;
+pub type CompletionPort<T> = completion::CompletionPort<KernelPlatform, T>;
+pub type CompletionPortPermit<T> = PortPermit<KernelPlatform, T>;
+pub type ThreadPool = thread_pool::ThreadPool<KernelPlatform>;
+pub type BoundedThreadPool = thread_pool::BoundedThreadPool<KernelPlatform>;
+pub type IrqSafeMutex<T> = locks::IrqSafeMutex<KernelPlatform, T>;
+pub type IrqSafeRwLock<T> = locks::IrqSafeRwLock<KernelPlatform, T>;
 
 #[inline]
 pub fn mpmc_channel<T>() -> (MpmcSender<T>, MpmcReceiver<T>) {
-    kernel_sync::channels::mpmc::mpmc_channel::<KernelPlatform, T>()
+    mpmc::mpmc_channel::<KernelPlatform, T>()
 }
 
 #[inline]
@@ -111,5 +114,5 @@ pub fn bounded_mpmc_channel<T>(
     capacity: usize,
     max_consumers: usize,
 ) -> (BoundedMpmcSender<T>, BoundedMpmcReceiver<T>) {
-    kernel_sync::channels::mpmc::bounded_mpmc_channel::<KernelPlatform, T>(capacity, max_consumers)
+    mpmc::bounded_mpmc_channel::<KernelPlatform, T>(capacity, max_consumers)
 }

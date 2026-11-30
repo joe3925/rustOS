@@ -1,16 +1,12 @@
 use alloc::vec::Vec;
-use crate::sync_platform::IrqSafeMutex;
-use x86_64::PhysAddr;
-
-use crate::machine::MachineInterruptInfo;
-
-use super::local::LAPIC;
 use crate::arch::x86::cpu::{get_cpu_info, platform_cpu_id};
-
-use super::io::Ioapic;
-use super::local::{Lapic, LocalApic};
-
+use crate::machine::{MachineInterruptInfo, machine_info};
+use crate::sync_platform::IrqSafeMutex;
 use self::ApicErrors::{AlreadyInit, BadInterruptModel, NoACPI, NoCPUID, NotAvailable};
+use super::io::Ioapic;
+use super::local::{LAPIC, Lapic, LocalApic};
+use x86_64::PhysAddr;
+use x86_64::instructions::interrupts::{disable, enable};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ApicErrors {
@@ -49,7 +45,7 @@ impl ApicImpl {
             return Err(NotAvailable);
         }
 
-        let model = crate::machine::machine_info()
+        let model = machine_info()
             .interrupt_info()
             .ok_or(NoACPI)?
             .clone();
@@ -96,12 +92,11 @@ impl ApicImpl {
         }
     }
     pub(crate) fn init_apic_full() -> Result<(), ApicErrors> {
-        use x86_64::instructions::interrupts;
 
-        interrupts::disable();
+        disable();
 
         if APIC.lock().is_some() {
-            interrupts::enable();
+            enable();
             return Err(ApicErrors::AlreadyInit);
         }
 
@@ -109,7 +104,7 @@ impl ApicImpl {
 
         APIC.lock().replace(apic);
 
-        interrupts::enable();
+        enable();
         Ok(())
     }
 }

@@ -1,10 +1,23 @@
-use crate::domain::{BATCH_EMPTY, BATCH_OWNED};
-use crate::platform::ExecutorPlatform;
-use crate::platform::{ExecutorBatchGuard, ExecutorThreadLocal, Job, SlabCache, with_executor_local};
-use crate::runtime::runtime::{drain_retired_block_on_states, has_retired_block_on_states};
-use crate::sync::Arc;
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::hint::spin_loop;
+use core::iter::once;
+use core::marker::PhantomData;
+use core::mem::{replace, take};
+use core::ptr::{eq, from_ref, null};
+use core::sync::atomic;
+use crate::domain::{BATCH_EMPTY, BATCH_OWNED, Injection};
+use crate::platform::{
+    ExecutorBatchGuard, ExecutorPlatform, ExecutorThreadLocal, Job, SlabCache, with_executor_local,
+};
+use crate::runtime::blocking::BlockingEntry;
+use crate::runtime::runtime::{drain_retired_block_on_states, has_retired_block_on_states};
+use crate::runtime::slab::ptr::{decode_slab_task_ptr, poll_slab_task};
+use crate::runtime::slab::slot::TaskSlot;
+use crate::runtime::slab::task_slab::{TaskTable, get_task_table, init_task_table_with};
+use crate::steal_queue::StealQueue;
+use crate::sync::{Arc, Mutex};
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use spin::Once;
 
 pub use crate::domain::{
@@ -27,7 +40,7 @@ struct WorkerGuard<'a, E: ExecutorPlatform> {
     worker: Option<&'a WorkerShared>,
     previous: *const WorkerShared,
     previous_caches: Option<[SlabCache; 1]>,
-    _platform: core::marker::PhantomData<fn() -> E>,
+    _platform: PhantomData<fn() -> E>,
 }
 
 impl<E: ExecutorPlatform> Drop for WorkerGuard<'_, E> {
@@ -39,7 +52,7 @@ impl<E: ExecutorPlatform> Drop for WorkerGuard<'_, E> {
                 if let Some(flush) = cache.flush.take() {
                     unsafe { flush(cache.owner, &mut cache.entries[..cache.len]) };
                     cache.len = 0;
-                    cache.owner = core::ptr::null();
+                    cache.owner = null();
                 }
             }
             if let Some(previous) = self.previous_caches.take() {
@@ -71,10 +84,10 @@ impl<E: ExecutorPlatform> ExecutorRuntime<E> {
 
 pub struct GlobalAsyncExecutor<E: ExecutorPlatform> {
     runtime: Once<ExecutorRuntime<E>>,
-    pub(crate) task_table: Once<crate::runtime::slab::task_slab::TaskTable<E>>,
-    pub(crate) retired_block_on_states: core::sync::atomic::AtomicUsize,
+    pub(crate) task_table: Once<TaskTable<E>>,
+    pub(crate) retired_block_on_states: atomic::AtomicUsize,
     pub(crate) blocking_tasks:
-        crate::sync::Mutex<alloc::vec::Vec<Option<crate::runtime::blocking::BlockingEntry>>>,
+        Mutex<Vec<Option<BlockingEntry>>>,
     active_pumps: CacheAligned,
     max_pumps: CacheAligned,
 }
@@ -86,8 +99,8 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             active_pumps: CacheAligned(AtomicUsize::new(0)),
             max_pumps: CacheAligned(AtomicUsize::new(0)),
             task_table: Once::new(),
-            retired_block_on_states: core::sync::atomic::AtomicUsize::new(0),
-            blocking_tasks: crate::sync::Mutex::new(alloc::vec::Vec::new()),
+            retired_block_on_states: atomic::AtomicUsize::new(0),
+            blocking_tasks: Mutex::new(Vec::new()),
         }
     }
 
@@ -98,7 +111,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     pub fn init(&self, shards: usize, initial_task_capacity: usize) {
         let shards = shards.clamp(1, MAX_SHARDS);
 
-        crate::runtime::slab::task_slab::init_task_table_with::<E, _>(|config| {
+        init_task_table_with::<E, _>(|config| {
             config.capacity(initial_task_capacity)
         });
 
@@ -112,7 +125,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
 
         if self.has_runnable_tasks(None) {
             self.try_schedule::<false>();
-        } else if crate::runtime::slab::task_slab::get_task_table::<E>().has_retired()
+        } else if get_task_table::<E>().has_retired()
             || has_retired_block_on_states::<E>()
         {
             self.try_schedule::<true>();
@@ -131,7 +144,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         &self,
         domain_id: ExecutorDomainId,
         task_id: usize,
-        slot: &'static crate::runtime::slab::slot::TaskSlot,
+        slot: &'static TaskSlot,
     ) {
         let accepted = self
             .with_executor_domain(domain_id, #[inline(always)] |domain, tls| {
@@ -141,9 +154,9 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             .unwrap_or(false);
         if !accepted {
             if let Some((shard, local, generation)) =
-                crate::runtime::slab::ptr::decode_slab_task_ptr(task_id)
+                decode_slab_task_ptr(task_id)
             {
-                crate::runtime::slab::task_slab::get_task_table::<E>()
+                get_task_table::<E>()
                     .decrement_ref::<false>(shard, local, generation);
             }
         }
@@ -155,11 +168,11 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         domain: &ExecutorDomain<E>,
         tls: &ExecutorThreadLocal<E>,
         task_id: usize,
-        slot: &'static crate::runtime::slab::slot::TaskSlot,
+        slot: &'static TaskSlot,
     ) {
-        let mut task = core::ptr::from_ref(slot) as usize;
+        let mut task = from_ref(slot) as usize;
         let local = if task_id != 0 && (SPAWN || !E::in_interrupt_context())
-            && core::ptr::eq(tls.active_domain.get(), domain)
+            && eq(tls.active_domain.get(), domain)
             && let Some(owned) = unsafe { tls.batch.get().as_ref() }
         {
             let batch = unsafe { &mut *owned.batch.get() };
@@ -167,7 +180,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 && (!SPAWN || !SHARED_SPAWN || domain.batches.len() == 1
                     || batch.global_interval >= 61)
             {
-                let displaced = core::mem::replace(&mut batch.local_task, task);
+                let displaced = replace(&mut batch.local_task, task);
                 if displaced == 0 {
                     return;
                 }
@@ -215,13 +228,13 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         }
         let owned = with_executor_local::<E, _>(|tls| {
             let domain = tls.active_domain.get();
-            let slot = tls.batch.replace(core::ptr::null());
+            let slot = tls.batch.replace(null());
             unsafe { slot.as_ref().zip(domain.as_ref()) }
         });
         let Some((owned, domain)) = owned else { return; };
         let batch = unsafe { &mut *owned.batch.get() };
         if batch.local_task != 0 {
-            let task = core::mem::take(&mut batch.local_task);
+            let task = take(&mut batch.local_task);
             self.inject_task(domain, task);
         }
         batch.local_runs = 0;
@@ -235,11 +248,11 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     fn inject_tasks<I: Iterator<Item = usize>>(&self, domain: &ExecutorDomain<E>, tasks: &mut I) {
         let Some(first) = tasks.next() else { return; };
         if !E::in_interrupt_context() {
-            let mut tail = unsafe { &*(first as *const crate::runtime::slab::slot::TaskSlot) };
+            let mut tail = unsafe { &*(first as *const TaskSlot) };
             let mut count = 1;
             for task in tasks {
                 tail.ready_next.store(task, Ordering::Relaxed);
-                tail = unsafe { &*(task as *const crate::runtime::slab::slot::TaskSlot) };
+                tail = unsafe { &*(task as *const TaskSlot) };
                 count += 1;
             }
             tail.ready_next.store(0, Ordering::Relaxed);
@@ -258,10 +271,10 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             self.runtime().domains.mark_ready(domain.id());
             return;
         }
-        let tail = unsafe { &*(first as *const crate::runtime::slab::slot::TaskSlot) };
+        let tail = unsafe { &*(first as *const TaskSlot) };
         let mut reversed = first;
         for task in tasks {
-            let slot = unsafe { &*(task as *const crate::runtime::slab::slot::TaskSlot) };
+            let slot = unsafe { &*(task as *const TaskSlot) };
             slot.ready_next.store(reversed, Ordering::Relaxed);
             reversed = task;
         }
@@ -279,7 +292,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     }
 
     #[inline(always)]
-    fn import_incoming(&self, domain: &ExecutorDomain<E>, inject: &mut crate::domain::Injection) {
+    fn import_incoming(&self, domain: &ExecutorDomain<E>, inject: &mut Injection) {
         let mut current = if domain.incoming.load(Ordering::Relaxed) != 0 {
             domain.incoming.swap(0, Ordering::Acquire)
         } else {
@@ -288,7 +301,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         let tail = current;
         let mut reversed = 0;
         while current != 0 {
-            let slot = unsafe { &*(current as *const crate::runtime::slab::slot::TaskSlot) };
+            let slot = unsafe { &*(current as *const TaskSlot) };
             let next = slot.ready_next.load(Ordering::Relaxed);
             slot.ready_next.store(reversed, Ordering::Relaxed);
             reversed = current;
@@ -301,7 +314,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             } else {
                 inject.head = reversed;
             }
-            inject.tail = Some(unsafe { &*(tail as *const crate::runtime::slab::slot::TaskSlot) });
+            inject.tail = Some(unsafe { &*(tail as *const TaskSlot) });
         }
     }
 
@@ -318,7 +331,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             if !interrupt {
                 self.import_incoming(domain, &mut inject);
             }
-            let slot = unsafe { &*(task as *const crate::runtime::slab::slot::TaskSlot) };
+            let slot = unsafe { &*(task as *const TaskSlot) };
             slot.ready_next.store(0, Ordering::Relaxed);
             if let Some(tail) = inject.tail {
                 tail.ready_next.store(task, Ordering::Relaxed);
@@ -329,7 +342,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             inject.len += 1;
             domain.inject_len.store(inject.len, Ordering::Release);
         } else {
-            self.inject_tasks(domain, &mut core::iter::once(task));
+            self.inject_tasks(domain, &mut once(task));
             return;
         }
         self.runtime().domains.mark_ready(domain.id());
@@ -339,9 +352,9 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     fn take_injected(
         &self,
         domain: &ExecutorDomain<E>,
-        local: &crate::steal_queue::StealQueue<256>,
+        local: &StealQueue<256>,
         limit: usize,
-    ) -> Option<(usize, &'static crate::runtime::slab::slot::TaskSlot)> {
+    ) -> Option<(usize, &'static TaskSlot)> {
         if domain.inject_len.load(Ordering::Acquire) == 0
             && domain.incoming.load(Ordering::Acquire) == 0 {
             return None;
@@ -357,7 +370,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             let mut first = None;
             for index in 0..count {
                 let task = inject.head;
-                let slot = unsafe { &*(task as *const crate::runtime::slab::slot::TaskSlot) };
+                let slot = unsafe { &*(task as *const TaskSlot) };
                 inject.head = slot.ready_next.load(Ordering::Relaxed);
                 slot.ready_next.store(0, Ordering::Relaxed);
                 inject.len -= 1;
@@ -454,7 +467,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
 
     fn pump(&self) {
         self.release_local_batch::<false>(true);
-        let task_table = crate::runtime::slab::task_slab::get_task_table::<E>();
+        let task_table = get_task_table::<E>();
         let worker = self
             .runtime()
             .workers
@@ -473,19 +486,19 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             }
             let previous = tls
                 .worker
-                .replace(worker.map_or(core::ptr::null(), |(_, worker)| worker));
+                .replace(worker.map_or(null(), |(_, worker)| worker));
             let mut caches = tls.caches.borrow_mut();
             let previous_caches = caches
                 .iter()
                 .any(|cache| !cache.owner.is_null())
-                .then(|| core::mem::replace(&mut *caches, [const { SlabCache::new() }; 1]));
+                .then(|| replace(&mut *caches, [const { SlabCache::new() }; 1]));
             (previous, previous_caches)
         });
         let worker_guard = WorkerGuard::<E> {
             worker: worker.map(|(_, worker)| worker),
             previous,
             previous_caches,
-            _platform: core::marker::PhantomData,
+            _platform: PhantomData,
         };
         let domains = &self.runtime().domains;
         let mut cached: Option<Arc<ExecutorDomain<E>>> = None;
@@ -568,7 +581,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             previous_batch,
             previous_domain,
         };
-        let table = crate::runtime::slab::task_slab::get_task_table::<E>();
+        let table = get_task_table::<E>();
         unsafe {
             let batch = &mut *owned.batch.get();
             batch.elapsed_ns = 0;
@@ -594,8 +607,8 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             let mut selected = if continued_lifo {
                 batch.local_runs += 1;
                 Some(unsafe {
-                    crate::runtime::slab::slot::TaskSlot::from_queued_pointer(
-                        core::mem::take(&mut batch.local_task),
+                    TaskSlot::from_queued_pointer(
+                        take(&mut batch.local_task),
                     )
                 })
             } else {
@@ -614,13 +627,13 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 injected.or_else(|| {
                     if batch.local_task != 0 {
                         Some(unsafe {
-                    crate::runtime::slab::slot::TaskSlot::from_queued_pointer(
-                        core::mem::take(&mut batch.local_task),
+                    TaskSlot::from_queued_pointer(
+                        take(&mut batch.local_task),
                     )
                 })
                     } else {
                         unsafe { owned.spawned.pop() }.map(|task| unsafe {
-                            crate::runtime::slab::slot::TaskSlot::from_queued_pointer(task)
+                            TaskSlot::from_queued_pointer(task)
                         })
                     }
                 })
@@ -642,12 +655,12 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                     let victim_start = ((u64::from(two.wrapping_add(one)) * domain.batches.len() as u64) >> 32) as usize;
                     selected = (0..domain.batches.len()).find_map(|offset| {
                         let victim = &domain.batches[(victim_start + offset) % domain.batches.len()];
-                        if core::ptr::eq(owned, victim) {
+                        if eq(owned, victim) {
                             return None;
                         }
                         unsafe { victim.spawned.steal::<false>(Some(&owned.spawned)) }
                             .map(|task| unsafe {
-                            crate::runtime::slab::slot::TaskSlot::from_queued_pointer(task)
+                            TaskSlot::from_queued_pointer(task)
                         })
                     });
                     if selected.is_none() {
@@ -661,7 +674,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                     && empty_searches < 32
                 {
                     empty_searches += 1;
-                    core::hint::spin_loop();
+                    spin_loop();
                     continue;
                 }
                 break;
@@ -680,9 +693,9 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                     self.try_schedule::<false>();
                 }
             }
-            crate::runtime::slab::ptr::poll_slab_task::<E>(table, task, slot);
+            poll_slab_task::<E>(table, task, slot);
             ran += 1;
-            if with_executor_local::<E, _>(|tls| tls.batch.get() != core::ptr::from_ref(owned)) {
+            if with_executor_local::<E, _>(|tls| tls.batch.get() != from_ref(owned)) {
                 return (ran, 0);
             }
             lifo_chain = true;

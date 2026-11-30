@@ -1,4 +1,5 @@
-use core::fmt;
+use core::fmt::Arguments;
+use kernel_sys::kernel_capture_error_backtrace;
 
 pub use kernel_types::error::{
     BacktraceStatus, DriverErrorKind, ErrorBacktrace, ErrorContext, ErrorKind, ErrorLocation,
@@ -11,19 +12,19 @@ where
 {
     let mut backtrace = ErrorBacktrace::empty();
     unsafe {
-        kernel_sys::kernel_capture_error_backtrace(&mut backtrace);
+        kernel_capture_error_backtrace(&mut backtrace);
     }
     KernelError::from_parts(kind.into(), None, Some(backtrace))
 }
 
 #[track_caller]
-pub fn error_with_message<K>(kind: K, message: fmt::Arguments<'_>) -> KernelError
+pub fn error_with_message<K>(kind: K, message: Arguments<'_>) -> KernelError
 where
     K: Into<ErrorKind>,
 {
     let mut backtrace = ErrorBacktrace::empty();
     unsafe {
-        kernel_sys::kernel_capture_error_backtrace(&mut backtrace);
+        kernel_capture_error_backtrace(&mut backtrace);
     }
     KernelError::from_parts(kind.into(), Some(message), Some(backtrace))
 }

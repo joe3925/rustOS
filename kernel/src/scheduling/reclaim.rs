@@ -1,7 +1,7 @@
-use crate::platform;
-use core::ptr::{self, NonNull};
+use core::ptr::{NonNull, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 use spin::Mutex;
+use super::scheduler::wake_reaper;
 
 #[derive(Debug)]
 #[repr(C)]
@@ -10,13 +10,13 @@ pub(super) struct ReclaimNode {
     reclaim: unsafe fn(*mut ReclaimNode),
 }
 
-static PENDING: AtomicPtr<ReclaimNode> = AtomicPtr::new(ptr::null_mut());
+static PENDING: AtomicPtr<ReclaimNode> = AtomicPtr::new(null_mut());
 static DRAIN_LOCK: Mutex<()> = Mutex::new(());
 
 impl ReclaimNode {
     pub(super) const fn new(reclaim: unsafe fn(*mut ReclaimNode)) -> Self {
         Self {
-            next: AtomicPtr::new(ptr::null_mut()),
+            next: AtomicPtr::new(null_mut()),
             reclaim,
         }
     }
@@ -36,7 +36,7 @@ pub(super) unsafe fn enqueue(node: NonNull<ReclaimNode>) {
         ) {
             Ok(_) => {
                 if head.is_null() {
-                    super::scheduler::wake_reaper();
+                    wake_reaper();
                 }
                 return;
             }
@@ -54,7 +54,7 @@ pub(super) fn drain() {
     let Some(_guard) = DRAIN_LOCK.try_lock() else {
         return;
     };
-    let mut node = PENDING.swap(ptr::null_mut(), Ordering::Acquire);
+    let mut node = PENDING.swap(null_mut(), Ordering::Acquire);
     while !node.is_null() {
         unsafe {
             let next = (*node).next.load(Ordering::Relaxed);

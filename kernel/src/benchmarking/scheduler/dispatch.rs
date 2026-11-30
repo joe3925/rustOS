@@ -1,26 +1,24 @@
-use alloc::{sync::Arc, vec, vec::Vec};
-use core::{
-    hint::black_box,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+use alloc::{format, vec};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::hint::black_box;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure};
+use crate::platform::{
+    current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
+    timer_tick_count,
 };
-use kernel_types::{
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus},
+use crate::scheduling::domain::{KERNEL_DOMAIN_ID, TaskSchedBinding, USER_DOMAIN_ID};
+use crate::scheduling::fifo_scheduler::{FifoPriority, FifoTaskState};
+use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler};
+use crate::sync_platform::bounded_mpmc_channel;
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{
+    BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
 };
-
-use crate::{
-    benchmarking::{bench_case_end, bench_case_start, bench_measure},
-    platform,
-    scheduling::{
-        domain::{KERNEL_DOMAIN_ID, TaskSchedBinding, USER_DOMAIN_ID},
-        fifo_scheduler::{FifoPriority, FifoTaskState},
-        runtime::runtime::yield_now,
-        scheduler::{kernel_task_sched_binding, scheduler},
-    },
-    sync_platform::bounded_mpmc_channel,
-};
-
 use super::{SAMPLES, TRIALS, clock_cost, distribution, retire, thread};
+use super::super::boot_state::current_repetition;
 
 struct Gate {
     end: AtomicU64,
@@ -42,8 +40,8 @@ struct Result {
 pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
     async move {
         clock_cost(handle);
-        let cpus = platform::processor_count();
-        let hz = platform::cycle_counter_frequency_hz();
+        let cpus = processor_count();
+        let hz = cycle_counter_frequency_hz();
         let workers = (cpus * 4).min(256);
         let mut cases = vec![
             ("yield.initial-cpu0.1", 1, true, 0),
@@ -67,7 +65,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
             ("domains.equal", workers, false, 4),
             ("domains.unequal", workers, false, 5),
         ];
-        let repetition = super::super::boot_state::current_repetition().await;
+        let repetition = current_repetition().await;
         let count = cases.len();
         cases.rotate_left(repetition.saturating_sub(1) as usize % count);
         for (name, workers, voluntary, placement) in cases {
@@ -131,16 +129,16 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                                 scheduler().park_current();
                             }
                             let end = gate.end.load(Ordering::Relaxed);
-                            result.first = platform::ordered_cycle_counter();
-                            result.first_cpu = platform::current_cpu_id();
+                            result.first = ordered_cycle_counter();
+                            result.first_cpu = current_cpu_id();
                             let mut previous = result.first;
                             let mut previous_cpu = result.first_cpu;
                             let mut random = (index as u64 + 1) * 0x9e37_79b9;
                             let mut value = index as u64;
                             let mut observed = 0;
                             while previous < end {
-                                let call_cpu = platform::current_cpu_id();
-                                let started = platform::ordered_cycle_counter();
+                                let call_cpu = current_cpu_id();
+                                let started = ordered_cycle_counter();
                                 if started >= end {
                                     previous = started;
                                     break;
@@ -157,8 +155,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                                         );
                                     }
                                 }
-                                let now = platform::ordered_cycle_counter();
-                                let cpu = platform::current_cpu_id();
+                                let now = ordered_cycle_counter();
+                                let cpu = current_cpu_id();
                                 if now <= end {
                                     result.operations += 1;
                                     result.cpu_operations[cpu] += 1;
@@ -218,8 +216,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 for task in &tasks {
                     targets[task.target_cpu()] += 1;
                 }
-                let start = platform::ordered_cycle_counter();
-                let ticks = platform::timer_tick_count();
+                let start = ordered_cycle_counter();
+                let ticks = timer_tick_count();
                 gate.end.store(start + hz / 4, Ordering::Relaxed);
                 gate.open.store(true, Ordering::Release);
                 for task in &tasks {
@@ -227,8 +225,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 }
                 let mut results: Vec<_> =
                     (0..workers).map(|_| finished_rx.recv().unwrap()).collect();
-                let wall = platform::ordered_cycle_counter().saturating_sub(start);
-                let ticks = platform::timer_tick_count().wrapping_sub(ticks);
+                let wall = ordered_cycle_counter().saturating_sub(start);
+                let ticks = timer_tick_count().wrapping_sub(ticks);
                 retire(tasks);
                 if trial == 0 {
                     continue;
@@ -381,7 +379,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                     } {
                         bench_measure(
                             handle,
-                            alloc::format!("operations.{group}"),
+                            format!("operations.{group}"),
                             count as f64,
                             BenchMetricUnit::Count,
                             BenchMetricDirection::Informational,
@@ -391,14 +389,14 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 for cpu in 0..cpus {
                     bench_measure(
                         handle,
-                        alloc::format!("target_workers_at_release.cpu{cpu}"),
+                        format!("target_workers_at_release.cpu{cpu}"),
                         targets[cpu] as f64,
                         BenchMetricUnit::Count,
                         BenchMetricDirection::Informational,
                     );
                     bench_measure(
                         handle,
-                        alloc::format!("operations.cpu{cpu}"),
+                        format!("operations.cpu{cpu}"),
                         results
                             .iter()
                             .map(|result| result.cpu_operations[cpu])
@@ -408,7 +406,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                     );
                     bench_measure(
                         handle,
-                        alloc::format!("first_workers.cpu{cpu}"),
+                        format!("first_workers.cpu{cpu}"),
                         results
                             .iter()
                             .filter(|result| result.first_cpu == cpu)
@@ -420,7 +418,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 for result in &results {
                     bench_measure(
                         handle,
-                        alloc::format!("operations.worker{}", result.index),
+                        format!("operations.worker{}", result.index),
                         result.operations as f64,
                         BenchMetricUnit::Count,
                         BenchMetricDirection::Informational,

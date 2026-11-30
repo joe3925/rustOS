@@ -1,6 +1,11 @@
 #![no_std]
 
-use core::{fmt::Debug, ops, slice};
+use core::slice;
+use core::fmt::Debug;
+use core::ops::{Deref, DerefMut};
+use core::ptr::{null, null_mut};
+use core::slice::from_raw_parts_mut;
+use core::str::from_utf8_unchecked;
 
 pub mod arch;
 pub mod layout;
@@ -64,17 +69,17 @@ impl<A: BootArchInfo> BootInfo<A> {
             rsdp_addr: Optional::None,
             arch_info: A::EMPTY,
             memory_regions: MemoryRegions {
-                ptr: core::ptr::null_mut(),
+                ptr: null_mut(),
                 len: 0,
             },
             framebuffer: Optional::None,
             fdt_header: Optional::None,
             kernel_imports: KernelSymbols {
-                ptr: core::ptr::null(),
+                ptr: null(),
                 len: 0,
             },
             kernel_exports: KernelSymbols {
-                ptr: core::ptr::null(),
+                ptr: null(),
                 len: 0,
             },
             ramdisk_addr: Optional::None,
@@ -87,14 +92,14 @@ impl<A: BootArchInfo> BootInfo<A> {
             kernel_entry: 0,
             kernel_text: Optional::None,
             kernel_sections: KernelSections {
-                ptr: core::ptr::null(),
+                ptr: null(),
                 len: 0,
             },
             boot_packages: BootPackages::empty(),
             stub_base: 0,
             stub_size: 0,
             stub_sections: KernelSections {
-                ptr: core::ptr::null(),
+                ptr: null(),
                 len: 0,
             },
         }
@@ -167,7 +172,7 @@ pub struct BootPackages {
 impl BootPackages {
     pub const fn empty() -> Self {
         Self {
-            ptr: core::ptr::null(),
+            ptr: null(),
             len: 0,
         }
     }
@@ -239,7 +244,7 @@ impl MemoryRegions {
     }
 }
 
-impl ops::Deref for MemoryRegions {
+impl Deref for MemoryRegions {
     type Target = [MemoryRegion];
 
     fn deref(&self) -> &Self::Target {
@@ -250,12 +255,12 @@ impl ops::Deref for MemoryRegions {
     }
 }
 
-impl ops::DerefMut for MemoryRegions {
+impl DerefMut for MemoryRegions {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if self.len == 0 {
             return &mut [];
         }
-        unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+        unsafe { from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 
@@ -348,10 +353,10 @@ impl FrameBuffer {
     }
 
     pub fn buffer_mut(&mut self) -> &mut [u8] {
-        unsafe { slice::from_raw_parts_mut(self.buffer_start as *mut u8, self.info.byte_len) }
+        unsafe { from_raw_parts_mut(self.buffer_start as *mut u8, self.info.byte_len) }
     }
     pub unsafe fn into_buffer_mut<'a>(self) -> &'a mut [u8] {
-        unsafe { slice::from_raw_parts_mut(self.buffer_start as *mut u8, self.info.byte_len) }
+        unsafe { from_raw_parts_mut(self.buffer_start as *mut u8, self.info.byte_len) }
     }
 
     pub const fn info(&self) -> FrameBufferInfo {
@@ -397,7 +402,7 @@ pub struct KernelSymbolString {
 impl KernelSymbolString {
     pub const fn empty() -> Self {
         Self {
-            ptr: core::ptr::null(),
+            ptr: null(),
             len: 0,
         }
     }
@@ -424,7 +429,7 @@ impl KernelSymbolString {
         }
         unsafe {
             let bytes = slice::from_raw_parts(self.ptr, self.len);
-            core::str::from_utf8_unchecked(bytes)
+            from_utf8_unchecked(bytes)
         }
     }
 }
@@ -477,7 +482,7 @@ impl KernelSymbols {
     }
 }
 
-impl ops::Deref for KernelSymbols {
+impl Deref for KernelSymbols {
     type Target = [KernelSymbol];
 
     fn deref(&self) -> &Self::Target {
@@ -524,7 +529,7 @@ impl KernelSections {
     }
 }
 
-impl ops::Deref for KernelSections {
+impl Deref for KernelSections {
     type Target = [KernelSection];
 
     fn deref(&self) -> &Self::Target {

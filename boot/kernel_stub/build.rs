@@ -1,5 +1,9 @@
+use kernel_abi::layout::boot_virtual_layout;
 use serde::Deserialize;
-use std::{env, fs, path::PathBuf};
+use std::env::{var, var_os};
+use std::fs::{copy, create_dir_all, read, read_to_string, write};
+use std::path::PathBuf;
+use toml::from_str;
 
 #[derive(Deserialize)]
 struct PackageManifest {
@@ -24,8 +28,8 @@ struct KernelPeTarget {
 }
 
 fn kernel_pe_target() -> KernelPeTarget {
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let layout = kernel_abi::layout::boot_virtual_layout(&target_arch).unwrap_or_else(|| {
+    let target_arch = var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let layout = boot_virtual_layout(&target_arch).unwrap_or_else(|| {
         panic!("no boot virtual layout for target architecture `{target_arch}`")
     });
     match target_arch.as_str() {
@@ -48,8 +52,8 @@ fn kernel_pe_target() -> KernelPeTarget {
 }
 
 fn main() {
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let layout = kernel_abi::layout::boot_virtual_layout(&target_arch).unwrap_or_else(|| {
+    let target_arch = var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let layout = boot_virtual_layout(&target_arch).unwrap_or_else(|| {
         panic!("no boot virtual layout for target architecture `{target_arch}`")
     });
     if layout.stub_image_base != 0 {
@@ -71,7 +75,7 @@ fn main() {
 
 fn kernel_pe_path() -> Option<PathBuf> {
     println!("cargo:rerun-if-env-changed=KERNEL_PE_PATH");
-    if let Some(path) = env::var_os("KERNEL_PE_PATH").map(PathBuf::from) {
+    if let Some(path) = var_os("KERNEL_PE_PATH").map(PathBuf::from) {
         if !path.is_file() {
             panic!(
                 "KERNEL_PE_PATH points to a missing or non-file path: {}",
@@ -87,22 +91,22 @@ fn kernel_pe_path() -> Option<PathBuf> {
 
 fn generate_boot_packages() {
     println!("cargo:rerun-if-env-changed=RUSTOS_BOOT_PACKAGES_MANIFEST");
-    let manifest_path = env::var_os("RUSTOS_BOOT_PACKAGES_MANIFEST")
+    let manifest_path = var_os("RUSTOS_BOOT_PACKAGES_MANIFEST")
         .map(PathBuf::from)
         .expect("RUSTOS_BOOT_PACKAGES_MANIFEST is not set; build through xtask");
     println!("cargo:rerun-if-changed={}", manifest_path.display());
-    let source = fs::read_to_string(&manifest_path)
+    let source = read_to_string(&manifest_path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", manifest_path.display()));
-    let manifest: PackageManifest = toml::from_str(&source)
+    let manifest: PackageManifest = from_str(&source)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", manifest_path.display()));
     assert_eq!(
         manifest.schema, 1,
         "unsupported boot package manifest schema"
     );
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(var("OUT_DIR").unwrap());
     let package_dir = out_dir.join("boot_packages");
-    fs::create_dir_all(&package_dir).expect("failed to create boot package output directory");
+    create_dir_all(&package_dir).expect("failed to create boot package output directory");
     let mut generated =
         String::from("pub static EMBEDDED_BOOT_PACKAGES: &[kernel_abi::BootPackage] = &[\n");
     for (index, package) in manifest.packages.iter().enumerate() {
@@ -130,12 +134,12 @@ fn generate_boot_packages() {
         );
         println!("cargo:rerun-if-changed={}", package.configuration.display());
         println!("cargo:rerun-if-changed={}", package.binary.display());
-        fs::copy(
+        copy(
             &package.configuration,
             package_dir.join(format!("{index}.toml")),
         )
         .expect("failed to stage boot package configuration");
-        fs::copy(&package.binary, package_dir.join(format!("{index}.dll")))
+        copy(&package.binary, package_dir.join(format!("{index}.dll")))
             .expect("failed to stage boot package binary");
         generated.push_str(&format!(
             "kernel_abi::BootPackage::from_static(b{:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/boot_packages/{index}.toml\")), include_bytes!(concat!(env!(\"OUT_DIR\"), \"/boot_packages/{index}.dll\"))),\n",
@@ -143,12 +147,12 @@ fn generate_boot_packages() {
         ));
     }
     generated.push_str("];\n");
-    fs::write(out_dir.join("boot_packages.rs"), generated)
+    write(out_dir.join("boot_packages.rs"), generated)
         .expect("failed to generate boot package descriptors");
 }
 
 fn validate_kernel_pe(path: &PathBuf, target: KernelPeTarget) {
-    let bytes = fs::read(path).unwrap_or_else(|err| {
+    let bytes = read(path).unwrap_or_else(|err| {
         panic!(
             "failed to read kernel PE artifact {}: {err}",
             path.display()

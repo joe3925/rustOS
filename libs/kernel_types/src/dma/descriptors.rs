@@ -1,3 +1,5 @@
+use core::ops::Range;
+use sealed::WritableAccess;
 use super::*;
 
 pub enum ToDevice {}
@@ -12,15 +14,15 @@ mod sealed {
 pub trait IoBufferAccess: sealed::IoBufferAccess {}
 impl<T: sealed::IoBufferAccess> IoBufferAccess for T {}
 
-pub trait WritableIoBufferAccess: IoBufferAccess + sealed::WritableAccess {}
-impl<T: IoBufferAccess + sealed::WritableAccess> WritableIoBufferAccess for T {}
+pub trait WritableIoBufferAccess: IoBufferAccess + WritableAccess {}
+impl<T: IoBufferAccess + WritableAccess> WritableIoBufferAccess for T {}
 
 impl sealed::IoBufferAccess for ToDevice {}
 impl sealed::IoBufferAccess for FromDevice {}
 impl sealed::IoBufferAccess for Bidirectional {}
 
-impl sealed::WritableAccess for FromDevice {}
-impl sealed::WritableAccess for Bidirectional {}
+impl WritableAccess for FromDevice {}
+impl WritableAccess for Bidirectional {}
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -208,7 +210,7 @@ impl IoBufferExtent {
         self.byte_len == 0
     }
 
-    pub fn frame_range(&self) -> core::ops::Range<usize> {
+    pub fn frame_range(&self) -> Range<usize> {
         self.first_frame..self.first_frame + self.frame_count
     }
 }

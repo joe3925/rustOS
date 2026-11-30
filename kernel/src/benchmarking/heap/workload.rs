@@ -1,5 +1,6 @@
 use core::alloc::Layout;
-use core::ptr;
+use core::array::from_fn;
+use core::ptr::null_mut;
 
 pub const CASES: [(&str, &[usize]); 2] = [
     ("fixed-64", &[64]),
@@ -31,10 +32,10 @@ pub unsafe fn run_worker(
     now: impl Fn() -> u64,
     cpu: impl Fn() -> u32,
 ) -> [Sample; SAMPLES] {
-    let layouts: [Layout; BATCH] = core::array::from_fn(|slot| {
+    let layouts: [Layout; BATCH] = from_fn(|slot| {
         Layout::from_size_align(sizes[(slot + index) % sizes.len()], 8).unwrap()
     });
-    let mut blocks = [ptr::null_mut(); BATCH];
+    let mut blocks = [null_mut(); BATCH];
     let mut samples = [Sample::default(); SAMPLES];
     for trial in 0..=SAMPLES {
         start_round(trial);

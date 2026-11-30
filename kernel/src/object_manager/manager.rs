@@ -1,34 +1,29 @@
-use alloc::{
-    string::{String, ToString},
-    sync::{Arc, Weak},
-    vec::Vec,
-};
-use core::{
-    any::Any,
-    hash::{BuildHasherDefault, Hasher},
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
-};
-use kernel_executor::global_async::ExecutorDomainState;
-use kernel_types::executor::UserExecutorDomainInfo;
-use kernel_types::object_manager::OmError;
-use kernel_types::object_manager::{
-    ObjectInformationClass, ObjectTag, UserDeviceInfo, UserIoBufferBackingInfo, UserModuleInfo,
-    UserObjectBasicInfo, UserProgramInfo, UserQueueInfo,
-};
-
-use hashbrown::HashMap;
-use kernel_types::device::{DeviceObject, ModuleHandle};
-use lazy_static::lazy_static;
-use spin::{Mutex, RwLock};
-
-use crate::executable::program::{MessageQueue, ProgramHandle};
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::any::Any;
+use core::hash::{BuildHasherDefault, Hasher};
+use core::mem::take;
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use crate::executable::program::{MessageQueue, PROGRAM_MANAGER, ProgramHandle};
 use crate::memory::io_buffer::MappedIoBufferBacking;
+use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::TaskHandle;
 use crate::structs::completion_queue::CompletionQueue;
 use crate::structs::executor_domain::UserExecutorDomain;
-use crate::structs::io_request::request::FileObject;
+use crate::structs::io_request::request::{FileObject, IO_STATUS_INVALID_PARAMETER, IoRequestOutput};
+use hashbrown::HashMap;
+use kernel_executor::global_async::ExecutorDomainState;
+use kernel_types::device::{DeviceObject, ModuleHandle};
+use kernel_types::executor::UserExecutorDomainInfo;
+use kernel_types::object_manager::{
+    ObjectInformationClass, ObjectTag, OmError, UserDeviceInfo, UserIoBufferBackingInfo,
+    UserModuleInfo, UserObjectBasicInfo, UserProgramInfo, UserQueueInfo,
+};
+use lazy_static::lazy_static;
+use spin::{Mutex, RwLock};
+use super::behavior::{interface_for_operation, standard_interfaces};
 
-use super::behavior;
 pub use super::behavior::{
     AccessContext, AccessPolicy, CapabilityAccessPolicy, InterfaceMask, ObjectBehavior,
     ObjectOperation, ObjectQueryBuffer, ObjectQueryContext, ObjectQueryError, ObjectQueryInfo,
@@ -252,8 +247,7 @@ impl Object {
         }
     }
 
-    pub async fn destroy(&self) -> crate::structs::io_request::request::IoRequestOutput {
-        use crate::structs::io_request::request::{IO_STATUS_INVALID_PARAMETER, IoRequestOutput};
+    pub async fn destroy(&self) -> IoRequestOutput {
 
         match &self.payload {
             ObjectPayload::IoBufferBacking(_) => IoRequestOutput::success(0, 0),
@@ -275,20 +269,20 @@ impl Object {
             }
             ObjectPayload::Program(program) => {
                 let pid = program.read().pid;
-                match crate::executable::program::PROGRAM_MANAGER.kill_program(pid) {
+                match PROGRAM_MANAGER.kill_program(pid) {
                     Ok(()) => IoRequestOutput::success(0, 0),
                     Err(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
                 }
             }
             ObjectPayload::Thread(task) => {
-                match crate::scheduling::scheduler::scheduler().delete_task(task.task_id()) {
+                match scheduler().delete_task(task.task_id()) {
                     Ok(()) => IoRequestOutput::success(0, 0),
                     Err(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
                 }
             }
             ObjectPayload::Module(module) => {
                 let parent_pid = module.read().parent_pid;
-                let Some(program) = crate::executable::program::PROGRAM_MANAGER.get(parent_pid)
+                let Some(program) = PROGRAM_MANAGER.get(parent_pid)
                 else {
                     return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
                 };
@@ -314,7 +308,7 @@ impl Object {
         if self.state.swap(OBJECT_DEAD, Ordering::AcqRel) == OBJECT_DEAD {
             return;
         }
-        let symlinks = core::mem::take(&mut *self.symlinks.lock());
+        let symlinks = take(&mut *self.symlinks.lock());
         for symlink in symlinks {
             if let Some(symlink) = symlink.upgrade() {
                 let _ = OBJECT_MANAGER.unlink_object(&symlink);
@@ -332,7 +326,7 @@ impl ObjectBehavior for DirectoryBody {
         ObjectTag::Directory
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::Directory)
+        standard_interfaces(ObjectTag::Directory)
     }
     fn required_interface(&self, _: ObjectOperation) -> Option<InterfaceMask> {
         None
@@ -344,7 +338,7 @@ impl ObjectBehavior for SymlinkBody {
         ObjectTag::Symlink
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::Symlink)
+        standard_interfaces(ObjectTag::Symlink)
     }
     fn required_interface(&self, _: ObjectOperation) -> Option<InterfaceMask> {
         None
@@ -356,10 +350,10 @@ impl ObjectBehavior for ObjRef {
         (ObjectTag::Generic)
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces((ObjectTag::Generic))
+        standard_interfaces((ObjectTag::Generic))
     }
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             (ObjectTag::Generic),
             operation,
         ))
@@ -372,11 +366,11 @@ impl ObjectBehavior for ModuleHandle {
     }
 
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::Module)
+        standard_interfaces(ObjectTag::Module)
     }
 
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::Module,
             operation,
         ))
@@ -391,7 +385,7 @@ impl ObjectBehavior for ModuleHandle {
         if information_class != ObjectInformationClass::Module as u32 {
             return Err(ObjectQueryError::UnsupportedClass);
         }
-        let program = crate::executable::program::PROGRAM_MANAGER
+        let program = PROGRAM_MANAGER
             .get(context.caller_pid)
             .ok_or(ObjectQueryError::InvalidObject)?;
         if !program
@@ -417,11 +411,11 @@ impl ObjectBehavior for Arc<UserExecutorDomain> {
     }
 
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::ExecutorDomain)
+        standard_interfaces(ObjectTag::ExecutorDomain)
     }
 
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::ExecutorDomain,
             operation,
         ))
@@ -455,11 +449,11 @@ impl ObjectBehavior for Arc<MappedIoBufferBacking> {
     }
 
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::IoBufferBacking)
+        standard_interfaces(ObjectTag::IoBufferBacking)
     }
 
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::IoBufferBacking,
             operation,
         ))
@@ -487,10 +481,10 @@ impl ObjectBehavior for TaskQueueRef {
         ObjectTag::Queue
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::Queue)
+        standard_interfaces(ObjectTag::Queue)
     }
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::Queue,
             operation,
         ))
@@ -518,10 +512,10 @@ impl ObjectBehavior for Arc<CompletionQueue> {
         ObjectTag::CompletionQueue
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::CompletionQueue)
+        standard_interfaces(ObjectTag::CompletionQueue)
     }
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::CompletionQueue,
             operation,
         ))
@@ -533,10 +527,10 @@ impl ObjectBehavior for Arc<FileObject> {
         ObjectTag::File
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::File)
+        standard_interfaces(ObjectTag::File)
     }
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::File,
             operation,
         ))
@@ -548,10 +542,10 @@ impl ObjectBehavior for ProgramHandle {
         ObjectTag::Program
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::Program)
+        standard_interfaces(ObjectTag::Program)
     }
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::Program,
             operation,
         ))
@@ -582,11 +576,11 @@ impl ObjectBehavior for Arc<DeviceObject> {
     }
 
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::Device)
+        standard_interfaces(ObjectTag::Device)
     }
 
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::Device,
             operation,
         ))
@@ -617,10 +611,10 @@ impl ObjectBehavior for TaskHandle {
         ObjectTag::Thread
     }
     fn supported_interfaces(&self) -> InterfaceMask {
-        behavior::standard_interfaces(ObjectTag::Thread)
+        standard_interfaces(ObjectTag::Thread)
     }
     fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(behavior::interface_for_operation(
+        Some(interface_for_operation(
             ObjectTag::Thread,
             operation,
         ))

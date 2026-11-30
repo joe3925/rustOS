@@ -1,17 +1,17 @@
-use crate::benchmarking::BENCH_ENABLED;
-
 use alloc::boxed::Box;
+use core::ptr::null;
+use crate::benchmarking::BENCH_ENABLED;
+use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
+use crate::structs::per_cpu_vec::PerCpuVec;
 use lazy_static::lazy_static;
 use spin::Mutex;
+use super::cpu::get_cpu_info;
+use x86_64::PrivilegeLevel;
+use x86_64::instructions::segmentation::{CS, SS, Segment};
+use x86_64::instructions::tables::load_tss;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
 
-use super::cpu::get_cpu_info;
-use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
-use crate::structs::per_cpu_vec::PerCpuVec;
-
-use x86_64::instructions::segmentation::{CS, SS, Segment};
-use x86_64::instructions::tables::load_tss;
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 pub const TIMER_IST_INDEX: u16 = 1;
 pub const PAGE_FAULT_IST_INDEX: u16 = 2;
@@ -110,7 +110,7 @@ impl GDTTracker {
             .initial_local_apic_id() as usize;
         unsafe {
             self.gdt_array
-                .set_by_id(id, gdt as *const GlobalDescriptorTable, core::ptr::null);
+                .set_by_id(id, gdt as *const GlobalDescriptorTable, null);
             self.selectors_per_cpu
                 .set_by_id(id, selectors, Selectors::default);
         }
@@ -126,7 +126,6 @@ pub struct Selectors {
 
 impl Default for Selectors {
     fn default() -> Self {
-        use x86_64::PrivilegeLevel;
         Self {
             kernel_code_selector: SegmentSelector::new(0, PrivilegeLevel::Ring0),
             kernel_data_selector: SegmentSelector::new(0, PrivilegeLevel::Ring0),

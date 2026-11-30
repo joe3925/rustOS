@@ -1,16 +1,27 @@
-use alloc::{boxed::Box, format, sync::Arc};
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::cell::Cell;
-
+use crate::static_handlers;
+use crate::memory::paging::stack::StackSize;
+use crate::platform::{
+    current_is_in_interrupt, cycle_counter, cycle_counter_frequency_hz, processor_count,
+    request_task_yield, with_interrupts_disabled,
+};
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::{Task, TaskHandle};
+use crate::sync_platform::ThreadPool;
+use kernel_executor::global_async;
 use kernel_executor::global_async::{ExecutorDomain, ExecutorDomainConfig};
 use kernel_executor::platform::{ExecutorPlatform, ExecutorThreadLocal, Job};
 use kernel_executor::worker_pool::{RuntimePool, WorkerPlatform};
 use spin::Once;
-
-use crate::memory::paging::stack::StackSize;
-use crate::platform::current_is_in_interrupt;
-use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::task::{Task, TaskHandle};
-use crate::sync_platform::ThreadPool;
+#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
+use core::sync::atomic::Ordering;
+#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
+use crate::benchmarking::scheduler_wake::ACTIVE_SIGNAL;
+#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
+use crate::platform::current_cpu_id;
 
 static RUNTIME_POOL: Once<RuntimePool<KernelExecutorPlatform>> = Once::new();
 static KERNEL_NORMAL: Once<Arc<ExecutorDomain<KernelExecutorPlatform>>> = Once::new();
@@ -18,13 +29,13 @@ static DRIVER: Once<Arc<ExecutorDomain<KernelExecutorPlatform>>> = Once::new();
 static BLOCKING_POOL: Once<Arc<ThreadPool>> = Once::new();
 
 pub fn yield_now() {
-    crate::platform::request_task_yield();
+    request_task_yield();
 }
 
 pub enum KernelExecutorPlatform {}
 
 pub type GlobalAsyncExecutor =
-    kernel_executor::global_async::GlobalAsyncExecutor<KernelExecutorPlatform>;
+    global_async::GlobalAsyncExecutor<KernelExecutorPlatform>;
 
 #[thread_local]
 static EXECUTOR_CONTEXT: ExecutorThreadLocal<KernelExecutorPlatform> = ExecutorThreadLocal::new();
@@ -55,9 +66,8 @@ impl WorkerPlatform for KernelExecutorPlatform {
     fn signal(wait_handle: &Self::WaitHandle) {
         let task = wait_handle.get().expect("runtime worker not initialized");
         #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-        if crate::platform::current_is_in_interrupt() {
-            use core::sync::atomic::Ordering;
-            let pointer = crate::benchmarking::scheduler_wake::ACTIVE_SIGNAL[crate::platform::current_cpu_id()]
+        if current_is_in_interrupt() {
+            let pointer = ACTIVE_SIGNAL[current_cpu_id()]
                 .load(Ordering::Relaxed);
             if let Some(sample) = unsafe { pointer.as_ref() } {
                 sample.signal_calls.fetch_add(1, Ordering::Relaxed);
@@ -83,7 +93,7 @@ impl WorkerPlatform for KernelExecutorPlatform {
             format!("executor_worker_{index}"),
             0,
         );
-        scheduler().add_task_on(task, Some(index % crate::platform::processor_count().max(1)));
+        scheduler().add_task_on(task, Some(index % processor_count().max(1)));
     }
 
     fn worker_index() -> usize {
@@ -91,19 +101,19 @@ impl WorkerPlatform for KernelExecutorPlatform {
     }
 
     fn with_scheduler_critical<R>(f: impl FnOnce() -> R) -> R {
-        crate::platform::with_interrupts_disabled(f)
+        with_interrupts_disabled(f)
     }
 }
 
 impl ExecutorPlatform for KernelExecutorPlatform {
     fn scheduler_time_ns() -> u64 {
-        let frequency = crate::platform::cycle_counter_frequency_hz();
+        let frequency = cycle_counter_frequency_hz();
         assert!(frequency != 0);
-        (crate::platform::cycle_counter() as u128 * 1_000_000_000 / frequency as u128) as u64
+        (cycle_counter() as u128 * 1_000_000_000 / frequency as u128) as u64
     }
 
     fn with_scheduler_critical<R>(f: impl FnOnce() -> R) -> R {
-        crate::platform::with_interrupts_disabled(f)
+        with_interrupts_disabled(f)
     }
 
     const PERSISTENT_RUNTIME_WORKERS: bool = true;
@@ -185,7 +195,7 @@ impl ExecutorPlatform for KernelExecutorPlatform {
     }
 
     fn print(string: &str) {
-        crate::static_handlers::print(string);
+        static_handlers::print(string);
     }
 
     #[cfg_attr(irq_check, irq::context)]
@@ -194,6 +204,6 @@ impl ExecutorPlatform for KernelExecutorPlatform {
     }
 
     fn yield_now() {
-        crate::platform::request_task_yield();
+        request_task_yield();
     }
 }

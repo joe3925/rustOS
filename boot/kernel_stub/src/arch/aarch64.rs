@@ -7,38 +7,36 @@ use aarch64_vmsa::attrs::{
     TwoPrivilegeTableRestrictions,
 };
 use aarch64_vmsa::config::format::{NativeEndian, Vmsa64};
-use aarch64_vmsa::config::granule::{Granule4KiB, Granule16KiB, Granule64KiB};
+use aarch64_vmsa::config::granule::{Granule16KiB, Granule4KiB, Granule64KiB};
 use aarch64_vmsa::config::regime::NonSecureEl1Stage1;
 use aarch64_vmsa::descriptor::{DescriptorFormat, HasLayout};
 use aarch64_vmsa::mapper::{Live, Mapper, MapperInvalidation};
+use aarch64_vmsa::regime::TranslationRegime;
 use aarch64_vmsa::table::{
     RootTableGeometry, TableAccess, TableAccessLocation, TableAccessMut, TableAddr,
     TableAllocLayout, TableFrameProvider, TableReclaim, TranslationTable, TranslationTableMut,
 };
-
 use aarch64_vmsa::translation::{WalkOutputAddr, from_canonical};
 use alloc::vec::Vec;
-use bootloader_api::{
-    BootInfo as LoaderBootInfo, GranuleKind, Optional as LoaderOptional,
-    PixelFormat as LoaderPixelFormat,
-};
+use bootloader_api::GranuleKind;
 use core::arch::asm;
+use core::hint::spin_loop;
 use core::marker::PhantomData;
-use core::ptr::NonNull;
+use core::ptr::{NonNull, write_bytes};
 use core::sync::atomic::{AtomicU64, Ordering};
-use goblin::pe::header::COFF_MACHINE_ARM64;
-use kernel_abi::KernelSection;
-use kernel_abi::KernelSections;
-use kernel_abi::arch::{Aarch64BootArchInfo, Aarch64PeTlsDirectory, KERNEL_PE_BASE};
-use kernel_abi::{
-    BootInfo, FdtHeader, FrameBuffer, FrameBufferInfo, MemoryRegionKind, Optional, PixelFormat,
-    RUSTOS_BOOT_INFO_MAGIC,
-};
-
+use crate::align_up;
 use crate::platform::{
     BootFrameSource, BootInfoParts, BootloaderMemoryRegion, BootloaderPlatform,
     KernelImagePermissions, KernelImagePlatform, Platform,
 };
+use goblin::pe::header::COFF_MACHINE_ARM64;
+use goblin::pe::tls::ImageTlsDirectory;
+use kernel_abi::{
+    BootInfo, FdtHeader, FrameBuffer, FrameBufferInfo, KernelSection, KernelSections,
+    MemoryRegionKind, Optional, PixelFormat, RUSTOS_BOOT_INFO_MAGIC,
+};
+use kernel_abi::arch::{Aarch64BootArchInfo, Aarch64PeTlsDirectory, KERNEL_PE_BASE};
+use super::validate_tls_fields;
 
 pub struct Aarch64Platform;
 
@@ -96,7 +94,7 @@ unsafe impl<G: TranslationGranule> TableFrameProvider<G> for TableFrameSource<G>
             return Err(());
         }
         let address = self.physical_memory_offset.checked_add(frame).ok_or(())?;
-        unsafe { core::ptr::write_bytes(address as *mut u8, 0, layout.bytes() as usize) };
+        unsafe { write_bytes(address as *mut u8, 0, layout.bytes() as usize) };
         TableAddr::new(frame).map_err(|_| ())
     }
 
@@ -155,7 +153,7 @@ pub struct StubInvalidation;
 unsafe impl<G: TranslationGranule> MapperInvalidation<Format, NonSecureEl1Stage1, G>
     for StubInvalidation
 where
-    Format: HasLayout<<NonSecureEl1Stage1 as aarch64_vmsa::regime::TranslationRegime>::Stage, G>,
+    Format: HasLayout<<NonSecureEl1Stage1 as TranslationRegime>::Stage, G>,
 {
     fn leaf_inserted(&mut self, _: TableAccessLocation<Format, G>, _: usize, _: u64, _: u64) {}
     fn leaf_removed(&mut self, _: TableAccessLocation<Format, G>, _: usize, _: u64) {}
@@ -198,7 +196,7 @@ impl Stage1PermissionConfig for MapperConfig {}
 static KERNEL_STACK_TOP: AtomicU64 = AtomicU64::new(0);
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _start(boot_info: &'static mut LoaderBootInfo, kernel_stack_top: u64) -> ! {
+pub extern "C" fn _start(boot_info: &'static mut bootloader_api::BootInfo, kernel_stack_top: u64) -> ! {
     KERNEL_STACK_TOP.store(kernel_stack_top, Ordering::Relaxed);
     crate::start(boot_info)
 }
@@ -214,7 +212,7 @@ impl Platform for Aarch64Platform {
         let uart = 0x0900_0000 as *mut u32;
         unsafe {
             while uart.add(6).read_volatile() & (1 << 5) != 0 {
-                core::hint::spin_loop();
+                spin_loop();
             }
             uart.write_volatile(byte as u32);
         }
@@ -274,7 +272,7 @@ impl KernelImagePlatform for Aarch64Platform {
         }
     }
 
-    fn tls_directory_from_pe(directory: goblin::pe::tls::ImageTlsDirectory) -> Self::TlsDirectory {
+    fn tls_directory_from_pe(directory: ImageTlsDirectory) -> Self::TlsDirectory {
         Aarch64PeTlsDirectory {
             start_address_of_raw_data: directory.start_address_of_raw_data,
             end_address_of_raw_data: directory.end_address_of_raw_data,
@@ -316,7 +314,7 @@ impl KernelImagePlatform for Aarch64Platform {
 }
 
 impl BootloaderPlatform for Aarch64Platform {
-    type BootloaderInfo = LoaderBootInfo;
+    type BootloaderInfo = bootloader_api::BootInfo;
 
     fn init_mapper(
         bootloader_info: &Self::BootloaderInfo,
@@ -397,7 +395,7 @@ impl BootloaderPlatform for Aarch64Platform {
             arch_info,
             memory_regions: parts.memory_regions,
             framebuffer: match &bootloader_info.framebuffer {
-                LoaderOptional::Some(framebuffer) => {
+                bootloader_api::Optional::Some(framebuffer) => {
                     let info = framebuffer.info();
                     Optional::Some(unsafe {
                         FrameBuffer::new(
@@ -413,7 +411,7 @@ impl BootloaderPlatform for Aarch64Platform {
                         )
                     })
                 }
-                LoaderOptional::None => Optional::None,
+                bootloader_api::Optional::None => Optional::None,
             },
             fdt_header: if bootloader_info.fdt_addr == 0 {
                 Optional::None
@@ -464,10 +462,10 @@ fn translate_stub_sections(
 
     Ok(unsafe { KernelSections::from_raw_parts(sections.as_ptr(), sections.len()) })
 }
-fn init_mapper_for<G>(boot_info: &LoaderBootInfo) -> Result<GranuleMapper<G>, &'static str>
+fn init_mapper_for<G>(boot_info: &bootloader_api::BootInfo) -> Result<GranuleMapper<G>, &'static str>
 where
     G: TranslationGranule,
-    Format: HasLayout<<NonSecureEl1Stage1 as aarch64_vmsa::regime::TranslationRegime>::Stage, G>,
+    Format: HasLayout<<NonSecureEl1Stage1 as TranslationRegime>::Stage, G>,
 {
     let translation = boot_info.translation;
     let root_addr = TableAddr::<G>::new(translation.root_table)
@@ -501,7 +499,7 @@ fn map_range<G>(
 ) -> Result<(), &'static str>
 where
     G: TranslationGranule,
-    Format: HasLayout<<NonSecureEl1Stage1 as aarch64_vmsa::regime::TranslationRegime>::Stage, G>,
+    Format: HasLayout<<NonSecureEl1Stage1 as TranslationRegime>::Stage, G>,
 {
     if size == 0 || base & (G::SIZE - 1) != 0 || size & (G::SIZE - 1) != 0 {
         return Err("kernel_stub: invalid PE image range");
@@ -547,10 +545,10 @@ fn set_permissions<G>(
 ) -> Result<(), &'static str>
 where
     G: TranslationGranule,
-    Format: HasLayout<<NonSecureEl1Stage1 as aarch64_vmsa::regime::TranslationRegime>::Stage, G>,
+    Format: HasLayout<<NonSecureEl1Stage1 as TranslationRegime>::Stage, G>,
 {
     let start = base & !(G::SIZE - 1);
-    let end = crate::align_up(
+    let end = align_up(
         base.checked_add(size)
             .ok_or("kernel_stub: PE permission range overflow")?,
         G::SIZE,
@@ -658,11 +656,11 @@ fn optional_address(address: u64) -> Optional<u64> {
     }
 }
 
-fn pixel_format(format: LoaderPixelFormat) -> PixelFormat {
+fn pixel_format(format: bootloader_api::PixelFormat) -> PixelFormat {
     match format {
-        LoaderPixelFormat::Rgb => PixelFormat::Rgb,
-        LoaderPixelFormat::Bgr => PixelFormat::Bgr,
-        LoaderPixelFormat::Bitmask {
+        bootloader_api::PixelFormat::Rgb => PixelFormat::Rgb,
+        bootloader_api::PixelFormat::Bgr => PixelFormat::Bgr,
+        bootloader_api::PixelFormat::Bitmask {
             red, green, blue, ..
         } => PixelFormat::Unknown {
             red_position: red.trailing_zeros() as u8,
@@ -677,7 +675,7 @@ fn validate_tls(
     size: u64,
     directory: &Aarch64PeTlsDirectory,
 ) -> Result<(), &'static str> {
-    super::validate_tls_fields(
+    validate_tls_fields(
         base,
         size,
         directory.start_address_of_raw_data,

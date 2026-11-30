@@ -1,28 +1,36 @@
+use alloc::boxed::Box;
+use alloc::string::String;
+use core::mem;
+use core::cell::UnsafeCell;
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop, forget, replace};
+use core::ops::Deref;
+use core::ptr::{NonNull, null_mut, read};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
+};
+use crate::platform;
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::paging::map::map_kernel_range;
 use crate::memory::paging::stack::{
     KernelStack, StackSize, allocate_kernel_stack, kernel_stack_max_bytes,
 };
-use crate::platform;
+use crate::platform::{
+    ActivePlatform, TaskPlatform, current_cpu_id, current_is_in_interrupt,
+    kernel_tls_thread_pointer, new_kernel_task_context, new_kernel_tls, new_user_task_context,
+};
 use crate::scheduling::domain::{DomainId, TaskSchedBinding};
-use crate::scheduling::reclaim::{self, ReclaimNode};
-use crate::scheduling::scheduler::{kernel_task_sched_binding, user_task_sched_binding};
+use crate::scheduling::reclaim::{ReclaimNode, enqueue};
+use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler, user_task_sched_binding};
 use crate::scheduling::state::{FpuState, SchedState, State};
 use crate::scheduling::tls::KernelTls;
 use crate::vec::Vec;
-use alloc::boxed::Box;
-use alloc::string::String;
-use core::ops::Deref;
-use core::ptr::NonNull;
-use core::sync::atomic::AtomicPtr;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
-use core::{mem, mem::ManuallyDrop, ptr};
+use kernel_sync::queues::WaitState;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::status::PageMapError;
-use spin::Mutex;
-use spin::RwLock;
+use spin::{Mutex, RwLock};
 
-pub type TaskEntry = <platform::ActivePlatform as platform::TaskPlatform>::TaskEntry;
+pub type TaskEntry = <ActivePlatform as TaskPlatform>::TaskEntry;
 
 pub const IDLE_UUID_UPPER: u64 = 0x1c82f35548bcbe24;
 pub const IDLE_MAGIC_LOWER: u64 = 0x890189d70ecaca7f;
@@ -55,7 +63,7 @@ pub struct TaskRef {
 
     /// Intrusive wait queue link - holds task ID of next waiter (or WAIT_QUEUE_NONE)
     /// Used for mutex, condvar, channel wait queues
-    pub wait_next: kernel_sync::queues::WaitState,
+    pub wait_next: WaitState,
 
     /// Intrusive wait queue link for IPI scheduling
     pub inbound_next: AtomicU64,
@@ -88,7 +96,7 @@ pub struct TaskRef {
 
     /// Lazy domain migration target. The scheduler commits this at a point
     /// where the task is not owned by an old-domain run queue.
-    pending_sched_binding: core::cell::UnsafeCell<Option<TaskSchedBinding>>,
+    pending_sched_binding: UnsafeCell<Option<TaskSchedBinding>>,
 
     /// Fast negative check for the common path where no lazy migration exists.
     pending_sched_binding_present: AtomicBool,
@@ -126,7 +134,7 @@ impl TaskHandle {
             task: ManuallyDrop::new(Self { ptr: self.ptr }),
             notify_cpu: None,
             owns_handle: false,
-            _borrow: core::marker::PhantomData,
+            _borrow: PhantomData,
         })
     }
 
@@ -138,7 +146,7 @@ impl TaskHandle {
             task: ManuallyDrop::new(self),
             notify_cpu: None,
             owns_handle: true,
-            _borrow: core::marker::PhantomData,
+            _borrow: PhantomData,
         })
     }
 
@@ -194,7 +202,7 @@ impl Drop for TaskHandle {
     fn drop(&mut self) {
         if self.references.fetch_sub(1, Ordering::Release) == 1 {
             fence(Ordering::Acquire);
-            unsafe { reclaim::enqueue(self.ptr.cast()) };
+            unsafe { enqueue(self.ptr.cast()) };
         }
     }
 }
@@ -208,7 +216,7 @@ pub struct TaskUpdate<'a> {
     task: ManuallyDrop<TaskHandle>,
     notify_cpu: Option<u32>,
     owns_handle: bool,
-    _borrow: core::marker::PhantomData<&'a TaskHandle>,
+    _borrow: PhantomData<&'a TaskHandle>,
 }
 
 impl Deref for TaskUpdate<'_> {
@@ -290,7 +298,7 @@ impl TaskUpdate<'_> {
     ) -> TaskSchedBinding {
         let new_domain_id = sched_binding.domain_id();
         let mut active = self.task.sched_binding.write();
-        let old = mem::replace(&mut *active, sched_binding);
+        let old = replace(&mut *active, sched_binding);
         self.task
             .active_domain_id
             .store(new_domain_id.0 as u32, Ordering::Release);
@@ -303,7 +311,7 @@ impl TaskUpdate<'_> {
         self.release_update();
         let this = mem::ManuallyDrop::new(self);
         if this.owns_handle {
-            unsafe { ptr::read(&*this.task) }
+            unsafe { read(&*this.task) }
         } else {
             TaskHandle::clone(&this.task)
         }
@@ -322,7 +330,7 @@ impl TaskUpdate<'_> {
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        crate::scheduling::scheduler::scheduler().enqueue_woken_task(self);
+                        scheduler().enqueue_woken_task(self);
                         word = self.task.sched_state.load(Ordering::Acquire);
                     }
                     Err(actual) => word = actual,
@@ -340,7 +348,7 @@ impl TaskUpdate<'_> {
             }
         }
         if let Some(cpu) = self.notify_cpu.take() {
-            crate::scheduling::scheduler::scheduler().kick_remote_core(cpu as usize);
+            scheduler().kick_remote_core(cpu as usize);
         }
     }
 }
@@ -364,7 +372,7 @@ pub(crate) enum KernelStackFaultResolution {
 
 pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelStackFaultResolution {
     let Some(task) =
-        crate::scheduling::scheduler::scheduler().get_current_task(platform::current_cpu_id())
+        scheduler().get_current_task(current_cpu_id())
     else {
         return KernelStackFaultResolution::NotStack;
     };
@@ -573,16 +581,16 @@ impl Task {
         parent_pid: u64,
         sched_binding: TaskSchedBinding,
     ) -> TaskHandle {
-        let cpu_id = platform::current_cpu_id();
+        let cpu_id = current_cpu_id();
 
         let stack_top = stack_pointer.as_u64();
         let guard_page = initial_guard_page(stack_top, stack_size);
-        let state = platform::new_user_task_context(entry_point, context, stack_pointer);
+        let state = new_user_task_context(entry_point, context, stack_pointer);
 
-        let kernel_tls = platform::new_kernel_tls();
+        let kernel_tls = new_kernel_tls();
         let tls_thread_pointer = kernel_tls
             .as_ref()
-            .map_or(0, platform::kernel_tls_thread_pointer);
+            .map_or(0, kernel_tls_thread_pointer);
 
         let inner_task = Task {
             name,
@@ -601,7 +609,7 @@ impl Task {
             id: AtomicU64::new(0),
             sched_state: AtomicU8::new(SchedState::Runnable as u8),
             target_cpu: AtomicUsize::new(cpu_id),
-            wait_next: kernel_sync::queues::WaitState::new(WAIT_QUEUE_NONE),
+            wait_next: WaitState::new(WAIT_QUEUE_NONE),
             inbound_next: AtomicU64::new(0),
             inner: RwLock::new(inner_task),
             is_kernel_mode: AtomicBool::new(false),
@@ -612,7 +620,7 @@ impl Task {
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
-            pending_sched_binding: core::cell::UnsafeCell::new(None),
+            pending_sched_binding: UnsafeCell::new(None),
             pending_sched_binding_present: AtomicBool::new(false),
         })
     }
@@ -642,17 +650,17 @@ impl Task {
         parent_pid: u64,
         sched_binding: TaskSchedBinding,
     ) -> TaskHandle {
-        let cpu_id = platform::current_cpu_id();
+        let cpu_id = current_cpu_id();
         let kernel_stack = allocate_kernel_stack(stack_size).expect("Failed to allocate stack");
         let stack_top = kernel_stack.top();
         let stack_top_u64 = stack_top.as_u64();
         let guard_page = initial_guard_page(stack_top_u64, stack_size.as_bytes());
-        let state = platform::new_kernel_task_context(entry_point, context, stack_top);
+        let state = new_kernel_task_context(entry_point, context, stack_top);
 
-        let kernel_tls = platform::new_kernel_tls();
+        let kernel_tls = new_kernel_tls();
         let tls_thread_pointer = kernel_tls
             .as_ref()
-            .map_or(0, platform::kernel_tls_thread_pointer);
+            .map_or(0, kernel_tls_thread_pointer);
 
         let inner_task = Task {
             name,
@@ -671,7 +679,7 @@ impl Task {
             id: AtomicU64::new(0),
             sched_state: AtomicU8::new(SchedState::Runnable as u8),
             target_cpu: AtomicUsize::new(cpu_id),
-            wait_next: kernel_sync::queues::WaitState::new(WAIT_QUEUE_NONE),
+            wait_next: WaitState::new(WAIT_QUEUE_NONE),
             inbound_next: AtomicU64::new(0),
             inner: RwLock::new(inner_task),
             is_kernel_mode: AtomicBool::new(true),
@@ -682,7 +690,7 @@ impl Task {
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
-            pending_sched_binding: core::cell::UnsafeCell::new(None),
+            pending_sched_binding: UnsafeCell::new(None),
             pending_sched_binding_present: AtomicBool::new(false),
         })
     }
@@ -757,7 +765,7 @@ impl TaskSlot {
             generation: AtomicU64::new(0),
             readers: AtomicUsize::new(0),
             retired_next: AtomicUsize::new(0),
-            ptr: AtomicPtr::new(ptr::null_mut()),
+            ptr: AtomicPtr::new(null_mut()),
             state: AtomicUsize::new(TASK_SLOT_EMPTY),
         }
     }
@@ -846,7 +854,7 @@ impl TaskTable {
 
         let retained = task.clone();
         let raw = retained.ptr.as_ptr();
-        mem::forget(retained);
+        forget(retained);
         slot.retired_next.store(0, Ordering::Release);
         slot.ptr.store(raw, Ordering::Release);
         slot.state.store(TASK_SLOT_LIVE, Ordering::Release);
@@ -1004,7 +1012,7 @@ impl TaskTable {
             return None;
         }
 
-        let p = slot.ptr.swap(ptr::null_mut(), Ordering::AcqRel);
+        let p = slot.ptr.swap(null_mut(), Ordering::AcqRel);
 
         if slot
             .generation
@@ -1033,7 +1041,7 @@ impl TaskTable {
     }
 
     pub(crate) fn reap_retired(&self) {
-        if platform::current_is_in_interrupt() {
+        if current_is_in_interrupt() {
             return;
         }
 

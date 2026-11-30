@@ -1,19 +1,22 @@
 use crate::artifacts::{DriverPackageArtifact, DriverProvenance, KernelSdkArtifact};
 use crate::config::{BootPackageSource, BuildPlan};
+use dunce::canonicalize;
 use serde::Deserialize;
-use serde_json::Value;
-use std::collections::{HashSet, hash_map::DefaultHasher};
-use std::fs;
+use serde_json::{Value, from_slice};
+use std::{io, thread};
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::env::var_os;
+use std::fs::{create_dir_all, read_to_string};
 use std::hash::{Hash, Hasher};
-use std::io::BufRead;
-use std::io::BufReader;
-use std::io::Read;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::thread;
+use std::thread::{available_parallelism, spawn};
+use super::{build_std_args, cargo};
+use super::pgo::configure;
+use toml::from_str;
 
 #[derive(Debug, Deserialize)]
 struct CargoMetadata {
@@ -47,7 +50,7 @@ pub fn resolve_all(
     release: bool,
     offline: bool,
 ) -> Result<Vec<DriverPackageArtifact>, String> {
-    let cpu_count = thread::available_parallelism().map_or(1, usize::from);
+    let cpu_count = available_parallelism().map_or(1, usize::from);
     let worker_count = cpu_count.min(plan.drivers.boot_packages.len());
     let jobs = cpu_count / worker_count.max(1);
     let sources = Mutex::new(plan.drivers.boot_packages.iter().enumerate());
@@ -94,7 +97,7 @@ pub fn resolve_all(
                                     .map_err(|_| "driver checkout lock failed".to_string())?;
                                 checkout_git(root, repository, revision, offline)?
                             };
-                            let checkout = dunce::canonicalize(&checkout).map_err(|err| {
+                            let checkout = canonicalize(&checkout).map_err(|err| {
                                 format!(
                                     "failed to canonicalize git checkout {}: {err}",
                                     checkout.display()
@@ -102,7 +105,7 @@ pub fn resolve_all(
                             })?;
                             let local_manifest = checkout.join(manifest);
                             let local_manifest =
-                                dunce::canonicalize(&local_manifest).map_err(|err| {
+                                canonicalize(&local_manifest).map_err(|err| {
                                     format!(
                                         "failed to resolve git driver manifest {}: {err}",
                                         local_manifest.display()
@@ -184,7 +187,7 @@ fn build_cargo_driver(
                 package.name
             )
         })?;
-    let configuration = dunce::canonicalize(
+    let configuration = canonicalize(
         manifest
             .parent()
             .expect("Cargo manifest should have a parent")
@@ -210,7 +213,7 @@ fn build_cargo_driver(
         ));
     }
 
-    let mut command = super::cargo(root);
+    let mut command = cargo(root);
     command
         .arg("build")
         .args(["--manifest-path"])
@@ -219,7 +222,7 @@ fn build_cargo_driver(
         .arg(&plan.drivers.target)
         .arg("--jobs")
         .arg(jobs.to_string())
-        .args(super::build_std_args())
+        .args(build_std_args())
         .args([
             "--message-format",
             "json-render-diagnostics",
@@ -231,7 +234,7 @@ fn build_cargo_driver(
             cargo_target_dir(root, &plan.id, manifest),
         )
         .env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
-    super::pgo::configure(&mut command, root, plan, release, &target.name, &plan.drivers.target)?;
+    configure(&mut command, root, plan, release, &target.name, &plan.drivers.target)?;
     if release {
         command.arg("--release");
     }
@@ -255,7 +258,7 @@ pub fn cargo_target_dir(root: &Path, platform: &str, manifest: &Path) -> PathBuf
 }
 
 fn package_metadata(manifest: &Path) -> Result<CargoPackage, String> {
-    let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let output = Command::new(var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args([
             "metadata",
             "--format-version",
@@ -278,9 +281,9 @@ fn package_metadata(manifest: &Path) -> Result<CargoPackage, String> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let metadata: CargoMetadata = serde_json::from_slice(&output.stdout)
+    let metadata: CargoMetadata = from_slice(&output.stdout)
         .map_err(|err| format!("failed to parse cargo metadata: {err}"))?;
-    let canonical = dunce::canonicalize(manifest).map_err(|err| {
+    let canonical = canonicalize(manifest).map_err(|err| {
         format!(
             "failed to canonicalize driver manifest {}: {err}",
             manifest.display()
@@ -290,7 +293,7 @@ fn package_metadata(manifest: &Path) -> Result<CargoPackage, String> {
         .packages
         .into_iter()
         .find(|package| {
-            dunce::canonicalize(&package.manifest_path).is_ok_and(|path| path == canonical)
+            canonicalize(&package.manifest_path).is_ok_and(|path| path == canonical)
         })
         .ok_or_else(|| {
             format!(
@@ -317,9 +320,9 @@ fn resolve_files(
             binary.display()
         ));
     }
-    let contents = fs::read_to_string(configuration)
+    let contents = read_to_string(configuration)
         .map_err(|err| format!("failed to read {}: {err}", configuration.display()))?;
-    let parsed: DriverConfiguration = toml::from_str(&contents)
+    let parsed: DriverConfiguration = from_str(&contents)
         .map_err(|err| format!("failed to parse {}: {err}", configuration.display()))?;
     let expected = Path::new(&parsed.image)
         .file_name()
@@ -390,7 +393,7 @@ pub fn cargo_artifact(
         .take()
         .ok_or_else(|| format!("failed to capture stderr for {step}"))?;
 
-    let stderr_thread = thread::spawn(move || -> Vec<u8> {
+    let stderr_thread = spawn(move || -> Vec<u8> {
         let mut reader = BufReader::new(stderr);
         let mut captured = Vec::new();
         let mut buffer = [0u8; 4096];
@@ -400,8 +403,8 @@ pub fn cargo_artifact(
                 Ok(0) => break,
                 Ok(read) => {
                     captured.extend_from_slice(&buffer[..read]);
-                    let _ = std::io::stdout().write_all(&buffer[..read]);
-                    let _ = std::io::stdout().flush();
+                    let _ = io::stdout().write_all(&buffer[..read]);
+                    let _ = io::stdout().flush();
                 }
                 Err(_) => break,
             }
@@ -442,7 +445,7 @@ pub fn cargo_artifact(
             .and_then(Value::as_str)
         {
             print!("{rendered}");
-            let _ = std::io::stdout().flush();
+            let _ = io::stdout().flush();
         }
 
         if message.get("reason").and_then(Value::as_str) != Some("compiler-artifact")
@@ -528,7 +531,7 @@ pub(super) fn checkout_git(
     let parent = checkout
         .parent()
         .expect("git checkout should have a parent");
-    fs::create_dir_all(parent)
+    create_dir_all(parent)
         .map_err(|err| format!("failed to create git cache {}: {err}", parent.display()))?;
     let status = Command::new("git")
         .args(["clone", "--no-checkout", repository])

@@ -1,26 +1,23 @@
-use crate::platform::ExecutorPlatform;
 use core::cell::UnsafeCell;
 use core::future::Future;
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
+use core::ptr::drop_in_place;
 use core::task::{Context, Poll, Waker};
-
 use crate::future_allocation::FutureAllocation;
-use crate::global_async::ExecutorDomainId;
+use crate::global_async::{ExecutorDomainId, GlobalAsyncExecutor};
 use crate::platform::{
-    CurrentExecutorContext, CurrentExecutorContextGuard, POLL_NOTIFIED, PollContextGuard,
-    with_executor_local,
+    CurrentExecutorContext, CurrentExecutorContextGuard, ExecutorPlatform, POLL_NOTIFIED,
+    PollContextGuard, with_executor_local,
 };
-use crate::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::spin_loop;
+use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel_sync::completion::TaskOutcome;
-
-use super::super::runtime::JoinStorage;
-use super::super::task::{
-    STATE_COMPLETED, STATE_IDLE, STATE_NOTIFIED, STATE_POLLING, STATE_QUEUED,
-};
 use super::ptr::encode_slab_task_ptr;
 use super::storage::drop_future;
+use super::super::runtime::JoinStorage;
+use super::super::task::{STATE_COMPLETED, STATE_IDLE, STATE_NOTIFIED, STATE_POLLING, STATE_QUEUED};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WakeAction {
@@ -139,7 +136,7 @@ impl TaskSlot {
         if ws == WAKER_SET {
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
             unsafe {
-                core::ptr::drop_in_place((*self.join_waker.get()).as_mut_ptr());
+                drop_in_place((*self.join_waker.get()).as_mut_ptr());
             }
         }
         self.waker_state.store(WAKER_NONE, Ordering::Release);
@@ -238,7 +235,7 @@ impl TaskSlot {
         let _context_guard = with_executor_local::<E, _>(|tls| PollContextGuard::<E> {
             previous: tls.current.replace(Some(context)),
             previous_wake: tls.current_wake.replace(context.task_id),
-            _platform: core::marker::PhantomData,
+            _platform: PhantomData,
         });
         if self.cancellation_requested() && self.cancellation_guards.load(Ordering::Acquire) == 0 {
             unsafe {
@@ -286,7 +283,7 @@ impl TaskSlot {
             if let Err(STATE_NOTIFIED) = prev {
                 self.state.store(STATE_QUEUED, Ordering::Release);
                 let encoded = encode_slab_task_ptr(shard_idx as u8, local_idx as u32, generation);
-                crate::global_async::GlobalAsyncExecutor::<E>::global()
+                GlobalAsyncExecutor::<E>::global()
                     .enqueue_task_to_executor_domain::<true>(domain_id, encoded, self);
                 return PollResult::Requeued;
             }
@@ -347,7 +344,7 @@ impl TaskSlot {
 
             unsafe {
                 if s == WAKER_SET {
-                    core::ptr::drop_in_place((*self.join_waker.get()).as_mut_ptr());
+                    drop_in_place((*self.join_waker.get()).as_mut_ptr());
                 }
                 (*self.join_waker.get()).write(waker.clone());
             }
@@ -391,7 +388,7 @@ impl TaskSlot {
                     if current.will_wake(waker) {
                         should_write = false;
                     } else {
-                        core::ptr::drop_in_place((*self.join_waker.get()).as_mut_ptr());
+                        drop_in_place((*self.join_waker.get()).as_mut_ptr());
                     }
                 }
             }
@@ -486,7 +483,7 @@ where
 
         match poll_res {
             Poll::Ready(result) => {
-                core::ptr::drop_in_place(future);
+                drop_in_place(future);
                 if OWNED {
                     write_drop_fn(&slot.drop_fn, None);
                 } else {
@@ -536,7 +533,7 @@ where
         let future = &mut *(allocation.ptr.as_ptr() as *mut F);
         match Pin::new_unchecked(&mut *future).poll(cx) {
             Poll::Ready(()) => {
-                core::ptr::drop_in_place(future);
+                drop_in_place(future);
                 let allocation = (&mut *slot.future.get())
                     .take()
                     .expect("task future allocation missing on completion");
@@ -552,10 +549,10 @@ unsafe fn cancel_future<F, T, const OWNED: bool>(slot: &TaskSlot, _token: usize)
     unsafe {
         if OWNED {
             if let Some(allocation) = (&*slot.future.get()).as_ref() {
-                core::ptr::drop_in_place(allocation.ptr.as_ptr().cast::<F>());
+                drop_in_place(allocation.ptr.as_ptr().cast::<F>());
             }
         } else if let Some(allocation) = (&mut *slot.future.get()).take() {
-            core::ptr::drop_in_place(allocation.ptr.as_ptr().cast::<F>());
+            drop_in_place(allocation.ptr.as_ptr().cast::<F>());
             allocation.release();
         }
         write_poll_fn(&slot.poll_fn, None);

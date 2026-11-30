@@ -1,7 +1,17 @@
 use alloc::sync::Arc;
+use core::fmt;
+use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
-
+use core::mem::{ManuallyDrop, transmute};
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use crate::memory::paging::address_space::kernel_address_space_root;
+use crate::memory::paging::layout::base_page_size;
+use crate::memory::paging::map::{
+    map_contiguous_physical_range, unmap_kernel_range_keep_frames_unchecked,
+};
+use crate::memory::paging::types::PhysicalMemoryIter;
+use crate::memory::paging::virt_tracker::reserve_auto_kernel_range;
+use crate::memory::user_pins::UserRangePin;
 use kernel_types::arch::{PageFlags, PhysAddr};
 use kernel_types::dma::{
     FromDevice, IoBuffer, IoBufferAccess, IoBufferBacking, IoBufferBackingConfig,
@@ -9,13 +19,6 @@ use kernel_types::dma::{
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::status::PageMapError;
-
-use crate::memory::paging::address_space::kernel_address_space_root;
-use crate::memory::paging::layout::base_page_size;
-use crate::memory::paging::types::PhysicalMemoryIter;
-
-use crate::memory::paging::virt_tracker::reserve_auto_kernel_range;
-use crate::memory::user_pins::UserRangePin;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +62,7 @@ impl KernelIoMapping {
             let Some(next_mapped) = mapped.checked_add(extent_len) else {
                 if mapped != 0 {
                     unsafe {
-                        crate::memory::paging::map::unmap_kernel_range_keep_frames_unchecked(
+                        unmap_kernel_range_keep_frames_unchecked(
                             base, mapped,
                         );
                     }
@@ -71,7 +74,7 @@ impl KernelIoMapping {
             if next_mapped > mapped_len {
                 if mapped != 0 {
                     unsafe {
-                        crate::memory::paging::map::unmap_kernel_range_keep_frames_unchecked(
+                        unmap_kernel_range_keep_frames_unchecked(
                             base, mapped,
                         );
                     }
@@ -81,7 +84,7 @@ impl KernelIoMapping {
             }
 
             if let Err(error) = unsafe {
-                crate::memory::paging::map::map_contiguous_physical_range(
+                map_contiguous_physical_range(
                     kernel_address_space_root(),
                     base + mapped,
                     PhysAddr::new(extent.physical_address()),
@@ -92,7 +95,7 @@ impl KernelIoMapping {
             } {
                 if mapped != 0 {
                     unsafe {
-                        crate::memory::paging::map::unmap_kernel_range_keep_frames_unchecked(
+                        unmap_kernel_range_keep_frames_unchecked(
                             base, mapped,
                         );
                     }
@@ -107,7 +110,7 @@ impl KernelIoMapping {
         if mapped != mapped_len {
             if mapped != 0 {
                 unsafe {
-                    crate::memory::paging::map::unmap_kernel_range_keep_frames_unchecked(
+                    unmap_kernel_range_keep_frames_unchecked(
                         base, mapped,
                     );
                 }
@@ -129,8 +132,8 @@ pub struct MappedIoBufferBacking {
     _user_pin: UserRangePin,
 }
 
-impl core::fmt::Debug for MappedIoBufferBacking {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for MappedIoBufferBacking {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MappedIoBufferBacking")
             .field("length", &self.backing.len())
@@ -175,7 +178,7 @@ impl MappedIoBufferBacking {
 
         let backing = match access {
             UserBufferAccess::Read => {
-                let slice = unsafe { core::slice::from_raw_parts(data.as_ptr::<u8>(), length) };
+                let slice = unsafe { from_raw_parts(data.as_ptr::<u8>(), length) };
 
                 IoBufferBacking::new(
                     IoBufferBackingDesc::Slice(slice),
@@ -184,7 +187,7 @@ impl MappedIoBufferBacking {
             }
             UserBufferAccess::ReadWrite => {
                 let slice =
-                    unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr::<u8>(), length) };
+                    unsafe { from_raw_parts_mut(data.as_mut_ptr::<u8>(), length) };
 
                 IoBufferBacking::new(
                     IoBufferBackingDesc::SliceMut(slice),
@@ -195,7 +198,7 @@ impl MappedIoBufferBacking {
 
         Ok(Self {
             backing: ManuallyDrop::new(unsafe {
-                core::mem::transmute::<IoBufferBacking<'_>, IoBufferBacking<'static>>(backing)
+                transmute::<IoBufferBacking<'_>, IoBufferBacking<'static>>(backing)
             }),
             mapping,
             access,
@@ -256,7 +259,7 @@ impl<Access: IoBufferAccess> OwnedIoBuffer<Access> {
             // Access is fixed by the public typed constructors above.
             let typed = reference.create_phys_from_device(offset, len)?;
             unsafe {
-                core::mem::transmute::<
+                transmute::<
                     IoBuffer<'_, '_, FromDevice>,
                     IoBuffer<'static, 'static, Access>,
                 >(typed)
@@ -264,7 +267,7 @@ impl<Access: IoBufferAccess> OwnedIoBuffer<Access> {
         } else {
             let typed = reference.create_phys_to_device(offset, len)?;
             unsafe {
-                core::mem::transmute::<IoBuffer<'_, '_, ToDevice>, IoBuffer<'static, 'static, Access>>(
+                transmute::<IoBuffer<'_, '_, ToDevice>, IoBuffer<'static, 'static, Access>>(
                     typed,
                 )
             }

@@ -1,19 +1,33 @@
-use core::arch::{asm, x86_64::_rdtsc};
-use core::sync::atomic::{AtomicBool, Ordering};
-use raw_cpuid::{CpuId, CpuIdReaderNative};
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
-
 use alloc::vec::Vec;
-use kernel_types::irq::PlatformCpuId;
-
-use crate::platform::{CpuPlatform, CpuStartupError};
+use core::arch::asm;
+use core::arch::x86_64::_rdtsc;
+use core::mem::forget;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::println;
-use crate::structs::per_cpu::{PerCpu, alloc_or_get_percpu};
+use crate::idt::interrupt_impl::register_local_interrupt;
+use crate::machine::machine_info;
+use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
+use crate::memory::paging::tlb::handle_remote_tlb_shootdown;
+use crate::platform::{CpuPlatform, CpuStartupError};
+use crate::scheduling::scheduler::{ipi_handler, yield_interrupt};
+use crate::structs::per_cpu::{
+    PERCPU_CPU_ID_OFF, PERCPU_IS_IN_INTERRUPT_OFF, PERCPU_SELF_POINTER_OFF, PerCpu,
+    alloc_or_get_percpu,
+};
 use crate::structs::stopwatch::Stopwatch;
-
-use super::drivers::timer_driver::NUM_CORES;
+use kernel_types::irq::{IrqHandler, PlatformCpuId, set_irq_context_query};
+use raw_cpuid::{CpuId, CpuIdReaderNative};
+use super::exports;
+use super::debug::poll_rx_once;
+use super::drivers::timer_driver::{NUM_CORES, timer_interrupt};
+use super::gdt::{SCHED_IPI_IST_INDEX, TIMER_IST_INDEX, YIELD_IST_INDEX};
 use super::interrupts::apic::controller::{APIC, ApicImpl};
+use super::interrupts::entry::{EntryOptions, EntryStack, InterruptCompletion};
+use super::interrupts::vectors::{SCHED_IPI_VECTOR, SYSCALL_VECTOR, TIMER_VECTOR, TLB_FLUSH_VECTOR};
 use super::platform::X86Platform;
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+#[cfg(feature = "kernel-bench")]
+use super::drivers::timer_driver::sample_timer_interrupt;
 
 pub fn get_cycles() -> u64 {
     unsafe { _rdtsc() }
@@ -89,7 +103,7 @@ pub fn current_percpu() -> &'static PerCpu {
         asm!(
             "mov {ptr}, qword ptr gs:[{offset}]",
             ptr = out(reg) ptr,
-            offset = const crate::structs::per_cpu::PERCPU_SELF_POINTER_OFF,
+            offset = const PERCPU_SELF_POINTER_OFF,
             options(nostack, preserves_flags, readonly)
         );
         &*ptr
@@ -109,7 +123,7 @@ pub fn current_is_in_interrupt() -> bool {
         asm!(
             "mov {value}, byte ptr gs:[{offset}]",
             value = out(reg_byte) value,
-            offset = const crate::structs::per_cpu::PERCPU_IS_IN_INTERRUPT_OFF,
+            offset = const PERCPU_IS_IN_INTERRUPT_OFF,
             options(nostack, preserves_flags, readonly)
         );
     }
@@ -128,7 +142,7 @@ pub fn current_cpu_id() -> usize {
         asm!(
             "mov {cpu_id:e}, dword ptr gs:[{offset}]",
             cpu_id = out(reg) cpu_id,
-            offset = const crate::structs::per_cpu::PERCPU_CPU_ID_OFF,
+            offset = const PERCPU_CPU_ID_OFF,
             options(nostack, preserves_flags, readonly)
         );
     }
@@ -137,55 +151,55 @@ pub fn current_cpu_id() -> usize {
 
 #[inline(always)]
 pub fn init_percpu_gs(cpu_id: usize) -> &'static PerCpu {
-    let platform_cpu_id = platform_cpu_id() as kernel_types::irq::PlatformCpuId;
+    let platform_cpu_id = platform_cpu_id() as PlatformCpuId;
     let p: &'static PerCpu = alloc_or_get_percpu(cpu_id, platform_cpu_id);
     let ptr = p as *const PerCpu;
     p.tls_array_pointer.store(0, Ordering::Relaxed);
     p.mimalloc_heap.store(0, Ordering::Relaxed);
     unsafe { set_gs_bases(ptr) };
     if p.soft_irq_stack_top.load(Ordering::Relaxed) == 0 {
-        let stack = crate::memory::paging::stack::allocate_kernel_stack(crate::memory::paging::stack::StackSize::Medium)
+        let stack = allocate_kernel_stack(StackSize::Medium)
             .expect("failed to allocate soft IRQ stack");
         p.soft_irq_stack_top
             .store(stack.top().as_u64() as usize, Ordering::Release);
-        core::mem::forget(stack);
+        forget(stack);
     }
-    kernel_types::irq::set_irq_context_query(irq_context_query);
-    crate::idt::interrupt_impl::register_local_interrupt(
-        super::interrupts::vectors::TIMER_VECTOR as u32,
-        kernel_types::irq::IrqHandler::Hard(super::drivers::timer_driver::timer_interrupt),
-        super::interrupts::entry::EntryOptions {
-            stack: super::interrupts::entry::EntryStack::Ist(super::gdt::TIMER_IST_INDEX),
+    set_irq_context_query(irq_context_query);
+    register_local_interrupt(
+        TIMER_VECTOR as u32,
+        IrqHandler::Hard(timer_interrupt),
+        EntryOptions {
+            stack: EntryStack::Ist(TIMER_IST_INDEX),
             #[cfg(feature = "kernel-bench")]
-            before_dispatch: Some(super::drivers::timer_driver::sample_timer_interrupt),
-            ..super::interrupts::entry::EntryOptions::default()
+            before_dispatch: Some(sample_timer_interrupt),
+            ..EntryOptions::default()
         },
     );
-    crate::idt::interrupt_impl::register_local_interrupt(
-        super::interrupts::vectors::SCHED_IPI_VECTOR as u32,
-        kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::ipi_handler),
-        super::interrupts::entry::EntryOptions {
-            stack: super::interrupts::entry::EntryStack::Ist(super::gdt::SCHED_IPI_IST_INDEX),
-            ..super::interrupts::entry::EntryOptions::default()
+    register_local_interrupt(
+        SCHED_IPI_VECTOR as u32,
+        IrqHandler::Hard(ipi_handler),
+        EntryOptions {
+            stack: EntryStack::Ist(SCHED_IPI_IST_INDEX),
+            ..EntryOptions::default()
         },
     );
-    crate::idt::interrupt_impl::register_local_interrupt(
-        super::interrupts::vectors::SYSCALL_VECTOR as u32,
-        kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::yield_interrupt),
-        super::interrupts::entry::EntryOptions {
-            stack: super::interrupts::entry::EntryStack::Ist(super::gdt::YIELD_IST_INDEX),
-            completion: super::interrupts::entry::InterruptCompletion::None,
-            ..super::interrupts::entry::EntryOptions::default()
+    register_local_interrupt(
+        SYSCALL_VECTOR as u32,
+        IrqHandler::Hard(yield_interrupt),
+        EntryOptions {
+            stack: EntryStack::Ist(YIELD_IST_INDEX),
+            completion: InterruptCompletion::None,
+            ..EntryOptions::default()
         },
     );
-    crate::idt::interrupt_impl::register_local_interrupt(
-        super::interrupts::vectors::TLB_FLUSH_VECTOR as u32,
-        kernel_types::irq::IrqHandler::Hard(crate::memory::paging::tlb::handle_remote_tlb_shootdown),
-        super::interrupts::entry::EntryOptions::default(),
+    register_local_interrupt(
+        TLB_FLUSH_VECTOR as u32,
+        IrqHandler::Hard(handle_remote_tlb_shootdown),
+        EntryOptions::default(),
     );
     p
 }
-/// Enable SSE/FXSR for the current CPU.
+
 pub fn enable_sse() {
     let mut flags = Cr0::read();
     flags.remove(Cr0Flags::EMULATE_COPROCESSOR);
@@ -203,9 +217,9 @@ pub fn enable_sse() {
 }
 
 impl CpuPlatform for X86Platform {
-    type PerCpuState = crate::structs::per_cpu::PerCpu;
+    type PerCpuState = PerCpu;
 
-    const MAX_CPUS: usize = super::exports::MAX_CPUS;
+    const MAX_CPUS: usize = exports::MAX_CPUS;
 
     fn current_cpu_id() -> usize {
         current_cpu_id()
@@ -219,7 +233,7 @@ impl CpuPlatform for X86Platform {
         let mut ids = Vec::new();
         ids.push(platform_cpu_id().into());
 
-        let info = crate::machine::machine_info().cpu_topology();
+        let info = machine_info().cpu_topology();
         for processor in info.processors.iter() {
             let id = processor.platform_cpu_id;
             if !ids.contains(&id) {
@@ -231,7 +245,7 @@ impl CpuPlatform for X86Platform {
     }
 
     fn processor_count() -> usize {
-        NUM_CORES.load(core::sync::atomic::Ordering::Relaxed)
+        NUM_CORES.load(Ordering::Relaxed)
     }
 
     fn init_current_cpu_local_state(cpu_id: usize) {
@@ -272,10 +286,10 @@ impl CpuPlatform for X86Platform {
 
     fn halt() -> ! {
         loop {
-            super::debug::poll_rx_once();
+            poll_rx_once();
             #[cfg_attr(irq_check, irq::trusted(unsafe))]
             unsafe {
-                core::arch::asm!("hlt;", options(nomem, nostack, preserves_flags));
+                asm!("hlt;", options(nomem, nostack, preserves_flags));
             }
         }
     }

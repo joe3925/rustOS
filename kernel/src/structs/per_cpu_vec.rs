@@ -1,7 +1,6 @@
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-
-use crate::platform;
+use crate::platform::current_cpu_id;
 
 /// Per-CPU storage backed by a Vec.
 ///
@@ -38,7 +37,7 @@ impl<T> PerCpuVec<T> {
     /// Storage must be initialized and the caller must remain on the current
     /// CPU for the lifetime of the returned reference.
     pub unsafe fn get(&self) -> &T {
-        let id = platform::current_cpu_id();
+        let id = current_cpu_id();
         unsafe { &(&*self.data.get())[id] }
     }
 
@@ -48,7 +47,7 @@ impl<T> PerCpuVec<T> {
     /// In addition to `get`'s requirements, this CPU's slot must not already be
     /// borrowed.
     pub unsafe fn get_mut(&self) -> &mut T {
-        let id = platform::current_cpu_id();
+        let id = current_cpu_id();
         unsafe { &mut (&mut *self.data.get())[id] }
     }
 

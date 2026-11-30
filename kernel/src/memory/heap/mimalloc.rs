@@ -1,3 +1,13 @@
+use alloc::vec::Vec;
+use core::alloc::Layout;
+use core::ffi::{c_char, c_void};
+use core::hint::spin_loop;
+use core::mem::{align_of, size_of};
+use core::ptr::null_mut;
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use core::str::from_utf8_unchecked;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::println;
 use crate::memory::heap::heap::{
     heap_capacity_bytes, mimalloc_arena_start, mimalloc_heap_start, mimalloc_os_heap_size,
 };
@@ -5,19 +15,19 @@ use crate::memory::paging::layout::{
     align_up_to_base_page, base_page_size, heap_range_end, heap_range_start,
 };
 use crate::memory::paging::map::{commit_heap_range, decommit_heap_range};
-use crate::platform;
+use crate::platform::{
+    cycle_counter, cycle_counter_frequency_hz, enable_interrupts_and_halt, interrupts_enabled,
+    with_interrupts_disabled,
+};
 use crate::structs::linked_list::{LinkedList, ListNode};
 use crate::util::boot_info;
-use alloc::vec::Vec;
-use core::alloc::Layout;
-use core::ffi::c_void;
-use core::ptr::null_mut;
+use kernel_abi::MemoryRegionKind;
+use kernel_types::arch::{PageFlags, VirtAddr};
+use spin::{Mutex, MutexGuard};
 #[cfg(debug_assertions)]
 use core::sync::atomic::AtomicU64;
-use core::sync::atomic::{AtomicUsize, Ordering};
-use kernel_abi::MemoryRegionKind;
-
-use kernel_types::arch::{PageFlags, VirtAddr};
+#[cfg(feature = "kernel-bench")]
+use super::heap::mimalloc_upfront_heap_size;
 
 const MIMALLOC_COMMIT_GRANULARITY: usize = 2 * 1024 * 1024;
 const MIMALLOC_COMMIT_BITMAP_BITS: usize = usize::BITS as usize;
@@ -132,8 +142,8 @@ impl MimallocCommitTracker {
     }
 }
 
-static MIMALLOC_COMMIT_TRACKER: spin::Mutex<MimallocCommitTracker> =
-    spin::Mutex::new(MimallocCommitTracker::new());
+static MIMALLOC_COMMIT_TRACKER: Mutex<MimallocCommitTracker> =
+    Mutex::new(MimallocCommitTracker::new());
 
 #[derive(Default)]
 pub struct MimallocCommitStats {
@@ -302,7 +312,7 @@ pub fn mimalloc_alloc_stats() -> MimallocAllocStats {
 
 #[cfg(feature = "kernel-bench")]
 pub fn committed_heap_bytes() -> usize {
-    super::heap::mimalloc_upfront_heap_size() as usize
+    mimalloc_upfront_heap_size() as usize
         + MIMALLOC_ARENA_COMMITTED.load(Ordering::Relaxed)
 }
 
@@ -315,7 +325,7 @@ pub unsafe fn mimalloc_alloc(layout: Layout) -> *mut u8 {
         #[cfg(debug_assertions)]
         let start = mimalloc_stats_start();
         let size = layout.size();
-        let ptr = if layout.align() <= core::mem::align_of::<usize>() {
+        let ptr = if layout.align() <= align_of::<usize>() {
             mi_malloc(size)
         } else {
             mi_malloc_aligned(size, layout.align())
@@ -331,7 +341,7 @@ pub unsafe fn mimalloc_alloc_zeroed(layout: Layout) -> *mut u8 {
         #[cfg(debug_assertions)]
         let start = mimalloc_stats_start();
         let size = layout.size();
-        let ptr = if layout.align() <= core::mem::align_of::<usize>() {
+        let ptr = if layout.align() <= align_of::<usize>() {
             mi_zalloc(size)
         } else {
             mi_zalloc_aligned(size, layout.align())
@@ -357,7 +367,7 @@ pub unsafe fn mimalloc_realloc(ptr: *mut u8, layout: Layout, new_size: usize) ->
         #[cfg(debug_assertions)]
         let start = mimalloc_stats_start();
         let size = new_size.max(1);
-        let new_ptr = if layout.align() <= core::mem::align_of::<usize>() {
+        let new_ptr = if layout.align() <= align_of::<usize>() {
             mi_realloc(ptr.cast::<c_void>(), size)
         } else {
             mi_realloc_aligned(ptr.cast::<c_void>(), size, layout.align())
@@ -371,13 +381,13 @@ pub unsafe fn mimalloc_realloc(ptr: *mut u8, layout: Layout, new_size: usize) ->
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_stats_start() -> u64 {
-    platform::cycle_counter()
+    cycle_counter()
 }
 
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_alloc(size: usize, start: u64) {
-    let elapsed = platform::cycle_counter().wrapping_sub(start);
+    let elapsed = cycle_counter().wrapping_sub(start);
     MIMALLOC_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
     MIMALLOC_ALLOC_BYTES.fetch_add(size, Ordering::Relaxed);
     MIMALLOC_ALLOC_CYCLES.fetch_add(elapsed, Ordering::Relaxed);
@@ -386,7 +396,7 @@ fn mimalloc_record_alloc(size: usize, start: u64) {
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_dealloc(size: usize, start: u64) {
-    let elapsed = platform::cycle_counter().wrapping_sub(start);
+    let elapsed = cycle_counter().wrapping_sub(start);
     MIMALLOC_DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
     MIMALLOC_DEALLOC_BYTES.fetch_add(size, Ordering::Relaxed);
     MIMALLOC_DEALLOC_CYCLES.fetch_add(elapsed, Ordering::Relaxed);
@@ -395,7 +405,7 @@ fn mimalloc_record_dealloc(size: usize, start: u64) {
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_realloc(old_size: usize, new_size: usize, start: u64) {
-    let elapsed = platform::cycle_counter().wrapping_sub(start);
+    let elapsed = cycle_counter().wrapping_sub(start);
     MIMALLOC_REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
     MIMALLOC_REALLOC_OLD_BYTES.fetch_add(old_size, Ordering::Relaxed);
     MIMALLOC_REALLOC_NEW_BYTES.fetch_add(new_size, Ordering::Relaxed);
@@ -403,17 +413,17 @@ fn mimalloc_record_realloc(old_size: usize, new_size: usize, start: u64) {
 }
 
 pub struct Locked<A> {
-    inner: spin::Mutex<A>,
+    inner: Mutex<A>,
 }
 
 impl<A> Locked<A> {
     pub const fn new(inner: A) -> Self {
         Self {
-            inner: spin::Mutex::new(inner),
+            inner: Mutex::new(inner),
         }
     }
 
-    pub fn lock(&self) -> spin::MutexGuard<'_, A> {
+    pub fn lock(&self) -> MutexGuard<'_, A> {
         self.inner.lock()
     }
 }
@@ -522,7 +532,7 @@ impl RangeAllocator {
 
     unsafe fn add_free_region(&mut self, addr: usize, size: usize) {
         unsafe {
-            if size < core::mem::size_of::<ListNode>() || size < base_page_size() as usize {
+            if size < size_of::<ListNode>() || size < base_page_size() as usize {
                 return;
             }
 
@@ -601,7 +611,7 @@ impl RangeAllocator {
             return Err(());
         }
 
-        let min = core::mem::size_of::<ListNode>();
+        let min = size_of::<ListNode>();
         let lead = alloc_start - region_start;
         if lead > 0 && lead < min {
             return Err(());
@@ -619,14 +629,14 @@ impl RangeAllocator {
 unsafe extern "C" {
     #[cfg_attr(irq_check, irq::forbidden)]
     fn mi_register_output(
-        cb: extern "C" fn(msg: *const core::ffi::c_char, arg: *mut c_void),
+        cb: extern "C" fn(msg: *const c_char, arg: *mut c_void),
         arg: *mut c_void,
     );
     #[cfg_attr(irq_check, irq::forbidden)]
     fn mi_register_error(cb: extern "C" fn(err: i32, arg: *mut c_void), arg: *mut c_void);
 }
 
-extern "C" fn mimalloc_output_cb(msg: *const core::ffi::c_char, _arg: *mut c_void) {
+extern "C" fn mimalloc_output_cb(msg: *const c_char, _arg: *mut c_void) {
     if msg.is_null() {
         return;
     }
@@ -635,27 +645,27 @@ extern "C" fn mimalloc_output_cb(msg: *const core::ffi::c_char, _arg: *mut c_voi
         len += 1;
     }
     let s = unsafe {
-        core::str::from_utf8_unchecked(core::slice::from_raw_parts(msg as *const u8, len))
+        from_utf8_unchecked(from_raw_parts(msg as *const u8, len))
     };
-    crate::println!("MIMALLOC: {}", s.trim_end());
+    println!("MIMALLOC: {}", s.trim_end());
 }
 
 extern "C" fn mimalloc_error_cb(err: i32, _arg: *mut c_void) {
     match err {
-        11 => crate::println!("MIMALLOC ERROR: EAGAIN (double free)"),
-        12 => crate::println!("MIMALLOC ERROR: ENOMEM (out of memory)"),
-        14 => crate::println!("MIMALLOC ERROR: EFAULT (corrupted free list/metadata)"),
-        22 => crate::println!("MIMALLOC ERROR: EINVAL (invalid pointer)"),
-        75 => crate::println!("MIMALLOC ERROR: EOVERFLOW (allocation size overflow)"),
-        _ => crate::println!("MIMALLOC ERROR: {}", err),
+        11 => println!("MIMALLOC ERROR: EAGAIN (double free)"),
+        12 => println!("MIMALLOC ERROR: ENOMEM (out of memory)"),
+        14 => println!("MIMALLOC ERROR: EFAULT (corrupted free list/metadata)"),
+        22 => println!("MIMALLOC ERROR: EINVAL (invalid pointer)"),
+        75 => println!("MIMALLOC ERROR: EOVERFLOW (allocation size overflow)"),
+        _ => println!("MIMALLOC ERROR: {}", err),
     }
 }
 
-static MIMALLOC_DIAGNOSTICS_INIT: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static MIMALLOC_DIAGNOSTICS_INIT: AtomicBool =
+    AtomicBool::new(false);
 
 pub fn init_mimalloc_diagnostics() {
-    if !MIMALLOC_DIAGNOSTICS_INIT.swap(true, core::sync::atomic::Ordering::SeqCst) {
+    if !MIMALLOC_DIAGNOSTICS_INIT.swap(true, Ordering::SeqCst) {
         unsafe {
             mi_register_output(mimalloc_output_cb, null_mut());
             mi_register_error(mimalloc_error_cb, null_mut());
@@ -684,7 +694,7 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
 
         let addr_usize = addr as usize;
         let Some(end_usize) = addr_usize.checked_add(size) else {
-            crate::println!(
+            println!(
                 "MIMALLOC COMMIT FAILED: address={:p}, size={}, reason=Address overflow",
                 addr,
                 size
@@ -698,7 +708,7 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
         let arena_end = MIMALLOC_ARENA_END.load(Ordering::Acquire);
 
         if addr_usize < arena_start || end_usize > arena_end {
-            crate::println!(
+            println!(
                 "MIMALLOC COMMIT FAILED: address={:p}, size={}, reason=Address out of arena bounds",
                 addr,
                 size
@@ -717,7 +727,7 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
             align_up_const(end_usize, MIMALLOC_COMMIT_GRANULARITY).min(tracker.track_end);
 
         let Some((first_chunk, last_chunk)) = tracker.chunk_range(commit_start, commit_end) else {
-            crate::println!(
+            println!(
                 "MIMALLOC COMMIT FAILED: address={:p}, size={}, reason=Commit tracker not initialized",
                 addr,
                 size
@@ -744,12 +754,12 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
             let run_size = (chunk - run_start) * MIMALLOC_COMMIT_GRANULARITY;
             let start_addr = VirtAddr::new(run_addr as u64);
 
-            let res = platform::with_interrupts_disabled(|| {
+            let res = with_interrupts_disabled(|| {
                 commit_heap_range(start_addr.into(), run_size as u64, flags, true)
             });
 
             if let Err(e) = res {
-                crate::println!(
+                println!(
                     "MIMALLOC COMMIT FAILED: address={:p}, size={}, commit_start={:#x}, commit_size={}, flags={:?}, reason=Page mapping failed ({:?})",
                     addr,
                     size,
@@ -786,7 +796,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
 
     let addr_usize = addr as usize;
     let Some(end_usize) = addr_usize.checked_add(size) else {
-        crate::println!(
+        println!(
             "MIMALLOC DECOMMIT FAILED: address={:p}, size={}, reason=Address overflow",
             addr,
             size
@@ -798,7 +808,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
     let arena_end = MIMALLOC_ARENA_END.load(Ordering::Acquire);
 
     if addr_usize < arena_start || end_usize > arena_end {
-        crate::println!(
+        println!(
             "MIMALLOC DECOMMIT FAILED: address={:p}, size={}, reason=Address out of arena bounds",
             addr,
             size
@@ -814,7 +824,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
 
     let mut tracker = MIMALLOC_COMMIT_TRACKER.lock();
     let Some((first_chunk, last_chunk)) = tracker.chunk_range(decommit_start, decommit_end) else {
-        crate::println!(
+        println!(
             "MIMALLOC DECOMMIT FAILED: address={:p}, size={}, reason=Commit tracker not initialized",
             addr,
             size
@@ -838,7 +848,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
         let run_addr = tracker.track_start + run_start * MIMALLOC_COMMIT_GRANULARITY;
         let run_size = (chunk - run_start) * MIMALLOC_COMMIT_GRANULARITY;
 
-        platform::with_interrupts_disabled(|| unsafe {
+        with_interrupts_disabled(|| unsafe {
             decommit_heap_range(VirtAddr::new(run_addr as u64).into(), run_size as u64)
                 .expect("mimalloc failed to decommit heap range");
         });
@@ -854,7 +864,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
 #[cfg(debug_assertions)]
 fn mimalloc_record_commit_cycles(start: u64) {
     MIMALLOC_COMMIT_CYCLES.fetch_add(
-        platform::cycle_counter().wrapping_sub(start),
+        cycle_counter().wrapping_sub(start),
         Ordering::Relaxed,
     );
 }
@@ -862,7 +872,7 @@ fn mimalloc_record_commit_cycles(start: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *mut c_void {
     unsafe {
-        let ptr = platform::with_interrupts_disabled(|| {
+        let ptr = with_interrupts_disabled(|| {
             MIMALLOC_OS_ALLOCATOR
                 .lock()
                 .alloc(size, alignment)
@@ -870,7 +880,7 @@ pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *m
         });
 
         if ptr.is_null() {
-            crate::println!(
+            println!(
                 "MIMALLOC ALLOC FAILED: size={}, alignment={}, reason=Out of OS allocator memory",
                 size,
                 alignment
@@ -885,7 +895,7 @@ pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *m
 pub unsafe extern "C" fn rustos_mi_os_free(addr: *mut c_void, size: usize) {
     unsafe {
         if !addr.is_null() {
-            platform::with_interrupts_disabled(|| {
+            with_interrupts_disabled(|| {
                 MIMALLOC_OS_ALLOCATOR.lock().free(addr.cast::<u8>(), size)
             });
         }
@@ -907,8 +917,8 @@ pub extern "C" fn rustos_mi_physical_memory_kib() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rustos_mi_clock_now() -> u64 {
-    let cycles = platform::cycle_counter();
-    let hz = platform::cycle_counter_frequency_hz();
+    let cycles = cycle_counter();
+    let hz = cycle_counter_frequency_hz();
     if hz == 0 {
         cycles
     } else {
@@ -923,10 +933,10 @@ pub unsafe extern "C" fn rustos_mi_random_buf(buf: *mut c_void, len: usize) -> b
             return false;
         }
 
-        let mut state = platform::cycle_counter()
+        let mut state = cycle_counter()
             ^ (buf as u64).rotate_left(17)
             ^ (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let bytes = core::slice::from_raw_parts_mut(buf.cast::<u8>(), len);
+        let bytes = from_raw_parts_mut(buf.cast::<u8>(), len);
         for byte in bytes {
             state = splitmix64(state);
             *byte = (state >> 56) as u8;
@@ -940,10 +950,10 @@ pub unsafe extern "C" fn rustos_mi_out_stderr(_msg: *const i8) {}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rustos_mi_thread_yield() {
-    if platform::interrupts_enabled() {
-        platform::enable_interrupts_and_halt();
+    if interrupts_enabled() {
+        enable_interrupts_and_halt();
     } else {
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 

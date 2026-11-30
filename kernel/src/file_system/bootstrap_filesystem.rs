@@ -1,13 +1,15 @@
-use alloc::{
-    collections::BTreeMap,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::format;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cmp::min;
 use core::sync::atomic::{AtomicU64, Ordering};
+use crate::println;
+use crate::error::error;
+use crate::util::BootPkg;
+use kernel_types::error::FileErrorKind;
+use kernel_types::fs::*;
 use spin::RwLock;
-
-use crate::{error::error, println, util::BootPkg};
-use kernel_types::{error::FileErrorKind, fs::*};
 
 const C_PREFIX: &str = "C:/";
 const REG_DIR: &str = "C:/system/registry";
@@ -122,7 +124,7 @@ impl BootstrapProvider {
             .insert("registry".into(), norm_upcase(REG_DIR));
 
         for bp in boot {
-            let ddir = norm_upcase(&alloc::format!("{}/{}", DRIVER_ROOT, bp.name));
+            let ddir = norm_upcase(&format!("{}/{}", DRIVER_ROOT, bp.name));
             n.entry(ddir.clone()).or_insert_with(Node::dir);
 
             n.get_mut(&norm_upcase(DRIVER_ROOT))
@@ -130,11 +132,11 @@ impl BootstrapProvider {
                 .children
                 .insert(bp.name.to_string(), ddir.clone());
 
-            let toml_name = alloc::format!("{}.toml", bp.name);
-            let dll_name = alloc::format!("{}.dll", bp.name);
+            let toml_name = format!("{}.toml", bp.name);
+            let dll_name = format!("{}.dll", bp.name);
 
-            let toml_src = norm_upcase(&alloc::format!("{}/{}", ddir, toml_name));
-            let dll_src = norm_upcase(&alloc::format!("{}/{}", ddir, dll_name));
+            let toml_src = norm_upcase(&format!("{}/{}", ddir, toml_name));
+            let dll_src = norm_upcase(&format!("{}/{}", ddir, dll_name));
 
             n.insert(toml_src.clone(), Node::file(DataRef::Boot(bp.toml)));
             n.insert(dll_src.clone(), Node::file(DataRef::Boot(bp.image)));
@@ -148,8 +150,8 @@ impl BootstrapProvider {
                 .children
                 .insert(dll_name.clone(), dll_src.clone());
 
-            let toml_target = norm_upcase(&alloc::format!("C:/system/toml/{}", toml_name));
-            let dll_target = norm_upcase(&alloc::format!("C:/system/mod/{}", dll_name));
+            let toml_target = norm_upcase(&format!("C:/system/toml/{}", toml_name));
+            let dll_target = norm_upcase(&format!("C:/system/mod/{}", dll_name));
 
             n.insert(toml_target.clone(), Node::file(DataRef::Alias(toml_src)));
             n.insert(dll_target.clone(), Node::file(DataRef::Alias(dll_src)));
@@ -246,8 +248,8 @@ impl BootstrapProvider {
         };
 
         let total = data_vec.len();
-        let off = core::cmp::min(offset as usize, total);
-        let take = core::cmp::min(len as usize, total.saturating_sub(off));
+        let off = min(offset as usize, total);
+        let take = min(len as usize, total.saturating_sub(off));
         Ok(data_vec[off..off + take].to_vec())
     }
 

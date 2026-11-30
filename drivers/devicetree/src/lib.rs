@@ -1,36 +1,31 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-
-use kernel_api::pnp::QueryDeviceRelations;
-use kernel_api::pnp::QueryId;
-use kernel_api::pnp::QueryResources;
-use kernel_api::pnp::ResourceSet;
-use kernel_api::pnp::StartDevice;
-use kernel_api::util::panic_common;
-use alloc::{
-    format,
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::str;
+use core::mem::size_of;
+use core::slice::from_raw_parts;
+use device_tree::{DeviceTree, Node};
+use kernel_api::request_handler;
+use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
+use kernel_api::error::{DriverErrorKind, KernelError, error};
+use kernel_api::kernel_types::fdt::FdtHeader;
+use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::pnp::{
+    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
+    QueryResources, ResourceDescriptor, ResourceSet, StartDevice, driver_set_evt_device_add,
+    get_device_tree_blob, pnp_create_child_devnode_and_pdo_with_init,
 };
+use kernel_api::util::panic_common;
+use spin::Once;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
-use core::{slice, str};
-use device_tree::{DeviceTree, Node};
-use kernel_api::{
-    device::{DevNode, DeviceInit, DeviceObject, DriverObject},
-    kernel_types::{fdt::FdtHeader, pnp::DeviceIds},
-    pnp::{
-        DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryIdType, ResourceDescriptor,
-        driver_set_evt_device_add, encode_resource_descriptors, get_device_tree_blob,
-        pnp_create_child_devnode_and_pdo_with_init,
-    },
-    request_handler,
-};
-use spin::Once;
+
+extern crate alloc;
+
 
 static MOD_NAME: &str = env!("CARGO_PKG_NAME");
 
@@ -55,7 +50,7 @@ pub struct DtPdoExt {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), kernel_api::error::KernelError> {
+pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
     driver_set_evt_device_add(driver, devicetree_device_add);
     Ok(())
 }
@@ -63,7 +58,7 @@ pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), kernel_a
 pub extern "C" fn devicetree_device_add(
     _driver: &Arc<DriverObject>,
     dev_init: &mut DeviceInit,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
     pnp.start_device.set(devicetree_start);
     pnp.query_device_relations.set(devicetree_query_devrels);
@@ -77,13 +72,13 @@ pub async fn devicetree_start<'req, 'data, 'b>(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     if has_lower_dt_pdo(device) {
         return Ok(DriverStep::Complete);
     }
 
     let Ok(ext) = device.try_devext::<DevTreeExt>() else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     if ext.tree.get().is_some() {
@@ -91,12 +86,12 @@ pub async fn devicetree_start<'req, 'data, 'b>(
     }
 
     let Some(blob) = fdt_blob() else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     let tree = match DeviceTree::load(blob) {
         Ok(tree) => tree,
-        Err(_) => return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::InvalidParameter)),
+        Err(_) => return Err(error(DriverErrorKind::InvalidParameter)),
     };
 
     ext.tree.call_once(|| Arc::new(tree));
@@ -108,21 +103,21 @@ pub async fn devicetree_query_devrels<'req, 'data, 'b>(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryDeviceRelations,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     if req.relation != DeviceRelationType::BusRelations {
         return Ok(DriverStep::Continue);
     }
 
     let Some(parent_dn) = device.dev_node.get().and_then(|dn| dn.upgrade()) else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     let Some((tree, path)) = enumeration_context(device) else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     let Some(node) = tree.find(&path) else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     for child in node.children.iter() {
@@ -166,11 +161,11 @@ fn fdt_blob() -> Option<&'static [u8]> {
     }
 
     let len = header.total_size() as usize;
-    if len < core::mem::size_of::<FdtHeader>() {
+    if len < size_of::<FdtHeader>() {
         return None;
     }
 
-    Some(unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) })
+    Some(unsafe { from_raw_parts(ptr.cast::<u8>(), len) })
 }
 
 fn create_dt_child(
@@ -218,9 +213,9 @@ pub async fn dt_pdo_query_id<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryId,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let Ok(ext) = dev.try_devext::<DtPdoExt>() else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
     match req.id_type {
         QueryIdType::DeviceId => {
@@ -241,9 +236,9 @@ pub async fn dt_pdo_query_resources<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryResources,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let Ok(ext) = dev.try_devext::<DtPdoExt>() else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     req.resources = ResourceSet::Descriptors(ext.resources.clone());
@@ -256,19 +251,19 @@ pub async fn dt_pdo_query_devrels<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryDeviceRelations,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     if req.relation != DeviceRelationType::BusRelations {
         return Ok(DriverStep::Continue);
     }
 
     let Ok(ext) = dev.try_devext::<DtPdoExt>() else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
     let Some(parent_dn) = dev.dev_node.get().and_then(|dn| dn.upgrade()) else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
     let Some(node) = ext.tree.find(&ext.path) else {
-        return Err(kernel_api::error::error(kernel_api::error::DriverErrorKind::NoSuchDevice));
+        return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     for child in node.children.iter() {
@@ -283,7 +278,7 @@ pub async fn dt_pdo_start<'req, 'data, 'b>(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
 }
 

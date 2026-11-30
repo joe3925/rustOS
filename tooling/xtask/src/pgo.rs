@@ -1,11 +1,17 @@
+use crate::{artifact_root, assert_exists, build_platform, find_tool_in_augmented_path};
+use crate::bench::print_status;
 use crate::config::BuildPlan;
+use dunce::canonicalize;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, from_slice, json, to_vec_pretty};
+use std::str;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::env::{remove_var, set_var, var_os};
+use std::env::consts::EXE_SUFFIX;
+use std::fs::{File, copy, create_dir, create_dir_all, metadata, read, read_dir, rename, write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,7 +21,7 @@ pub fn enable_generation() {
     GENERATE.store(true, Ordering::Relaxed);
 }
 
-static APPLY: std::sync::OnceLock<BTreeMap<String, PathBuf>> = std::sync::OnceLock::new();
+static APPLY: OnceLock<BTreeMap<String, PathBuf>> = OnceLock::new();
 
 #[derive(Deserialize, Serialize)]
 struct ProfileSet {
@@ -50,8 +56,8 @@ pub fn configure(
     if !generate && profile.is_none() {
         return Ok(false);
     }
-    let target_data: Value = serde_json::from_slice(
-        &fs::read(target).map_err(|error| format!("Cannot read {}: {error}", target.display()))?,
+    let target_data: Value = from_slice(
+        &read(target).map_err(|error| format!("Cannot read {}: {error}", target.display()))?,
     )
     .map_err(|error| format!("Invalid target specification: {error}"))?;
     let llvm_target = target_data["llvm-target"]
@@ -72,8 +78,8 @@ pub fn configure(
     if llvm_target.starts_with("x86_64") {
         cflags.push_str(" -mno-red-zone");
     }
-    let archiver = crate::find_tool_in_augmented_path("llvm-lib")
-        .or_else(|| crate::find_tool_in_augmented_path("llvm-ar"))
+    let archiver = find_tool_in_augmented_path("llvm-lib")
+        .or_else(|| find_tool_in_augmented_path("llvm-ar"))
         .ok_or_else(|| {
             "PGO requires llvm-lib or llvm-ar; install rustup component add llvm-tools-preview"
                 .to_string()
@@ -92,7 +98,7 @@ pub fn configure(
         if generate {
             flags.push_str("\x1f-Cprofile-generate=rustos.profraw\x1f-Zno-profiler-runtime\x1f-Cllvm-args=-instrprof-atomic-counter-update-all");
         } else if let Some(path) = profile {
-            let path = dunce::canonicalize(&path)
+            let path = canonicalize(&path)
                 .map_err(|error| format!("Cannot read PGO profile {}: {error}", path.display()))?;
             if !path.is_file() {
                 return Err(format!("PGO profile is not a file: {}", path.display()));
@@ -101,7 +107,7 @@ pub fn configure(
                 "\x1f-Cprofile-use={}\x1f-Cllvm-args=-pgo-warn-missing-function",
                 path.display()
             ));
-            crate::bench::print_status!("==> using PGO for {component}: {}", path.display());
+            print_status!("==> using PGO for {component}: {}", path.display());
         }
         command.env("CARGO_ENCODED_RUSTFLAGS", flags);
     }
@@ -112,8 +118,8 @@ pub fn configure(
 }
 
 fn run_step(mut command: Command, log: &Path, step: &str) -> Result<(), String> {
-    crate::bench::print_status!("==> {step}; log: {}", log.display());
-    let output = fs::File::create(log)
+    print_status!("==> {step}; log: {}", log.display());
+    let output = File::create(log)
         .map_err(|error| format!("Cannot create {}: {error}", log.display()))?;
     let errors = output.try_clone().map_err(|error| error.to_string())?;
     let status = command
@@ -129,16 +135,16 @@ fn run_step(mut command: Command, log: &Path, step: &str) -> Result<(), String> 
 }
 
 fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::create_dir(destination)
+    create_dir(destination)
         .map_err(|error| format!("Cannot create {}: {error}", destination.display()))?;
-    for entry in fs::read_dir(source).map_err(|error| error.to_string())? {
+    for entry in read_dir(source).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let kind = entry.file_type().map_err(|error| error.to_string())?;
         let target = destination.join(entry.file_name());
         if kind.is_dir() {
             copy_directory(&entry.path(), &target)?;
         } else if kind.is_file() {
-            fs::copy(entry.path(), &target)
+            copy(entry.path(), &target)
                 .map_err(|error| format!("Cannot copy {}: {error}", entry.path().display()))?;
         } else {
             return Err(format!(
@@ -178,7 +184,7 @@ fn profile_tool(compiler: &str) -> Result<PathBuf, String> {
         .join("lib/rustlib")
         .join(host)
         .join("bin")
-        .join(format!("llvm-profdata{}", env::consts::EXE_SUFFIX));
+        .join(format!("llvm-profdata{}", EXE_SUFFIX));
     if !path.is_file() {
         return Err(
             "Install the matching profile tool: rustup component add llvm-tools-preview"
@@ -225,8 +231,8 @@ pub fn collect(
             output.display()
         ));
     }
-    fs::create_dir_all(output).map_err(|error| error.to_string())?;
-    let output = dunce::canonicalize(output).map_err(|error| error.to_string())?;
+    create_dir_all(output).map_err(|error| error.to_string())?;
+    let output = canonicalize(output).map_err(|error| error.to_string())?;
     let profiles_dir = &output;
     if report["schema"] != "rustos.bench-run.v1" || report["protocol_version"] != 1 {
         return Err("Unsupported training report format".to_string());
@@ -275,15 +281,15 @@ pub fn collect(
                     let file = payload["file"].as_str()
                         .ok_or_else(|| format!("Missing profile filename for {component}"))?;
                     let relative = Path::new(file);
-                    if relative.is_absolute() || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+                    if relative.is_absolute() || !relative.components().all(|part| matches!(part, Component::Normal(_))) {
                         return Err(format!("Invalid profile path for {component}"));
                     }
                     let source = report_directory.join(relative);
                     let path = profiles_dir.join(format!("{component}-{run_index}.profraw"));
-                    if fs::metadata(&source).map_err(|error| error.to_string())?.len() != expected {
+                    if metadata(&source).map_err(|error| error.to_string())?.len() != expected {
                         return Err(format!("Incomplete profile for {component}"));
                     }
-                    let copied = fs::copy(&source, &path)
+                    let copied = copy(&source, &path)
                         .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
                     if copied != expected {
                         return Err(format!("Incomplete profile copy for {component}"));
@@ -332,7 +338,7 @@ pub fn collect(
                     }
                     for pair in hex.as_bytes().chunks_exact(2) {
                         let byte =
-                            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+                            u8::from_str_radix(str::from_utf8(pair).unwrap(), 16).unwrap();
                         capture.bytes.push(byte);
                     }
                     capture.next_chunk += 1;
@@ -347,7 +353,7 @@ pub fn collect(
                         return Err(format!("Incomplete profile for {component}"));
                     }
                     let path = profiles_dir.join(format!("{component}-{run_index}.profraw"));
-                    fs::write(&path, capture.bytes).map_err(|error| error.to_string())?;
+                    write(&path, capture.bytes).map_err(|error| error.to_string())?;
                     raw_profiles
                         .entry(component.to_string())
                         .or_default()
@@ -398,12 +404,12 @@ pub fn collect(
         merged: should_merge,
         profiles,
     };
-    fs::write(
+    write(
         output.join("profiles.json"),
-        serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
+        to_vec_pretty(&state).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    crate::bench::print_status!(
+    print_status!(
         "PGO {}profiles: {}",
         if should_merge {
             "raw and merged "
@@ -435,16 +441,16 @@ pub fn execute(
     let directory = if let Some(directory) = profiles_dir {
         directory.to_path_buf()
     } else {
-        let parent = crate::artifact_root(root, plan, release).join("pgo");
+        let parent = artifact_root(root, plan, release).join("pgo");
         let mut candidates = Vec::new();
         if parent.is_dir() {
-            for entry in fs::read_dir(&parent).map_err(|error| error.to_string())? {
+            for entry in read_dir(&parent).map_err(|error| error.to_string())? {
                 let path = entry.map_err(|error| error.to_string())?.path();
                 let Some(stamp) = path.file_name().and_then(|name| name.to_str())
                     .and_then(|name| name.strip_prefix("run-"))
                     .and_then(|stamp| stamp.parse::<u128>().ok()) else { continue };
-                let Ok(bytes) = fs::read(path.join("profiles.json")) else { continue };
-                let Ok(state) = serde_json::from_slice::<ProfileSet>(&bytes) else { continue };
+                let Ok(bytes) = read(path.join("profiles.json")) else { continue };
+                let Ok(state) = from_slice::<ProfileSet>(&bytes) else { continue };
                 if state.merged {
                     candidates.push((stamp, path));
                 }
@@ -460,7 +466,7 @@ pub fn execute(
         root.join(directory)
     };
     let mut state: ProfileSet =
-        serde_json::from_slice(&fs::read(directory.join("profiles.json")).map_err(|error| {
+        from_slice(&read(directory.join("profiles.json")).map_err(|error| {
             format!("Cannot read profile set: {error}. Collect with bench --pgo --merge first")
         })?)
         .map_err(|error| error.to_string())?;
@@ -485,8 +491,8 @@ pub fn execute(
         } else {
             directory.join(&*path)
         };
-        crate::assert_exists(&source, "merged PGO profile")?;
-        *path = dunce::canonicalize(&source).map_err(|error| error.to_string())?;
+        assert_exists(&source, "merged PGO profile")?;
+        *path = canonicalize(&source).map_err(|error| error.to_string())?;
     }
     if features
         .iter()
@@ -500,28 +506,28 @@ pub fn execute(
     let stamp = stamp()?;
     let output = root.join("target/pgo-build").join(format!("run-{stamp}"));
     let staging = output.join("staging");
-    let previous_root = env::var_os("RUSTOS_PGO_ARTIFACT_ROOT");
+    let previous_root = var_os("RUSTOS_PGO_ARTIFACT_ROOT");
     unsafe {
-        env::set_var("RUSTOS_PGO_ARTIFACT_ROOT", &staging);
+        set_var("RUSTOS_PGO_ARTIFACT_ROOT", &staging);
     }
-    let result = crate::build_platform(root, &plan, release, offline, &features);
+    let result = build_platform(root, &plan, release, offline, &features);
     unsafe {
         match previous_root {
-            Some(value) => env::set_var("RUSTOS_PGO_ARTIFACT_ROOT", value),
-            None => env::remove_var("RUSTOS_PGO_ARTIFACT_ROOT"),
+            Some(value) => set_var("RUSTOS_PGO_ARTIFACT_ROOT", value),
+            None => remove_var("RUSTOS_PGO_ARTIFACT_ROOT"),
         }
     }
     result?;
     let stage = staging.join(&plan.id).join(crate::profile(release));
-    fs::write(
+    write(
         stage.join("pgo.json"),
-        serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?,
+        to_vec_pretty(&state).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
     let parent = root.join("target/rustos").join(&plan.id);
-    fs::create_dir_all(&parent).map_err(|error| error.to_string())?;
-    let parent = dunce::canonicalize(parent).map_err(|error| error.to_string())?;
-    let workspace = dunce::canonicalize(root).map_err(|error| error.to_string())?;
+    create_dir_all(&parent).map_err(|error| error.to_string())?;
+    let parent = canonicalize(parent).map_err(|error| error.to_string())?;
+    let workspace = canonicalize(root).map_err(|error| error.to_string())?;
     if !parent.starts_with(&workspace) {
         return Err("The publication directory is outside the workspace".to_string());
     }
@@ -534,16 +540,16 @@ pub fn execute(
     }
     let had_previous = published.exists();
     if had_previous {
-        fs::rename(&published, &backup).map_err(|error| {
+        rename(&published, &backup).map_err(|error| {
             format!(
                 "Cannot back up {}: {error}. The previous build remains installed",
                 published.display()
             )
         })?;
     }
-    if let Err(error) = fs::rename(&incoming, &published) {
+    if let Err(error) = rename(&incoming, &published) {
         if had_previous {
-            fs::rename(&backup, &published).map_err(|restore| {
+            rename(&backup, &published).map_err(|restore| {
                 format!("Publication failed: {error}. Restore failed: {restore}. Previous binaries are at {}", backup.display())
             })?;
         }
@@ -551,9 +557,9 @@ pub fn execute(
             "Publication failed: {error}. The previous build was restored"
         ));
     }
-    fs::write(
+    write(
         output.join("results.json"),
-        serde_json::to_vec_pretty(&json!({
+        to_vec_pretty(&json!({
             "schema": "rustos.pgo-build.v1", "complete": true, "platform": plan.id,
             "profile": crate::profile(release), "profiles": state.profiles, "published": published,
             "backup": if had_previous { Some(&backup) } else { None },
@@ -561,6 +567,6 @@ pub fn execute(
         .map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    crate::bench::print_status!("PGO binaries: {}", published.display());
+    print_status!("PGO binaries: {}", published.display());
     Ok(published)
 }

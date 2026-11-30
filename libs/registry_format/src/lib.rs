@@ -1,5 +1,9 @@
 #![no_std]
 
+use alloc::vec::Vec;
+use embedded_crc32c::crc32c;
+use prost::{EncodeError, Message};
+
 extern crate alloc;
 
 include!(concat!(env!("OUT_DIR"), "/rustos.registry.rs"));
@@ -18,17 +22,17 @@ pub enum FrameError {
 pub fn encode_frame(
     version: u32,
     seq: u64,
-    message: &impl prost::Message,
-) -> Result<alloc::vec::Vec<u8>, prost::EncodeError> {
+    message: &impl Message,
+) -> Result<Vec<u8>, EncodeError> {
     let payload_len = message.encoded_len();
     let mut bytes =
-        alloc::vec::Vec::with_capacity(FRAME_HEADER_LEN + payload_len + FRAME_CHECKSUM_LEN);
+        Vec::with_capacity(FRAME_HEADER_LEN + payload_len + FRAME_CHECKSUM_LEN);
 
     bytes.extend_from_slice(&version.to_le_bytes());
     bytes.extend_from_slice(&seq.to_le_bytes());
     bytes.extend_from_slice(&(payload_len as u64).to_le_bytes());
     message.encode(&mut bytes)?;
-    bytes.extend_from_slice(&embedded_crc32c::crc32c(&bytes).to_le_bytes());
+    bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
 
     Ok(bytes)
 }
@@ -58,7 +62,7 @@ pub fn decode_frame(
     let frame_end = payload_end + FRAME_CHECKSUM_LEN;
     let expected_crc = u32::from_le_bytes(bytes[payload_end..frame_end].try_into().unwrap());
 
-    if embedded_crc32c::crc32c(&bytes[..payload_end]) != expected_crc {
+    if crc32c(&bytes[..payload_end]) != expected_crc {
         return Err(FrameError::ChecksumMismatch);
     }
 

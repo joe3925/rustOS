@@ -1,11 +1,10 @@
+use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, Ordering};
-
-use crate::sync_platform::IrqSafeMutex;
-use x86_64::instructions::port::Port;
-
 use crate::platform::ConsolePlatform;
-
+use crate::sync_platform::IrqSafeMutex;
+use super::debug::poll_rx_once;
 use super::platform::X86Platform;
+use x86_64::instructions::port::Port;
 
 const COM1: u16 = 0x3f8;
 const META_PREFIX: &[u8] = b"\x1eRUSTOS_META ";
@@ -47,13 +46,13 @@ fn write_byte(byte: u8) {
             }
             return;
         }
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
 impl ConsolePlatform for X86Platform {
     fn serial_write_bytes(bytes: &[u8]) {
-        super::debug::poll_rx_once();
+        poll_rx_once();
         let _guard = WRITE_LOCK.lock();
         init_once();
         for &byte in bytes {

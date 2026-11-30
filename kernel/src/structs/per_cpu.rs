@@ -1,10 +1,17 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, AtomicU64};
-
+use core::mem::{offset_of, size_of};
+use core::ptr::from_ref;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use crate::idt::interrupt_impl::{SOFT_IRQ_QUEUE_HEAD_OFF, SoftIrqQueue};
 use kernel_types::irq::PlatformCpuId;
 use spin::{Mutex, Once};
+#[cfg(target_arch = "x86_64")]
+use core::ptr::null_mut;
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::AtomicPtr;
+#[cfg(target_arch = "x86_64")]
+use x86_64::structures::idt::InterruptDescriptorTable;
 
 #[repr(C, align(64))]
 pub struct PerCpu {
@@ -14,14 +21,14 @@ pub struct PerCpu {
     pub cpu_id: u32,
     pub self_pointer: usize,
     pub mimalloc_heap: AtomicU64,
-    pub irq_depth: core::sync::atomic::AtomicUsize,
-    pub(crate) soft_irq_queue: crate::idt::interrupt_impl::SoftIrqQueue,
+    pub irq_depth: AtomicUsize,
+    pub(crate) soft_irq_queue: SoftIrqQueue,
     pub timer_reschedule_pending: AtomicBool,
     pub yield_reschedule_pending: AtomicBool,
     pub soft_irq_active: AtomicBool,
     pub soft_irq_maintenance: AtomicBool,
     pub soft_irq_kick_pending: AtomicBool,
-    pub soft_irq_stack_top: core::sync::atomic::AtomicUsize,
+    pub soft_irq_stack_top: AtomicUsize,
     pub reserved0: [u8; 0x18],
 
     pub tls_array_pointer: AtomicU64,
@@ -31,8 +38,8 @@ pub struct PerCpu {
 
     pub platform_cpu_id: Once<PlatformCpuId>,
     #[cfg(target_arch = "x86_64")]
-    pub(crate) interrupt_table: core::sync::atomic::AtomicPtr<
-        x86_64::structures::idt::InterruptDescriptorTable,
+    pub(crate) interrupt_table: AtomicPtr<
+        InterruptDescriptorTable,
     >,
 }
 
@@ -47,14 +54,14 @@ pub const PERCPU_ACTIVE_EXCEPTION_FPU_OFF: usize = offset_of!(PerCpu, active_exc
 pub const PERCPU_IRQ_DEPTH_OFF: usize = offset_of!(PerCpu, irq_depth);
 pub const PERCPU_SOFT_IRQ_STACK_TOP_OFF: usize = offset_of!(PerCpu, soft_irq_stack_top);
 pub const PERCPU_SOFT_IRQ_QUEUE_HEAD_OFF: usize = offset_of!(PerCpu, soft_irq_queue)
-    + crate::idt::interrupt_impl::SOFT_IRQ_QUEUE_HEAD_OFF;
+    + SOFT_IRQ_QUEUE_HEAD_OFF;
 pub const PERCPU_TIMER_RESCHEDULE_PENDING_OFF: usize = offset_of!(PerCpu, timer_reschedule_pending);
 pub const PERCPU_YIELD_RESCHEDULE_PENDING_OFF: usize = offset_of!(PerCpu, yield_reschedule_pending);
 
 const _: () = {
     assert!(PERCPU_IS_IN_INTERRUPT_OFF == 0);
     assert!(PERCPU_MIMALLOC_HEAP_OFF == 0x10);
-    assert!(PERCPU_SOFT_IRQ_STACK_TOP_OFF + core::mem::size_of::<usize>() <= 64);
+    assert!(PERCPU_SOFT_IRQ_STACK_TOP_OFF + size_of::<usize>() <= 64);
     assert!(PERCPU_TLS_ARRAY_POINTER_OFF == 0x58);
     assert!(PERCPU_EXCEPTION_STACK_TOP_OFF == 0x60);
     assert!(PERCPU_ACTIVE_EXCEPTION_FPU_OFF == 0x68);
@@ -81,14 +88,14 @@ pub fn alloc_or_get_percpu(cpu_id: usize, platform_cpu_id: PlatformCpuId) -> &'s
         cpu_id: cpu_id as u32,
         self_pointer: 0,
         mimalloc_heap: AtomicU64::new(0),
-        irq_depth: core::sync::atomic::AtomicUsize::new(0),
-        soft_irq_queue: crate::idt::interrupt_impl::SoftIrqQueue::new(),
+        irq_depth: AtomicUsize::new(0),
+        soft_irq_queue: SoftIrqQueue::new(),
         timer_reschedule_pending: AtomicBool::new(false),
         yield_reschedule_pending: AtomicBool::new(false),
         soft_irq_active: AtomicBool::new(false),
         soft_irq_maintenance: AtomicBool::new(false),
         soft_irq_kick_pending: AtomicBool::new(false),
-        soft_irq_stack_top: core::sync::atomic::AtomicUsize::new(0),
+        soft_irq_stack_top: AtomicUsize::new(0),
         reserved0: [0; 0x18],
 
         tls_array_pointer: AtomicU64::new(0),
@@ -97,10 +104,10 @@ pub fn alloc_or_get_percpu(cpu_id: usize, platform_cpu_id: PlatformCpuId) -> &'s
 
         platform_cpu_id: Once::new(),
         #[cfg(target_arch = "x86_64")]
-        interrupt_table: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        interrupt_table: AtomicPtr::new(null_mut()),
     }));
 
-    percpu.self_pointer = core::ptr::from_ref(&*percpu).expose_provenance();
+    percpu.self_pointer = from_ref(&*percpu).expose_provenance();
     percpu.platform_cpu_id.call_once(|| platform_cpu_id);
 
     slots[cpu_id] = Some(percpu);

@@ -1,10 +1,22 @@
-use crate::platform::ExecutorPlatform;
-use crate::sync::Arc;
-use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use alloc::boxed::Box;
+use core::array::from_fn;
 use core::cell::UnsafeCell;
-use core::ptr;
+use core::marker::PhantomData;
+use core::mem::take;
+use core::ops::Deref;
+use core::ptr::{from_ref, null_mut};
 use core::sync::atomic::AtomicPtr;
+use crate::global_async::GlobalAsyncExecutor;
+use crate::platform::{ExecutorPlatform, with_executor_local};
+use crate::runtime::slab::ptr::{decode_slab_task_ptr, encode_slab_task_ptr};
+use crate::runtime::slab::slot::TaskSlot;
+use crate::runtime::slab::task_slab::get_task_table;
+use crate::runtime::task::{STATE_COMPLETED, STATE_IDLE, STATE_POLLING, STATE_QUEUED};
+use crate::steal_queue::StealQueue;
+use crate::sync::{Arc, SchedulerMutex};
+use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence};
+#[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
+use std::time::Instant;
 
 const INITIAL_GENERATION: u32 = 1;
 
@@ -34,7 +46,7 @@ pub(crate) struct ReadyBatch {
     pub random: u64,
     pub global_interval: u32,
     #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-    pub poll_started: Option<std::time::Instant>,
+    pub poll_started: Option<Instant>,
     #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
     pub poll_started: Option<u64>,
     pub poll_count: usize,
@@ -46,15 +58,15 @@ pub(crate) struct ReadyBatch {
 }
 
 impl ReadyBatch {
-    pub(crate) fn start_poll_sample<E: crate::platform::ExecutorPlatform>(&mut self) {
+    pub(crate) fn start_poll_sample<E: ExecutorPlatform>(&mut self) {
         #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-        { self.poll_started = Some(std::time::Instant::now()); }
+        { self.poll_started = Some(Instant::now()); }
         #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
         { self.poll_started = Some(E::scheduler_time_ns()); }
         self.poll_count = 0;
     }
 
-    pub(crate) fn finish_poll_sample<E: crate::platform::ExecutorPlatform>(&mut self) {
+    pub(crate) fn finish_poll_sample<E: ExecutorPlatform>(&mut self) {
         if let Some(started) = self.poll_started.take() && self.poll_count != 0 {
             #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
             {
@@ -84,14 +96,14 @@ impl ReadyBatch {
 pub(crate) struct BatchSlot {
     pub state: AtomicU8,
     pub batch: UnsafeCell<ReadyBatch>,
-    pub spawned: crate::steal_queue::StealQueue<256>,
+    pub spawned: StealQueue<256>,
 }
 
 unsafe impl Sync for BatchSlot {}
 
 pub(crate) struct Injection {
     pub head: usize,
-    pub tail: Option<&'static crate::runtime::slab::slot::TaskSlot>,
+    pub tail: Option<&'static TaskSlot>,
     pub len: usize,
 }
 
@@ -189,12 +201,12 @@ pub struct ExecutorDomainInfo {
 pub struct ExecutorDomain<E: ExecutorPlatform> {
     id: ExecutorDomainId,
     pub(crate) batches: Box<[BatchSlot]>,
-    pub(crate) inject: crate::sync::SchedulerMutex<Injection>,
+    pub(crate) inject: SchedulerMutex<Injection>,
     pub(crate) inject_len: AtomicUsize,
     pub(crate) incoming: AtomicUsize,
     pub(crate) poll_time_ns: AtomicU64,
     pub(crate) service: AtomicU64,
-    _platform: core::marker::PhantomData<fn() -> E>,
+    _platform: PhantomData<fn() -> E>,
     cleanup: UnsafeCell<DomainCleanup>,
     state: AtomicU8,
     weight: AtomicUsize,
@@ -227,14 +239,14 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
                     #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
                     poll_time_ns: 200_000 / 61,
                 }),
-                spawned: crate::steal_queue::StealQueue::new(),
+                spawned: StealQueue::new(),
             }).collect(),
-            inject: crate::sync::SchedulerMutex::new(Injection { head: 0, tail: None, len: 0 }),
+            inject: SchedulerMutex::new(Injection { head: 0, tail: None, len: 0 }),
             inject_len: AtomicUsize::new(0),
             incoming: AtomicUsize::new(0),
             poll_time_ns: AtomicU64::new(200_000 / 61),
             service: AtomicU64::new(0),
-            _platform: core::marker::PhantomData,
+            _platform: PhantomData,
             cleanup: UnsafeCell::new(DomainCleanup {
                 queue_index: 0,
                 queue_head: 0,
@@ -282,7 +294,7 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
 }
 
 struct DomainReclamation<E: ExecutorPlatform> {
-    _platform: core::marker::PhantomData<fn() -> E>,
+    _platform: PhantomData<fn() -> E>,
     pending: AtomicBool,
     candidates: [AtomicUsize; MAX_DOMAIN_SLOTS.div_ceil(usize::BITS as usize)],
 }
@@ -292,7 +304,7 @@ impl<E: ExecutorPlatform> DomainReclamation<E> {
         self.candidates[index / usize::BITS as usize]
             .fetch_or(1usize << (index % usize::BITS as usize), Ordering::Release);
         self.pending.store(true, Ordering::Release);
-        crate::global_async::GlobalAsyncExecutor::<E>::global().try_schedule::<true>();
+        GlobalAsyncExecutor::<E>::global().try_schedule::<true>();
     }
 }
 
@@ -303,7 +315,7 @@ pub(crate) struct DomainBorrow<'a, E: ExecutorPlatform> {
     notify: bool,
 }
 
-impl<E: ExecutorPlatform> core::ops::Deref for DomainBorrow<'_, E> {
+impl<E: ExecutorPlatform> Deref for DomainBorrow<'_, E> {
     type Target = ExecutorDomain<E>;
 
     fn deref(&self) -> &Self::Target {
@@ -340,7 +352,7 @@ impl<E: ExecutorPlatform> DomainSlot<E> {
             state: AtomicUsize::new(DOMAIN_SLOT_EMPTY),
             readers: AtomicUsize::new(0),
             generation: AtomicUsize::new(INITIAL_GENERATION as usize),
-            domain: AtomicPtr::new(ptr::null_mut()),
+            domain: AtomicPtr::new(null_mut()),
         }
     }
 
@@ -370,7 +382,7 @@ struct DomainChunk<E: ExecutorPlatform> {
 impl<E: ExecutorPlatform> DomainChunk<E> {
     fn new() -> Self {
         Self {
-            slots: core::array::from_fn(|_| DomainSlot::<E>::new()),
+            slots: from_fn(|_| DomainSlot::<E>::new()),
         }
     }
 }
@@ -382,23 +394,23 @@ pub struct ExecutorDomainTable<E: ExecutorPlatform> {
     workers: usize,
     ready: [AtomicUsize; MAX_DOMAIN_SLOTS.div_ceil(usize::BITS as usize)],
     ready_groups: AtomicU64,
-    selection: crate::sync::SchedulerMutex<u64>,
+    selection: SchedulerMutex<u64>,
 }
 
 impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
     pub(crate) fn new(cpu_count: usize) -> Self {
         Self {
             reclamation: Arc::new(DomainReclamation::<E> {
-                _platform: core::marker::PhantomData,
+                _platform: PhantomData,
                 pending: AtomicBool::new(false),
-                candidates: core::array::from_fn(|_| AtomicUsize::new(0)),
+                candidates: from_fn(|_| AtomicUsize::new(0)),
             }),
             next_slot: AtomicUsize::new(0),
-            chunks: core::array::from_fn(|_| AtomicPtr::new(ptr::null_mut())),
+            chunks: from_fn(|_| AtomicPtr::new(null_mut())),
             workers: cpu_count.max(1),
-            ready: core::array::from_fn(|_| AtomicUsize::new(0)),
+            ready: from_fn(|_| AtomicUsize::new(0)),
             ready_groups: AtomicU64::new(0),
-            selection: crate::sync::SchedulerMutex::new(0),
+            selection: SchedulerMutex::new(0),
         }
     }
 
@@ -424,7 +436,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
         let new_chunk = Box::into_raw(Box::new(DomainChunk::<E>::new()));
 
         match self.chunks[chunk_idx].compare_exchange(
-            ptr::null_mut(),
+            null_mut(),
             new_chunk,
             Ordering::AcqRel,
             Ordering::Acquire,
@@ -625,7 +637,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
         domain_id: ExecutorDomainId,
     ) -> Option<Arc<ExecutorDomain<E>>> {
         let domain = self.borrow_executor_domain(domain_id)?;
-        Some(unsafe { DomainSlot::<E>::clone_domain_from_ptr(ptr::from_ref(&*domain).cast_mut()) })
+        Some(unsafe { DomainSlot::<E>::clone_domain_from_ptr(from_ref(&*domain).cast_mut()) })
     }
 
     pub(crate) fn has_retired(&self) -> bool {
@@ -758,7 +770,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                     let id = ExecutorDomainId::from_parts(index as u32, slot.generation());
                     if let Some(mut domain) = self.borrow_executor_domain(id) {
                         if domain.state() == ExecutorDomainState::Draining
-                            && crate::global_async::GlobalAsyncExecutor::<E>::global().blocking_tasks.lock()
+                            && GlobalAsyncExecutor::<E>::global().blocking_tasks.lock()
                                 .iter().flatten().any(|task| task.domain_id == domain.id())
                         {
                             domain.notify = false;
@@ -792,7 +804,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                 {
                     let domain = unsafe { &*slot.load_domain_ptr() };
                     let cleanup = unsafe { &mut *domain.cleanup.get() };
-                    let table = crate::runtime::slab::task_slab::get_task_table::<E>();
+                    let table = get_task_table::<E>();
                     let mut remaining = 256usize;
                     let queues = 2 + domain.batches.len() * 2;
                     while remaining != 0 && (cleanup.queue_head != 0 || cleanup.queue_index < queues) {
@@ -801,7 +813,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                             cleanup.queue_index += 1;
                             if queue == 0 {
                                 let mut inject = domain.inject.lock();
-                                cleanup.queue_head = core::mem::take(&mut inject.head);
+                                cleanup.queue_head = take(&mut inject.head);
                                 inject.tail = None;
                                 inject.len = 0;
                                 domain.inject_len.store(0, Ordering::Release);
@@ -811,7 +823,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                 let queue = queue - 2;
                                 let owned = &domain.batches[queue / 2];
                                 cleanup.queue_head = if queue % 2 == 0 {
-                                    unsafe { core::mem::take(&mut (*owned.batch.get()).local_task) }
+                                    unsafe { take(&mut (*owned.batch.get()).local_task) }
                                 } else {
                                     let task = unsafe { owned.spawned.pop() }.unwrap_or(0);
                                     if task != 0 { cleanup.queue_index -= 1; }
@@ -820,8 +832,8 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                             }
                             continue;
                         }
-                        let task = unsafe { &*(cleanup.queue_head as *const crate::runtime::slab::slot::TaskSlot) };
-                        let (shard, local, generation) = crate::runtime::slab::ptr::decode_slab_task_ptr(
+                        let task = unsafe { &*(cleanup.queue_head as *const TaskSlot) };
+                        let (shard, local, generation) = decode_slab_task_ptr(
                             task.task_id.load(Ordering::Relaxed) as usize,
                         ).expect("invalid cleanup task");
                         cleanup.queue_head = task.ready_next.swap(0, Ordering::Relaxed);
@@ -845,9 +857,6 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                     return;
                                 }
                                 if task.executor_domain_id() == Some(domain.id()) {
-                                    use crate::runtime::task::{
-                                        STATE_COMPLETED, STATE_IDLE, STATE_POLLING, STATE_QUEUED,
-                                    };
                                     let mut state = task.state.load(Ordering::Acquire);
                                     loop {
                                         if state == STATE_COMPLETED {
@@ -863,12 +872,12 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                             Ok(_) => {
                                                 if task.cancellation_guards.load(Ordering::Acquire) != 0 {
                                                     let target = E::cancellation_domain();
-                                                    let executor = crate::global_async::GlobalAsyncExecutor::<E>::global();
+                                                    let executor = GlobalAsyncExecutor::<E>::global();
                                                     task.domain_id.store(target.id().raw(), Ordering::Release);
                                                     task.state.store(STATE_QUEUED, Ordering::Release);
                                                     let queued = table.get_slot(shard, local, generation)
                                                         .expect("protected task slot missing");
-                                                    crate::platform::with_executor_local::<E, _>(|tls| {
+                                                    with_executor_local::<E, _>(|tls| {
                                                         executor.enqueue_task::<false, false, true>(
                                                             target, tls,
                                                             task.task_id.load(Ordering::Relaxed) as usize,
@@ -878,7 +887,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                                     return;
                                                 }
                                                 let token =
-                                                    crate::runtime::slab::ptr::encode_slab_task_ptr(
+                                                    encode_slab_task_ptr(
                                                         handle.shard,
                                                         handle.local_index,
                                                         generation,
@@ -930,7 +939,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                     }
                     continue;
                 }
-                let raw = slot.domain.swap(ptr::null_mut(), Ordering::AcqRel);
+                let raw = slot.domain.swap(null_mut(), Ordering::AcqRel);
                 let generation = slot.generation().wrapping_add(1).max(1);
                 slot.generation
                     .store(generation as usize, Ordering::Release);

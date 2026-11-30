@@ -1,4 +1,5 @@
-use kernel_types::memory::KernelMapping;
+use crate::memory::paging::mmio::map_physical_pages;
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use x86_64::PhysAddr;
 
 pub(crate) struct Ioapic {
@@ -9,10 +10,10 @@ pub(crate) struct Ioapic {
 
 impl Ioapic {
     pub fn new(phys: PhysAddr, gsi_base: u32) -> Result<Self, ()> {
-        let mapping = crate::memory::paging::mmio::map_physical_pages(
+        let mapping = map_physical_pages(
             phys.into(),
             0x3000,
-            kernel_types::memory::PhysicalMappingCache::Uncached,
+            PhysicalMappingCache::Uncached,
         )
         .map_err(|_| ())?;
         let mut result = Self {

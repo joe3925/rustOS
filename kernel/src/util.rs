@@ -1,8 +1,19 @@
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-extern crate rand_xoshiro;
-
+use alloc::{format, vec};
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::{Result, Write};
+use core::hint::spin_loop;
+use core::marker::PhantomData;
+use core::mem::size_of;
+use core::panic::PanicInfo;
+use core::str::from_utf8;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println, registry};
+use crate::arch::debug_transport::RX_CONTEXT_READY;
 use crate::benchmarking::BenchWindow;
-use crate::console::Screen;
+use crate::console::{PRINT_QUEUE, PRINT_QUEUE_SLOTS, Screen};
 use crate::drivers::driver_install::install_prepacked_drivers;
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::executable::program::{PROGRAM_MANAGER, Program};
@@ -10,9 +21,8 @@ use crate::exports::EXPORTS;
 use crate::file_system::file_provider::{
     ProviderKind, initialize_bootstrap_provider, install_file_provider,
 };
-use crate::lazy_static;
+use crate::machine::{MACHINE_INFO, MachineInfo, machine_info};
 use crate::memory::dma::init_dma_manager;
-use crate::memory::heap::allocator::test_full_heap_parallel;
 use crate::memory::heap::heap::{enable_mimalloc, heap_capacity_bytes, init_heap};
 use crate::memory::paging::address_space::{
     init_kernel_address_space_root, kernel_address_space_root, switch_address_space_root,
@@ -30,27 +40,14 @@ use crate::platform::{
     init_boot_processor, init_current_cpu_local_state, init_early_serial_mapping,
     init_periodic_timer, processor_count, start_secondary_cpus,
 };
-use crate::profiling::backtrace::{self, Backtrace};
-use crate::registry::init as init_registry;
-use crate::scheduling::runtime::runtime::yield_now;
-use crate::scheduling::scheduler::{SCHEDULER, Scheduler, scheduler};
+use crate::profiling::backtrace::Backtrace;
+use crate::scheduling::runtime::runtime::{KernelExecutorPlatform, yield_now};
+use crate::scheduling::scheduler::{SCHEDULER, Scheduler, scheduler, start_reaper};
 use crate::scheduling::state::State;
 use crate::scheduling::task::Task;
 use crate::structs::stopwatch::Stopwatch;
-use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println};
-use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::{vec, vec::Vec};
-use core::cmp::max;
-use core::fmt::Write;
-use core::hint::spin_loop;
-use core::marker::PhantomData;
-use core::mem::size_of;
-use core::panic::PanicInfo;
-use core::str::from_utf8;
-use core::sync::atomic::AtomicU8;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use kernel_abi::FrameBuffer;
+use crossbeam_queue::ArrayQueue;
+use kernel_abi::{BootByteSlice, BootPackage, FrameBuffer, MAX_BOOT_PACKAGES};
 use kernel_executor::global_async::GlobalAsyncExecutor;
 use kernel_executor::runtime::runtime::spawn_detached;
 use kernel_types::arch::VirtAddr;
@@ -59,8 +56,11 @@ use kernel_types::fs::Path;
 use kernel_types::memory::{Module, PeInfo, PeSectionInfo};
 use rand_core::{RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
-use spin::rwlock::RwLock;
 use spin::{Mutex, Once};
+use spin::rwlock::RwLock;
+
+extern crate rand_xoshiro;
+
 pub(crate) static KERNEL_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub static CORE_LOCK: AtomicUsize = AtomicUsize::new(0);
 pub static INIT_LOCK: Mutex<usize> = Mutex::new(0);
@@ -104,9 +104,9 @@ pub unsafe fn init() {
         let _init_lock = INIT_LOCK.lock();
         init_heap();
         init_early_serial_mapping().expect("failed to map the early serial device");
-        crate::console::PRINT_QUEUE
-            .call_once(|| crossbeam_queue::ArrayQueue::new(crate::console::PRINT_QUEUE_SLOTS));
-        crate::machine::MACHINE_INFO.call_once(crate::machine::MachineInfo::discover);
+        PRINT_QUEUE
+            .call_once(|| ArrayQueue::new(PRINT_QUEUE_SLOTS));
+        MACHINE_INFO.call_once(MachineInfo::discover);
         Screen::clear_framebuffer();
         init_boot_processor();
 
@@ -115,7 +115,7 @@ pub unsafe fn init() {
         init_dma_manager();
         calibrate_boot_timer();
         TOTAL_TIME.call_once(Stopwatch::start);
-        let cpu_count = crate::machine::machine_info()
+        let cpu_count = machine_info()
             .cpu_topology()
             .processors
             .len();
@@ -130,7 +130,7 @@ pub unsafe fn init() {
     while CORE_LOCK.load(Ordering::SeqCst) != 0 {
         spin_loop();
     }
-    crate::arch::debug_transport::RX_CONTEXT_READY.store(true, Ordering::Release);
+    RX_CONTEXT_READY.store(true, Ordering::Release);
 
     init_periodic_timer();
     PANIC_RUNTIME_READY.store(true, Ordering::Release);
@@ -153,8 +153,8 @@ pub extern "C" fn kernel_main(ctx: usize) {
     enable_mimalloc();
     initialize_bootstrap_provider();
     reclaim_kernel_stub();
-    crate::scheduling::scheduler::start_reaper();
-    resize_bitmap_for_ram(boot_usable_bytes()).expect(&alloc::format!(
+    start_reaper();
+    resize_bitmap_for_ram(boot_usable_bytes()).expect(&format!(
         "Failed to resize phys frame bitmap to capacity {}",
         boot_usable_bytes()
     ));
@@ -184,7 +184,7 @@ pub extern "C" fn kernel_main(ctx: usize) {
     let _pid = PROGRAM_MANAGER.add_program(program);
 
     spawn_detached::<KernelExecutorPlatform, _>(async move {
-        init_registry().await.expect("Failed to init registry");
+        registry::init().await.expect("Failed to init registry");
         install_prepacked_drivers()
             .await
             .expect("failed to install prepacked drivers");
@@ -305,7 +305,7 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
         for trace in backtrace.iter() {
             println!("{:#X}", trace.instruction_pointer().as_u64());
         }
-        crate::KERNEL_INITIALIZED.store(false, Ordering::SeqCst);
+        KERNEL_INITIALIZED.store(false, Ordering::SeqCst);
 
         println!("=== KERNEL PANIC [{}] ===", mod_name);
         println!("is in interrupt: {:#?}", panic_in_interrupt);
@@ -370,7 +370,7 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
 struct EarlyPanicWriter;
 
 impl Write for EarlyPanicWriter {
-    fn write_str(&mut self, value: &str) -> core::fmt::Result {
+    fn write_str(&mut self, value: &str) -> Result {
         <ActivePlatform as ConsolePlatform>::serial_write_bytes(value.as_bytes());
         Ok(())
     }
@@ -512,10 +512,6 @@ pub struct BootPkg {
 }
 
 pub fn take_boot_packages() -> Vec<BootPkg> {
-    use alloc::collections::BTreeSet;
-    use alloc::string::String;
-    use core::mem::size_of;
-    use kernel_abi::MAX_BOOT_PACKAGES;
 
     let boot = boot_info();
     let packages = &boot.boot_packages;
@@ -526,7 +522,7 @@ pub fn take_boot_packages() -> Vec<BootPkg> {
         packages.as_ptr() as usize,
         packages
             .len()
-            .saturating_mul(size_of::<kernel_abi::BootPackage>()),
+            .saturating_mul(size_of::<BootPackage>()),
         boot.stub_base,
         boot.stub_size,
         "boot package table",
@@ -564,7 +560,7 @@ pub fn take_boot_packages() -> Vec<BootPkg> {
 }
 
 fn copy_stub_bytes(
-    bytes: &kernel_abi::BootByteSlice,
+    bytes: &BootByteSlice,
     stub_base: u64,
     stub_size: u64,
     what: &str,
