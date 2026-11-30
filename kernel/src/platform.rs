@@ -336,6 +336,7 @@ pub fn interrupts_enabled() -> bool {
     <ActivePlatform as InterruptPlatform>::interrupts_enabled()
 }
 
+#[cfg_attr(irq_check, irq::irq_true(unsafe))]
 pub fn current_is_in_interrupt() -> bool {
     <ActivePlatform as InterruptPlatform>::current_is_in_interrupt()
 }

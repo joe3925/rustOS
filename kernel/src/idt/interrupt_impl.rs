@@ -1372,7 +1372,11 @@ impl Drop for InterruptGuard {
                 ));
             }
             if direct && reschedule {
-                yield_now();
+                #[allow(unused_unsafe)]
+                #[cfg_attr(irq_check, irq::unreachable(unsafe))]
+                unsafe {
+                    yield_now();
+                }
             }
         });
     }

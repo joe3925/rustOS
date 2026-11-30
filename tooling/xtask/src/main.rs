@@ -1113,7 +1113,7 @@ fn configure_irq_check(
     component: &str,
 ) -> Result<(), String> {
     let executable = var_os("IRQ_CHECK").unwrap_or_else(|| "irq-check".into());
-    let instructions = "Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --tag v0.1.4 --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.";
+    let instructions = "Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev 84ba6666fafacb12540abbdf8bed18e2f1bfb299 --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.";
     let output = Command::new(&executable)
         .arg("--version")
         .output()
@@ -1138,10 +1138,10 @@ fn configure_irq_check(
             format!("Cannot check the irq-check interface: {error}.\n{instructions}")
         })?;
     if !interface.status.success()
-        || String::from_utf8_lossy(&interface.stdout).trim() != "strict-blocks-4"
+        || String::from_utf8_lossy(&interface.stdout).trim() != "irq-contracts-5"
     {
         return Err(format!(
-            "The interrupt checker does not support strict block checks. Rebuild it from the current source.\n{instructions}"
+            "The interrupt checker does not support IRQ Boolean contracts. Rebuild it from the current source.\n{instructions}"
         ));
     }
     let readiness = Command::new(&executable)
@@ -1149,7 +1149,7 @@ fn configure_irq_check(
         .output()
         .map_err(|error| format!("Cannot check irq-check: {error}.\n{instructions}"))?;
     if !readiness.status.success()
-        || !String::from_utf8_lossy(&readiness.stdout).contains("strict-blocks-4")
+        || !String::from_utf8_lossy(&readiness.stdout).contains("irq-contracts-5")
     {
         return Err(format!(
             "The interrupt checker cannot load its compiler driver: {}\n{instructions}",
