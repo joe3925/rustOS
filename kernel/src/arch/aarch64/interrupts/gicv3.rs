@@ -186,15 +186,19 @@ impl GicV3 {
         }
     }
 
-    pub(super) fn unmask_spi(&self, intid: u32) {
+    pub(super) fn unmask_spi(&self, intid: u32, target: PlatformCpuId) -> bool {
         assert!((SPI_START..=SPI_END).contains(&intid));
+        let Some(route) = route_affinity(target) else {
+            return false;
+        };
         let _lock = self.distributor_lock.lock();
         unsafe {
-            self.write64(0x6100 + (intid as u32 - 32) * 8, current_route_affinity());
+            self.write64(0x6100 + (intid as u32 - 32) * 8, route);
             self.write32(0x100 + (intid as u32 / 32) * 4, 1 << (intid % 32));
             self.wait_rwp();
         }
         dsb(SY);
+        true
     }
 
     pub(super) fn mask_spi(&self, intid: u32) {

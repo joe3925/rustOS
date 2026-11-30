@@ -82,7 +82,7 @@ static PCI_PROTO_VTABLE: PciProtocolVTable = PciProtocolVTable {
     get_gsi: pci_proto_get_gsi,
     get_interrupt_line: pci_proto_get_interrupt_line,
     get_msix: pci_proto_get_msix,
-    setup_msix: msix::pci_setup_msix,
+    setup_msix_raw: msix::pci_setup_msix,
 };
 
 #[cfg(not(test))]

@@ -192,10 +192,7 @@ impl CpuPlatform for Aarch64Platform {
     const MAX_CPUS: usize = 256;
 
     fn current_cpu_id() -> usize {
-        *Self::current_percpu()
-            .cpu_id
-            .get()
-            .expect("current CPU has no dense ID")
+        Self::current_percpu().cpu_id as usize
     }
 
     fn current_platform_cpu_id() -> PlatformCpuId {

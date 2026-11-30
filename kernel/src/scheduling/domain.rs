@@ -110,7 +110,7 @@ pub trait DomainOps: Send + Sync {
         outcome: SwitchOutOutcome,
     );
 
-    fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate>;
+    fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>>;
 
     fn should_preempt(&self, task: &TaskUpdate) -> bool;
 
@@ -144,7 +144,7 @@ pub trait SchedulerClass: Send + Sync + 'static {
         access: &mut RunQueueAccess<'_>,
         cpu: &Self::CpuState,
         now_cycles: u64,
-    ) -> Option<TaskUpdate>;
+    ) -> Option<TaskUpdate<'static>>;
 
     fn on_switch_out(
         &self,
@@ -163,7 +163,7 @@ pub trait SchedulerClass: Send + Sync + 'static {
         src_cpu: &Self::CpuState,
         dst_cpu_id: usize,
         dst_cpu: &Self::CpuState,
-    ) -> Option<TaskUpdate>;
+    ) -> Option<TaskUpdate<'static>>;
 
     fn on_task_exit(&self, task: &TaskUpdate);
 
@@ -251,7 +251,7 @@ impl<C: SchedulerClass> DomainOps for Domain<C> {
         }
     }
 
-    fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate> {
+    fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>> {
         let cpu_id = access.cpu_id();
         self.class
             .pick_next(access, self.cpu_state(cpu_id), now_cycles)
@@ -278,7 +278,7 @@ pub trait DomainAlgorithm: Send + Sync {
         per_cpu_cursor: &[DomainCursor],
         access: &mut RunQueueAccess<'_>,
         now_cycles: u64,
-    ) -> Option<TaskUpdate>;
+    ) -> Option<TaskUpdate<'static>>;
 }
 #[derive(Default)]
 pub struct RoundRobinDomainAlgorithm;
@@ -290,7 +290,7 @@ impl DomainAlgorithm for RoundRobinDomainAlgorithm {
         per_cpu_cursor: &[DomainCursor],
         access: &mut RunQueueAccess<'_>,
         now_cycles: u64,
-    ) -> Option<TaskUpdate> {
+    ) -> Option<TaskUpdate<'static>> {
         let cpu_id = access.cpu_id();
         if domains.is_empty() {
             return None;
@@ -391,7 +391,7 @@ where
             .on_switch_out(task, cpu_id, now_cycles, outcome);
     }
 
-    pub fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate> {
+    pub fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>> {
         self.algorithm
             .pick_next(&self.domains, &self.per_cpu_cursor, access, now_cycles)
     }

@@ -55,7 +55,7 @@ fn try_main() -> Result<(), String> {
             )?;
             Ok(())
         }
-        CliCommand::IrqCheck(options) => {
+        CliCommand::IrqCheck { options, build_output } => {
             let platform = options.platform.as_deref()
                 .ok_or_else(|| "irq-check requires --platform NAME|FILE".to_string())?;
             let plan = config::load_platform(&root, platform)?;
@@ -101,9 +101,57 @@ fn try_main() -> Result<(), String> {
             let mut results = Vec::new();
             let mut failed = 0;
             let total = checks.len();
-            for (component, target, command) in checks {
+            for (component, target, mut command) in checks {
                 let started = Instant::now();
-                let result = run(command, &format!("checking IRQ paths for {component}"));
+                let step = format!("checking IRQ paths for {component}");
+                let result = if !build_output {
+                    println!("Checking IRQ paths for {component}");
+                    command.args(["--quiet", "--message-format=json", "--color=never"]);
+                    match command.output() {
+                        Ok(output) => {
+                            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                match serde_json::from_str::<serde_json::Value>(line) {
+                                    Ok(message) if message["reason"] == "compiler-message" => {
+                                        let diagnostic = &message["message"];
+                                        if matches!(diagnostic["level"].as_str(), Some("error" | "failure-note")) {
+                                            if let Some(rendered) = diagnostic["rendered"].as_str() {
+                                                eprint!("{rendered}");
+                                            } else {
+                                                eprintln!("{diagnostic}");
+                                            }
+                                        }
+                                    }
+                                    Ok(message) if message["reason"].is_string() => {}
+                                    _ => eprintln!("{line}"),
+                                }
+                            }
+                            let mut warning = false;
+                            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                let text = line.trim_start();
+                                if text.starts_with("warning:") || text.starts_with("warning[") {
+                                    warning = true;
+                                    continue;
+                                }
+                                if warning && (line.is_empty() || line.starts_with(char::is_whitespace)) {
+                                    continue;
+                                }
+                                warning = false;
+                                if !text.starts_with("irq-check:") {
+                                    eprintln!("{line}");
+                                }
+                            }
+                            check_status(output.status, &step)
+                        }
+                        Err(error) => Err(format!("failed to start {step}: {error}")),
+                    }
+                } else {
+                    run(command, &step)
+                };
+                if !build_output {
+                    if let Err(error) = &result {
+                        eprintln!("error: {error}");
+                    }
+                }
                 if result.is_err() { failed += 1; }
                 results.push(serde_json::json!({
                     "component": component, "target": target,
@@ -119,7 +167,9 @@ fn try_main() -> Result<(), String> {
                 fs::write(output.join("results.json"), bytes)
                     .map_err(|error| format!("failed to write IRQ results: {error}"))?;
             }
-            println!("IRQ results: {}", output.join("results.json").display());
+            if build_output {
+                println!("IRQ results: {}", output.join("results.json").display());
+            }
             if failed == 0 { Ok(()) } else { Err(format!("IRQ checks failed for {failed} component(s)")) }
         }
         CliCommand::Qemu {
@@ -264,7 +314,10 @@ struct Cli {
 
 enum CliCommand {
     Build(BuildOptions),
-    IrqCheck(BuildOptions),
+    IrqCheck {
+        options: BuildOptions,
+        build_output: bool,
+    },
     Qemu {
         options: QemuOptions,
         file_serial: Option<PathBuf>,
@@ -312,6 +365,7 @@ impl Cli {
             Some("build" | "irq-check") => {
                 let command = args.next().unwrap();
                 let mut release = false;
+                let mut build_output = false;
                 let mut offline = false;
                 let mut platform = None;
                 let mut kernel_features = Vec::new();
@@ -321,6 +375,7 @@ impl Cli {
                 while let Some(arg) = args.next() {
                     match arg.as_str() {
                         "--release" => release = true,
+                        "--build-output" if command == "irq-check" => build_output = true,
                         "--pgo" if command == "build" => pgo = true,
                         "--pgo-profile" if command == "build" => {
                             pgo_profile = Some(PathBuf::from(args.next().ok_or_else(||
@@ -350,7 +405,7 @@ impl Cli {
                 }
                 let options = BuildOptions { release, pgo, pgo_profile, offline, platform, kernel_features };
                 Ok(Self { command: if command == "irq-check" {
-                    CliCommand::IrqCheck(options)
+                    CliCommand::IrqCheck { options, build_output }
                 } else { CliCommand::Build(options) } })
             }
             Some("qemu") => {
@@ -476,12 +531,13 @@ fn usage() -> String {
     [
         "usage:",
         "  cargo run -p xtask -- build --platform NAME|FILE [--release] [--pgo [--pgo-profile DIR]] [--offline] [--kernel-feature NAME]",
-        "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME]",
+        "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME] [--build-output]",
         "  cargo run -p xtask -- qemu --platform NAME|FILE --launch NAME|FILE [--host NAME|FILE] [--debug] [--detach] [--console-serial] [--file-serial PATH] [--dry-run] [--release] [--gdb-port PORT] [--lldb-meta]",
         "  cargo run -p xtask -- bench [--platform NAME] [--launch NAME] [--release|--debug] [--cpus 1,2,4] [--suite NAME,NAME] [--tag TAG,TAG] [--pgo [--merge] [--pgo-output DIR]] [--boot-image FILE] [--export-boot-image FILE] [--output FILE] [--boot-timeout-secs N] [--timeout-secs N] [--max-repetitions N] [--offline]",
         "  cargo run -p xtask -- bench compare --base FILE --head FILE [--output FILE]",
         "  cargo run -p xtask -- correctness [--cpus 1,2,4] [--suite NAME] [--tag TAG] [--output FILE]",
         "  cargo run -p xtask -- cargo --platform NAME|FILE kernel|drivers|stub -- CARGO_ARGS...",
+        "  irq-check shows component names and errors by default; --build-output shows full build output",
         "  bench builds the selected platform/profile image before running; --boot-image skips building",
         "  build --kernel-feature kernel-bench creates a benchmark image; RUSTOS_BENCH_TAGS and RUSTOS_BENCH_SUITES select its benchmarks",
         "",

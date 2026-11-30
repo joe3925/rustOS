@@ -104,7 +104,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                     MsiRequester::none(),
                     None,
                 ),
-                interrupt,
+                &kernel_types::irq::IrqHandler::Hard(interrupt).descriptor(),
                 Arc::as_ptr(&run) as usize,
             )
             .expect("cannot allocate benchmark interrupt");

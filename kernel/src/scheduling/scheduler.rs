@@ -24,6 +24,7 @@ use alloc::boxed::Box;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use spin::{Mutex, MutexGuard, Once};
+
 const TASK_TABLE_INITIAL_SLOTS: usize = 4096;
 
 pub(crate) fn kernel_task_sched_binding() -> TaskSchedBinding {
@@ -68,22 +69,14 @@ impl RunQueueAccess<'_> {
 }
 
 pub struct LocalScheduler<'a> {
-    current: Option<TaskUpdate>,
-    access: Option<RunQueueAccess<'a>>,
-}
-
-impl LocalScheduler<'_> {
-    pub(crate) unsafe fn on_timer_tick(&mut self, state: *mut State) -> Option<()> {
-        unsafe { scheduler().schedule_next(self, state) }
-    }
+    current: Option<TaskUpdate<'static>>,
+    access: RunQueueAccess<'a>,
 }
 
 impl Drop for LocalScheduler<'_> {
+    #[inline]
     fn drop(&mut self) {
-        if let Some(access) = self.access.as_mut() {
-            access.state.current = self.current.take().map(TaskUpdate::into_handle);
-        }
-        drop(self.access.take());
+        self.access.state.current = self.current.take().map(TaskUpdate::into_handle);
     }
 }
 
@@ -305,7 +298,7 @@ impl Scheduler {
 
     pub(crate) fn kick_remote_core(&self, cpu: usize) {
         let current = platform::current_percpu();
-        if cpu == *current.cpu_id.get().unwrap() {
+        if cpu == current.cpu_id as usize {
             if platform::current_is_in_interrupt() {
                 current.local_schedule_pending
                     .store(true, Ordering::Relaxed);
@@ -366,33 +359,6 @@ impl Scheduler {
         })
     }
 
-    pub(crate) fn try_local_scheduler(&self) -> Option<LocalScheduler<'_>> {
-        if !KERNEL_INITIALIZED.load(Ordering::Acquire)
-            || platform::current_percpu()
-                .active_exception_fpu
-                .load(Ordering::Relaxed)
-                == 0
-        {
-            return None;
-        }
-        let cpu_id = platform::current_cpu_id();
-        let mut access = self.try_core_scheduler(cpu_id)?;
-        let current = match access.state.current.take() {
-            Some(task) => match task.try_into_update() {
-                Ok(update) => Some(update),
-                Err(task) => {
-                    access.state.current = Some(task);
-                    return None;
-                }
-            },
-            None => None,
-        };
-        Some(LocalScheduler {
-            current,
-            access: Some(access),
-        })
-    }
-
     pub fn delete_task(&self, id: u64) -> Result<(), TaskError> {
         if let Some(h) = self.get_task_by_id(id) {
             h.terminate();
@@ -407,13 +373,14 @@ impl Scheduler {
         id: u64,
         sched_binding: TaskSchedBinding,
     ) -> Result<(), TaskMigrationError> {
-        let Some(task) = self.get_task_by_id(id) else {
+        let Some(mut task) = self.get_task_by_id(id) else {
             return Err(TaskMigrationError::TaskNotFound(id));
         };
 
         let mut update = loop {
-            if let Some(update) = task.try_update() {
-                break update;
+            match task.try_into_update() {
+                Ok(update) => break update,
+                Err(handle) => task = handle,
             }
             yield_now();
         };
@@ -427,7 +394,8 @@ impl Scheduler {
                 platform::cycle_counter(),
             );
         }
-        update.notify_after_update(task.target_cpu());
+        let target_cpu = update.target_cpu();
+        update.notify_after_update(target_cpu);
         Ok(())
     }
 
@@ -479,7 +447,7 @@ impl Scheduler {
         local: &mut LocalScheduler<'_>,
         state: *mut State,
     ) -> Option<()> {
-        let access = local.access.as_mut()?;
+        let access = &mut local.access;
         let cpu_id = access.cpu_id();
         let core = self.core(cpu_id)?;
         let now_cycles = platform::cycle_counter();
@@ -587,7 +555,7 @@ impl Scheduler {
                     return previous_present;
                 }
             }
-            let idle = core.idle_task.try_update()?;
+            let idle = core.idle_task.clone().try_into_update().ok()?;
             {
                 let inner = idle.inner.try_read()?;
                 selected_context = Some(inner.context);
@@ -804,70 +772,111 @@ impl Scheduler {
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::context)]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn schedule_idle_after_irq(state: *mut State) {
-    if platform::current_is_in_interrupt() || !KERNEL_INITIALIZED.load(Ordering::Relaxed) {
-        return;
+pub(crate) unsafe extern "C" fn irq_return_tail(
+    state: *mut State,
+    current: &'static crate::structs::per_cpu::PerCpu,
+) {
+    if !current.soft_irq_queue.is_empty() {
+        crate::idt::interrupt_impl::drain_softirqs();
     }
-    let pending = &platform::current_percpu().local_schedule_pending;
-    if !scheduler().cpu_is_idle(platform::current_cpu_id()) {
-        pending.store(false, Ordering::Relaxed);
-        return;
-    }
-    let _guard = InterruptGuard::new();
-    if let Some(mut local) = scheduler().try_local_scheduler() {
-        pending.store(false, Ordering::Relaxed);
-        unsafe { local.on_timer_tick(state) };
-    }
-}
-
-#[unsafe(no_mangle)]
-#[cfg_attr(irq_check, irq::context)]
-pub unsafe extern "C" fn ipi_handler_c(state: *mut State) {
     if !KERNEL_INITIALIZED.load(Ordering::Relaxed) {
         return;
     }
 
-    if platform::current_is_in_interrupt() {
-        platform::end_interrupt(platform::scheduler_ipi_vector());
+    let timer_pending = current.timer_reschedule_pending.load(Ordering::Relaxed);
+    let yield_pending = current.yield_reschedule_pending.load(Ordering::Relaxed);
+    if !timer_pending && !yield_pending {
+        if !current.local_schedule_pending.load(Ordering::Relaxed) {
         return;
     }
+        if !scheduler().cpu_is_idle(current.cpu_id as usize) {
+            current.local_schedule_pending.store(false, Ordering::Relaxed);
+        return;
+    }
+}
 
-    let _guard = InterruptGuard::new();
-    if let Some(mut local) = scheduler().try_local_scheduler() {
-        let core = scheduler()
-            .core(local.access.as_ref().unwrap().cpu_id())
-            .unwrap();
-        if local
-            .current
-            .as_ref()
-            .is_none_or(|task| TaskHandle::ptr_eq(task, &core.idle_task))
+    let _guard = InterruptGuard::for_irq();
+    let scheduler = scheduler();
+    let Some(mut access) = scheduler.try_core_scheduler(current.cpu_id as usize) else {
+        return;
+    };
+    let task = match access.state.current.take() {
+        Some(task) => match task.try_into_update() {
+            Ok(update) => Some(update),
+            Err(task) => {
+                access.state.current = Some(task);
+                return;
+            }
+        },
+        None => None,
+    };
+    let mut local = LocalScheduler {
+        current: task,
+        access,
+    };
+    current.timer_reschedule_pending.store(false, Ordering::Relaxed);
+    current.yield_reschedule_pending.store(false, Ordering::Relaxed);
+    current.local_schedule_pending.store(false, Ordering::Relaxed);
+
+    let stopwatch = timer_pending.then(crate::structs::stopwatch::Stopwatch::start);
+    let previous = unsafe { scheduler.schedule_next(&mut local, state) };
+    if let Some(stopwatch) = stopwatch {
+        let elapsed = stopwatch.elapsed_nanos() as usize;
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            crate::arch::x86::drivers::timer_driver::TIMER_TIME_SCHED
+                .get()
+                .fetch_add(elapsed, Ordering::Relaxed);
+        }
+        #[cfg(target_arch = "aarch64")]
         {
-            unsafe { local.on_timer_tick(state) };
+            let cpu = platform::current_cpu_id();
+            crate::arch::aarch64::timer::TIMER_TIME_SCHED[cpu]
+                .fetch_add(elapsed, Ordering::Relaxed);
+            if previous.is_some() {
+                crate::arch::aarch64::timer::PER_CORE_SWITCHES[cpu]
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
-    platform::end_interrupt(platform::scheduler_ipi_vector());
+    let _ = previous;
+    drop(local);
+    if timer_pending {
+        scheduler.maybe_balance();
+    }
 }
 
-#[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::context)]
-pub unsafe extern "C" fn yield_handler_c(state: *mut State) {
-    if !KERNEL_INITIALIZED.load(Ordering::Relaxed) {
-        return;
+pub(crate) extern "C" fn ipi_handler(
+    _: u32,
+    _: u32,
+    _: &mut kernel_types::irq::IrqFrame,
+    _: kernel_types::irq::IrqBorrowedHandle,
+    _: usize,
+) -> bool {
+    crate::idt::interrupt_impl::run_irq_maintenance();
+    if KERNEL_INITIALIZED.load(Ordering::Relaxed) {
+        platform::current_percpu()
+            .local_schedule_pending
+            .store(true, Ordering::Relaxed);
     }
-
-    if platform::current_is_in_interrupt() {
-        return;
-    }
-
-    let _guard = InterruptGuard::new();
-    if let Some(mut local) = scheduler().try_local_scheduler() {
-        unsafe { local.on_timer_tick(state) };
-    }
+    true
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ipi_eoi_only() {
-    platform::end_interrupt(platform::scheduler_ipi_vector());
+#[cfg_attr(irq_check, irq::context)]
+pub(crate) extern "C" fn yield_interrupt(
+    _: u32,
+    _: u32,
+    _: &mut kernel_types::irq::IrqFrame,
+    _: kernel_types::irq::IrqBorrowedHandle,
+    _: usize,
+) -> bool {
+    if KERNEL_INITIALIZED.load(Ordering::Relaxed) {
+        platform::current_percpu()
+            .yield_reschedule_pending
+            .store(true, Ordering::Relaxed);
+    }
+    true
 }
 
 #[unsafe(no_mangle)]

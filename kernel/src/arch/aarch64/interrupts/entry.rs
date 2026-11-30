@@ -5,7 +5,6 @@ use crate::arch::aarch64::exception_handlers::{
 };
 use crate::arch::aarch64::scheduling::state::{FpuState, TaskContext};
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
-use crate::scheduling::scheduler::{ipi_handler_c, yield_handler_c};
 use crate::structs::per_cpu::PERCPU_ACTIVE_EXCEPTION_FPU_OFF;
 
 use super::super::timer;
@@ -141,13 +140,36 @@ global_asm!(
 .Lno_percpu_fpu_frame\@:
     .endm
 
-    .macro VECTOR_ENTRY label, handler, origin, use_sp_el0
+    .macro VECTOR_ENTRY label, handler, origin, use_sp_el0, irq=0
     .balign 128
 \label:
     SAVE_EXCEPTION_FRAME \use_sp_el0
+    .if \irq
+    mrs x16, tpidr_el1
+    ldr x17, [x16, #{irq_depth_off}]
+    add x17, x17, #1
+    str x17, [x16, #{irq_depth_off}]
+    .endif
     mov x0, sp
     mov x1, #\origin
     bl \handler
+    .if \irq
+    msr daifset, #2
+    mrs x16, tpidr_el1
+    ldr x17, [x16, #{irq_depth_off}]
+    cmp x17, #1
+    b.ne .Lirq_tail_done\@
+    ldrb w17, [x16, #{interrupt_context_off}]
+    cbnz w17, .Lirq_tail_done\@
+    mov x0, sp
+    mov x1, x16
+    bl {irq_tail}
+.Lirq_tail_done\@:
+    mrs x16, tpidr_el1
+    ldr x17, [x16, #{irq_depth_off}]
+    sub x17, x17, #1
+    str x17, [x16, #{irq_depth_off}]
+    .endif
     b aarch64_exception_restore
     .endm
 
@@ -188,22 +210,22 @@ aarch64_exception_vectors:
     b aarch64_lower_aarch32_serror
 
     VECTOR_ENTRY aarch64_current_sp0_sync, aarch64_sync_handler, {origin_current_sp0}, 1
-    VECTOR_ENTRY aarch64_current_sp0_irq, aarch64_irq_handler, {origin_current_sp0}, 1
+    VECTOR_ENTRY aarch64_current_sp0_irq, aarch64_irq_handler, {origin_current_sp0}, 1, 1
     VECTOR_ENTRY aarch64_current_sp0_fiq, aarch64_fiq_handler, {origin_current_sp0}, 1
     VECTOR_ENTRY aarch64_current_sp0_serror, aarch64_serror_handler, {origin_current_sp0}, 1
 
     VECTOR_ENTRY aarch64_current_spx_sync, aarch64_sync_handler, {origin_current_spx}, 0
-    VECTOR_ENTRY aarch64_current_spx_irq, aarch64_irq_handler, {origin_current_spx}, 0
+    VECTOR_ENTRY aarch64_current_spx_irq, aarch64_irq_handler, {origin_current_spx}, 0, 1
     VECTOR_ENTRY aarch64_current_spx_fiq, aarch64_fiq_handler, {origin_current_spx}, 0
     VECTOR_ENTRY aarch64_current_spx_serror, aarch64_serror_handler, {origin_current_spx}, 0
 
     VECTOR_ENTRY aarch64_lower_aarch64_sync, aarch64_sync_handler, {origin_lower_aarch64}, 1
-    VECTOR_ENTRY aarch64_lower_aarch64_irq, aarch64_irq_handler, {origin_lower_aarch64}, 1
+    VECTOR_ENTRY aarch64_lower_aarch64_irq, aarch64_irq_handler, {origin_lower_aarch64}, 1, 1
     VECTOR_ENTRY aarch64_lower_aarch64_fiq, aarch64_fiq_handler, {origin_lower_aarch64}, 1
     VECTOR_ENTRY aarch64_lower_aarch64_serror, aarch64_serror_handler, {origin_lower_aarch64}, 1
 
     VECTOR_ENTRY aarch64_lower_aarch32_sync, aarch64_sync_handler, {origin_lower_aarch32}, 1
-    VECTOR_ENTRY aarch64_lower_aarch32_irq, aarch64_irq_handler, {origin_lower_aarch32}, 1
+    VECTOR_ENTRY aarch64_lower_aarch32_irq, aarch64_irq_handler, {origin_lower_aarch32}, 1, 1
     VECTOR_ENTRY aarch64_lower_aarch32_fiq, aarch64_fiq_handler, {origin_lower_aarch32}, 1
     VECTOR_ENTRY aarch64_lower_aarch32_serror, aarch64_serror_handler, {origin_lower_aarch32}, 1
 
@@ -287,6 +309,9 @@ aarch64_exception_restore:
     fpsr_offset = const FPSR_OFFSET,
     previous_fpu_frame_offset = const PREVIOUS_FPU_FRAME_OFFSET,
     active_fpu_off = const PERCPU_ACTIVE_EXCEPTION_FPU_OFF,
+    irq_depth_off = const crate::structs::per_cpu::PERCPU_IRQ_DEPTH_OFF,
+    interrupt_context_off = const crate::structs::per_cpu::PERCPU_IS_IN_INTERRUPT_OFF,
+    irq_tail = sym crate::scheduling::scheduler::irq_return_tail,
     origin_current_sp0 = const EXCEPTION_ORIGIN_CURRENT_EL_SP0,
     origin_current_spx = const EXCEPTION_ORIGIN_CURRENT_EL_SPX,
     origin_lower_aarch64 = const EXCEPTION_ORIGIN_LOWER_EL_AARCH64,
@@ -309,30 +334,22 @@ extern "C" fn aarch64_irq_handler(frame: &mut InterruptFrame, _origin: u64) {
         return;
     };
 
-    if token.interrupt_id == VIRTUAL_TIMER_PPI as u32 {
-        unsafe { timer::handle_interrupt(frame) };
-    } else if token.interrupt_id == SCHEDULER_SGI as u32 {
-        unsafe { ipi_handler_c(frame) };
-    } else if token.interrupt_id == TASK_YIELD_SGI as u32 {
-        unsafe { yield_handler_c(frame) };
-    } else if token.interrupt_id == TLB_SHOOTDOWN_SGI as u32 {
-        let _interrupt_guard = InterruptGuard::new();
-        crate::memory::paging::tlb::handle_remote_tlb_shootdown();
-    } else if token.interrupt_id == PANIC_STOP_SGI as u32 {
+    if token.interrupt_id == PANIC_STOP_SGI as u32 {
         crate::platform::halt();
-    } else {
-        let _interrupt_guard = InterruptGuard::new();
-        irq_dispatch(token.interrupt_id, frame);
-        crate::platform::disable_interrupts();
     }
 
-    controller().end_interrupt(token);
-    if crate::platform::current_percpu()
-        .local_schedule_pending
-        .load(core::sync::atomic::Ordering::Relaxed)
+    #[cfg(feature = "kernel-bench")]
+    if token.interrupt_id == VIRTUAL_TIMER_PPI as u32
+        && !crate::platform::current_is_in_interrupt()
     {
-        unsafe { crate::scheduling::scheduler::schedule_idle_after_irq(frame) };
+        crate::benchmarking::bench_submit_interrupt_sample_current_core(frame);
     }
+
+    let _interrupt_guard = InterruptGuard::for_irq();
+    irq_dispatch(token.interrupt_id, frame);
+    crate::platform::disable_interrupts();
+
+    controller().end_interrupt(token);
 }
 
 #[unsafe(no_mangle)]

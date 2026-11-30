@@ -2,26 +2,15 @@ use spin::Once;
 use x86_64::VirtAddr;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
-use super::super::drivers::timer_driver::timer_interrupt_entry;
 use super::super::exception_handlers::exception_handlers;
 use super::super::gdt::{
     DOUBLE_FAULT_IST_INDEX, PAGE_FAULT_IST_INDEX, SCHED_IPI_IST_INDEX, TIMER_IST_INDEX,
     YIELD_IST_INDEX,
 };
-use super::super::memory::paging::tlb::tlb_flush_entry;
-use super::super::scheduling::platform_impl::{ipi_entry, yield_interrupt_entry};
 
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
 
 pub type InterruptFrame = InterruptStackFrame;
-
-pub(crate) const SCHED_IPI_VECTOR: u8 = 0xF2;
-pub(crate) const TLB_FLUSH_VECTOR: u8 = 0xF3;
-pub(crate) const TIMER_VECTOR: u8 = 0x20;
-pub(crate) const DYNAMIC_VECTOR_START: u8 = 0x60;
-pub(crate) const DYNAMIC_VECTOR_END: u8 = 0xEF;
-pub(crate) const SYSCALL_VECTOR: u8 = 0x80;
-pub(crate) const MAX_GSI: u8 = 64;
 
 // =============================================================================
 // IRQ VECTOR STUBS
@@ -34,35 +23,51 @@ extern "C" fn irq_interrupt_handler_c(
     state: *mut crate::arch::x86::scheduling::state::State,
 ) {
     {
-        let _interrupt_guard = InterruptGuard::new();
-        let frame = unsafe { &mut *core::ptr::addr_of_mut!((*state).rip).cast::<InterruptStackFrame>() };
+        let _interrupt_guard = InterruptGuard::for_irq();
+        let frame =
+            unsafe { &mut *core::ptr::addr_of_mut!((*state).rip).cast::<InterruptStackFrame>() };
         irq_dispatch(vector as u32, frame);
         crate::platform::disable_interrupts();
-        crate::platform::end_interrupt(vector);
-    }
-    if crate::platform::current_percpu()
-        .local_schedule_pending
-        .load(core::sync::atomic::Ordering::Relaxed)
-    {
-        unsafe { crate::scheduling::scheduler::schedule_idle_after_irq(state) };
     }
 }
 
+crate::x86_interrupt_entry!(@irq [] irq_entry, irq_interrupt_handler_c, 0, 1);
+crate::x86_interrupt_entry!(@irq [] irq_ist_entry, irq_interrupt_handler_c, 1, 1);
+crate::x86_interrupt_entry!(@irq [] software_entry, irq_interrupt_handler_c, 0, 0);
+crate::x86_interrupt_entry!(@irq [] software_ist_entry, irq_interrupt_handler_c, 1, 0);
+
 macro_rules! gen_irq_stub {
-    ($name:ident, $vec:expr) => {
-        crate::x86_interrupt_entry!($name, irq_interrupt_handler_c, vector = $vec);
+    ($name:ident, $vec:expr, $entry:path) => {
+        #[unsafe(naked)]
+        pub(super) extern "C" fn $name() {
+            core::arch::naked_asm!(
+                crate::x86_entry_push_registers!(),
+                "mov ecx, {vector}",
+                "jmp {entry}",
+                vector = const $vec,
+                entry = sym $entry,
+            );
+        }
     };
 }
 
 macro_rules! gen_irq_stubs {
     ($(($name:ident, $vec:expr)),+ $(,)?) => {
-        $(gen_irq_stub!($name, $vec);)+
-        type IrqStub = extern "C" fn();
-        const IRQ_VECTOR_STUBS: &[(u8, IrqStub)] = &[ $(($vec, $name)),+ ];
+        $(mod $name {
+            gen_irq_stub!(hardware, $vec, super::irq_entry);
+            gen_irq_stub!(hardware_ist, $vec, super::irq_ist_entry);
+            gen_irq_stub!(software, $vec, super::software_entry);
+            gen_irq_stub!(software_ist, $vec, super::software_ist_entry);
+        })+
+        pub(crate) type IrqStub = extern "C" fn();
+        pub(crate) const IRQ_VECTOR_STUBS: &[[IrqStub; 4]] = &[
+            $([$name::hardware, $name::hardware_ist, $name::software, $name::software_ist]),+
+        ];
     };
 }
 
 gen_irq_stubs!(
+    (irq_vec_32, 32),
     (irq_vec_33, 33),
     (irq_vec_34, 34),
     (irq_vec_35, 35),
@@ -158,6 +163,7 @@ gen_irq_stubs!(
     (irq_vec_125, 125),
     (irq_vec_126, 126),
     (irq_vec_127, 127),
+    (irq_vec_128, 128),
     (irq_vec_129, 129),
     (irq_vec_130, 130),
     (irq_vec_131, 131),
@@ -269,13 +275,29 @@ gen_irq_stubs!(
     (irq_vec_237, 237),
     (irq_vec_238, 238),
     (irq_vec_239, 239),
+    (irq_vec_240, 240),
+    (irq_vec_241, 241),
+    (irq_vec_242, 242),
+    (irq_vec_243, 243),
+    (irq_vec_244, 244),
+    (irq_vec_245, 245),
+    (irq_vec_246, 246),
+    (irq_vec_247, 247),
+    (irq_vec_248, 248),
+    (irq_vec_249, 249),
+    (irq_vec_250, 250),
+    (irq_vec_251, 251),
+    (irq_vec_252, 252),
+    (irq_vec_253, 253),
+    (irq_vec_254, 254),
+    (irq_vec_255, 255),
 );
 
 // =============================================================================
 // IDT SETUP
 // =============================================================================
 
-static IDT: Once<InterruptDescriptorTable> = Once::new();
+pub(crate) static IDT: Once<InterruptDescriptorTable> = Once::new();
 
 type ExceptionHandler = extern "C" fn();
 
@@ -355,25 +377,11 @@ fn init_idt() -> InterruptDescriptorTable {
         ));
     }
 
+    for vector in 32..=super::super::interrupts::vectors::DYNAMIC_VECTOR_END {
+        let stub = IRQ_VECTOR_STUBS[vector as usize - 32][0];
     unsafe {
-        idt[TIMER_VECTOR]
-            .set_handler_addr(VirtAddr::new(timer_interrupt_entry as *const () as u64))
-            .set_stack_index(TIMER_IST_INDEX);
+            idt[vector].set_handler_addr(VirtAddr::new(stub as *const () as u64));
     }
-    for (vec, stub) in IRQ_VECTOR_STUBS {
-        unsafe {
-            idt[*vec].set_handler_addr(VirtAddr::new(*stub as *const () as u64));
-        }
-    }
-
-    unsafe {
-        idt[SCHED_IPI_VECTOR]
-            .set_handler_addr(VirtAddr::new(ipi_entry as *const () as u64))
-            .set_stack_index(SCHED_IPI_IST_INDEX);
-        idt[TLB_FLUSH_VECTOR].set_handler_addr(VirtAddr::new(tlb_flush_entry as *const () as u64));
-        idt[0x80]
-            .set_handler_addr(VirtAddr::new(yield_interrupt_entry as *const () as u64))
-            .set_stack_index(YIELD_IST_INDEX);
     }
 
     idt

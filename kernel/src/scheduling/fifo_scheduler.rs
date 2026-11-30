@@ -142,7 +142,7 @@ fn drain_inbound_to_runqueue(access: &mut RunQueueAccess<'_>, cpu: &FifoCpuState
 fn pop_queued_task(
     access: &mut RunQueueAccess<'_>,
     cpu: &FifoCpuState,
-) -> Option<TaskUpdate> {
+) -> Option<TaskUpdate<'static>> {
     let run_queue = cpu.run_queue(access);
     let queued = run_queue.len;
     for allow_low in [false, true] {
@@ -247,7 +247,7 @@ impl SchedulerClass for FifoClass {
         access: &mut RunQueueAccess<'_>,
         cpu: &Self::CpuState,
         _now_cycles: u64,
-    ) -> Option<TaskUpdate> {
+    ) -> Option<TaskUpdate<'static>> {
         drain_inbound_to_runqueue(access, cpu);
         pop_queued_task(access, cpu)
     }
@@ -281,7 +281,7 @@ impl SchedulerClass for FifoClass {
         src_cpu: &Self::CpuState,
         _dst_cpu_id: usize,
         _dst_cpu: &Self::CpuState,
-    ) -> Option<TaskUpdate> {
+    ) -> Option<TaskUpdate<'static>> {
         let mut access = scheduler().try_core_scheduler(src_cpu_id)?;
         drain_inbound_to_runqueue(&mut access, src_cpu);
         for _ in 0..src_cpu.run_queue(&mut access).len {

@@ -27,6 +27,26 @@ pub(crate) fn init_boot_interrupts() {
 }
 
 pub(crate) fn init_current_cpu_interrupts() {
+    for (vector, handler) in [
+        (
+            super::controller::VIRTUAL_TIMER_PPI,
+            kernel_types::irq::IrqHandler::Hard(super::super::timer::timer_interrupt),
+        ),
+        (
+            super::controller::SCHEDULER_SGI,
+            kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::ipi_handler),
+        ),
+        (
+            super::controller::TASK_YIELD_SGI,
+            kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::yield_interrupt),
+        ),
+        (
+            super::controller::TLB_SHOOTDOWN_SGI,
+            kernel_types::irq::IrqHandler::Hard(crate::memory::paging::tlb::handle_remote_tlb_shootdown),
+        ),
+    ] {
+        crate::idt::interrupt_impl::register_local_interrupt(vector as u32, handler, ());
+    }
     controller().init_current_cpu();
 }
 

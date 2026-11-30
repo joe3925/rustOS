@@ -7,7 +7,7 @@ use kernel_types::irq::IRQ_RESCUE_WAKEUP;
 pub use kernel_types::irq::{
     HardwareInterruptId, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqBorrowedHandle, IrqHandle,
     IrqIsrFn, IrqMeta, IrqWaitResult, MsiBinding, MsiBindingRequest, MsiMessage, MsiRequest,
-    MsiRequester, MsiTarget,
+    MsiRequester, MsiTarget, IrqAction, IrqHandler, IrqHandlerDescriptor, IrqSoftFn, IrqTopFn,
 };
 
 use kernel_types::async_ffi::AbiFuture;
@@ -103,24 +103,32 @@ impl IrqBorrowedHandleExt for IrqBorrowedHandle {
 
 pub fn bind_wired_interrupt(
     source: HardwareInterruptId,
-    isr: IrqIsrFn,
+    handler: kernel_types::irq::IrqHandler,
     ctx: usize,
 ) -> Option<IrqHandle> {
-    let h = unsafe { kernel_interrupt_bind_wired(source, isr, ctx) };
+    let h = unsafe { kernel_interrupt_bind_wired(source, &handler.descriptor(), ctx) };
 
     if h.is_closed() { None } else { Some(h) }
 }
 
 pub fn bind_msi_interrupt(
     request: &MsiBindingRequest,
-    isr: IrqIsrFn,
+    handler: kernel_types::irq::IrqHandler,
+    ctx: usize,
+) -> Option<MsiBinding> {
+    bind_msi_interrupt_raw(request, &handler.descriptor(), ctx)
+}
+
+pub fn bind_msi_interrupt_raw(
+    request: &MsiBindingRequest,
+    handler: &kernel_types::irq::IrqHandlerDescriptor,
     ctx: usize,
 ) -> Option<MsiBinding> {
     let mut binding = MsiBinding {
         handle: IrqHandle::null(),
         message: MsiMessage::default(),
     };
-    if unsafe { kernel_interrupt_bind_msi(request, isr, ctx, &mut binding) } {
+    if unsafe { kernel_interrupt_bind_msi(request, handler, ctx, &mut binding) } {
         Some(binding)
     } else {
         None

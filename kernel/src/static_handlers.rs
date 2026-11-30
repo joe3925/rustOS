@@ -110,20 +110,20 @@ pub unsafe extern "C" fn kernel_free(ptr: *mut u8, layout: Layout) {
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_interrupt_bind_wired(
     source: HardwareInterruptId,
-    isr: IrqIsrFn,
+    handler: &kernel_types::irq::IrqHandlerDescriptor,
     ctx: usize,
 ) -> IrqHandle {
-    bind_wired_interrupt(source, isr, ctx)
+    bind_wired_interrupt(source, handler, ctx)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_interrupt_bind_msi(
     request: &MsiBindingRequest,
-    isr: IrqIsrFn,
+    handler: &kernel_types::irq::IrqHandlerDescriptor,
     ctx: usize,
     out: &mut MsiBinding,
 ) -> bool {
-    match bind_msi_interrupt(request, isr, ctx) {
+    match bind_msi_interrupt(request, handler, ctx) {
         Some(binding) => {
             *out = binding;
             true

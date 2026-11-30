@@ -21,9 +21,9 @@ const CNTV_CTL_IMASK: u64 = 1 << 1;
 
 static COUNTER_FREQUENCY_HZ: AtomicU64 = AtomicU64::new(0);
 static TIMER_TICKS: AtomicUsize = AtomicUsize::new(0);
-static TIMER_TIME_SCHED: [AtomicUsize; platform::MAX_CPUS] =
+pub(crate) static TIMER_TIME_SCHED: [AtomicUsize; platform::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; platform::MAX_CPUS];
-static PER_CORE_SWITCHES: [AtomicUsize; platform::MAX_CPUS] =
+pub(crate) static PER_CORE_SWITCHES: [AtomicUsize; platform::MAX_CPUS] =
     [const { AtomicUsize::new(0) }; platform::MAX_CPUS];
 
 fn counter_frequency_hz() -> u64 {
@@ -61,28 +61,24 @@ fn program_period() {
     unsafe { isb(SY) };
 }
 
-pub(super) unsafe fn handle_interrupt(state: *mut State) {
+#[cfg_attr(irq_check, irq::context)]
+pub(crate) extern "C" fn timer_interrupt(
+    _: u32,
+    _: u32,
+    _: &mut kernel_types::irq::IrqFrame,
+    _: kernel_types::irq::IrqBorrowedHandle,
+    _: usize,
+) -> bool {
     program_period();
-    if !KERNEL_INITIALIZED.load(Ordering::Relaxed) || platform::current_is_in_interrupt() {
-        return;
+    if !KERNEL_INITIALIZED.load(Ordering::Relaxed) {
+        return true;
     }
 
-    let _interrupt_guard = InterruptGuard::new();
-    let Some(mut scheduling) = scheduler().try_local_scheduler() else {
-        return;
-    };
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
-    let cpu_id = platform::current_cpu_id();
-    bench_submit_interrupt_sample_current_core(unsafe { &*state });
-
-    let stopwatch = Stopwatch::start();
-    let previous = unsafe { scheduling.on_timer_tick(state) };
-    TIMER_TIME_SCHED[cpu_id].fetch_add(stopwatch.elapsed_nanos() as usize, Ordering::Relaxed);
-    if previous.is_some() {
-        PER_CORE_SWITCHES[cpu_id].fetch_add(1, Ordering::Relaxed);
-    }
-    drop(scheduling);
-    scheduler().maybe_balance();
+    platform::current_percpu()
+        .timer_reschedule_pending
+        .store(true, Ordering::Relaxed);
+    true
 }
 
 impl TimerPlatform for Aarch64Platform {

@@ -59,13 +59,16 @@ jobs:
           cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev bfdefe0967ffc28ecbd9a0d0f2044beafd42cc04 --bins irq-check
           irq-check --self-check
 
+      - name: Build IRQ task runner
+        run: cargo build --release -p xtask --target-dir target/irq-task-runner
+
       - name: Check IRQ paths for ${{ matrix.platform }}
         shell: bash
         env:
           PLATFORM: ${{ matrix.platform }}
         run: |
           mkdir -p target/irq-check
-          cargo run --release -p xtask -- irq-check --release --platform "platforms/$PLATFORM" 2>&1 | tee "target/irq-check/${PLATFORM%.toml}.log"
+          target/irq-task-runner/release/xtask irq-check --release --platform "platforms/$PLATFORM" 2>&1 | tee "target/irq-check/${PLATFORM%.toml}.log"
 
       - name: Upload IRQ results
         if: always()

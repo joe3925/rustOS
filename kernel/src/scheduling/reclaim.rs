@@ -22,6 +22,8 @@ impl ReclaimNode {
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(super) unsafe fn enqueue(node: NonNull<ReclaimNode>) {
     let mut head = PENDING.load(Ordering::Relaxed);
     loop {

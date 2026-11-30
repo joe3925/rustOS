@@ -178,7 +178,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
             });
             let binding = bind_msi_interrupt(
                 &MsiBindingRequest::new(MsiRequest::new(MsiTarget::any(), MSI_KIND_MSI, 0), MsiRequester::none(), None),
-                interrupt, Arc::as_ptr(&run) as usize,
+                &kernel_types::irq::IrqHandler::Hard(interrupt).descriptor(), Arc::as_ptr(&run) as usize,
             ).expect("cannot allocate scheduler benchmark interrupt");
             let vector = binding.message.data as u8;
             if mode == 5 {

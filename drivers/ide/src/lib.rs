@@ -249,19 +249,25 @@ extern "C" fn ide_isr(
     _interrupt_id: u32,
     _cpu: u32,
     _frame: &mut IrqFrame,
-    handle: IrqBorrowedHandle,
+    _handle: IrqBorrowedHandle,
     ctx: usize,
-) -> bool {
+) -> kernel_api::irq::IrqAction {
     let io_base = ctx as u16;
     let mut status_port: Port<u8> = Port::new(io_base + 7);
     let _status = unsafe { status_port.read() };
 
-    handle.signal_one(IrqMeta {
-        tag: 0,
-        data: [0; 3],
-    });
+    kernel_api::irq::IrqAction::RunSoft
+}
 
-    true
+#[cfg_attr(irq_check, irq::context)]
+extern "C" fn ide_signal_interrupt(
+    _interrupt_id: u32,
+    _cpu: u32,
+    count: u32,
+    handle: IrqBorrowedHandle,
+    _ctx: usize,
+) {
+    handle.signal_n(IrqMeta::new(), count);
 }
 
 #[repr(C)]
@@ -847,7 +853,14 @@ async fn ide_init_complete<'req, 'data, 'b>(
         }
 
         let irq_handle = if let Some(gsi) = bars.gsi {
-            bind_wired_interrupt(HardwareInterruptId(gsi as u32), ide_isr, cb as usize)
+            bind_wired_interrupt(
+                HardwareInterruptId(gsi as u32),
+                kernel_api::irq::IrqHandler::Split {
+                    hard: ide_isr,
+                    soft: ide_signal_interrupt,
+                },
+                cb as usize,
+            )
         } else {
             None
         };

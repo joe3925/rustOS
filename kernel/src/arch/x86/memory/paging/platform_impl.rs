@@ -225,7 +225,7 @@ impl PagingPlatform for X86Platform {
                 lapic.send_ipi(
                     IpiDest::AllExcludingSelf,
                     IpiKind::Fixed {
-                        vector: super::super::super::idt::table::TLB_FLUSH_VECTOR,
+                        vector: super::super::super::interrupts::vectors::TLB_FLUSH_VECTOR,
                     },
                 );
                 return true;

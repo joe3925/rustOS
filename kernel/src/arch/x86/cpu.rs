@@ -122,7 +122,17 @@ extern "C" fn irq_context_query() -> bool {
 
 #[inline(always)]
 pub fn current_cpu_id() -> usize {
-    *current_percpu().cpu_id.get().unwrap()
+    let cpu_id: u32;
+    #[cfg_attr(irq_check, irq::trusted(unsafe))]
+    unsafe {
+        asm!(
+            "mov {cpu_id:e}, dword ptr gs:[{offset}]",
+            cpu_id = out(reg) cpu_id,
+            offset = const crate::structs::per_cpu::PERCPU_CPU_ID_OFF,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+    cpu_id as usize
 }
 
 #[inline(always)]
@@ -133,10 +143,48 @@ pub fn init_percpu_gs(cpu_id: usize) -> &'static PerCpu {
     p.tls_array_pointer.store(0, Ordering::Relaxed);
     p.mimalloc_heap.store(0, Ordering::Relaxed);
     unsafe { set_gs_bases(ptr) };
+    if p.soft_irq_stack_top.load(Ordering::Relaxed) == 0 {
+        let stack = crate::memory::paging::stack::allocate_kernel_stack(crate::memory::paging::stack::StackSize::Medium)
+            .expect("failed to allocate soft IRQ stack");
+        p.soft_irq_stack_top
+            .store(stack.top().as_u64() as usize, Ordering::Release);
+        core::mem::forget(stack);
+    }
     kernel_types::irq::set_irq_context_query(irq_context_query);
+    crate::idt::interrupt_impl::register_local_interrupt(
+        super::interrupts::vectors::TIMER_VECTOR as u32,
+        kernel_types::irq::IrqHandler::Hard(super::drivers::timer_driver::timer_interrupt),
+        super::interrupts::entry::EntryOptions {
+            stack: super::interrupts::entry::EntryStack::Ist(super::gdt::TIMER_IST_INDEX),
+            #[cfg(feature = "kernel-bench")]
+            before_dispatch: Some(super::drivers::timer_driver::sample_timer_interrupt),
+            ..super::interrupts::entry::EntryOptions::default()
+        },
+    );
+    crate::idt::interrupt_impl::register_local_interrupt(
+        super::interrupts::vectors::SCHED_IPI_VECTOR as u32,
+        kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::ipi_handler),
+        super::interrupts::entry::EntryOptions {
+            stack: super::interrupts::entry::EntryStack::Ist(super::gdt::SCHED_IPI_IST_INDEX),
+            ..super::interrupts::entry::EntryOptions::default()
+        },
+    );
+    crate::idt::interrupt_impl::register_local_interrupt(
+        super::interrupts::vectors::SYSCALL_VECTOR as u32,
+        kernel_types::irq::IrqHandler::Hard(crate::scheduling::scheduler::yield_interrupt),
+        super::interrupts::entry::EntryOptions {
+            stack: super::interrupts::entry::EntryStack::Ist(super::gdt::YIELD_IST_INDEX),
+            completion: super::interrupts::entry::InterruptCompletion::None,
+            ..super::interrupts::entry::EntryOptions::default()
+        },
+    );
+    crate::idt::interrupt_impl::register_local_interrupt(
+        super::interrupts::vectors::TLB_FLUSH_VECTOR as u32,
+        kernel_types::irq::IrqHandler::Hard(crate::memory::paging::tlb::handle_remote_tlb_shootdown),
+        super::interrupts::entry::EntryOptions::default(),
+    );
     p
 }
-
 /// Enable SSE/FXSR for the current CPU.
 pub fn enable_sse() {
     let mut flags = Cr0::read();

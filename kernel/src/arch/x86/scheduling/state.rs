@@ -4,17 +4,18 @@ use x86_64::VirtAddr;
 use x86_64::registers::rflags::RFlags;
 use x86_64::structures::gdt::SegmentSelector;
 use x86_64::structures::idt::InterruptStackFrame;
+
 #[repr(C, align(16))]
 #[derive(Debug, Clone)]
 pub struct FpuState {
-    area: [u8; 512],
+    area: core::mem::MaybeUninit<[u8; 512]>,
 }
 
 impl FpuState {
     /// Capture the default FX state while preserving the current CPU state.
     pub fn new() -> Self {
-        let mut current = FpuState { area: [0u8; 512] };
-        let mut init = FpuState { area: [0u8; 512] };
+        let mut current = FpuState { area: core::mem::MaybeUninit::zeroed() };
+        let mut init = FpuState { area: core::mem::MaybeUninit::zeroed() };
 
         unsafe {
             asm!(

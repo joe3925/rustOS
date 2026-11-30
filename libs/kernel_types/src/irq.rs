@@ -220,6 +220,82 @@ pub type IrqIsrFn = extern "C" fn(
     ctx: usize,
 ) -> bool;
 
+#[derive(Clone, Copy)]
+pub enum IrqHandler {
+    Hard(IrqIsrFn),
+    Soft(IrqSoftFn),
+    Split { hard: IrqTopFn, soft: IrqSoftFn },
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IrqAction {
+    NotMine,
+    Handled,
+    RunSoft,
+}
+
+pub type IrqTopFn = extern "C" fn(
+    interrupt_id: u32,
+    cpu: u32,
+    frame: &mut IrqFrame,
+    handle: IrqBorrowedHandle,
+    ctx: usize,
+) -> IrqAction;
+
+pub type IrqSoftFn = extern "C" fn(
+    interrupt_id: u32,
+    cpu: u32,
+    count: u32,
+    handle: IrqBorrowedHandle,
+    ctx: usize,
+);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IrqHandlerDescriptor {
+    pub kind: u32,
+    pub hard: Option<IrqIsrFn>,
+    pub top: Option<IrqTopFn>,
+    pub soft: Option<IrqSoftFn>,
+}
+
+impl IrqHandler {
+    pub fn descriptor(self) -> IrqHandlerDescriptor {
+        match self {
+            Self::Hard(hard) => IrqHandlerDescriptor {
+                kind: 1,
+                hard: Some(hard),
+                top: None,
+                soft: None,
+            },
+            Self::Soft(soft) => IrqHandlerDescriptor {
+                kind: 2,
+                hard: None,
+                top: None,
+                soft: Some(soft),
+            },
+            Self::Split { hard, soft } => IrqHandlerDescriptor {
+                kind: 3,
+                hard: None,
+                top: Some(hard),
+                soft: Some(soft),
+            },
+        }
+    }
+}
+
+impl IrqHandlerDescriptor {
+    pub fn handler(self) -> Option<IrqHandler> {
+        match (self.kind, self.hard, self.top, self.soft) {
+            (1, Some(hard), None, None) => Some(IrqHandler::Hard(hard)),
+            (2, None, None, Some(soft)) => Some(IrqHandler::Soft(soft)),
+            (3, None, Some(hard), Some(soft)) => Some(IrqHandler::Split { hard, soft }),
+            _ => None,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IrqMeta {

@@ -767,7 +767,7 @@ impl SmmuV3 {
             }
             let handle = crate::idt::interrupt_impl::bind_wired_interrupt(
                 HardwareInterruptId(interrupt),
-                smmu_v3_interrupt,
+                &kernel_types::irq::IrqHandler::Hard(smmu_v3_interrupt).descriptor(),
                 self as *const Self as usize,
             );
             if !handle.is_null() {

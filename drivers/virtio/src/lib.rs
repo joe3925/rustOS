@@ -337,38 +337,29 @@ extern "C" fn virtio_isr(
     _interrupt_id: u32,
     _cpu: u32,
     _frame: &mut IrqFrame,
-    handle: IrqBorrowedHandle,
+    _handle: IrqBorrowedHandle,
     ctx: usize,
-) -> bool {
+) -> kernel_api::irq::IrqAction {
     let isr_va = ctx as *const u8;
     let isr_status = unsafe { core::ptr::read_volatile(isr_va) };
 
     if likely(isr_status & 1 != 0) {
-        handle.signal_one(IrqMeta {
-            tag: 0,
-            data: [0; 3],
-        });
-        true
+        kernel_api::irq::IrqAction::RunSoft
     } else {
         cold_path();
-        false
+        kernel_api::irq::IrqAction::NotMine
     }
 }
 
 #[cfg_attr(irq_check, irq::context)]
-extern "C" fn virtio_msix_isr(
+extern "C" fn virtio_signal_interrupt(
     _interrupt_id: u32,
     _cpu: u32,
-    _frame: &mut IrqFrame,
+    count: u32,
     handle: IrqBorrowedHandle,
     _ctx: usize,
-) -> bool {
-    handle.signal_one(IrqMeta {
-        tag: 0,
-        data: [0; 3],
-    });
-
-    true
+) {
+    handle.signal_n(IrqMeta::new(), count);
 }
 
 async fn setup_msix_via_pci(
@@ -378,7 +369,12 @@ async fn setup_msix_via_pci(
 ) -> Result<IrqHandle, KernelError> {
     let proto = open_protocol_to_next_lower::<PciProtocol>(dev)
         .map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
-    let handle = (proto.setup_msix)(&proto.provider(), request, virtio_msix_isr, 0)?;
+    let handle = proto.setup_msix(
+        &proto.provider(),
+        request,
+        kernel_api::irq::IrqHandler::Soft(virtio_signal_interrupt),
+        0,
+    )?;
     if !handle.is_null() {
         Ok(handle)
     } else {
@@ -593,7 +589,10 @@ async fn virtio_init_complete<'req, 'data, 'b>(
         if let Some(g) = gsi {
             let handle = bind_wired_interrupt(
                 HardwareInterruptId(g as u32),
-                virtio_isr,
+                kernel_api::irq::IrqHandler::Split {
+                    hard: virtio_isr,
+                    soft: virtio_signal_interrupt,
+                },
                 caps.isr_cfg.as_u64() as usize,
             );
             if handle.is_none() {

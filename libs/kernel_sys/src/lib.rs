@@ -66,12 +66,12 @@ unsafe extern "C" {
     // IRQ
     pub fn kernel_interrupt_bind_wired(
         source: HardwareInterruptId,
-        isr: IrqIsrFn,
+        handler: &kernel_types::irq::IrqHandlerDescriptor,
         ctx: usize,
     ) -> IrqHandle;
     pub fn kernel_interrupt_bind_msi(
         request: &MsiBindingRequest,
-        isr: IrqIsrFn,
+        handler: &kernel_types::irq::IrqHandlerDescriptor,
         ctx: usize,
         out: &mut MsiBinding,
     ) -> bool;

@@ -61,7 +61,7 @@ unsafe fn cfg_write16(base: VirtAddr, offset: u16, value: u16) {
 pub extern "C" fn pci_setup_msix(
     dev: &Arc<DeviceObject>,
     request: MsiRequest,
-    isr: IrqIsrFn,
+    handler: &kernel_api::kernel_types::irq::IrqHandlerDescriptor,
     context: usize,
 ) -> Result<IrqHandle, KernelError> {
     let ext = dev.try_devext::<PciPdoExt>().map_err(|err| {
@@ -189,7 +189,7 @@ pub extern "C" fn pci_setup_msix(
         })?;
     let table_va = table_mapping.address();
 
-    let binding = match bind_msi_interrupt(&request, isr, context) {
+    let binding = match kernel_api::irq::bind_msi_interrupt_raw(&request, handler, context) {
         Some(binding) => binding,
 
         None => {

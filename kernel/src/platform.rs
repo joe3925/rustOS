@@ -77,6 +77,9 @@ pub trait DebugTransportPlatform: Platform {
 
 pub trait InterruptPlatform: CpuPlatform {
     type InterruptFrame;
+    type InterruptEntryOptions: Default;
+
+    fn configure_local_interrupt_entry(interrupt_id: u32, options: &Self::InterruptEntryOptions);
 
     const DYNAMIC_VECTOR_START: u8;
     const DYNAMIC_VECTOR_END: u8;
@@ -91,7 +94,6 @@ pub trait InterruptPlatform: CpuPlatform {
     fn enable_interrupts();
     fn with_interrupts_disabled<T>(f: impl FnOnce() -> T) -> T;
     fn enable_interrupts_and_halt();
-    fn end_interrupt(vector: u8);
     fn send_ipi(target_platform_cpu_id: PlatformCpuId, vector: u8) -> bool;
     fn broadcast_panic_stop();
     fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage>;
@@ -104,7 +106,11 @@ pub trait InterruptPlatform: CpuPlatform {
             && !Self::is_reserved_vector(vector)
     }
 
-    fn bind_wired_interrupt(source: HardwareInterruptId, interrupt_id: u32) -> bool;
+    fn bind_wired_interrupt(
+        source: HardwareInterruptId,
+        interrupt_id: u32,
+        target: PlatformCpuId,
+    ) -> bool;
     fn unbind_wired_interrupt(source: HardwareInterruptId);
     fn wired_interrupt_id(source: HardwareInterruptId) -> Option<u32>;
     fn enter_interrupt() -> bool;
@@ -181,6 +187,7 @@ pub trait PciConfigPlatform: Platform {
 }
 
 pub trait DeviceMmuPlatform: Platform {
+
     fn discover_device_mmu(
         machine: &MachineInfo,
     ) -> DeviceMmuDiscoveryResult<Option<DeviceMmuSystem>>;
@@ -352,10 +359,6 @@ pub fn tlb_shootdown_vector() -> u8 {
     <ActivePlatform as InterruptPlatform>::tlb_shootdown_vector()
 }
 
-pub fn end_interrupt(vector: u8) {
-    <ActivePlatform as InterruptPlatform>::end_interrupt(vector);
-}
-
 pub fn send_ipi(target_platform_cpu_id: PlatformCpuId, vector: u8) -> bool {
     <ActivePlatform as InterruptPlatform>::send_ipi(target_platform_cpu_id, vector)
 }
@@ -381,8 +384,12 @@ pub fn dynamic_vector_range() -> core::ops::RangeInclusive<u8> {
         ..=<ActivePlatform as InterruptPlatform>::DYNAMIC_VECTOR_END
 }
 
-pub fn bind_wired_interrupt(source: HardwareInterruptId, interrupt_id: u32) -> bool {
-    <ActivePlatform as InterruptPlatform>::bind_wired_interrupt(source, interrupt_id)
+pub fn bind_wired_interrupt(
+    source: HardwareInterruptId,
+    interrupt_id: u32,
+    target: PlatformCpuId,
+) -> bool {
+    <ActivePlatform as InterruptPlatform>::bind_wired_interrupt(source, interrupt_id, target)
 }
 
 pub fn unbind_wired_interrupt(source: HardwareInterruptId) {

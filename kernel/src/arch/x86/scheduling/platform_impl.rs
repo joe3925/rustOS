@@ -13,7 +13,7 @@ use super::tls;
 use super::super::gdt::PER_CPU_GDT;
 use super::super::platform::X86Platform;
 
-pub(crate) use super::entry::{idle_task, ipi_entry, task_return_trampoline, yield_interrupt_entry};
+pub(crate) use super::entry::{idle_task, task_return_trampoline};
 
 pub type TaskEntry = extern "C" fn(usize);
 

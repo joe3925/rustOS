@@ -10,5 +10,5 @@ mod pci;
 pub mod platform;
 mod scheduling;
 mod serial;
-mod timer;
+pub(crate) mod timer;
 mod unwind;

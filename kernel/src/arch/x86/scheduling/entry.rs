@@ -1,15 +1,6 @@
 use core::arch::naked_asm;
 
-use crate::scheduling::scheduler::{ipi_eoi_only, ipi_handler_c, kernel_task_end, yield_handler_c};
-
-crate::x86_interrupt_entry!(
-    #[unsafe(no_mangle)]
-    pub ipi_entry,
-    ipi_handler_c,
-    idle_only = ipi_eoi_only
-);
-
-crate::x86_interrupt_entry!(pub yield_interrupt_entry, yield_handler_c);
+use crate::scheduling::scheduler::{kernel_task_end};
 
 #[unsafe(naked)]
 pub extern "C" fn task_return_trampoline() -> ! {

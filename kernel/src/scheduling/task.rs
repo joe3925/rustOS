@@ -21,6 +21,7 @@ use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::status::PageMapError;
 use spin::Mutex;
 use spin::RwLock;
+
 pub type TaskEntry = <platform::ActivePlatform as platform::TaskPlatform>::TaskEntry;
 
 pub const IDLE_UUID_UPPER: u64 = 0x1c82f35548bcbe24;
@@ -87,7 +88,7 @@ pub struct TaskRef {
 
     /// Lazy domain migration target. The scheduler commits this at a point
     /// where the task is not owned by an old-domain run queue.
-    pending_sched_binding: Mutex<Option<TaskSchedBinding>>,
+    pending_sched_binding: core::cell::UnsafeCell<Option<TaskSchedBinding>>,
 
     /// Fast negative check for the common path where no lazy migration exists.
     pending_sched_binding_present: AtomicBool,
@@ -117,23 +118,27 @@ impl TaskHandle {
         self.references.load(Ordering::Acquire)
     }
 
-    pub(crate) fn try_update(&self) -> Option<TaskUpdate> {
+    pub(crate) fn try_update(&self) -> Option<TaskUpdate<'_>> {
         if !self.try_lock_update() {
             return None;
         }
         Some(TaskUpdate {
-            task: self.clone(),
+            task: ManuallyDrop::new(Self { ptr: self.ptr }),
             notify_cpu: None,
+            owns_handle: false,
+            _borrow: core::marker::PhantomData,
         })
     }
 
-    pub(crate) fn try_into_update(self) -> Result<TaskUpdate, Self> {
+    pub(crate) fn try_into_update(self) -> Result<TaskUpdate<'static>, Self> {
         if !self.try_lock_update() {
             return Err(self);
         }
         Ok(TaskUpdate {
-            task: self,
+            task: ManuallyDrop::new(self),
             notify_cpu: None,
+            owns_handle: true,
+            _borrow: core::marker::PhantomData,
         })
     }
 
@@ -199,12 +204,14 @@ unsafe fn reclaim_task(node: *mut ReclaimNode) {
     unsafe { drop(Box::from_raw(node.cast::<TaskRef>())) };
 }
 
-pub struct TaskUpdate {
-    task: TaskHandle,
-    notify_cpu: Option<usize>,
+pub struct TaskUpdate<'a> {
+    task: ManuallyDrop<TaskHandle>,
+    notify_cpu: Option<u32>,
+    owns_handle: bool,
+    _borrow: core::marker::PhantomData<&'a TaskHandle>,
 }
 
-impl Deref for TaskUpdate {
+impl Deref for TaskUpdate<'_> {
     type Target = TaskHandle;
 
     fn deref(&self) -> &TaskHandle {
@@ -212,7 +219,7 @@ impl Deref for TaskUpdate {
     }
 }
 
-impl TaskUpdate {
+impl TaskUpdate<'_> {
     pub(crate) fn set_sched_state(&mut self, state: SchedState) -> bool {
         self.task
             .sched_state
@@ -239,7 +246,7 @@ impl TaskUpdate {
     }
 
     pub(crate) fn notify_after_update(&mut self, cpu: usize) {
-        self.notify_cpu = Some(cpu);
+        self.notify_cpu = Some(cpu as u32);
     }
 
     pub(crate) fn with_class_state<T, R>(&self, f: impl FnOnce(&T) -> R) -> R {
@@ -252,7 +259,7 @@ impl TaskUpdate {
         &mut self,
         sched_binding: TaskSchedBinding,
     ) -> Result<(), TaskSchedBinding> {
-        let mut pending = self.task.pending_sched_binding.lock();
+        let pending = unsafe { &mut *self.task.pending_sched_binding.get() };
         if pending.is_some() {
             return Err(sched_binding);
         }
@@ -269,7 +276,7 @@ impl TaskUpdate {
             return None;
         }
 
-        let mut pending = self.task.pending_sched_binding.lock();
+        let pending = unsafe { &mut *self.task.pending_sched_binding.get() };
         let binding = pending.take();
         self.task
             .pending_sched_binding_present
@@ -291,11 +298,15 @@ impl TaskUpdate {
     }
 }
 
-impl TaskUpdate {
+impl TaskUpdate<'_> {
     pub(crate) fn into_handle(mut self) -> TaskHandle {
         self.release_update();
         let this = mem::ManuallyDrop::new(self);
-        unsafe { core::ptr::read(&this.task) }
+        if this.owns_handle {
+            unsafe { ptr::read(&*this.task) }
+        } else {
+            TaskHandle::clone(&this.task)
+        }
     }
 
     fn release_update(&mut self) {
@@ -329,14 +340,17 @@ impl TaskUpdate {
             }
         }
         if let Some(cpu) = self.notify_cpu.take() {
-            crate::scheduling::scheduler::scheduler().kick_remote_core(cpu);
+            crate::scheduling::scheduler::scheduler().kick_remote_core(cpu as usize);
         }
     }
 }
 
-impl Drop for TaskUpdate {
+impl Drop for TaskUpdate<'_> {
     fn drop(&mut self) {
         self.release_update();
+        if self.owns_handle {
+            unsafe { ManuallyDrop::drop(&mut self.task) };
+        }
     }
 }
 
@@ -598,7 +612,7 @@ impl Task {
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
-            pending_sched_binding: Mutex::new(None),
+            pending_sched_binding: core::cell::UnsafeCell::new(None),
             pending_sched_binding_present: AtomicBool::new(false),
         })
     }
@@ -668,7 +682,7 @@ impl Task {
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
-            pending_sched_binding: Mutex::new(None),
+            pending_sched_binding: core::cell::UnsafeCell::new(None),
             pending_sched_binding_present: AtomicBool::new(false),
         })
     }

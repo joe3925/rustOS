@@ -2,6 +2,41 @@ use core::mem::{align_of, size_of};
 
 use super::super::scheduling::state::FpuState;
 
+#[derive(Clone, Copy, Default)]
+pub enum EntryStack {
+    #[default]
+    Current,
+    Ist(u16),
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum InterruptCompletion {
+    #[default]
+    LocalApic,
+    None,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct EntryOptions {
+    pub(crate) stack: EntryStack,
+    pub(crate) completion: InterruptCompletion,
+    #[cfg(feature = "kernel-bench")]
+    pub(crate) before_dispatch: Option<unsafe extern "C" fn(*mut crate::scheduling::state::State)>,
+}
+
+#[macro_export]
+macro_rules! x86_entry_push_registers {
+    () => {
+        concat!(
+            "cli\n",
+            "push r15\npush r14\npush r13\npush r12\n",
+            "push r11\npush r10\npush r9\npush r8\n",
+            "push rdi\npush rsi\npush rbp\npush rbx\n",
+            "push rdx\npush rcx\npush rax\n",
+        )
+    };
+}
+
 pub(crate) const FPU_STATE_OFFSET: usize = 32;
 pub(crate) const PREVIOUS_FPU_FRAME_OFFSET: usize = FPU_STATE_OFFSET + size_of::<FpuState>();
 pub(crate) const ENTRY_FRAME_SIZE: usize = PREVIOUS_FPU_FRAME_OFFSET + 16;
@@ -21,14 +56,6 @@ macro_rules! x86_entry_fpu_save {
             cld
             and rsp, -16
             sub rsp, {entry_frame_size}
-            "#,
-            ".if ", stringify!($publish), "\n",
-            r#"
-            lea rdi, [rsp + {fpu_state_offset}]
-            xor eax, eax
-            mov ecx, 64
-            rep stosq
-            .endif
             fxsave64 [rsp + {fpu_state_offset}]
             xor r12d, r12d
             "#,
@@ -74,64 +101,132 @@ macro_rules! x86_entry_fpu_restore {
 
 #[macro_export]
 macro_rules! x86_interrupt_entry {
-    ($(#[$attr:meta])* $vis:vis $entry:ident, $handler:path $(,)?) => {
+    (@irq [$($attr:tt)*] $vis:vis $entry:ident, $handler:path, $ist:literal, $eoi:literal) => {
         $crate::x86_interrupt_entry!(
-            @entry [$(#[$attr])*] $vis $entry, $handler, 0, 1, "",
-            "mov rcx, rbx\ncall {handler}\n", []
-        );
-    };
-    ($(#[$attr:meta])* $vis:vis $entry:ident, $handler:path, eoi = $eoi:path $(,)?) => {
-        $crate::x86_interrupt_entry!(
-            @entry [$(#[$attr])*] $vis $entry, $handler, 0, 1, "",
-            "mov rcx, rbx\ncall {handler}\ncall {eoi}\n", [eoi = sym $eoi,]
-        );
-    };
-    ($(#[$attr:meta])* $vis:vis $entry:ident, $handler:path, vector = $vector:expr $(,)?) => {
-        $crate::x86_interrupt_entry!(
-            @entry [$(#[$attr])*] $vis $entry, $handler, 0, 0, "",
-            "mov ecx, {vector}\nmov rdx, rbx\ncall {handler}\n",
-            [vector = const $vector,]
-        );
-    };
-    ($(#[$attr:meta])* $vis:vis $entry:ident, $handler:path, idle_only = $eoi:path $(,)?) => {
-        $crate::x86_interrupt_entry!(
-            @entry [$(#[$attr])*] $vis $entry, $handler, 0, 1, "",
+            @entry [$($attr)*] $vis $entry, $handler, 0, 0, 1, $ist, "mov r13d, ecx\n",
             r#"
-            mov rax, {idle_upper}
-            cmp [rbx + {r10_offset}], rax
-            jne 4f
-            mov rax, {idle_lower}
-            cmp [rbx + {r11_offset}], rax
-            jne 4f
+            lea rax, [rip + {vectors}]
+            imul ecx, r13d, {vector_slot_size}
+            add rax, rcx
+            mov r14, [rax + {vector_local_offset}]
+            test r14, r14
+            jz 20f
+            mov eax, [r12 + {cpu_id_offset}]
+            mov r14, [r14 + rax * 8]
+            xor r15d, r15d
+            jmp 21f
+            20:
+            mov r14, [rax + {vector_single_offset}]
+            test r14, r14
+            jz 29f
+            lock inc qword ptr [r14 + {entry_access_offset}]
+            js 28f
+            mov r15d, 1
+            21:
+            test r14, r14
+            jz 29f
+            .if {bench_enabled}
+            mov rax, [r14 + {entry_hook_offset}]
+            test rax, rax
+            jz 22f
             mov rcx, rbx
+            call rax
+            22:
+            .endif
+            movzx r13d, byte ptr [r12 + {interrupt_context_offset}]
+            mov byte ptr [r12 + {interrupt_context_offset}], 1
+            cmp dword ptr [r14 + {entry_kind_offset}], 2
+            je 25f
+            sub rsp, 16
+            mov ecx, [r14 + {entry_vector_offset}]
+            mov edx, [r12 + {cpu_id_offset}]
+            lea r8, [rbx + {irq_frame_offset}]
+            mov r9, [r14 + {entry_inner_offset}]
+            mov rax, [r14 + {entry_context_offset}]
+            mov [rsp + 32], rax
+            cmp dword ptr [r14 + {entry_kind_offset}], 1
+            jne 23f
+            call qword ptr [r14 + {entry_hard_offset}]
+            cli
+            add rsp, 16
+            jmp 26f
+            23:
+            call qword ptr [r14 + {entry_top_offset}]
+            cli
+            add rsp, 16
+            cmp al, {run_soft}
+            jne 26f
+            25:
+            test r15d, r15d
+            jnz 24f
+            lock inc qword ptr [r14 + {entry_access_offset}]
+            24:
+            mov rcx, r14
+            call {queue_soft}
+            xor r15d, r15d
+            26:
+            test r15d, r15d
+            jz 27f
+            lock dec qword ptr [r14 + {entry_access_offset}]
+            27:
+            mov [r12 + {interrupt_context_offset}], r13b
+            jmp 30f
+            28:
+            lock dec qword ptr [r14 + {entry_access_offset}]
+            29:
+            mov ecx, r13d
+            mov rdx, rbx
             call {handler}
-            jmp 5f
-            4:
+            30:
+            xor r15d, r15d
+            .if {send_eoi}
+            cmp qword ptr [r12 + {soft_queue_head_offset}], 0
+            je 31f
             call {eoi}
-            5:
+            mov r15d, 1
+            31:
+            .endif
+            "#,
+            r#"
+            .if {send_eoi}
+            test r15d, r15d
+            jnz 32f
+            call {eoi}
+            32:
+            .endif
             "#,
             [
-                idle_upper = const $crate::scheduling::task::IDLE_UUID_UPPER,
-                idle_lower = const $crate::scheduling::task::IDLE_MAGIC_LOWER,
-                r10_offset = const core::mem::offset_of!(
-                    $crate::arch::x86::scheduling::state::State, r10
-                ),
-                r11_offset = const core::mem::offset_of!(
-                    $crate::arch::x86::scheduling::state::State, r11
-                ),
-                eoi = sym $eoi,
+                send_eoi = const $eoi,
+                vector_slot_size = const $crate::idt::interrupt_impl::IRQ_VECTOR_SIZE,
+                vector_single_offset = const $crate::idt::interrupt_impl::IRQ_VECTOR_SINGLE_OFF,
+                vector_local_offset = const $crate::idt::interrupt_impl::IRQ_VECTOR_LOCAL_OFF,
+                entry_access_offset = const $crate::idt::interrupt_impl::IRQ_ACCESS_OFF,
+                entry_vector_offset = const $crate::idt::interrupt_impl::IRQ_VECTOR_OFF,
+                entry_hook_offset = const $crate::idt::interrupt_impl::IRQ_BEFORE_DISPATCH_OFF,
+                entry_kind_offset = const $crate::idt::interrupt_impl::IRQ_KIND_OFF,
+                entry_hard_offset = const $crate::idt::interrupt_impl::IRQ_HARD_OFF,
+                entry_top_offset = const $crate::idt::interrupt_impl::IRQ_TOP_OFF,
+                entry_inner_offset = const $crate::idt::interrupt_impl::IRQ_INNER_OFF,
+                entry_context_offset = const $crate::idt::interrupt_impl::IRQ_CONTEXT_OFF,
+                cpu_id_offset = const $crate::structs::per_cpu::PERCPU_CPU_ID_OFF,
+                irq_frame_offset = const core::mem::offset_of!($crate::arch::x86::scheduling::state::State, rip),
+                vectors = sym $crate::idt::interrupt_impl::IRQ_VECTORS,
+                queue_soft = sym $crate::idt::interrupt_impl::queue_softirq,
+                eoi = sym $crate::arch::x86::interrupts::apic::local::send_eoi,
+                run_soft = const kernel_types::irq::IrqAction::RunSoft as u8,
+                bench_enabled = const cfg!(feature = "kernel-bench") as u8,
             ]
         );
     };
     ($(#[$attr:meta])* $vis:vis $entry:ident, $handler:path, no_error_code $(,)?) => {
         $crate::x86_interrupt_entry!(
-            @entry [$(#[$attr])*] $vis $entry, $handler, 1, 1, "",
-            "mov rcx, rbx\ncall {handler}\n", []
+            @entry [$(#[$attr])*] $vis $entry, $handler, 1, 1, 0, 0, "",
+            "mov rcx, rbx\ncall {handler}\n", "", []
         );
     };
     ($(#[$attr:meta])* $vis:vis $entry:ident, $handler:path, error_code $(,)?) => {
         $crate::x86_interrupt_entry!(
-            @entry [$(#[$attr])*] $vis $entry, $handler, 1, 1,
+            @entry [$(#[$attr])*] $vis $entry, $handler, 1, 1, 0, 0,
             r#"
             mov r13, [rsp + {hardware_frame_offset}]
             mov rax, [rsp + {hardware_frame_offset} + 8]
@@ -145,7 +240,7 @@ macro_rules! x86_interrupt_entry {
             mov rax, [rsp + {hardware_frame_offset} + 40]
             mov [rsp + {hardware_frame_offset} + 32], rax
             "#,
-            "mov rcx, rbx\nmov rdx, r13\ncall {handler}\n",
+            "mov rcx, rbx\nmov rdx, r13\ncall {handler}\n", "",
             [
                 hardware_frame_offset = const core::mem::offset_of!(
                     $crate::arch::x86::scheduling::state::State, rip
@@ -154,20 +249,67 @@ macro_rules! x86_interrupt_entry {
         );
     };
     (@entry [$($attr:tt)*] $vis:vis $entry:ident, $handler:path, $early:literal, $mask_on_return:literal,
-        $normalize:literal, $call:literal, [$($operands:tt)*]) => {
+        $irq:literal, $ist:literal,
+        $normalize:literal, $call:literal, $complete:literal, [$($operands:tt)*]) => {
         $($attr)*
         #[unsafe(naked)]
         $vis extern "C" fn $entry() {
             core::arch::naked_asm!(
-                "cli",
-                "push r15", "push r14", "push r13", "push r12",
-                "push r11", "push r10", "push r9", "push r8",
-                "push rdi", "push rsi", "push rbp", "push rbx",
-                "push rdx", "push rcx", "push rax",
+                concat!(".if ", stringify!($irq), " == 0\n"),
+                $crate::x86_entry_push_registers!(),
+                ".endif",
                 $normalize,
                 $crate::x86_entry_fpu_save!(1, $early),
+                concat!(
+                    ".if ", stringify!($irq), "\n",
+                    "inc qword ptr [r12 + {irq_depth_offset}]\n",
+                    ".endif\n"
+                ),
                 $call,
                 concat!(".if ", stringify!($mask_on_return), "\ncli\n.endif"),
+                concat!(
+                    ".if ", stringify!($irq), "\n",
+                    r#"
+                    cmp qword ptr [r12 + {soft_queue_head_offset}], 0
+                    jne 7f
+                    mov al, [r12 + {local_schedule_pending_offset}]
+                    or al, [r12 + {timer_reschedule_pending_offset}]
+                    or al, [r12 + {yield_reschedule_pending_offset}]
+                    jz 8f
+                    7:
+                    cmp qword ptr [r12 + {irq_depth_offset}], 1
+                    jne 8f
+                    cmp byte ptr [r12 + {interrupt_context_offset}], 0
+                    jne 8f
+                    "#,
+                    ".if ", stringify!($ist), "\n",
+                    r#"
+                    cmp qword ptr [r12 + {soft_queue_head_offset}], 0
+                    je 6f
+                    call {softirq_eligible}
+                    test al, al
+                    jz 6f
+                    mov rdi, [r12 + {soft_stack_offset}]
+                    mov rdx, rbx
+                    sub rdx, rsp
+                    lea rcx, [rdx + {state_size}]
+                    sub rdi, rcx
+                    and rdi, -16
+                    mov rsi, rsp
+                    mov rsp, rdi
+                    lea rbx, [rdi + rdx]
+                    rep movsb
+                    lea rax, [rsp + {fpu_state_offset}]
+                    mov [r12 + {active_fpu_offset}], rax
+                    "#,
+                    ".endif\n",
+                    "6:\n",
+                    "mov rcx, rbx\nmov rdx, r12\ncall {irq_tail}\n",
+                    "8:\n",
+                    "dec qword ptr [r12 + {irq_depth_offset}]\n",
+                    ".endif\n"
+                ),
+                $complete,
                 $crate::x86_entry_fpu_restore!(),
                 "pop rax", "pop rcx", "pop rdx", "pop rbx",
                 "pop rbp", "pop rsi", "pop rdi", "pop r8",
@@ -179,6 +321,16 @@ macro_rules! x86_interrupt_entry {
                 previous_fpu_frame_offset = const $crate::arch::x86::interrupts::entry::PREVIOUS_FPU_FRAME_OFFSET,
                 percpu_self_offset = const $crate::structs::per_cpu::PERCPU_SELF_POINTER_OFF,
                 active_fpu_offset = const $crate::structs::per_cpu::PERCPU_ACTIVE_EXCEPTION_FPU_OFF,
+                interrupt_context_offset = const $crate::structs::per_cpu::PERCPU_IS_IN_INTERRUPT_OFF,
+                irq_depth_offset = const $crate::structs::per_cpu::PERCPU_IRQ_DEPTH_OFF,
+                soft_stack_offset = const $crate::structs::per_cpu::PERCPU_SOFT_IRQ_STACK_TOP_OFF,
+                soft_queue_head_offset = const $crate::structs::per_cpu::PERCPU_SOFT_IRQ_QUEUE_HEAD_OFF,
+                local_schedule_pending_offset = const $crate::structs::per_cpu::PERCPU_LOCAL_SCHEDULE_PENDING_OFF,
+                timer_reschedule_pending_offset = const $crate::structs::per_cpu::PERCPU_TIMER_RESCHEDULE_PENDING_OFF,
+                yield_reschedule_pending_offset = const $crate::structs::per_cpu::PERCPU_YIELD_RESCHEDULE_PENDING_OFF,
+                state_size = const size_of::<$crate::arch::x86::scheduling::state::State>(),
+                softirq_eligible = sym $crate::idt::interrupt_impl::softirq_eligible,
+                irq_tail = sym $crate::scheduling::scheduler::irq_return_tail,
                 handler = sym $handler,
                 $($operands)*
             );

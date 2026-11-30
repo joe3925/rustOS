@@ -301,11 +301,9 @@ impl PELoader {
         }
 
         let new_address_space_root = program.address_space_root;
-        let old_address_space_root = crate::memory::paging::address_space::current_address_space_root();
-        let were_enabled = platform::interrupts_enabled();
-        if were_enabled {
-            platform::disable_interrupts();
-        }
+        platform::with_interrupts_disabled(|| {
+            let old_address_space_root =
+                crate::memory::paging::address_space::current_address_space_root();
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(new_address_space_root);
         }
@@ -313,18 +311,14 @@ impl PELoader {
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
         }
-        if were_enabled {
-            platform::enable_interrupts();
-        }
         result
+        })
     }
 
     pub(crate) fn patch_mapped_dll(&mut self, program: &mut Program) -> Result<(), LoadError> {
-        let old_address_space_root = crate::memory::paging::address_space::current_address_space_root();
-        let were_enabled = platform::interrupts_enabled();
-        if were_enabled {
-            platform::disable_interrupts();
-        }
+        platform::with_interrupts_disabled(|| {
+            let old_address_space_root =
+                crate::memory::paging::address_space::current_address_space_root();
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(program.address_space_root);
         }
@@ -332,10 +326,8 @@ impl PELoader {
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
         }
-        if were_enabled {
-            platform::enable_interrupts();
-        }
         result
+        })
     }
 
     pub async fn dll_load(&mut self, program: &mut Program) -> Result<ModuleHandle, LoadError> {
@@ -400,7 +392,6 @@ impl PELoader {
         }
 
         let new_frame = crate::memory::paging::address_space::create_user_address_space()?;
-        let old_address_space_root = crate::memory::paging::address_space::current_address_space_root();
 
         let stack_base = layout.stack_base(self.current_base);
         let stack_top = layout.stack_top(self.current_base);
@@ -419,11 +410,9 @@ impl PELoader {
         program.pe_info =
             Some(self.collect_pe_info(self.current_base.as_u64() != preferred_image_base)?);
 
-        let were_enabled = platform::interrupts_enabled();
-        if were_enabled {
-            platform::disable_interrupts();
-        }
-
+        platform::with_interrupts_disabled(|| {
+            let old_address_space_root =
+                crate::memory::paging::address_space::current_address_space_root();
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(new_frame);
         }
@@ -451,12 +440,8 @@ impl PELoader {
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
         }
-
-        if were_enabled {
-            platform::enable_interrupts();
-        }
-
-        map_result?;
+            map_result
+        })?;
 
         let entry_addr = self
             .current_base
@@ -482,28 +467,18 @@ impl PELoader {
 
         self.resolve_imports(&mut program).await?;
 
-        let old_address_space_root = crate::memory::paging::address_space::current_address_space_root();
-
-        let were_enabled = platform::interrupts_enabled();
-        if were_enabled {
-            platform::disable_interrupts();
-        }
-
+        platform::with_interrupts_disabled(|| {
+            let old_address_space_root =
+                crate::memory::paging::address_space::current_address_space_root();
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(new_frame);
         }
-
         let patch_result = self.patch_imports(&mut program);
-
         unsafe {
             crate::memory::paging::address_space::switch_address_space_root(old_address_space_root);
         }
-
-        if were_enabled {
-            platform::enable_interrupts();
-        }
-
-        patch_result?;
+            patch_result
+        })?;
 
         let pid = PROGRAM_MANAGER.add_program(program);
         PROGRAM_MANAGER.start_pid(pid);

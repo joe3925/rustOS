@@ -40,7 +40,13 @@ pub fn trigger_tlb_shootdown_ranges(root: AddressSpaceRoot, ranges: &[TlbShootdo
     trigger_tlb_shootdown_request(root, Some(ranges));
 }
 
-pub fn handle_remote_tlb_shootdown() {
+pub extern "C" fn handle_remote_tlb_shootdown(
+    _: u32,
+    _: u32,
+    _: &mut kernel_types::irq::IrqFrame,
+    _: kernel_types::irq::IrqBorrowedHandle,
+    _: usize,
+) -> bool {
     flush_current_tlb_shootdown_request();
 
     let cpu = crate::platform::current_cpu_id();
@@ -48,6 +54,7 @@ pub fn handle_remote_tlb_shootdown() {
         let sequence = TLB_SHOOTDOWN_SEQUENCE.load(Ordering::SeqCst);
         TLB_SHOOTDOWN_ACKS[cpu].store(sequence, Ordering::SeqCst);
     }
+    true
 }
 
 fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbShootdownRange]>) {
