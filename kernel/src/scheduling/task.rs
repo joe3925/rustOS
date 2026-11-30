@@ -651,7 +651,15 @@ impl Task {
         sched_binding: TaskSchedBinding,
     ) -> TaskHandle {
         let cpu_id = current_cpu_id();
-        let kernel_stack = allocate_kernel_stack(stack_size).expect("Failed to allocate stack");
+        let kernel_stack = allocate_kernel_stack(stack_size).unwrap_or_else(|error| {
+            panic!(
+                "Failed to allocate {:?} stack: {:?}; physical used={}, usable={}",
+                stack_size,
+                error,
+                crate::memory::paging::frame_alloc::used_bytes(),
+                crate::memory::paging::frame_alloc::total_usable_bytes(),
+            );
+        });
         let stack_top = kernel_stack.top();
         let stack_top_u64 = stack_top.as_u64();
         let guard_page = initial_guard_page(stack_top_u64, stack_size.as_bytes());

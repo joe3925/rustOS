@@ -535,6 +535,10 @@ impl RuntimeFrameBitmap {
     pub fn alloc_frame(&self) -> Option<usize> {
         self.claim_from(&self.dirty_free)
             .or_else(|| self.claim_from(&self.zeroed_free))
+            .or_else(|| {
+                let frame = self.alloc_contiguous_general(1)?;
+                Some(self.finish_contiguous_claim(frame, 1))
+            })
     }
 
     pub fn alloc_zeroed_frame(&self) -> Option<usize> {
@@ -660,7 +664,6 @@ impl RuntimeFrameBitmap {
     }
 
     /// Allocates a physically contiguous range whose first frame satisfies `align_frames`.
-    /// wait free if count = 1
     pub fn alloc_contiguous_frames_aligned(
         &self,
         count: usize,
@@ -846,7 +849,7 @@ impl RuntimeFrameBitmap {
     }
 
     fn alloc_contiguous_general(&self, count: usize) -> Option<usize> {
-        let max_start = self.frames - count;
+        let max_start = self.frames.checked_sub(count)?;
         let mut start = 0usize;
 
         while start <= max_start {

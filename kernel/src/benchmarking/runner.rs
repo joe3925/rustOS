@@ -273,11 +273,15 @@ async fn persist_output(output_id: &str, profiles: Vec<(String, Vec<u8>)>, passe
         }
         emit("run_end", json!({ "status": if passed { "passed" } else { "failed" } }));
         let events = OUTPUT_EVENTS.lock().take().unwrap_or_default();
-        let report = to_vec(&json!({
-            "schema": "rustos.bench-disk.v1",
-            "output_id": output_id,
-            "events": events,
-        })).map_err(|error| format!("Cannot encode benchmark results: {error}"))?;
+        let report = {
+            let mut report = json!({
+                "schema": "rustos.bench-disk.v1",
+                "output_id": output_id,
+            });
+            report["events"] = Value::Array(events);
+            to_vec(&report)
+                .map_err(|error| format!("Cannot encode benchmark results: {error}"))?
+        };
         files.push((String::from("results.json"), report));
 
         for (name, bytes) in files {

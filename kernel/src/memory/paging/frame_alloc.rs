@@ -128,7 +128,7 @@ impl KernelFrameAllocator {
             return finish_runtime_frame_allocation(runtime, frame);
         }
 
-        let frame = runtime.alloc_dirty_frame()?;
+        let frame = runtime.alloc_frame()?;
         let phys = match checked_frame_phys(frame, cached_frame_size()) {
             Some(phys) => PhysAddr::new(phys),
             None => {
@@ -443,7 +443,6 @@ fn finish_runtime_frame_allocation(runtime: &RuntimeFrameBitmap, frame: usize) -
     Some(PhysAddr::new(phys))
 }
 
-/// wait free if count = 1
 fn allocate_contiguous_frames_aligned_runtime(
     runtime: &RuntimeFrameBitmap,
     frame_count: usize,
