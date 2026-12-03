@@ -2,16 +2,9 @@ use core::fmt;
 use core::convert::Infallible;
 use core::fmt::{Arguments, Write};
 use core::str::from_utf8;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use alloc::sync::Arc;
-use alloc::boxed::Box;
-use crate::platform::{ActivePlatform, ConsolePlatform, current_is_in_interrupt, interrupts_enabled};
-use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::task::TaskHandle;
-use crate::scheduling::runtime::runtime::yield_now;
-use crate::util::{KERNEL_INITIALIZED, PANIC_ACTIVE};
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::platform::{ActivePlatform, ConsolePlatform};
 use crate::util::take_framebuffer;
-use crossbeam_queue::ArrayQueue;
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::mono_font::iso_8859_5::FONT_9X18;
@@ -19,15 +12,13 @@ use embedded_graphics::pixelcolor::Rgb888;
 use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, RgbColor, Size};
 use embedded_graphics::text::{Baseline, Text, TextStyle, TextStyleBuilder};
 use kernel_abi::PixelFormat;
-use lazy_static::lazy_static;
-use spin::{Mutex, Once};
+use spin::mutex::SpinMutex;
 
 const FRAMEBUFFER_CONSOLE: bool = true;
 const FONT_HEIGHT: usize = 18;
 const FONT_WIDTH: usize = 9;
 const TAB_SPACES: usize = 4;
 
-pub(crate) const PRINT_QUEUE_SLOTS: usize = 256;
 const PRINT_SLOT_SIZE: usize = 1024;
 const PRINT_SLOT_PAYLOAD: usize = PRINT_SLOT_SIZE - 1;
 
@@ -36,86 +27,18 @@ pub(crate) struct Cursor {
     pub y: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct PrintSlot {
-    bytes: [u8; PRINT_SLOT_SIZE],
-    len: usize,
+struct ConsoleWriter<'a> {
+    console: &'a mut Option<Console>,
 }
 
-impl PrintSlot {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; PRINT_SLOT_SIZE],
-            len: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline(always)]
-    fn is_full(&self) -> bool {
-        self.len == PRINT_SLOT_PAYLOAD
-    }
-
-    #[inline(always)]
-    fn clear(&mut self) {
-        self.len = 0;
-        self.bytes[0] = 0;
-    }
-
-    #[inline(always)]
-    fn push(&mut self, b: u8) {
-        debug_assert!(self.len < PRINT_SLOT_PAYLOAD);
-        self.bytes[self.len] = b;
-        self.len += 1;
-        self.bytes[self.len] = 0;
-    }
-
-    #[inline(always)]
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-struct QueuedPrintWriter {
-    slot: PrintSlot,
-}
-
-impl QueuedPrintWriter {
-    fn new() -> Self {
-        Self {
-            slot: PrintSlot::new(),
-        }
-    }
-
-    fn flush_slot(&mut self) {
-        if self.slot.is_empty() {
-            return;
-        }
-
-        let slot = self.slot;
-        self.slot.clear();
-        submit_record(PrintRecord::Inline(slot, OutputKind::Console));
-    }
-
-    fn finish(mut self) {
-        self.flush_slot();
-    }
-}
-
-impl fmt::Write for QueuedPrintWriter {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            if self.slot.is_full() {
-                self.flush_slot();
+impl fmt::Write for ConsoleWriter<'_> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        ActivePlatform::serial_write_bytes(value.as_bytes());
+        if FRAMEBUFFER_CONSOLE {
+            if let Some(console) = self.console.as_mut() {
+                console.push_bytes(value.as_bytes());
             }
-
-            self.slot.push(b);
         }
-
         Ok(())
     }
 }
@@ -137,10 +60,14 @@ pub struct Screen {
 }
 
 impl Screen {
+    #[cfg_attr(irq_check, irq::forbidden)]
     pub fn clear_framebuffer() {
-        if let Some(mut console) = CONSOLE.try_lock()
-            && let Some(console) = console.as_mut()
-        {
+        let mut console = CONSOLE.lock();
+        if console.is_none() {
+            *console = Console::new();
+            CONSOLE_READY.store(true, Ordering::Release);
+        }
+        if let Some(console) = console.as_mut() {
             console.screen.buffer_start.fill(0);
         }
     }
@@ -506,13 +433,8 @@ impl fmt::Write for Console {
     }
 }
 
-lazy_static! {
-    pub static ref CONSOLE: Mutex<Option<Console>> = Mutex::new(Console::new());
-}
-pub(crate) static PRINT_QUEUE: Once<ArrayQueue<PrintRecord>> = Once::new();
-
-pub(crate) static OUTPUT_WORKER: Once<TaskHandle> = Once::new();
-static DROPPED_PRINT_RECORDS: AtomicUsize = AtomicUsize::new(0);
+pub static CONSOLE: SpinMutex<Option<Console>> = SpinMutex::new(None);
+static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 pub(crate) enum OutputKind {
@@ -521,35 +443,36 @@ pub(crate) enum OutputKind {
     Metadata,
 }
 
-pub(crate) enum PrintRecord {
-    Inline(PrintSlot, OutputKind),
-    Owned(Box<[u8]>, OutputKind),
-    Flush(Arc<AtomicBool>),
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        $crate::console::_print(core::format_args!($($arg)*))
+    }};
 }
 
-pub(crate) extern "C" fn output_worker(_: usize) {
-    let queue = PRINT_QUEUE.get().unwrap();
-    loop {
-        while let Some(record) = queue.pop() {
-            {
-                let mut console = CONSOLE.lock();
-                match &record {
-                    PrintRecord::Inline(slot, kind) => emit_bytes(slot.as_bytes(), *kind, &mut console),
-                    PrintRecord::Owned(bytes, kind) => emit_bytes(bytes, *kind, &mut console),
-                    PrintRecord::Flush(done) => done.store(true, Ordering::Release),
-                }
-            }
-        }
-        let dropped = DROPPED_PRINT_RECORDS.swap(0, Ordering::Relaxed);
-        if dropped != 0 {
-            let message = alloc::format!("[console: dropped {dropped} records]\n");
-            emit_bytes(message.as_bytes(), OutputKind::Console, &mut CONSOLE.lock());
-        }
-        scheduler().park_current();
-    }
+#[macro_export]
+macro_rules! println {
+    () => {
+        $crate::print!("\n");
+    };
+    ($($arg:tt)*) => {
+        $crate::print!("{}\n", core::format_args!($($arg)*));
+    };
 }
 
-fn emit_bytes(bytes: &[u8], kind: OutputKind, console: &mut Option<Console>) {
+macro_rules! panic_println {
+    ($($arg:tt)*) => {{
+        unsafe {
+            $crate::console::_panic_print(core::format_args!("{}\n", core::format_args!($($arg)*)))
+        }
+    }};
+}
+
+pub(crate) use panic_println;
+
+#[cfg_attr(irq_check, irq::forbidden)]
+pub(crate) fn write_output(bytes: &[u8], kind: OutputKind) {
+    let mut console = CONSOLE.lock();
     match kind {
         OutputKind::Metadata => ActivePlatform::serial_write_metadata_bytes(bytes),
         OutputKind::Serial | OutputKind::Console => ActivePlatform::serial_write_bytes(bytes),
@@ -562,118 +485,39 @@ fn emit_bytes(bytes: &[u8], kind: OutputKind, console: &mut Option<Console>) {
     }
 }
 
-#[macro_export]
-macro_rules! print {
-    ($($arg:tt)*) => {{
-        #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-        unsafe {
-            $crate::console::_print(core::format_args!($($arg)*))
-        }
-    }};
-}
-
-#[macro_export]
-macro_rules! println {
-    () => {
-        $crate::print!("\n");
-    };
-    ($($arg:tt)*) => {
-        $crate::print!("{}\n", core::format_args!($($arg)*))
-    };
-}
-
-fn submit_record(mut record: PrintRecord) {
-    let worker = OUTPUT_WORKER.get();
-    if worker.is_none() || PANIC_ACTIVE.load(Ordering::Acquire) {
-        if let Some(mut console) = CONSOLE.try_lock() {
-            match &record {
-                PrintRecord::Inline(slot, kind) => emit_bytes(slot.as_bytes(), *kind, &mut console),
-                PrintRecord::Owned(bytes, kind) => emit_bytes(bytes, *kind, &mut console),
-                PrintRecord::Flush(done) => done.store(true, Ordering::Release),
-            }
-        } else if PANIC_ACTIVE.load(Ordering::Acquire) {
-            match &record {
-                PrintRecord::Inline(slot, kind) => emit_bytes(slot.as_bytes(), *kind, &mut None),
-                PrintRecord::Owned(bytes, kind) => emit_bytes(bytes, *kind, &mut None),
-                PrintRecord::Flush(done) => done.store(true, Ordering::Release),
-            }
-        } else if PRINT_QUEUE.get().is_none_or(|queue| queue.push(record).is_err()) {
-            DROPPED_PRINT_RECORDS.fetch_add(1, Ordering::Relaxed);
-        }
-        return;
-    }
-    let queue = PRINT_QUEUE.get().unwrap();
-    let can_wait = !matches!(record, PrintRecord::Inline(..))
-        && KERNEL_INITIALIZED.load(Ordering::Acquire)
-        && interrupts_enabled() && !current_is_in_interrupt();
-    loop {
-        match queue.push(record) {
-            Ok(()) => {
-                scheduler().unpark(worker.unwrap());
-                return;
-            }
-            Err(rejected) => record = rejected,
-        }
-        if !can_wait {
-            DROPPED_PRINT_RECORDS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        scheduler().unpark(worker.unwrap());
-        yield_now();
-    }
-}
-
-pub(crate) fn write_output(bytes: &[u8], kind: OutputKind) {
-    if bytes.is_empty() {
-        return;
-    }
-    if OUTPUT_WORKER.get().is_some() && !PANIC_ACTIVE.load(Ordering::Acquire)
-        && interrupts_enabled() && !current_is_in_interrupt()
-    {
-        submit_record(PrintRecord::Owned(bytes.to_vec().into_boxed_slice(), kind));
-        return;
-    }
-    for bytes in bytes.chunks(PRINT_SLOT_PAYLOAD) {
-        let mut slot = PrintSlot::new();
-        slot.bytes[..bytes.len()].copy_from_slice(bytes);
-        slot.len = bytes.len();
-        submit_record(PrintRecord::Inline(slot, kind));
-    }
-}
-
+#[cfg_attr(irq_check, irq::forbidden)]
 pub(crate) fn write_metadata_bytes(bytes: &[u8]) {
-    if OUTPUT_WORKER.get().is_none() || PANIC_ACTIVE.load(Ordering::Acquire) {
-        if let Some(mut console) = CONSOLE.try_lock() {
-            emit_bytes(bytes, OutputKind::Metadata, &mut console);
-        } else if PANIC_ACTIVE.load(Ordering::Acquire) {
-            ActivePlatform::serial_write_metadata_bytes(bytes);
-        } else {
-            submit_record(PrintRecord::Owned(bytes.to_vec().into_boxed_slice(), OutputKind::Metadata));
-        }
-        return;
-    }
-    assert!(interrupts_enabled() && !current_is_in_interrupt());
-    submit_record(PrintRecord::Owned(bytes.to_vec().into_boxed_slice(), OutputKind::Metadata));
+    write_output(bytes, OutputKind::Metadata);
 }
 
+#[cfg_attr(irq_check, irq::forbidden)]
 pub(crate) fn _print(args: Arguments) {
-    let mut writer = QueuedPrintWriter::new();
-    let _ = writer.write_fmt(args);
-    writer.finish();
+    let mut console = CONSOLE.lock();
+    let _ = ConsoleWriter { console: &mut console }.write_fmt(args);
+    if let Some(console) = console.as_mut() {
+        console.flush_pending();
+    }
 }
 
+#[cfg_attr(irq_check, irq::forbidden)]
 pub(crate) fn _print_atomic(message: &str) {
     write_output(message.as_bytes(), OutputKind::Console);
 }
 
-pub(crate) fn flush_output() {
-    if OUTPUT_WORKER.get().is_none() {
-        return;
+pub(crate) unsafe fn _panic_print(args: Arguments) {
+    let mut unavailable = None;
+    let console = if CONSOLE_READY.load(Ordering::Acquire) {
+        unsafe { &mut *CONSOLE.as_mut_ptr() }
+    } else {
+        &mut unavailable
+    };
+    if let Some(console) = console.as_mut() {
+        console.pending_len = 0;
+        console.cursor_pose.x = console.cursor_pose.x.min(console.screen.width.saturating_sub(FONT_WIDTH));
+        console.cursor_pose.y = console.cursor_pose.y.min(console.screen.height.saturating_sub(FONT_HEIGHT));
     }
-    assert!(interrupts_enabled() && !current_is_in_interrupt());
-    let done = Arc::new(AtomicBool::new(false));
-    submit_record(PrintRecord::Flush(done.clone()));
-    while !done.load(Ordering::Acquire) {
-        yield_now();
+    let _ = ConsoleWriter { console }.write_fmt(args);
+    if let Some(console) = console.as_mut() {
+        console.flush_pending();
     }
 }

@@ -1113,7 +1113,7 @@ fn configure_irq_check(
     component: &str,
 ) -> Result<(), String> {
     let executable = var_os("IRQ_CHECK").unwrap_or_else(|| "irq-check".into());
-    let instructions = "Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev 30122706de1c71185aed5e46cdd657c45d620167 --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.";
+    let instructions = "Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev 42737910be3ff1ed0293bc95b9af1a8bcbe5ee7f --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.";
     let output = Command::new(&executable)
         .arg("--version")
         .output()

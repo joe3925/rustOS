@@ -56,7 +56,6 @@ pub use runner::{
 
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 pub fn exit_benchmark_vm(success: bool) -> ! {
-    crate::console::flush_output();
     #[cfg(target_arch = "x86_64")]
     unsafe {
         let mut port = Port::<u32>::new(0xf4);

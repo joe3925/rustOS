@@ -146,7 +146,6 @@ pub fn sync_debug_module_load(module_id: u32, mut poll: impl FnMut()) {
     if current_is_in_interrupt() {
         return;
     }
-    crate::console::flush_output();
     while LAST_READY_MODULE.load(Ordering::Acquire) < module_id {
         poll();
         spin_loop();

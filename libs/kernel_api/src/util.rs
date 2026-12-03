@@ -3,6 +3,7 @@ use core::panic::PanicInfo;
 use core::time::Duration;
 
 #[inline]
+#[cfg_attr(irq_check, irq::forbidden)]
 pub fn print(s: &str) {
     unsafe { kernel_sys::print(s) };
 }

@@ -5,7 +5,7 @@ use crate::arch::aarch64::exception_handlers::{
 };
 use crate::arch::aarch64::scheduling::state::{FpuState, TaskContext};
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
-use crate::platform::{disable_interrupts, halt};
+use crate::platform::disable_interrupts;
 use crate::scheduling::scheduler::irq_return_tail;
 use crate::structs::per_cpu::{
     PERCPU_ACTIVE_EXCEPTION_FPU_OFF, PERCPU_IRQ_DEPTH_OFF, PERCPU_IS_IN_INTERRUPT_OFF,
@@ -341,7 +341,8 @@ extern "C" fn aarch64_irq_handler(frame: &mut InterruptFrame, _origin: u64) {
     };
 
     if token.interrupt_id == PANIC_STOP_SGI as u32 {
-        halt();
+        controller().end_interrupt(token);
+        panic!("CPU stopped for panic");
     }
 
     #[cfg(feature = "kernel-bench")]

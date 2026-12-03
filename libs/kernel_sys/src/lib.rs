@@ -47,6 +47,7 @@ unsafe extern "C" {
     // Memory / Core
     pub fn kernel_alloc(layout: Layout) -> *mut u8;
     pub fn kernel_free(ptr: *mut u8, layout: Layout);
+    #[cfg_attr(irq_check, irq::forbidden)]
     pub fn print(s: &str);
     pub fn panic_common(mod_name: &'static str, info: &PanicInfo) -> !;
     pub fn random_number() -> u64;

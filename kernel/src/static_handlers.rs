@@ -212,6 +212,7 @@ pub extern "C" fn kernel_platform_cpu_ids() -> Vec<PlatformCpuId> {
     platform_cpu_ids()
 }
 #[unsafe(no_mangle)]
+#[cfg_attr(irq_check, irq::forbidden)]
 pub extern "C" fn print(str: &str) {
     crate::console::write_output(str.as_bytes(), crate::console::OutputKind::Console);
 }

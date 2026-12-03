@@ -1,9 +1,7 @@
-use alloc::format;
 use core::arch::asm;
 use crate::panic_exception;
 use crate::scheduling::state::State;
 use crate::scheduling::task::{KernelStackFaultResolution, resolve_current_kernel_stack_fault};
-use crate::util::exception_panic;
 use super::{Aarch64ExceptionInfo, Aarch64ExceptionOrigin};
 use super::syndrome::*;
 

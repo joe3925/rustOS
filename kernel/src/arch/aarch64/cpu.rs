@@ -19,7 +19,7 @@ use crate::platform::{
 };
 use crate::scheduling::scheduler::scheduler;
 use crate::structs::per_cpu::{PerCpu, alloc_or_get_percpu};
-use crate::util::{CORE_LOCK, KERNEL_INITIALIZED, boot_info};
+use crate::util::{CORE_LOCK, KERNEL_INITIALIZED, PANIC_ACTIVE, boot_info};
 use kernel_types::irq::PlatformCpuId;
 use super::debug::{init_debug_metadata_transport, poll_rx_once};
 use super::interrupts::entry::aarch64_exception_vectors;
@@ -543,9 +543,15 @@ extern "C" fn aarch64_secondary_entry(cpu_id: u64) -> ! {
     mark_handshake(cpu_id);
     CORE_LOCK.fetch_sub(1, Ordering::SeqCst);
     while !KERNEL_INITIALIZED.load(Ordering::SeqCst) {
+        if PANIC_ACTIVE.load(Ordering::Acquire) {
+            panic!("CPU stopped for panic");
+        }
         spin_loop();
     }
     while AP_SCHEDULER_TURN.load(Ordering::Acquire) != cpu_id {
+        if PANIC_ACTIVE.load(Ordering::Acquire) {
+            panic!("CPU stopped for panic");
+        }
         spin_loop();
     }
     init_periodic_timer();

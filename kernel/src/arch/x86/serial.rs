@@ -48,7 +48,6 @@ impl ConsolePlatform for X86Platform {
             return;
         }
 
-        init_once();
         let mut start = 0;
 
         for (index, &byte) in bytes.iter().enumerate() {
@@ -71,7 +70,6 @@ impl ConsolePlatform for X86Platform {
     }
 
     fn serial_write_bytes(bytes: &[u8]) {
-        init_once();
         for &byte in bytes {
             if byte == b'\n' {
                 write_byte(b'\r');
@@ -82,7 +80,6 @@ impl ConsolePlatform for X86Platform {
 }
 
 pub(crate) fn try_read_byte() -> Option<u8> {
-    init_once();
 
     let ready = {
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
