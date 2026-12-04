@@ -56,7 +56,7 @@ jobs:
 
       - name: Install IRQ Check
         run: |
-          cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev 42737910be3ff1ed0293bc95b9af1a8bcbe5ee7f --bins irq-check
+          cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev b1acaf5d4668203f4371c6d3601d834d1b1b6738 --bins irq-check
           irq-check --self-check
 
       - name: Build IRQ task runner
