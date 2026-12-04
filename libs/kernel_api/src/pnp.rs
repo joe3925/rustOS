@@ -1,12 +1,13 @@
+use acpi::AcpiTables;
 use alloc::string::String;
 use alloc::sync::Arc;
-use kernel_sys::KernelAcpiHandler;
-
+use kernel_sys::{KernelAcpiHandler, pnp_create_pdo};
+use kernel_types::{ClassEventCallback, EvtDriverDeviceAdd, EvtDriverProbeDevice, EvtDriverUnload};
 use kernel_types::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
 use kernel_types::error::{DriverErrorKind, KernelError};
 use kernel_types::fdt::FdtHeader;
 use kernel_types::io::IoTarget;
-use kernel_types::{ClassEventCallback, EvtDriverDeviceAdd, EvtDriverProbeDevice, EvtDriverUnload};
+use kernel_types::object_manager::OmError;
 
 pub use kernel_types::pnp::*;
 
@@ -29,7 +30,7 @@ pub fn create_pdo(
     ids: DeviceIds,
     class: Option<String>,
 ) -> (Arc<DevNode>, Arc<DeviceObject>) {
-    unsafe { kernel_sys::pnp_create_pdo(parent, name, instance_path, ids, class) }
+    unsafe { pnp_create_pdo(parent, name, instance_path, ids, class) }
 }
 
 pub fn pnp_create_child_devnode_and_pdo_with_init(
@@ -82,21 +83,21 @@ pub fn pnp_create_control_device_and_link(
 pub fn pnp_create_symlink(
     link: String,
     target: String,
-) -> Result<(), kernel_types::object_manager::OmError> {
+) -> Result<(), OmError> {
     unsafe { kernel_sys::pnp_create_symlink(link, target) }
 }
 
 pub fn pnp_replace_symlink(
     link: String,
     target: String,
-) -> Result<(), kernel_types::object_manager::OmError> {
+) -> Result<(), OmError> {
     unsafe { kernel_sys::pnp_replace_symlink(link, target) }
 }
 
 pub fn pnp_create_device_symlink_top(
     instance_path: String,
     link_path: String,
-) -> Result<(), kernel_types::object_manager::OmError> {
+) -> Result<(), OmError> {
     unsafe { kernel_sys::pnp_create_device_symlink_top(instance_path, link_path) }
 }
 
@@ -127,7 +128,7 @@ pub fn driver_set_evt_driver_unload(driver: &Arc<DriverObject>, callback: EvtDri
     *driver.evt_driver_unload.write() = Some(callback);
 }
 
-pub fn get_acpi_tables() -> Arc<acpi::AcpiTables<KernelAcpiHandler>> {
+pub fn get_acpi_tables() -> Arc<AcpiTables<KernelAcpiHandler>> {
     unsafe { kernel_sys::get_acpi_tables() }
 }
 

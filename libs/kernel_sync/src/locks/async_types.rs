@@ -1,16 +1,14 @@
-use crate::queues::waiter_queue::{WaitRegistration, WaiterQueue};
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::hint::spin_loop;
 use core::marker::PhantomData;
+use core::mem::forget;
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
-
-use core::mem;
-use core::sync::atomic::AtomicUsize;
+use crate::queues::waiter_queue::{WaitRegistration, WaiterQueue};
 
 #[repr(C)]
 pub struct AsyncMutex<T> {
@@ -97,7 +95,7 @@ impl<T> AsyncMutex<T> {
 
     pub async fn lock_owned(self: Arc<Self>) -> AsyncMutexOwnedGuard<T> {
         let g = self.lock().await;
-        mem::forget(g);
+        forget(g);
         AsyncMutexOwnedGuard { m: self }
     }
 }
@@ -323,13 +321,13 @@ impl<T> AsyncRwLock<T> {
 
     pub async fn read_owned(self: Arc<Self>) -> AsyncRwLockOwnedReadGuard<T> {
         let g = self.read().await;
-        mem::forget(g);
+        forget(g);
         AsyncRwLockOwnedReadGuard { l: self }
     }
 
     pub async fn write_owned(self: Arc<Self>) -> AsyncRwLockOwnedWriteGuard<T> {
         let g = self.write().await;
-        mem::forget(g);
+        forget(g);
         AsyncRwLockOwnedWriteGuard { l: self }
     }
 }

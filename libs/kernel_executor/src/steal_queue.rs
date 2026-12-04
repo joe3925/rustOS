@@ -1,4 +1,6 @@
 use alloc::boxed::Box;
+use core::array::from_fn;
+use core::ptr::eq;
 use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(any(loom, feature = "loom"))]
 use loom::cell::UnsafeCell;
@@ -52,7 +54,7 @@ impl<const N: usize> StealQueue<N> {
         Self {
             head: AtomicU64::new(0),
             tail: AtomicU32::new(0),
-            slots: Box::new(core::array::from_fn(|_| UnsafeCell::new(0))),
+            slots: Box::new(from_fn(|_| UnsafeCell::new(0))),
         }
     }
 
@@ -153,7 +155,7 @@ impl<const N: usize> StealQueue<N> {
     pub unsafe fn steal<const COPY_FIRST: bool>(&self, destination: Option<&Self>) -> Option<usize> {
         debug_assert!(!COPY_FIRST || destination.is_some());
         let tail = if let Some(target) = destination {
-            debug_assert!(!core::ptr::eq(self, target));
+            debug_assert!(!eq(self, target));
             let tail = target.tail.load(Ordering::Relaxed);
             let (steal, _) = unpack(target.head.load(Ordering::Acquire));
             if tail.wrapping_sub(steal) as usize > N / 2 {
@@ -208,8 +210,11 @@ impl<const N: usize> StealQueue<N> {
 
 #[cfg(all(test, not(any(loom, feature = "loom"))))]
 mod tests {
-    use super::*;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread::{spawn, yield_now};
+    use std::vec::Vec;
+    use super::*;
 
     #[test]
     fn order_overflow_and_counter_wrap() {
@@ -235,25 +240,25 @@ mod tests {
     fn owner_and_four_thieves_execute_every_id_once() {
         const TASKS: usize = 100_000;
         let q = Arc::new(StealQueue::<64>::new());
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thieves: std::vec::Vec<_> = (0..4)
+        let done = Arc::new(AtomicBool::new(false));
+        let thieves: Vec<_> = (0..4)
             .map(|_| {
                 let q = q.clone();
                 let done = done.clone();
-                std::thread::spawn(move || {
-                    let mut ids = std::vec::Vec::new();
+                spawn(move || {
+                    let mut ids = Vec::new();
                     while !done.load(Ordering::Acquire) || q.has_work() {
                         if let Some(id) = unsafe { q.steal::<false>(None) } {
                             ids.push(id);
                         } else {
-                            std::thread::yield_now();
+                            yield_now();
                         }
                     }
                     ids
                 })
             })
             .collect();
-        let mut ids = std::vec::Vec::new();
+        let mut ids = Vec::new();
         for id in 1..=TASKS {
             while !unsafe { q.push(id) } {
                 if let Some(id) = unsafe { q.pop() } {
@@ -274,27 +279,30 @@ mod tests {
             ids.extend(thief.join().unwrap());
         }
         ids.sort_unstable();
-        assert_eq!(ids, (1..=TASKS).collect::<std::vec::Vec<_>>());
+        assert_eq!(ids, (1..=TASKS).collect::<Vec<_>>());
     }
 }
 
 #[cfg(all(test, any(loom, feature = "loom")))]
 mod loom_tests {
+    use crate::sync::exhaustive_model;
+    use loom::sync::Arc;
+    use loom::thread::spawn;
+    use std::vec::Vec;
     use super::*;
-    use loom::{sync::Arc, thread};
 
     #[test]
     fn last_item_race() {
-        crate::sync::exhaustive_model(|| {
+        exhaustive_model(|| {
             let q = Arc::new(StealQueue::<2>::new());
             assert!(unsafe { q.push(1) });
             let other = q.clone();
-            let thief = thread::spawn(move || unsafe { [other.steal::<false>(None), other.steal::<false>(None)] });
+            let thief = spawn(move || unsafe { [other.steal::<false>(None), other.steal::<false>(None)] });
             let a = unsafe { q.pop() };
             assert!(unsafe { q.push(2) });
             let b = unsafe { q.pop() };
             let stolen = thief.join().unwrap();
-            let mut ids: std::vec::Vec<_> =
+            let mut ids: Vec<_> =
                 [a, b, stolen[0], stolen[1]].into_iter().flatten().collect();
             while let Some(id) = unsafe { q.pop() } {
                 ids.push(id);
@@ -306,18 +314,18 @@ mod loom_tests {
 
     #[test]
     fn slot_reuse_while_thief_reads() {
-        crate::sync::exhaustive_model(|| {
+        exhaustive_model(|| {
             let q = Arc::new(StealQueue::<2>::new());
             assert!(unsafe { q.push(1) });
             assert!(unsafe { q.push(2) });
             let other = q.clone();
-            let thief = thread::spawn(move || unsafe { [other.steal::<false>(None), other.steal::<false>(None)] });
+            let thief = spawn(move || unsafe { [other.steal::<false>(None), other.steal::<false>(None)] });
             let a = unsafe { q.pop() };
             // Reuse a ring slot while a thief may still be reading it.
             assert!(unsafe { q.push(3) });
             let b = unsafe { q.pop() };
             let stolen = thief.join().unwrap();
-            let mut ids: std::vec::Vec<_> =
+            let mut ids: Vec<_> =
                 [a, b, stolen[0], stolen[1]].into_iter().flatten().collect();
             while let Some(id) = unsafe { q.pop() } {
                 ids.push(id);

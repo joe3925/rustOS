@@ -1,28 +1,26 @@
-extern crate alloc;
-
-use crate::kernel_types::runtime::Stopwatch;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
-use core::pin::Pin;
+use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-pub use kernel_sync::completion::TaskOutcome;
-use kernel_sys::kernel_cycle_counter_frequency_hz;
+use crate::kernel_types::runtime::Stopwatch;
+use kernel_sys::{
+    kernel_block_on_context, kernel_cycle_counter_frequency_hz, kernel_spawn_blocking_raw,
+    kernel_spawn_detached_abi, kernel_spawn_joinable_abi, kernel_task_cancellation_guard,
+};
 use kernel_types::arch::{Platform, PlatformInfo};
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::runtime::{BlockOnContext, BlockOnThreadState, TaskCancellationGuard};
 use spin::Mutex;
 
-use kernel_sys::{
-    kernel_block_on_context, kernel_spawn_blocking_raw, kernel_spawn_detached_abi,
-    kernel_spawn_joinable_abi, try_steal_blocking_one as sys_try_steal_blocking_one,
-};
-use kernel_types::async_ffi::{AbiFuture, FutureExt};
-use kernel_types::runtime::{BlockOnContext, BlockOnThreadState};
+extern crate alloc;
 
-pub fn task_cancellation_guard() -> kernel_types::runtime::TaskCancellationGuard {
-    unsafe { kernel_sys::kernel_task_cancellation_guard() }
+pub use kernel_sync::completion::TaskOutcome;
+pub fn task_cancellation_guard() -> TaskCancellationGuard {
+    unsafe { kernel_task_cancellation_guard() }
 }
 
 /// Spawn an async task on the kernel executor (shared singleton in the kernel) and
@@ -66,7 +64,7 @@ impl Drop for BlockOnActiveGuard<'_> {
 }
 
 pub fn block_on<F: Future + Send>(future: F) -> F::Output {
-    let mut future = core::pin::pin!(future);
+    let mut future = pin!(future);
     let BlockOnContext { state, waker } = unsafe { kernel_block_on_context() };
 
     if !state.try_enter() {
@@ -193,7 +191,7 @@ where
 
 /// Best-effort steal of one blocking task from the kernel blocking pool.
 pub fn try_steal_blocking_one() -> bool {
-    unsafe { sys_try_steal_blocking_one() }
+    unsafe { kernel_sys::try_steal_blocking_one() }
 }
 
 #[inline(always)]

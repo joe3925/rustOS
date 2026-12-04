@@ -4,6 +4,18 @@
 //! live in separate modules. The capture implementation remains the owner of
 //! low-overhead span and sampling hooks used by drivers.
 
+#[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+use crate::platform::halt;
+#[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::psci_call;
+#[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+#[cfg(target_arch = "aarch64")]
+use crate::machine::machine_info;
+#[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+#[cfg(target_arch = "x86_64")]
+use x86_64::instructions::port::Port;
+
 #[cfg(feature = "kernel-bench")]
 mod boot_state;
 #[cfg(all(feature = "kernel-bench", feature = "kernel-correctness"))]
@@ -13,10 +25,16 @@ mod capture;
 mod correctness;
 #[cfg(feature = "kernel-bench")]
 mod heap;
+#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
+mod irq_wake;
+#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
+pub(crate) mod scheduler_wake;
 #[cfg(feature = "kernel-bench")]
 mod multi_file;
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 mod runner;
+#[cfg(feature = "kernel-bench")]
+mod scheduler;
 #[cfg(feature = "kernel-bench")]
 mod spawn;
 #[cfg(feature = "kernel-bench")]
@@ -40,16 +58,16 @@ pub use runner::{
 pub fn exit_benchmark_vm(success: bool) -> ! {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        let mut port = x86_64::instructions::port::Port::<u32>::new(0xf4);
+        let mut port = Port::<u32>::new(0xf4);
         port.write(if success { 0x10 } else { 0x11 });
     }
 
     #[cfg(target_arch = "aarch64")]
-    if let Some(conduit) = crate::machine::machine_info().cpu_topology().psci_conduit {
-        crate::arch::aarch64::psci_call(conduit, 0x8400_0008, 0, 0, 0);
+    if let Some(conduit) = machine_info().cpu_topology().psci_conduit {
+        psci_call(conduit, 0x8400_0008, 0, 0, 0);
     }
 
     loop {
-        crate::platform::halt();
+        halt();
     }
 }

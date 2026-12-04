@@ -1,4 +1,5 @@
 use alloc::string::String;
+use core::hint;
 
 pub type ThreadEntry = extern "C" fn(usize);
 
@@ -29,10 +30,6 @@ pub trait Platform: Sized + 'static {
     #[cfg_attr(irq_check, irq::forbidden)]
     fn park_current();
 
-    fn interrupts_enabled() -> bool;
-    fn disable_interrupts();
-    fn enable_interrupts();
-
     fn spawn_thread(name: String, entry: ThreadEntry, context: usize, cpu: usize);
 
     #[inline]
@@ -40,6 +37,6 @@ pub trait Platform: Sized + 'static {
 
     #[inline]
     fn spin_loop() {
-        core::hint::spin_loop();
+        hint::spin_loop();
     }
 }

@@ -1,23 +1,28 @@
-use alloc::{string::ToString, vec, vec::Vec};
+use alloc::{format, vec};
+use alloc::string::ToString;
+use alloc::vec::Vec;
 use core::hint::black_box;
-use kernel_types::{
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{
-        BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteDescriptor,
-        BenchSuiteStatus,
-    },
-    dma::{
-        IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc,
-        IoBufferBackingScratch,
-    },
-};
-
+use crate::platform::processor_count;
 use crate::structs::stopwatch::Stopwatch;
-
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{
+    BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteDescriptor, BenchSuiteStatus,
+};
+use kernel_types::dma::{
+    IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc, IoBufferBackingScratch,
+};
 use super::{
     bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_measure_with_tolerance,
-    capture::bench_c_drive_io_inner, task_batch::run_task_batch,
+    heap, spawn,
 };
+use super::boot_state::current_repetition;
+use super::capture::bench_c_drive_io_inner;
+use super::multi_file::multi_file_suite;
+use super::scheduler::{handoff, lifecycle};
+use super::scheduler::dispatch::suite;
+use super::task_batch::run_task_batch;
+#[cfg(target_arch = "x86_64")]
+use super::{irq_wake, scheduler_wake};
 
 /// Independent boots dominate confidence. More boots narrow uncertainty but increase CI time.
 /// Ten is the practical minimum for xtask's 99% model; 8–12 is the recommended range.
@@ -49,10 +54,47 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
     };
     vec![
         BenchSuiteDescriptor::new(
+            "scheduler.dispatch",
+            "Kernel thread yields, preemption, CPU balance, priorities, and domains",
+            vec!["scheduler".to_string()],
+            suite,
+        )
+        .with_independent_boots(INDEPENDENT_BOOTS),
+        BenchSuiteDescriptor::new(
+            "scheduler.handoff",
+            "Kernel thread wake round trips, wake contention, and domain migration",
+            vec!["scheduler".to_string()],
+            handoff::suite,
+        )
+        .with_independent_boots(INDEPENDENT_BOOTS),
+        BenchSuiteDescriptor::new(
+            "scheduler.lifecycle",
+            "Kernel thread construction, admission, first dispatch, and retirement",
+            vec!["scheduler".to_string()],
+            lifecycle::suite,
+        )
+        .with_independent_boots(INDEPENDENT_BOOTS),
+        #[cfg(target_arch = "x86_64")]
+        BenchSuiteDescriptor::new(
+            "scheduler.wake",
+            "IRQ return, parked wakes, nesting, and normal queue order",
+            vec!["irq".to_string(), "scheduler".to_string()],
+            scheduler_wake::suite,
+        )
+        .with_independent_boots(4),
+        #[cfg(target_arch = "x86_64")]
+        BenchSuiteDescriptor::new(
+            "irq.wake",
+            "APIC interrupt to shared IRQ waiter resume",
+            vec!["irq".to_string(), "executor".to_string()],
+            irq_wake::suite,
+        )
+        .with_independent_boots(5),
+        BenchSuiteDescriptor::new(
             "heap.mimalloc",
             "Parallel mimalloc allocation and free",
             vec!["ci".to_string(), "heap".to_string()],
-            super::heap::suite,
+            heap::suite,
         )
         .with_independent_boots(heap_boots),
         BenchSuiteDescriptor::new(
@@ -66,14 +108,14 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
             "executor.spawn",
             "Kernel executor spawn call cost",
             vec!["ci".to_string(), "executor".to_string()],
-            super::spawn::suite::<false>,
+            spawn::suite::<false>,
         )
         .with_independent_boots(INDEPENDENT_BOOTS),
         BenchSuiteDescriptor::new(
             "executor.spawn-latency",
             "Async spawn to first poll with one task in flight",
             vec!["ci".to_string(), "executor".to_string()],
-            super::spawn::suite::<true>,
+            spawn::suite::<true>,
         )
         .with_independent_boots(INDEPENDENT_BOOTS),
         BenchSuiteDescriptor::new(
@@ -87,7 +129,7 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
             "io.multi-file",
             "Concurrent file I/O on the kernel executor",
             vec!["io".to_string(), "concurrent".to_string()],
-            super::multi_file::multi_file_suite,
+            multi_file_suite,
         )
         .with_independent_boots(INDEPENDENT_BOOTS),
         BenchSuiteDescriptor::new(
@@ -115,7 +157,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStat
             Err(error) => {
                 bench_case_fail(
                     handle,
-                    alloc::format!("backing construction failed: {error:?}"),
+                    format!("backing construction failed: {error:?}"),
                 );
                 bench_case_end(handle);
                 return BenchSuiteStatus::Failed;
@@ -280,12 +322,12 @@ async fn executor_queue_stress(handle: BenchRunHandle) -> bool {
         return false;
     }
 
-    let task_count = QUEUE_TASKS_PER_CPU.saturating_mul(crate::platform::processor_count().max(1));
+    let task_count = QUEUE_TASKS_PER_CPU.saturating_mul(processor_count().max(1));
     let warmup = run_task_batch(task_count, queue_value).await;
     for (cpu, tasks) in warmup.cpu_tasks.into_iter().enumerate() {
         bench_measure(
             handle,
-            alloc::format!("warmup_tasks.cpu{cpu}"),
+            format!("warmup_tasks.cpu{cpu}"),
             tasks as f64,
             BenchMetricUnit::Count,
             BenchMetricDirection::Informational,
@@ -338,7 +380,7 @@ fn queue_value(value: u64) -> u64 {
 }
 extern "C" fn c_drive_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
     async move {
-        let repetition = super::boot_state::current_repetition().await;
+        let repetition = current_repetition().await;
         let seed = 0x2026_1104u64.wrapping_add(repetition as u64);
         let mib = 1024 * 1024;
         let gib = 1024 * mib;
@@ -370,11 +412,11 @@ extern "C" fn c_drive_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatu
                 return BenchSuiteStatus::Failed;
             };
             for result in results.sizes {
-                let size = alloc::format!("{}k", result.size_bytes / 1024);
+                let size = format!("{}k", result.size_bytes / 1024);
                 for value in result.write_ns_per_op {
                     bench_measure_with_tolerance(
                         handle,
-                        alloc::format!("write_ns_per_op.{size}"),
+                        format!("write_ns_per_op.{size}"),
                         value as f64,
                         BenchMetricUnit::Nanoseconds,
                         BenchMetricDirection::LowerIsBetter,
@@ -384,7 +426,7 @@ extern "C" fn c_drive_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatu
                 for value in result.read_ns_per_op {
                     bench_measure_with_tolerance(
                         handle,
-                        alloc::format!("read_ns_per_op.{size}"),
+                        format!("read_ns_per_op.{size}"),
                         value as f64,
                         BenchMetricUnit::Nanoseconds,
                         BenchMetricDirection::LowerIsBetter,

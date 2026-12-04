@@ -1,18 +1,18 @@
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use alloc::sync::Arc;
+use core::fmt;
 use core::cell::Cell;
+use core::fmt::{Debug, Formatter};
 use core::future::Future;
+use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, Ordering};
-
+use crate::scheduling::runtime::runtime::{KernelExecutorPlatform, yield_now};
+use crate::structs::executor_domain::UserExecutorDomain;
+use crate::structs::stopwatch::Stopwatch;
+use crate::sync_platform::{CompletionPort, CompletionPortPermit};
 use kernel_executor::global_async::ExecutorDomainId;
 use kernel_executor::runtime::runtime::try_spawn_to_port_in_executor_domain;
-use kernel_sync::completion::PortReserveError;
 use kernel_sync::channels::mpmc::TryRecvError;
-use kernel_sync::completion::{CompletionPermit, TaskCompletion, TaskOutcome};
-
-use crate::sync_platform::{CompletionPort as KernelCompletionPort, CompletionPortPermit};
-use crate::structs::executor_domain::UserExecutorDomain;
-
+use kernel_sync::completion::{CompletionPermit, PortReserveError, TaskCompletion, TaskOutcome};
 use super::io_request::request::{
     CompleteTransition, IO_STATUS_CANCELLED, IoOpcode, IoRequestOutput, IoRequestTable, KernelIoOp,
     RequestId, RequestTableError, UserIoCompletion, run_file_read, run_file_write,
@@ -27,7 +27,7 @@ pub struct CompletionQueue {
     pub flags: u64,
 
     request_table: IoRequestTable,
-    completion_port: Arc<KernelCompletionPort<UserIoCompletion>>,
+    completion_port: Arc<CompletionPort<UserIoCompletion>>,
     completion_chunk_capacity: usize,
     resizing_completion_port: AtomicBool,
     closed: AtomicBool,
@@ -51,8 +51,8 @@ impl Drop for DirectCompletionGuard {
     }
 }
 
-impl core::fmt::Debug for CompletionQueue {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for CompletionQueue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompletionQueue")
             .field("owner_pid", &self.owner_pid)
             .field("bound_executor_domain", &self.bound_executor_domain)
@@ -95,7 +95,7 @@ impl CompletionQueue {
             completion_capacity,
             flags,
             request_table: IoRequestTable::new(request_capacity),
-            completion_port: KernelCompletionPort::new(
+            completion_port: CompletionPort::new(
                 completion_capacity,
                 completion_chunk_capacity,
             ),
@@ -256,7 +256,7 @@ impl CompletionQueue {
             return 1 + self.poll_completions(&mut out[1..]);
         }
 
-        let timer = crate::structs::stopwatch::Stopwatch::start();
+        let timer = Stopwatch::start();
         loop {
             let count = self.poll_completions(out);
             if count != 0 {
@@ -266,7 +266,7 @@ impl CompletionQueue {
                 return 0;
             }
 
-            crate::scheduling::runtime::runtime::yield_now();
+            yield_now();
         }
     }
 
@@ -311,7 +311,7 @@ impl CompletionQueue {
                     .store(false, Ordering::Release);
                 result.map_err(|_| CompletionQueueError::CompletionQueueFull)?;
             } else {
-                core::hint::spin_loop();
+                spin_loop();
             }
         }
     }

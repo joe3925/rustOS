@@ -1,49 +1,43 @@
 #![no_std]
 #![no_main]
 
-extern crate alloc;
-
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    format,
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
-use core::{
-    marker::PhantomData,
-    panic::PanicInfo,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use alloc::format;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_api::{
     GLOBAL_CTRL_LINK, IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC,
-    IOCTL_MOUNTMGR_UNMOUNT,
-    device::{DevNode, DeviceInit, DeviceObject, DriverObject, open_public_protocol},
-    error::{
-        DriverErrorKind, ErrorKind, FileErrorKind, KernelError, RegistryErrorKind,
-        ResultErrorContext,
-    },
-    fs::{FsOpenParams, notify_label_published, notify_label_unpublished},
-    kernel_types::{
-        fs::{OpenFlags, Path},
-        io::{DeviceControlHandler, DeviceControlOp},
-        pnp::DeviceEvent,
-        protocol::volmgr::VolumeProtocol,
-        request::IoctlData,
-    },
-    pnp::{
-        DriverStep, io, pnp_add_class_listener, pnp_create_control_device_and_link,
-        pnp_create_device_symlink_top, pnp_create_symlink, pnp_remove_symlink,
-        pnp_set_preferred_function_driver,
-    },
-    reg::{self, switch_to_vfs_async},
-    request::{DeviceControl, Fs, FsOpen, FsPayload},
-    request_handler,
-    runtime::spawn_detached,
-    status::Data,
-    util::panic_common,
+    IOCTL_MOUNTMGR_UNMOUNT, error, println, request_handler,
 };
+use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, open_public_protocol};
+use kernel_api::error::{
+    DriverErrorKind, ErrorKind, FileErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
+    error_with_message,
+};
+use kernel_api::fs::{FsOpenParams, notify_label_published, notify_label_unpublished};
+use kernel_api::kernel_types::fs::{OpenFlags, Path};
+use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
+use kernel_api::kernel_types::pnp::DeviceEvent;
+use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
+use kernel_api::kernel_types::request::IoctlData;
+use kernel_api::pnp::{
+    DriverStep, pnp_add_class_listener, pnp_create_control_device_and_link,
+    pnp_create_device_symlink_top, pnp_create_symlink, pnp_remove_symlink,
+    pnp_set_preferred_function_driver,
+};
+use kernel_api::pnp::io::{resolve_target, send_down_stack};
+use kernel_api::reg::{create_key, get_value, set_value, switch_to_vfs_async};
+use kernel_api::request::{DeviceControl, Fs, FsOpen, FsPayload};
+use kernel_api::runtime::spawn_detached;
+use kernel_api::status::Data;
+use kernel_api::util::panic_common;
 use spin::RwLock;
+
+extern crate alloc;
 
 const MOD_NAME: &str = env!("CARGO_PKG_NAME");
 const DRIVE_LETTERS_KEY: &str = "SYSTEM/CurrentControlSet/MountMgr/DriveLetters";
@@ -74,7 +68,7 @@ impl DeviceControlHandler for MountMgrControl {
     async fn handler(
         _device: &Arc<DeviceObject>,
         request: &mut DeviceControl<'_>,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
+    ) -> Result<DriverStep, KernelError> {
         match request.code {
             IOCTL_MOUNTMGR_QUERY => {
                 request.set_data(IoctlData::from_t::<Vec<u8>>(status_blob()));
@@ -88,11 +82,11 @@ impl DeviceControlHandler for MountMgrControl {
                 assign_all_labels().await;
                 Ok(DriverStep::Complete)
             }
-            IOCTL_MOUNTMGR_UNMOUNT => Err(kernel_api::error::error(
-                kernel_api::error::DriverErrorKind::NotImplemented,
+            IOCTL_MOUNTMGR_UNMOUNT => Err(error::error(
+                DriverErrorKind::NotImplemented,
             )),
-            _ => Err(kernel_api::error::error(
-                kernel_api::error::DriverErrorKind::NotImplemented,
+            _ => Err(error::error(
+                DriverErrorKind::NotImplemented,
             )),
         }
     }
@@ -106,7 +100,7 @@ extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &A
             DeviceEvent::Created | DeviceEvent::Failed => Ok(()),
         };
         if let Err(error) = result {
-            kernel_api::println!("mountmgr volume event failed: {error}");
+            println!("mountmgr volume event failed: {error}");
         }
     });
 }
@@ -114,7 +108,7 @@ extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &A
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(
     _driver: &Arc<DriverObject>,
-) -> Result<(), kernel_api::error::KernelError> {
+) -> Result<(), KernelError> {
     let mut init = DeviceInit::new();
     init.ops.register::<DeviceControlOp, MountMgrControl>();
     let control = pnp_create_control_device_and_link(
@@ -131,7 +125,7 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
         return Ok(());
     }
     let protocol = open_public_protocol::<VolumeProtocol>(&node).map_err(|kind| {
-        kernel_api::error::error_with_message(
+        error_with_message(
             kind,
             format_args!("opening volume protocol for `{}`", node.instance_path),
         )
@@ -150,7 +144,7 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
     }
 
     let stable_id = guid_id(&entry.unique_partition_guid);
-    let stable_link = alloc::format!("\\GLOBAL\\Volumes\\{stable_id}");
+    let stable_link = format!("\\GLOBAL\\Volumes\\{stable_id}");
     let driver_name = node
         .stack
         .read()
@@ -159,7 +153,7 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
         .map(|layer| layer.driver.driver_name.clone())
         .unwrap_or_default();
     if driver_name.is_empty() {
-        return Err(kernel_api::error::error_with_message(
+        return Err(error_with_message(
             DriverErrorKind::DeviceError,
             format_args!("volume `{}` has no function driver", node.instance_path),
         ));
@@ -167,7 +161,7 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
 
     pnp_create_device_symlink_top(node.instance_path.clone(), stable_link.clone()).map_err(
         |error| {
-            kernel_api::error::error_with_message(
+            error_with_message(
                 DriverErrorKind::DeviceError,
                 format_args!("publishing stable volume link `{stable_link}` failed: {error:?}"),
             )
@@ -232,7 +226,7 @@ fn start_boot_probe(instance_path: String, stable_id: String, stable_link: Strin
         {
             Ok(found) => found,
             Err(error) => {
-                kernel_api::println!("mountmgr boot-volume probe failed: {error}");
+                println!("mountmgr boot-volume probe failed: {error}");
                 return;
             }
         };
@@ -267,17 +261,17 @@ async fn fs_check_open(volume_link: &str, path: &str) -> Result<bool, KernelErro
             _marker: PhantomData,
         },
     };
-    let Some(target) = io::resolve_target(volume_link) else {
-        return Err(kernel_api::error::error_with_message(
+    let Some(target) = resolve_target(volume_link) else {
+        return Err(error_with_message(
             DriverErrorKind::NoSuchDevice,
             format_args!("volume target `{volume_link}` could not be resolved"),
         ));
     };
-    io::send_down_stack(target, &mut request)
+    send_down_stack(target, &mut request)
         .await
         .with_context(|| format!("probing `{path}` on `{volume_link}`"))?;
     let result = request.payload.result.ok_or_else(|| {
-        kernel_api::error::error_with_message(
+        error_with_message(
             DriverErrorKind::DeviceError,
             format_args!("filesystem probe for `{path}` completed without a result"),
         )
@@ -295,7 +289,7 @@ async fn assign_all_labels() {
     let instances: Vec<_> = MOUNTED.read().keys().cloned().collect();
     for instance in instances {
         if let Err(error) = assign_label(&instance, false).await {
-            kernel_api::println!("mountmgr failed to assign label to `{instance}`: {error}");
+            println!("mountmgr failed to assign label to `{instance}`: {error}");
         }
     }
 }
@@ -331,7 +325,7 @@ async fn assign_specific_label(
     stable_id: &str,
     stable_link: &str,
 ) -> Result<(), KernelError> {
-    let label = alloc::format!("{}:", letter.to_ascii_uppercase());
+    let label = format!("{}:", letter.to_ascii_uppercase());
     write_preferred_label(stable_id, &label).await?;
     publish_label(&label, stable_id, stable_link)?;
     if let Some(volume) = MOUNTED.write().get_mut(instance_path) {
@@ -341,7 +335,7 @@ async fn assign_specific_label(
 }
 
 async fn read_preferred_label(stable_id: &str) -> Option<String> {
-    reg::get_value(DRIVE_LETTERS_KEY, stable_id)
+    get_value(DRIVE_LETTERS_KEY, stable_id)
         .await
         .and_then(|value| match value {
             Data::Str(label) if !label.is_empty() => Some(label),
@@ -351,13 +345,13 @@ async fn read_preferred_label(stable_id: &str) -> Option<String> {
 
 async fn write_preferred_label(stable_id: &str, label: &str) -> Result<(), KernelError> {
     create_registry_key_if_missing(DRIVE_LETTERS_KEY).await?;
-    reg::set_value(DRIVE_LETTERS_KEY, stable_id, Data::Str(label.to_string())).await
+    set_value(DRIVE_LETTERS_KEY, stable_id, Data::Str(label.to_string())).await
 }
 
 fn find_free_label(allow_c: bool) -> Option<String> {
     let labels = PUBLISHED_LABELS.read();
     for letter in if allow_c { b'C' } else { b'D' }..=b'Z' {
-        let label = alloc::format!("{}:", letter as char);
+        let label = format!("{}:", letter as char);
         if !labels.contains_key(&label) {
             return Some(label);
         }
@@ -370,7 +364,7 @@ fn is_label_published(label: &str) -> bool {
 }
 
 async fn create_registry_key_if_missing(path: &str) -> Result<(), KernelError> {
-    match reg::create_key(path).await {
+    match create_key(path).await {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::Registry(RegistryErrorKind::KeyAlreadyExists) => {
             Ok(())
@@ -382,7 +376,7 @@ async fn create_registry_key_if_missing(path: &str) -> Result<(), KernelError> {
 fn remove_symlink_if_present(path: String) -> Result<(), KernelError> {
     match pnp_remove_symlink(path.clone()) {
         Ok(()) | Err(DriverErrorKind::NoSuchDevice) => Ok(()),
-        Err(kind) => Err(kernel_api::error::error_with_message(
+        Err(kind) => Err(error_with_message(
             kind,
             format_args!("removing symlink `{path}`"),
         )),
@@ -391,18 +385,18 @@ fn remove_symlink_if_present(path: String) -> Result<(), KernelError> {
 
 fn publish_label(label: &str, stable_id: &str, stable_link: &str) -> Result<(), KernelError> {
     let letter = label.chars().next().unwrap_or('?');
-    let plain = alloc::format!("\\GLOBAL\\StorageDevices\\{letter}");
-    let colon = alloc::format!("\\GLOBAL\\StorageDevices\\{letter}:");
+    let plain = format!("\\GLOBAL\\StorageDevices\\{letter}");
+    let colon = format!("\\GLOBAL\\StorageDevices\\{letter}:");
     remove_symlink_if_present(plain.clone())?;
     remove_symlink_if_present(colon.clone())?;
     pnp_create_symlink(plain.clone(), stable_link.to_string()).map_err(|error| {
-        kernel_api::error::error_with_message(
+        error_with_message(
             DriverErrorKind::DeviceError,
             format_args!("publishing symlink `{plain}` failed: {error:?}"),
         )
     })?;
     pnp_create_symlink(colon.clone(), stable_link.to_string()).map_err(|error| {
-        kernel_api::error::error_with_message(
+        error_with_message(
             DriverErrorKind::DeviceError,
             format_args!("publishing symlink `{colon}` failed: {error:?}"),
         )
@@ -416,8 +410,8 @@ fn publish_label(label: &str, stable_id: &str, stable_link: &str) -> Result<(), 
 
 fn unpublish_label(label: &str) -> Result<(), KernelError> {
     let letter = label.chars().next().unwrap_or('?');
-    remove_symlink_if_present(alloc::format!("\\GLOBAL\\StorageDevices\\{letter}"))?;
-    remove_symlink_if_present(alloc::format!("\\GLOBAL\\StorageDevices\\{letter}:"))?;
+    remove_symlink_if_present(format!("\\GLOBAL\\StorageDevices\\{letter}"))?;
+    remove_symlink_if_present(format!("\\GLOBAL\\StorageDevices\\{letter}:"))?;
     PUBLISHED_LABELS.write().remove(label);
     notify_label_unpublished(label);
     Ok(())
@@ -430,7 +424,7 @@ fn status_blob() -> Vec<u8> {
         if !output.is_empty() {
             output.push('\n');
         }
-        output.push_str(&alloc::format!(
+        output.push_str(&format!(
             "{};{};{};{}",
             volume.instance_path,
             volume.stable_id,

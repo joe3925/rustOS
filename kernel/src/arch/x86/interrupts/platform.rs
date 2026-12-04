@@ -1,38 +1,88 @@
+use alloc::boxed::Box;
+use core::arch::asm;
+use core::ptr::copy_nonoverlapping;
+use core::sync::atomic::Ordering;
+use crate::arch::x86::cpu::{
+    current_is_in_interrupt, current_is_in_interrupt_atomic, current_percpu, platform_cpu_id,
+};
+use crate::arch::x86::idt::table::{IDT, IRQ_VECTOR_STUBS};
+use crate::arch::x86::interrupts::vectors;
+use crate::arch::x86::interrupts::vectors::{
+    SCHED_IPI_VECTOR, SYSCALL_VECTOR, TIMER_VECTOR, TLB_FLUSH_VECTOR,
+};
+use crate::arch::x86::platform::X86Platform;
+use crate::platform::InterruptPlatform;
+use crate::structs::per_cpu::PERCPU_IS_IN_INTERRUPT_OFF;
 use kernel_types::irq::{
     HardwareInterruptId, MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
     MsiBindingRequest, MsiMessage, PlatformCpuId,
 };
-use x86_64::structures::idt::InterruptStackFrame;
-
-use crate::platform::InterruptPlatform;
-
-use crate::arch::x86::cpu::{current_is_in_interrupt, current_is_in_interrupt_atomic, platform_cpu_id};
-use crate::arch::x86::platform::X86Platform;
-
 use super::apic::controller::APIC;
-use super::apic::local::{IpiDest, IpiKind, LocalApic, send_eoi};
+use super::apic::local::{IpiDest, IpiKind, LAPIC, LocalApic};
+use super::entry::{EntryOptions, EntryStack, InterruptCompletion};
+use x86_64::VirtAddr;
+use x86_64::instructions::interrupts::{are_enabled, disable, enable, enable_and_hlt};
+use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 impl InterruptPlatform for X86Platform {
     type InterruptFrame = InterruptStackFrame;
+    type InterruptEntryOptions = EntryOptions;
 
-    const DYNAMIC_VECTOR_START: u8 = crate::arch::x86::idt::table::DYNAMIC_VECTOR_START;
-    const DYNAMIC_VECTOR_END: u8 = crate::arch::x86::idt::table::DYNAMIC_VECTOR_END;
+    #[inline(never)]
+    fn configure_local_interrupt_entry(interrupt_id: u32, options: &EntryOptions) {
+
+        let vector = u8::try_from(interrupt_id).expect("invalid x86 interrupt vector");
+        assert!(vector >= 32, "cannot register an IRQ on an exception vector");
+        if let EntryStack::Ist(index) = options.stack {
+            assert!(index < 7, "invalid interrupt stack index");
+        }
+        let variant = usize::from(matches!(options.stack, EntryStack::Ist(_)))
+            + 2 * usize::from(matches!(options.completion, InterruptCompletion::None));
+        let stub = IRQ_VECTOR_STUBS[vector as usize - 32][variant];
+        assert!(!Self::interrupts_enabled());
+        let cpu = current_percpu();
+        let mut table = cpu.interrupt_table.load(Ordering::Relaxed);
+        let first = table.is_null();
+        unsafe {
+            if first {
+                let mut allocation = Box::<InterruptDescriptorTable>::new_uninit();
+                copy_nonoverlapping(
+                    IDT.get().expect("IDT is not initialized"),
+                    allocation.as_mut_ptr(),
+                    1,
+                );
+                table = Box::into_raw(allocation.assume_init());
+                cpu.interrupt_table.store(table, Ordering::Release);
+            }
+            let gate = (&mut *table)[vector]
+                .set_handler_addr(VirtAddr::new(stub as *const () as u64));
+            if let EntryStack::Ist(index) = options.stack {
+                gate.set_stack_index(index);
+            }
+            if first {
+                (&*table).load_unsafe();
+            }
+        }
+    }
+
+    const DYNAMIC_VECTOR_START: u8 = vectors::DYNAMIC_VECTOR_START;
+    const DYNAMIC_VECTOR_END: u8 = vectors::DYNAMIC_VECTOR_END;
 
     fn scheduler_ipi_vector() -> u8 {
-        crate::arch::x86::idt::table::SCHED_IPI_VECTOR
+        SCHED_IPI_VECTOR
     }
 
     fn timer_interrupt_vector() -> u8 {
-        crate::arch::x86::idt::table::TIMER_VECTOR
+        TIMER_VECTOR
     }
 
     fn tlb_shootdown_vector() -> u8 {
-        crate::arch::x86::idt::table::TLB_FLUSH_VECTOR
+        TLB_FLUSH_VECTOR
     }
 
     fn interrupts_enabled() -> bool {
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-        unsafe { x86_64::instructions::interrupts::are_enabled() }
+        unsafe { are_enabled() }
     }
 
     fn current_is_in_interrupt() -> bool {
@@ -41,12 +91,12 @@ impl InterruptPlatform for X86Platform {
 
     fn disable_interrupts() {
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-        unsafe { x86_64::instructions::interrupts::disable() };
+        unsafe { disable() };
     }
 
     fn enable_interrupts() {
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-        unsafe { x86_64::instructions::interrupts::enable() };
+        unsafe { enable() };
     }
 
     fn with_interrupts_disabled<T>(f: impl FnOnce() -> T) -> T {
@@ -63,11 +113,7 @@ impl InterruptPlatform for X86Platform {
 
     fn enable_interrupts_and_halt() {
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-        unsafe { x86_64::instructions::interrupts::enable_and_hlt() };
-    }
-
-    fn end_interrupt(_vector: u8) {
-        send_eoi();
+        unsafe { enable_and_hlt() };
     }
 
     fn send_ipi(target_platform_cpu_id: PlatformCpuId, vector: u8) -> bool {
@@ -75,30 +121,9 @@ impl InterruptPlatform for X86Platform {
             return false;
         }
 
-        let in_interrupt =
-            current_is_in_interrupt_atomic().load(core::sync::atomic::Ordering::Acquire);
-
-        if in_interrupt {
-            let Some(apic) = APIC.try_lock() else {
-                return false;
-            };
-
-            if let Some(apic) = apic.as_ref() {
-                unsafe {
-                    apic.lapic.send_ipi(
-                        IpiDest::ApicId(target_platform_cpu_id as u8),
-                        IpiKind::Fixed { vector },
-                    );
-                }
-                return true;
-            }
-
-            return false;
-        }
-
         unsafe {
-            if let Some(apic) = APIC.lock().as_ref() {
-                apic.lapic.send_ipi(
+            if let Some(lapic) = LAPIC.get() {
+                lapic.send_ipi(
                     IpiDest::ApicId(target_platform_cpu_id as u8),
                     IpiKind::Fixed { vector },
                 );
@@ -111,8 +136,8 @@ impl InterruptPlatform for X86Platform {
 
     fn broadcast_panic_stop() {
         unsafe {
-            if let Some(apic) = APIC.lock().as_ref() {
-                apic.lapic.send_ipi(IpiDest::AllExcludingSelf, IpiKind::Nmi);
+            if let Some(lapic) = LAPIC.get() {
+                lapic.send_ipi(IpiDest::AllExcludingSelf, IpiKind::Nmi);
             }
         }
     }
@@ -142,22 +167,28 @@ impl InterruptPlatform for X86Platform {
     fn unbind_msi(_vector: u8) {}
 
     fn is_reserved_vector(vector: u8) -> bool {
-        vector == crate::arch::x86::idt::table::SYSCALL_VECTOR
+        vector == SYSCALL_VECTOR
     }
 
-    fn bind_wired_interrupt(source: HardwareInterruptId, interrupt_id: u32) -> bool {
+    fn bind_wired_interrupt(
+        source: HardwareInterruptId,
+        interrupt_id: u32,
+        target: PlatformCpuId,
+    ) -> bool {
         let Ok(vector) = u8::try_from(interrupt_id) else {
             return false;
         };
-        let guard = APIC.lock();
-        let Some(apic) = guard.as_ref() else {
+        let Ok(destination) = u8::try_from(target) else {
             return false;
         };
-        apic.bind_wired_interrupt(source.0, vector, platform_cpu_id())
+        let Some(apic) = APIC.get() else {
+            return false;
+        };
+        apic.bind_wired_interrupt(source.0, vector, destination)
     }
 
     fn unbind_wired_interrupt(source: HardwareInterruptId) {
-        if let Some(apic) = APIC.lock().as_ref() {
+        if let Some(apic) = APIC.get() {
             apic.unbind_wired_interrupt(source.0);
         }
     }
@@ -167,12 +198,22 @@ impl InterruptPlatform for X86Platform {
     }
 
     fn enter_interrupt() -> bool {
-        current_is_in_interrupt_atomic().swap(true, core::sync::atomic::Ordering::AcqRel)
+        let mut previous = 1u8;
+        #[cfg_attr(irq_check, irq::trusted(unsafe))]
+        unsafe {
+            asm!(
+                "xchg {previous}, byte ptr gs:[{offset}]",
+                previous = inout(reg_byte) previous,
+                offset = const PERCPU_IS_IN_INTERRUPT_OFF,
+                options(nostack, preserves_flags),
+            );
+        }
+        previous != 0
     }
 
     fn leave_interrupt(was_in_interrupt: bool) {
         if !was_in_interrupt {
-            current_is_in_interrupt_atomic().store(false, core::sync::atomic::Ordering::Release);
+            current_is_in_interrupt_atomic().store(false, Ordering::Release);
         }
     }
 }

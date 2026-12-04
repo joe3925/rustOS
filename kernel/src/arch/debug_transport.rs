@@ -1,5 +1,7 @@
+use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
+use crate::debug_metadata::host_hello_received;
+use crate::platform::current_is_in_interrupt;
 use spin::Mutex;
 
 const META_PREFIX: &[u8] = b"\x1eRUSTOS_META ";
@@ -94,7 +96,7 @@ pub fn poll_rx_once(mut read_byte: impl FnMut() -> Option<u8>) {
     if !INITIALIZED.load(Ordering::Acquire) || !RX_CONTEXT_READY.load(Ordering::Acquire) {
         return;
     }
-    if crate::platform::current_is_in_interrupt() {
+    if current_is_in_interrupt() {
         return;
     }
     let mut hello_received = false;
@@ -122,7 +124,7 @@ pub fn poll_rx_once(mut read_byte: impl FnMut() -> Option<u8>) {
         LAST_READY_MODULE.fetch_max(highest_ready, Ordering::AcqRel);
     }
     if hello_received {
-        crate::debug_metadata::host_hello_received();
+        host_hello_received();
     }
 }
 
@@ -141,11 +143,11 @@ pub fn sync_debug_module_load(module_id: u32, mut poll: impl FnMut()) {
     if !RX_CONTEXT_READY.load(Ordering::Acquire) {
         return;
     }
-    if crate::platform::current_is_in_interrupt() {
+    if current_is_in_interrupt() {
         return;
     }
     while LAST_READY_MODULE.load(Ordering::Acquire) < module_id {
         poll();
-        core::hint::spin_loop();
+        spin_loop();
     }
 }

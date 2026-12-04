@@ -1,15 +1,13 @@
 use core::cell::UnsafeCell;
+use core::cmp::{max, min};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
-
+use crate::platform::PageTableFrameAllocator;
+use spin::RwLock;
+use crate::util::boot_info;
 use kernel_abi::{MemoryRegion, MemoryRegionKind};
 use kernel_types::arch::PhysAddr;
-use crate::sync_platform::IrqSafeRwLock;
 use kernel_types::state_map::AtomicStateMap;
-
-use crate::platform::PageTableFrameAllocator;
-use crate::util::boot_info;
-
 use super::frame_bitmap::{
     BitmapResizeError, FrameBitmap, RuntimeFrameBitmap, bit_is_set,
     bitmap_layout_for_physical_coverage, build_memory_bitmap, clear_range, clear_unused_tail_bits,
@@ -20,14 +18,15 @@ use super::frame_bitmap::{
 };
 use super::layout::base_page_size;
 use super::types::MappingSize;
+use super::zero::{wake_zero_page_worker, zero_physical_frame};
 
 const WORD_BITS: usize = u64::BITS as usize;
 const RUNTIME_BITMAP_EMPTY: usize = 0;
 const RUNTIME_BITMAP_INITIALIZING: usize = 1;
 const RUNTIME_BITMAP_READY: usize = 2;
 
-static MEMORY_BITMAP: IrqSafeRwLock<FrameBitmap> = IrqSafeRwLock::new(FrameBitmap::new());
-static RECLAIMED_MEMORY_BITMAP: IrqSafeRwLock<FrameBitmap> = IrqSafeRwLock::new(FrameBitmap::new());
+static MEMORY_BITMAP: RwLock<FrameBitmap> = RwLock::new(FrameBitmap::new());
+static RECLAIMED_MEMORY_BITMAP: RwLock<FrameBitmap> = RwLock::new(FrameBitmap::new());
 static RUNTIME_MEMORY_BITMAP: RuntimeBitmapSlot = RuntimeBitmapSlot::new();
 
 static USED_MEMORY_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -112,7 +111,7 @@ impl KernelFrameAllocator {
     pub fn allocate_zeroed_base_frame() -> Option<PhysAddr> {
         let Some(state) = RUNTIME_MEMORY_BITMAP.get() else {
             let phys = allocate_base_frame_boot()?;
-            if super::zero::zero_physical_frame(phys).is_err() {
+            if zero_physical_frame(phys).is_err() {
                 free_mapping_frame_boot(
                     phys,
                     MappingSize {
@@ -125,23 +124,24 @@ impl KernelFrameAllocator {
         };
         let runtime = &state.memory;
 
-        if let Some(frame) = runtime.alloc_zeroed_frame() {
+        let claim = runtime.claim_frame(true)?;
+        let frame = claim.frame;
+        if claim.was_zeroed {
             return finish_runtime_frame_allocation(runtime, frame);
         }
 
-        let frame = runtime.alloc_dirty_frame()?;
         let phys = match checked_frame_phys(frame, cached_frame_size()) {
             Some(phys) => PhysAddr::new(phys),
             None => {
                 unsafe { runtime.free_frame(frame) };
-                super::zero::wake_zero_page_worker();
+                wake_zero_page_worker();
                 return None;
             }
         };
 
-        if super::zero::zero_physical_frame(phys).is_err() {
+        if zero_physical_frame(phys).is_err() {
             unsafe { runtime.free_frame(frame) };
-            super::zero::wake_zero_page_worker();
+            wake_zero_page_worker();
             return None;
         }
 
@@ -159,13 +159,13 @@ impl KernelFrameAllocator {
         };
         let Some(phys) = checked_frame_phys(frame, cached_frame_size()) else {
             unsafe { runtime.free_frame(frame) };
-            super::zero::wake_zero_page_worker();
+            wake_zero_page_worker();
             return false;
         };
 
-        if super::zero::zero_physical_frame(PhysAddr::new(phys)).is_err() {
+        if zero_physical_frame(PhysAddr::new(phys)).is_err() {
             unsafe { runtime.free_frame(frame) };
-            super::zero::wake_zero_page_worker();
+            wake_zero_page_worker();
             return false;
         }
 
@@ -286,10 +286,10 @@ pub fn init_from_memory_regions(memory_regions: &[MemoryRegion]) {
         let end_frame = region.end / frame_size;
 
         let start_frame = usize::try_from(start_frame)
-            .map(|v| core::cmp::min(v, max_frames))
+            .map(|v| min(v, max_frames))
             .unwrap_or(max_frames);
         let end_frame = usize::try_from(end_frame)
-            .map(|v| core::cmp::min(v, max_frames))
+            .map(|v| min(v, max_frames))
             .unwrap_or(max_frames);
 
         if end_frame > start_frame {
@@ -298,7 +298,7 @@ pub fn init_from_memory_regions(memory_regions: &[MemoryRegion]) {
     }
 
     if low_frames != 0 {
-        set_range(bm.as_mut_slice(), 0, core::cmp::min(low_frames, max_frames));
+        set_range(bm.as_mut_slice(), 0, min(low_frames, max_frames));
     }
 
     mark_unused_tail_bits_allocated(bm.as_mut_slice(), max_frames);
@@ -377,7 +377,7 @@ pub fn resize_bitmap_for_ram(total_ram_bytes: u64) -> Result<(), BitmapResizeErr
             return Err(BitmapResizeError::AllocatedFramesWouldBeTruncated);
         }
 
-        let common_frames = core::cmp::min(bm.frame_capacity(), new_frames);
+        let common_frames = min(bm.frame_capacity(), new_frames);
 
         preserve_set_bits_limited(new_bitmap.as_mut_slice(), bm.as_slice(), common_frames);
         preserve_reclaimed_free_bits_limited(
@@ -388,7 +388,7 @@ pub fn resize_bitmap_for_ram(total_ram_bytes: u64) -> Result<(), BitmapResizeErr
         );
         mark_unused_tail_bits_allocated(new_bitmap.as_mut_slice(), new_frames);
 
-        let common_reclaimed_frames = core::cmp::min(reclaimed.frame_capacity(), new_frames);
+        let common_reclaimed_frames = min(reclaimed.frame_capacity(), new_frames);
         for word_index in 0..common_reclaimed_frames.div_ceil(WORD_BITS) {
             let remaining = common_reclaimed_frames - word_index * WORD_BITS;
             let mask = if remaining >= WORD_BITS {
@@ -444,7 +444,6 @@ fn finish_runtime_frame_allocation(runtime: &RuntimeFrameBitmap, frame: usize) -
     Some(PhysAddr::new(phys))
 }
 
-/// wait free if count = 1
 fn allocate_contiguous_frames_aligned_runtime(
     runtime: &RuntimeFrameBitmap,
     frame_count: usize,
@@ -492,7 +491,7 @@ fn free_mapping_frame_runtime(runtime: &RuntimeFrameBitmap, base: PhysAddr, size
         len.saturating_mul(cached_frame_size() as usize),
         Ordering::Relaxed,
     );
-    super::zero::wake_zero_page_worker();
+    wake_zero_page_worker();
 }
 
 fn release_reserved_mapping_frame_runtime(
@@ -549,7 +548,7 @@ fn release_reserved_mapping_frame_runtime(
     }
 
     unsafe { runtime.free_contiguous_frames(base_idx, len) };
-    super::zero::wake_zero_page_worker();
+    wake_zero_page_worker();
 }
 
 fn allocate_base_frame_boot() -> Option<PhysAddr> {
@@ -635,7 +634,7 @@ fn allocate_contiguous_frames_aligned_boot(
                 break;
             }
 
-            let min_idx = core::cmp::max(raw_idx, low_frames);
+            let min_idx = max(raw_idx, low_frames);
             let start_idx = align_frame_index(min_idx, align_frames)?;
             if start_idx >= total_frames {
                 break;

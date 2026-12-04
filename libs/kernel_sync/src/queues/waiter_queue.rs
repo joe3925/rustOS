@@ -3,9 +3,9 @@ use core::hint::spin_loop;
 use core::marker::PhantomPinned;
 use core::ops::Deref;
 use core::pin::Pin;
-use core::ptr;
+use core::ptr::{from_mut, null_mut, with_exposed_provenance_mut};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
 use core::sync::atomic::Ordering::SeqCst;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize};
 use core::task::Waker;
 use portable_atomic::AtomicU128;
 
@@ -29,7 +29,7 @@ const ACTIVE: u8 = 1;
 const DIRTY: u8 = 2;
 
 fn link_pointer(value: u128) -> *mut RawWaiterNode {
-    ptr::with_exposed_provenance_mut(value as u64 as usize)
+    with_exposed_provenance_mut(value as u64 as usize)
 }
 
 struct CountedLink(AtomicU128);
@@ -149,7 +149,7 @@ impl<'a> EditClaims<'a> {
             queue,
             head: false,
             tail: false,
-            nodes: [ptr::null_mut(); 3],
+            nodes: [null_mut(); 3],
             count: 0,
         };
         if head {
@@ -275,7 +275,7 @@ struct NotificationOwner<'a> {
 impl Drop for NotificationOwner<'_> {
     fn drop(&mut self) {
         if self.active {
-            self.queue.notifier_hazard.store(ptr::null_mut(), SeqCst);
+            self.queue.notifier_hazard.store(null_mut(), SeqCst);
             self.queue.notification_control.fetch_and(!ACTIVE, SeqCst);
         }
     }
@@ -288,7 +288,7 @@ impl RawWaiterQueue {
             tail: CountedLink::new(),
             head_edit: AtomicBool::new(false),
             tail_edit: AtomicBool::new(false),
-            notifier_hazard: AtomicPtr::new(ptr::null_mut()),
+            notifier_hazard: AtomicPtr::new(null_mut()),
             notification_control: AtomicU8::new(0),
             pending_one: AtomicUsize::new(0),
             broadcast_until: AtomicU64::new(0),
@@ -317,7 +317,7 @@ impl RawWaiterQueue {
         node.prev.0.store(END, SeqCst);
         node.next.0.store(END, SeqCst);
         node.meta.store(LOCAL, SeqCst);
-        let node_ptr = ptr::from_mut(node);
+        let node_ptr = from_mut(node);
 
         loop {
             let tail_ref = match self.tail.acquire() {
@@ -329,11 +329,11 @@ impl RawWaiterQueue {
             };
             let tail = tail_ref
                 .as_ref()
-                .map_or(ptr::null_mut(), |value| value.node);
+                .map_or(null_mut(), |value| value.node);
             let Some(claims) = (unsafe {
                 EditClaims::acquire(
                     self,
-                    [node_ptr, tail, ptr::null_mut()],
+                    [node_ptr, tail, null_mut()],
                     tail.is_null(),
                     true,
                 )
@@ -344,9 +344,9 @@ impl RawWaiterQueue {
             };
             let valid = self.tail.matches(tail)
                 && if tail.is_null() {
-                    self.head.matches(ptr::null_mut())
+                    self.head.matches(null_mut())
                 } else {
-                    unsafe { (*tail).next.matches(ptr::null_mut()) }
+                    unsafe { (*tail).next.matches(null_mut()) }
                 };
             if !valid {
                 drop(claims);
@@ -397,7 +397,7 @@ impl RawWaiterQueue {
         if phase == LOCAL || phase == DETACHED {
             return false;
         }
-        let node_ptr = ptr::from_mut(node);
+        let node_ptr = from_mut(node);
         loop {
             let prev_ref = match node.prev.acquire() {
                 Ok(value) => value,
@@ -416,10 +416,10 @@ impl RawWaiterQueue {
             };
             let prev = prev_ref
                 .as_ref()
-                .map_or(ptr::null_mut(), |value| value.node);
+                .map_or(null_mut(), |value| value.node);
             let next = next_ref
                 .as_ref()
-                .map_or(ptr::null_mut(), |value| value.node);
+                .map_or(null_mut(), |value| value.node);
             let Some(claims) = (unsafe {
                 EditClaims::acquire(self, [node_ptr, prev, next], prev.is_null(), next.is_null())
             }) else {
@@ -476,8 +476,8 @@ impl RawWaiterQueue {
             unsafe {
                 left.commit(next, false);
                 right.commit(prev, false);
-                node.prev.commit(ptr::null_mut(), true);
-                node.next.commit(ptr::null_mut(), true);
+                node.prev.commit(null_mut(), true);
+                node.next.commit(null_mut(), true);
             }
             assert_eq!(node.meta.load(SeqCst) & COUNT_MASK, 0);
             node.meta.store(DETACHED | EDIT, SeqCst);
@@ -555,13 +555,13 @@ impl RawWaiterQueue {
                 let node = link_pointer(head);
                 self.notifier_hazard.store(node, SeqCst);
                 if !self.head.matches(node) {
-                    self.notifier_hazard.store(ptr::null_mut(), SeqCst);
+                    self.notifier_hazard.store(null_mut(), SeqCst);
                     continue;
                 }
                 let node = unsafe { &*node };
                 let mut meta = node.meta.load(SeqCst);
                 if meta & PHASE_MASK != WAITING {
-                    self.notifier_hazard.store(ptr::null_mut(), SeqCst);
+                    self.notifier_hazard.store(null_mut(), SeqCst);
                     if meta & PHASE_MASK == NOTIFIED {
                         break;
                     }
@@ -574,7 +574,7 @@ impl RawWaiterQueue {
                         .compare_exchange(broadcast, 0, SeqCst, SeqCst)
                         .ok();
                     if pending == 0 {
-                        self.notifier_hazard.store(ptr::null_mut(), SeqCst);
+                        self.notifier_hazard.store(null_mut(), SeqCst);
                         break;
                     }
                 }
@@ -593,7 +593,7 @@ impl RawWaiterQueue {
                         Err(actual) => meta = actual,
                     }
                 };
-                self.notifier_hazard.store(ptr::null_mut(), SeqCst);
+                self.notifier_hazard.store(null_mut(), SeqCst);
                 if notified {
                     if pending != 0 {
                         self.pending_one.fetch_sub(1, SeqCst);

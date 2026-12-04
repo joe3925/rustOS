@@ -3,6 +3,14 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
+use kernel_calls::kernel_capture_error_backtrace;
+use kernel_sync::queues::waiter_queue::RawWaiterNode;
+use kernel_types::{
+    EvtIoDeviceControl, EvtIoFlush, EvtIoFlushDirty, EvtIoFlushOwner, EvtIoRead, EvtIoWrite,
+    EvtPnpInitComplete, EvtPnpQueryDeviceRelations, EvtPnpQueryId, EvtPnpQueryResources,
+    EvtPnpRegisterDmaBacking, EvtPnpRemoveDevice, EvtPnpStartDevice, EvtPnpStopDevice,
+    EvtPnpSurpriseRemoval,
+};
 use kernel_types::async_ffi::AbiFuture;
 use kernel_types::device::{DevNode, DeviceObject};
 use kernel_types::error::{DriverErrorKind, ErrorBacktrace, ErrorKind, KernelError};
@@ -15,21 +23,16 @@ use kernel_types::pnp::{
 use kernel_types::request::{
     DeviceControl, Flush, FlushDirty, FlushOwner, Fs, FsOperation, Read, Write,
 };
-use kernel_sync::queues::waiter_queue::RawWaiterNode;
-
-#[cfg(feature = "kernel_link")]
 mod kernel_calls {
-    use super::*;
+    use kernel_types::error::ErrorBacktrace;
+    use kernel_types::io::IoTarget;
 
     unsafe extern "C" {
-        pub fn print(s: &str);
-        pub fn routing_resolve_path_to_device(path: &str) -> Option<IoTarget>;
-        pub fn kernel_capture_error_backtrace(output: &mut ErrorBacktrace);
+        pub(super) fn print(s: &str);
+        pub(super) fn routing_resolve_path_to_device(path: &str) -> Option<IoTarget>;
+        pub(super) fn kernel_capture_error_backtrace(output: &mut ErrorBacktrace);
     }
 }
-
-#[cfg(not(feature = "kernel_link"))]
-use kernel_sys as kernel_calls;
 
 #[inline]
 pub fn print(s: &str) {
@@ -38,7 +41,7 @@ pub fn print(s: &str) {
 
 fn routing_error(kind: DriverErrorKind) -> KernelError {
     let mut backtrace = ErrorBacktrace::empty();
-    unsafe { kernel_calls::kernel_capture_error_backtrace(&mut backtrace) };
+    unsafe { kernel_capture_error_backtrace(&mut backtrace) };
     KernelError::from_parts(ErrorKind::Driver(kind), None, Some(backtrace))
 }
 
@@ -196,37 +199,37 @@ macro_rules! impl_io_request {
 
 impl_io_request!(
     for<'io> Read<'io>,
-    kernel_types::EvtIoRead,
+    EvtIoRead,
     read
 );
 
 impl_io_request!(
     for<'io> Write<'io>,
-    kernel_types::EvtIoWrite,
+    EvtIoWrite,
     write
 );
 
 impl_io_request!(
     Flush,
-    kernel_types::EvtIoFlush,
+    EvtIoFlush,
     flush
 );
 
 impl_io_request!(
     FlushDirty,
-    kernel_types::EvtIoFlushDirty,
+    EvtIoFlushDirty,
     flush_dirty
 );
 
 impl_io_request!(
     FlushOwner,
-    kernel_types::EvtIoFlushOwner,
+    EvtIoFlushOwner,
     flush_owner
 );
 
 impl_io_request!(
     for<'data> DeviceControl<'data>,
-    kernel_types::EvtIoDeviceControl,
+    EvtIoDeviceControl,
     device_control
 );
 impl<'data, O> IoRequest for Fs<'data, O>
@@ -336,55 +339,55 @@ macro_rules! impl_pnp_request {
 impl_pnp_request!(
     InitComplete,
     PnpOp::InitComplete,
-    kernel_types::EvtPnpInitComplete,
+    EvtPnpInitComplete,
     init_complete
 );
 impl_pnp_request!(
     StartDevice,
     PnpOp::StartDevice,
-    kernel_types::EvtPnpStartDevice,
+    EvtPnpStartDevice,
     start_device
 );
 impl_pnp_request!(
     QueryDeviceRelations,
     PnpOp::QueryDeviceRelations,
-    kernel_types::EvtPnpQueryDeviceRelations,
+    EvtPnpQueryDeviceRelations,
     query_device_relations
 );
 impl_pnp_request!(
     QueryId,
     PnpOp::QueryId,
-    kernel_types::EvtPnpQueryId,
+    EvtPnpQueryId,
     query_id
 );
 impl_pnp_request!(
     for<'data> RegisterDmaBacking<'data>,
     PnpOp::RegisterDmaBacking,
-    kernel_types::EvtPnpRegisterDmaBacking,
+    EvtPnpRegisterDmaBacking,
     register_dma_backing
 );
 impl_pnp_request!(
     QueryResources,
     PnpOp::QueryResources,
-    kernel_types::EvtPnpQueryResources,
+    EvtPnpQueryResources,
     query_resources
 );
 impl_pnp_request!(
     SurpriseRemoval,
     PnpOp::SurpriseRemoval,
-    kernel_types::EvtPnpSurpriseRemoval,
+    EvtPnpSurpriseRemoval,
     surprise_removal
 );
 impl_pnp_request!(
     RemoveDevice,
     PnpOp::RemoveDevice,
-    kernel_types::EvtPnpRemoveDevice,
+    EvtPnpRemoveDevice,
     remove_device
 );
 impl_pnp_request!(
     StopDevice,
     PnpOp::StopDevice,
-    kernel_types::EvtPnpStopDevice,
+    EvtPnpStopDevice,
     stop_device
 );
 

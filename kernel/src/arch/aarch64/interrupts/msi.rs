@@ -65,9 +65,9 @@ impl MsiInterruptController {
         }
     }
 
-    pub(super) fn vector_for_interrupt(&self, intid: u32) -> Option<u8> {
+    pub(super) fn vector_for_interrupt(&self, intid: u32) -> Option<u32> {
         match self {
-            Self::Its(its) => its.vector_for_lpi(intid),
+            Self::Its(its) => its.vector_for_lpi(intid).map(u32::from),
             Self::GicV2m(gicv2m) => gicv2m.vector_for_spi(intid),
         }
     }

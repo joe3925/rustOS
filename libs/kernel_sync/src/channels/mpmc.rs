@@ -1,15 +1,15 @@
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::hint;
 use core::cell::UnsafeCell;
-use core::ptr;
+use core::ptr::null_mut;
 use core::sync::atomic::AtomicPtr;
-
 use crate::platform::contract::Platform;
 use crate::queues::bounded_mpmc::{
     BoundedMpmcPopError, BoundedMpmcPushError, MpmcQueue, wait_for_segment_writer,
 };
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendError<T>(pub T);
@@ -79,7 +79,7 @@ impl<P: Platform> ReceiverBlock<P> {
             local_waiting: (0..if cpus > 1 { cpus } else { 0 })
                 .map(|_| AtomicUsize::new(0))
                 .collect(),
-            next: AtomicPtr::new(ptr::null_mut()),
+            next: AtomicPtr::new(null_mut()),
         }
     }
 }
@@ -471,7 +471,7 @@ impl<P: Platform, T, const GROWABLE: bool> Receiver<P, T, GROWABLE> {
                         self.inner.receiver_block_capacity,
                     )));
                     block = match receivers.next.compare_exchange(
-                        ptr::null_mut(),
+                        null_mut(),
                         allocated,
                         Ordering::AcqRel,
                         Ordering::Acquire,
@@ -560,7 +560,7 @@ impl<P: Platform, T, const GROWABLE: bool> Receiver<P, T, GROWABLE> {
                 Err(WaitFreeRecvError::Empty) => return Err(TryRecvError::Empty),
                 Err(WaitFreeRecvError::Disconnected) => return Err(TryRecvError::Disconnected),
                 Err(WaitFreeRecvError::Contended) if GROWABLE => wait_for_segment_writer(),
-                Err(WaitFreeRecvError::Contended) => core::hint::spin_loop(),
+                Err(WaitFreeRecvError::Contended) => hint::spin_loop(),
             }
         }
     }

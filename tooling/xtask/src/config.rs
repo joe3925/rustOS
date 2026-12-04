@@ -1,6 +1,9 @@
+use dunce::canonicalize;
+use rustos_boot_image::BootloaderSpec;
 use serde::Deserialize;
-use std::fs;
+use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
+use toml::from_str;
 
 #[derive(Debug, Deserialize)]
 pub struct PlatformFile {
@@ -67,7 +70,7 @@ pub struct StubFile {
 pub struct BootloaderFile {
     pub output: PathBuf,
     #[serde(flatten)]
-    pub spec: rustos_boot_image::BootloaderSpec,
+    pub spec: BootloaderSpec,
 }
 
 #[derive(Debug)]
@@ -124,7 +127,7 @@ pub struct StubPlan {
 #[derive(Debug)]
 pub struct BootloaderPlan {
     pub output: PathBuf,
-    pub spec: rustos_boot_image::BootloaderSpec,
+    pub spec: BootloaderSpec,
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,9 +358,9 @@ fn resolve_manifest(root: &Path, directory: &str, selector: &str) -> Result<Path
 }
 
 fn parse_manifest<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
-    let source = fs::read_to_string(path)
+    let source = read_to_string(path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    toml::from_str(&source).map_err(|err| format!("failed to parse {}: {err}", path.display()))
+    from_str(&source).map_err(|err| format!("failed to parse {}: {err}", path.display()))
 }
 
 fn manifest_parent(path: &Path) -> Result<&Path, String> {
@@ -396,26 +399,27 @@ fn canonical_file(path: &Path, what: &str) -> Result<PathBuf, String> {
     if !path.is_file() {
         return Err(format!("{what} does not exist: {}", path.display()));
     }
-    dunce::canonicalize(path)
+    canonicalize(path)
         .map_err(|err| format!("failed to canonicalize {}: {err}", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{load_host, load_launch, load_platform, BootPackageFile, BootPackageSourceFile};
     use std::path::Path;
+    use super::{BootPackageFile, BootPackageSourceFile, load_host, load_launch, load_platform};
+    use toml::from_str;
 
     #[test]
     fn parses_all_boot_package_source_kinds() {
         let local: BootPackageFile =
-            toml::from_str(r#"source = { kind = "local-cargo", manifest = "driver/Cargo.toml" }"#)
+            from_str(r#"source = { kind = "local-cargo", manifest = "driver/Cargo.toml" }"#)
                 .unwrap();
         assert!(matches!(
             local.source,
             BootPackageSourceFile::LocalCargo { .. }
         ));
 
-        let files: BootPackageFile = toml::from_str(
+        let files: BootPackageFile = from_str(
             r#"source = { kind = "local-files", configuration = "driver.toml", binary = "driver.dll" }"#,
         )
         .unwrap();
@@ -424,7 +428,7 @@ mod tests {
             BootPackageSourceFile::LocalFiles { .. }
         ));
 
-        let git: BootPackageFile = toml::from_str(
+        let git: BootPackageFile = from_str(
             r#"source = { kind = "git-cargo", repository = "https://example.invalid/driver.git", revision = "deadbeef", manifest = "Cargo.toml" }"#,
         )
         .unwrap();

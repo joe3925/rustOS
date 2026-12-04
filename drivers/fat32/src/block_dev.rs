@@ -1,27 +1,23 @@
+use alloc::format;
+use alloc::boxed::Box;
 use core::cmp::min;
 use core::hint::{cold_path, unlikely};
-
-use alloc::boxed::Box;
-use fatfs::{IoBase, IoKind, Read, ReadIoBuffer, Seek, SeekFrom, Write, WriteIoBuffer};
-use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
-use kernel_api::{
-    kernel_types::{
-        dma::{
-            FromDevice, IoBuffer, IoBufferAccess, IoBufferBacking, IoBufferBackingConfig,
-            IoBufferBackingDesc, ToDevice,
-        },
-        io::IoTarget,
-    },
-    pnp::io,
-    request::{Read as ReadRequest, Write as WriteRequest},
-};
-
+use core::ptr::copy_nonoverlapping;
+use core::slice::from_raw_parts_mut;
 use crate::volume::METADATA_OWNER_ID;
+use fatfs::{IoBase, IoError, IoKind, Read, ReadIoBuffer, Seek, SeekFrom, Write, WriteIoBuffer};
+use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
+use kernel_api::kernel_types::dma::{
+    FromDevice, IoBuffer, IoBufferAccess, IoBufferBacking, IoBufferBackingConfig,
+    IoBufferBackingDesc, ToDevice,
+};
+use kernel_api::kernel_types::io::IoTarget;
+use kernel_api::pnp::io::send_down_stack;
 
 #[derive(Clone, Debug)]
 pub struct FatIoError(pub KernelError);
 
-impl fatfs::IoError for FatIoError {
+impl IoError for FatIoError {
     fn is_interrupted(&self) -> bool {
         false
     }
@@ -79,7 +75,7 @@ impl BlockDev {
     ) -> Result<Self, KernelError> {
         let scratch_memory = Box::into_raw(Box::new([0u8; 512]));
         let scratch_slice =
-            unsafe { core::slice::from_raw_parts_mut(scratch_memory.cast::<u8>(), 512) };
+            unsafe { from_raw_parts_mut(scratch_memory.cast::<u8>(), 512) };
         let scratch_backing = match IoBufferBacking::new(
             IoBufferBackingDesc::SliceMut(scratch_slice),
             IoBufferBackingConfig {
@@ -129,11 +125,11 @@ impl BlockDev {
                 error(DriverErrorKind::InsufficientResources)
                     .with_context("leasing the FAT32 read scratch buffer")
             })?;
-            let mut req = ReadRequest::new(offset, len, false, Some(buffer));
-            io::send_down_stack(self.volume.clone(), &mut req)
+            let mut req = kernel_api::request::Read::new(offset, len, false, Some(buffer));
+            send_down_stack(self.volume.clone(), &mut req)
                 .await
                 .with_context(|| {
-                    alloc::format!("reading FAT32 volume at offset {offset} for {len} bytes")
+                    format!("reading FAT32 volume at offset {offset} for {len} bytes")
                 })?;
             let completed = req.len;
             drop(req);
@@ -147,7 +143,7 @@ impl BlockDev {
             // No device access remains. The copy does not suspend execution.
             // Both ranges are valid for len bytes and do not overlap.
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                copy_nonoverlapping(
                     self.scratch_memory as *const u8,
                     chunk.as_mut_ptr(),
                     len,
@@ -163,11 +159,11 @@ impl BlockDev {
         buffer: IoBuffer<'buffer, 'buffer, FromDevice>,
     ) -> Result<usize, KernelError> {
         let len = buffer.len();
-        let mut req = ReadRequest::new(offset, len, false, Some(buffer));
-        let result = io::send_down_stack(self.volume.clone(), &mut req).await;
+        let mut req = kernel_api::request::Read::new(offset, len, false, Some(buffer));
+        let result = send_down_stack(self.volume.clone(), &mut req).await;
         let completed = req.len;
         result.map(|_| completed).with_context(|| {
-            alloc::format!("reading FAT32 I/O buffer at offset {offset} for {len} bytes")
+            format!("reading FAT32 I/O buffer at offset {offset} for {len} bytes")
         })
     }
 
@@ -204,11 +200,11 @@ impl BlockDev {
                 error(DriverErrorKind::InsufficientResources)
                     .with_context("leasing the prepared FAT32 write scratch buffer")
             })?;
-            let mut req = WriteRequest::new(offset, len, false, owner, Some(buffer));
-            io::send_down_stack(self.volume.clone(), &mut req)
+            let mut req = kernel_api::request::Write::new(offset, len, false, owner, Some(buffer));
+            send_down_stack(self.volume.clone(), &mut req)
                 .await
                 .with_context(|| {
-                    alloc::format!("writing FAT32 volume at offset {offset} for {len} bytes")
+                    format!("writing FAT32 volume at offset {offset} for {len} bytes")
                 })?;
             if req.len != len {
                 return Err(error(DriverErrorKind::DeviceError)
@@ -225,7 +221,7 @@ impl BlockDev {
         kind: IoKind,
     ) -> Result<usize, KernelError> {
         let len = buffer.len();
-        let mut req = WriteRequest::new(
+        let mut req = kernel_api::request::Write::new(
             offset,
             len,
             false,
@@ -236,10 +232,10 @@ impl BlockDev {
             },
             Some(buffer),
         );
-        let result = io::send_down_stack(self.volume.clone(), &mut req).await;
+        let result = send_down_stack(self.volume.clone(), &mut req).await;
         let completed = req.len;
         result.map(|_| completed).with_context(|| {
-            alloc::format!("writing FAT32 I/O buffer at offset {offset} for {len} bytes")
+            format!("writing FAT32 I/O buffer at offset {offset} for {len} bytes")
         })
     }
 
@@ -272,7 +268,7 @@ impl BlockDev {
         if unlikely(self.pos >= cap_bytes) {
             cold_path();
             return Err(
-                error(DriverErrorKind::InvalidParameter).with_context(alloc::format!(
+                error(DriverErrorKind::InvalidParameter).with_context(format!(
                     "writing FAT32 volume at offset {} for {} bytes with capacity {cap_bytes}",
                     self.pos,
                     src.len()
@@ -350,7 +346,7 @@ impl WriteIoBuffer for BlockDev {
         let cap_bytes = self.capacity_bytes();
         if self.pos >= cap_bytes {
             return Err(FatIoError(
-                error(DriverErrorKind::InvalidParameter).with_context(alloc::format!(
+                error(DriverErrorKind::InvalidParameter).with_context(format!(
                     "writing FAT32 I/O buffer at offset {} for {} bytes with capacity {cap_bytes}",
                     self.pos,
                     buffer.len()
@@ -370,7 +366,7 @@ impl WriteIoBuffer for BlockDev {
 
     async fn write_iobuffer_chain<'a, 'buffer>(
         &'a mut self,
-        requests: &'a mut WriteRequest<'buffer>,
+        requests: &'a mut kernel_api::request::Write<'buffer>,
         kind: IoKind,
     ) -> Result<(), Self::Error> {
         let capacity = self.capacity_bytes();
@@ -404,7 +400,7 @@ impl WriteIoBuffer for BlockDev {
             }
             request.owner = owner;
         }
-        io::send_down_stack(self.volume.clone(), requests)
+        send_down_stack(self.volume.clone(), requests)
             .await
             .with_context(|| "writing a FAT32 I/O buffer chain")
             .map_err(FatIoError)?;
@@ -446,7 +442,7 @@ impl Seek for BlockDev {
         if unlikely(new > cap) {
             cold_path();
             return Err(FatIoError(
-                error(DriverErrorKind::InvalidParameter).with_context(alloc::format!(
+                error(DriverErrorKind::InvalidParameter).with_context(format!(
                     "seeking to FAT32 offset {new} beyond capacity {cap}"
                 )),
             ));

@@ -1,8 +1,7 @@
 use alloc::sync::Arc;
-
 use crate::async_ffi::{AbiFuture, FutureExt};
 use crate::device::DeviceObject;
-use crate::error::KernelError;
+use crate::error::{DriverErrorKind, KernelError};
 use crate::pnp::{BootType, DriverStep, PnpOp, PnpOps, StartDevice, UnhandledBehavior};
 
 extern "C" fn start_device_handler(
@@ -35,11 +34,11 @@ fn pnp_minor_defaults_distinguish_optional_queries_from_lifecycle_ops() {
     );
     assert_eq!(
         PnpOp::QueryId.unhandled_behavior(),
-        UnhandledBehavior::Error(crate::error::DriverErrorKind::NotImplemented)
+        UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     );
     assert_eq!(
         PnpOp::QueryResources.unhandled_behavior(),
-        UnhandledBehavior::Error(crate::error::DriverErrorKind::NotImplemented)
+        UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     );
 }
 

@@ -82,6 +82,6 @@ size_t rustos_mi_configure_options(void) {
   for (size_t words = 0; words < sizeof(rustos_small_bins); words++) {
     rustos_small_bins[words] = (uint8_t)_mi_bin(words * sizeof(uintptr_t));
   }
-  mi_option_set(mi_option_eager_commit_delay, 1);
+  mi_option_set(mi_option_eager_commit, 0);
   return MI_SEGMENT_SIZE;
 }

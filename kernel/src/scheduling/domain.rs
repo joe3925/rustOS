@@ -1,13 +1,12 @@
-use crate::scheduling::scheduler::RunQueueAccess;
-use crate::scheduling::reclaim::{self, ReclaimNode};
-use crate::{
-    platform::MAX_CPUS,
-    scheduling::task::{TaskHandle, TaskUpdate},
-};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ptr::NonNull;
+use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::platform::MAX_CPUS;
+use crate::scheduling::reclaim;
+use crate::scheduling::reclaim::ReclaimNode;
+use crate::scheduling::scheduler::RunQueueAccess;
+use crate::scheduling::task::{TaskHandle, TaskUpdate};
 
 const CPU_SET_WORD_BITS: usize = u64::BITS as usize;
 const CPU_SET_WORDS: usize = (MAX_CPUS + CPU_SET_WORD_BITS - 1) / CPU_SET_WORD_BITS;
@@ -110,7 +109,7 @@ pub trait DomainOps: Send + Sync {
         outcome: SwitchOutOutcome,
     );
 
-    fn pick_next(&self, access: &RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate>;
+    fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>>;
 
     fn should_preempt(&self, task: &TaskUpdate) -> bool;
 
@@ -141,10 +140,10 @@ pub trait SchedulerClass: Send + Sync + 'static {
 
     fn pick_next(
         &self,
-        access: &RunQueueAccess<'_>,
+        access: &mut RunQueueAccess<'_>,
         cpu: &Self::CpuState,
         now_cycles: u64,
-    ) -> Option<TaskUpdate>;
+    ) -> Option<TaskUpdate<'static>>;
 
     fn on_switch_out(
         &self,
@@ -163,7 +162,7 @@ pub trait SchedulerClass: Send + Sync + 'static {
         src_cpu: &Self::CpuState,
         dst_cpu_id: usize,
         dst_cpu: &Self::CpuState,
-    ) -> Option<TaskUpdate>;
+    ) -> Option<TaskUpdate<'static>>;
 
     fn on_task_exit(&self, task: &TaskUpdate);
 
@@ -251,9 +250,10 @@ impl<C: SchedulerClass> DomainOps for Domain<C> {
         }
     }
 
-    fn pick_next(&self, access: &RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate> {
+    fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>> {
+        let cpu_id = access.cpu_id();
         self.class
-            .pick_next(access, self.cpu_state(access.cpu_id()), now_cycles)
+            .pick_next(access, self.cpu_state(cpu_id), now_cycles)
     }
 
     fn should_preempt(&self, task: &TaskUpdate) -> bool {
@@ -267,14 +267,17 @@ impl<C: SchedulerClass> DomainOps for Domain<C> {
     }
 }
 
+#[repr(align(64))]
+pub struct DomainCursor(pub AtomicUsize);
+
 pub trait DomainAlgorithm: Send + Sync {
     fn pick_next(
         &self,
         domains: &[DomainEntry],
-        per_cpu_cursor: &[AtomicUsize],
-        access: &RunQueueAccess<'_>,
+        per_cpu_cursor: &[DomainCursor],
+        access: &mut RunQueueAccess<'_>,
         now_cycles: u64,
-    ) -> Option<TaskUpdate>;
+    ) -> Option<TaskUpdate<'static>>;
 }
 #[derive(Default)]
 pub struct RoundRobinDomainAlgorithm;
@@ -283,10 +286,10 @@ impl DomainAlgorithm for RoundRobinDomainAlgorithm {
     fn pick_next(
         &self,
         domains: &[DomainEntry],
-        per_cpu_cursor: &[AtomicUsize],
-        access: &RunQueueAccess<'_>,
+        per_cpu_cursor: &[DomainCursor],
+        access: &mut RunQueueAccess<'_>,
         now_cycles: u64,
-    ) -> Option<TaskUpdate> {
+    ) -> Option<TaskUpdate<'static>> {
         let cpu_id = access.cpu_id();
         if domains.is_empty() {
             return None;
@@ -296,19 +299,23 @@ impl DomainAlgorithm for RoundRobinDomainAlgorithm {
             .get(cpu_id)
             .unwrap_or_else(|| panic!("domain cursor missing for cpu {}", cpu_id));
 
-        let start = cursor.load(Ordering::Relaxed) % domains.len();
+        let mut idx = cursor.0.load(Ordering::Relaxed);
+        if idx >= domains.len() {
+            idx %= domains.len();
+        }
 
-        for offset in 0..domains.len() {
-            let idx = (start + offset) % domains.len();
+        for _ in 0..domains.len() {
             let domain = &domains[idx].ops;
-
-            if !domain.contains_cpu(cpu_id) {
-                continue;
+            idx += 1;
+            if idx == domains.len() {
+                idx = 0;
             }
 
-            if let Some(task) = domain.pick_next(access, now_cycles) {
-                cursor.store((idx + 1) % domains.len(), Ordering::Relaxed);
-                return Some(task);
+            if domain.contains_cpu(cpu_id) {
+                if let Some(task) = domain.pick_next(access, now_cycles) {
+                    cursor.0.store(idx, Ordering::Relaxed);
+                    return Some(task);
+                }
             }
         }
 
@@ -332,7 +339,7 @@ where
     A: DomainAlgorithm,
 {
     domains: Box<[DomainEntry]>,
-    per_cpu_cursor: Box<[AtomicUsize]>,
+    per_cpu_cursor: Box<[DomainCursor]>,
     algorithm: A,
 }
 
@@ -343,7 +350,7 @@ where
     pub fn new(domains: Box<[DomainEntry]>, cpu_count: usize) -> Self {
         let mut per_cpu_cursor = Vec::with_capacity(cpu_count);
         for _ in 0..cpu_count {
-            per_cpu_cursor.push(AtomicUsize::new(0));
+            per_cpu_cursor.push(DomainCursor(AtomicUsize::new(0)));
         }
 
         Self {
@@ -383,7 +390,7 @@ where
             .on_switch_out(task, cpu_id, now_cycles, outcome);
     }
 
-    pub fn pick_next(&self, access: &RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate> {
+    pub fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>> {
         self.algorithm
             .pick_next(&self.domains, &self.per_cpu_cursor, access, now_cycles)
     }
@@ -429,7 +436,7 @@ impl TaskSchedBinding {
             value: class_state,
         }));
         let class_state = unsafe {
-            NonNull::new_unchecked(core::ptr::addr_of_mut!((*allocation).value)).cast()
+            NonNull::new_unchecked(addr_of_mut!((*allocation).value)).cast()
         };
         let allocation = unsafe { NonNull::new_unchecked(allocation.cast()) };
 

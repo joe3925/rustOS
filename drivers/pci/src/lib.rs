@@ -2,47 +2,48 @@
 #![no_main]
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use dev_ext::{
+    DevExt, McfgSegment, PciPdoExt, PrtEntry, ecam_bus_base_from_segment, header_type_config,
+    hwids_for, instance_path_for, load_segments_from_parent, map_ecam_bus, map_ecam_segment_range,
+    name_for, parse_ecam_segments_from_blob, parse_prt_from_blob, platform_config_access_available,
+    probe_function_config, scan_ecam_bus_mapped,
+};
+use kernel_api::{println, request_handler};
+use kernel_api::device::{
+    DevNode, DeviceInit, DeviceObject, DriverObject, publish_stack_protocol, register_protocol,
+};
+use kernel_api::dma::register_pci_pdo;
+use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
+use kernel_api::kernel_types::dma::{
+    DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE, DMA_PCI_IDENTITY_FLAG_BUS_MASTER_ENABLED,
+    DmaPciDeviceIdentity,
+};
+use kernel_api::kernel_types::pci::{Bar, MsixInfo};
+use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::kernel_types::protocol::pci::{PciProtocol, PciProtocolVTable};
+use kernel_api::memory::{KernelMapping, VirtAddr};
+use kernel_api::pnp::{
+    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
+    QueryResources, ResourceSet, StartDevice, driver_set_evt_device_add,
+    pnp_create_child_devnode_and_pdo_with_init,
+};
+use kernel_api::pnp::pnp::send_next_lower;
+use kernel_api::runtime::{TaskOutcome, spawn_blocking};
+use msix::pci_setup_msix;
+use spin::Once;
+#[cfg(not(test))]
+use core::panic::PanicInfo;
+#[cfg(not(test))]
+use kernel_api::util::panic_common;
+
 extern crate alloc;
 
 mod dev_ext;
 mod msix;
 
-use alloc::{sync::Arc, vec::Vec};
-#[cfg(not(test))]
-use core::panic::PanicInfo;
-use kernel_api::device::{publish_stack_protocol, register_protocol};
-use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
-use kernel_api::kernel_types::dma::DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE;
-use kernel_api::kernel_types::dma::DMA_PCI_IDENTITY_FLAG_BUS_MASTER_ENABLED;
-use kernel_api::kernel_types::dma::DmaPciDeviceIdentity;
-use kernel_api::pnp::QueryDeviceRelations;
-use kernel_api::pnp::QueryId;
-use kernel_api::pnp::StartDevice;
-
-use dev_ext::{
-    DevExt, McfgSegment, PciPdoExt, PrtEntry, ecam_bus_base_from_segment, hwids_for,
-    instance_path_for, load_segments_from_parent, map_ecam_bus, map_ecam_segment_range, name_for,
-    parse_ecam_segments_from_blob, parse_prt_from_blob, scan_ecam_bus_mapped,
-};
-
-use kernel_api::{
-    device::{DevNode, DeviceInit, DeviceObject, DriverObject},
-    dma::register_pci_pdo,
-    kernel_types::pnp::DeviceIds,
-    memory::{KernelMapping, VirtAddr},
-    pnp::{
-        DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryIdType, QueryResources, ResourceSet,
-        driver_set_evt_device_add, pnp, pnp_create_child_devnode_and_pdo_with_init,
-    },
-    println, request_handler,
-    runtime::spawn_blocking,
-};
-use spin::Once;
-
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
-
-use kernel_api::kernel_types::pci::{Bar, MsixInfo};
-use kernel_api::kernel_types::protocol::pci::{PciProtocol, PciProtocolVTable};
 
 extern "C" fn pci_proto_get_bar(dev: &Arc<DeviceObject>, index: u8) -> Option<Bar> {
     let ext = dev.try_devext::<PciPdoExt>().ok()?;
@@ -82,20 +83,19 @@ static PCI_PROTO_VTABLE: PciProtocolVTable = PciProtocolVTable {
     get_gsi: pci_proto_get_gsi,
     get_interrupt_line: pci_proto_get_interrupt_line,
     get_msix: pci_proto_get_msix,
-    setup_msix: msix::pci_setup_msix,
+    setup_msix_raw: pci_setup_msix,
 };
 
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    use kernel_api::util::panic_common;
     panic_common(MOD_NAME, info)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(
     driver: &Arc<DriverObject>,
-) -> Result<(), kernel_api::error::KernelError> {
+) -> Result<(), KernelError> {
     driver_set_evt_device_add(driver, bus_driver_device_add);
     Ok(())
 }
@@ -103,7 +103,7 @@ pub extern "C" fn DriverEntry(
 pub extern "C" fn bus_driver_device_add(
     _driver: &Arc<DriverObject>,
     dev_init: &mut DeviceInit,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let mut vt = PnpOps::new();
     vt.start_device.set(pci_bus_pnp_start);
     vt.query_device_relations.set(pci_bus_pnp_query_devrels);
@@ -122,12 +122,12 @@ pub async fn pci_bus_pnp_start<'req, 'data, 'b>(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let mut query_handle = QueryResources {
         resources: ResourceSet::default(),
     };
 
-    match pnp::send_next_lower(device.clone(), &mut query_handle).await {
+    match send_next_lower(device.clone(), &mut query_handle).await {
         Ok(_) => {
             let blob = match query_handle.resources {
                 ResourceSet::Encoded(blob) => blob,
@@ -176,7 +176,7 @@ pub async fn pci_bus_pnp_query_devrels<'req, 'data, 'b>(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryDeviceRelations,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
     if relation == DeviceRelationType::BusRelations {
         enumerate_bus(&device)
@@ -228,7 +228,7 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
     let prt_arc: Arc<[PrtEntry]> = Arc::from(prt_vec.clone());
 
     if segments.is_none() {
-        if !dev_ext::platform_config_access_available() {
+        if !platform_config_access_available() {
             println!("[PCI] no ECAM segments and no platform PCI config access");
             return Err(error(DriverErrorKind::NotImplemented));
         }
@@ -236,14 +236,14 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
         println!("[PCI] No ECAM segments; scanning through platform PCI config access.");
         for bus in 0u8..=255 {
             for dev in 0u8..32 {
-                let ht = match dev_ext::header_type_config(bus, dev) {
+                let ht = match header_type_config(bus, dev) {
                     Some(v) => v,
                     None => continue,
                 };
                 let multi = (ht & 0x80) != 0;
                 let func_span = if multi { 0u8..8 } else { 0u8..1 };
                 for func in func_span {
-                    if let Some(mut p) = dev_ext::probe_function_config(bus, dev, func) {
+                    if let Some(mut p) = probe_function_config(bus, dev, func) {
                         resolve_gsi(&mut p, prt_vec.as_slice());
                         make_pdo_for_function(&devnode, &p);
                     }
@@ -309,7 +309,7 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
         }));
     }
     for join in joins {
-        let kernel_api::runtime::TaskOutcome::Completed(devices) = join.await else {
+        let TaskOutcome::Completed(devices) = join.await else {
             continue;
         };
         for p in devices {
@@ -381,12 +381,12 @@ pub async fn pci_pdo_query_id<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryId,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let ext = match dev.try_devext::<PciPdoExt>() {
         Ok(g) => g,
         Err(_) => {
-            return Err(kernel_api::error::error(
-                kernel_api::error::DriverErrorKind::NoSuchDevice,
+            return Err(error(
+                DriverErrorKind::NoSuchDevice,
             ));
         }
     };
@@ -405,8 +405,8 @@ pub async fn pci_pdo_query_id<'req, 'data, 'b>(
             if let Some(primary) = hw.first() {
                 req.ids.push(primary.clone());
             } else {
-                return Err(kernel_api::error::error(
-                    kernel_api::error::DriverErrorKind::NoSuchDevice,
+                return Err(error(
+                    DriverErrorKind::NoSuchDevice,
                 ));
             }
         }
@@ -422,7 +422,7 @@ pub async fn pci_pdo_start<'req, 'data, 'b>(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let dn = _dev
         .dev_node
         .get()
@@ -442,6 +442,6 @@ pub async fn pci_pdo_query_devrels<'req, 'data, 'b>(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut QueryDeviceRelations,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
 }

@@ -1,3 +1,5 @@
+use core::mem::size_of;
+
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
 
@@ -30,7 +32,7 @@ fn validate_tls_fields(
     if index != 0
         && (index < image_base
             || index
-                .checked_add(core::mem::size_of::<u32>() as u64)
+                .checked_add(size_of::<u32>() as u64)
                 .is_none_or(|end| end > image_end))
     {
         return Err("kernel_stub: PE TLS index is outside the kernel image");

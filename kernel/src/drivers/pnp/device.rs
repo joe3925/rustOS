@@ -1,9 +1,11 @@
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::vec;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::transmute;
 use core::sync::atomic::{AtomicU8, Ordering};
-use kernel_types::{
-    device::{DevNode, DevNodeState, DeviceObject, DeviceStack},
-    pnp::DeviceIds,
-};
+use kernel_types::device::{DevNode, DevNodeState, DeviceObject, DeviceStack};
+use kernel_types::pnp::DeviceIds;
 use spin::{Once, RwLock};
 
 pub trait DevNodeExt {
@@ -32,7 +34,7 @@ impl DevNodeExt for DevNode {
             children: RwLock::new(Vec::new()),
             instance_path: "ROOT\\0".into(),
             ids: DeviceIds {
-                hardware: alloc::vec!["ROOT\\root".into()],
+                hardware: vec!["ROOT\\root".into()],
                 compatible: Vec::new(),
             },
             class: None,
@@ -93,6 +95,6 @@ impl DevNodeExt for DevNode {
     }
 
     fn get_state(&self) -> DevNodeState {
-        unsafe { core::mem::transmute(self.state.load(Ordering::Acquire) as u32) }
+        unsafe { transmute(self.state.load(Ordering::Acquire) as u32) }
     }
 }

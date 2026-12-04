@@ -1,20 +1,22 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::any::Any;
+use core::fmt::{Debug, Formatter, Result};
 use core::future::Future;
+use core::mem::{size_of, take};
 use core::pin::Pin;
+use core::slice::from_raw_parts;
 use core::task::{Context, Poll, Waker};
-
 use crate::executable::program::{Message, ProgramHandle, QueueHandle};
+use crate::memory::io_buffer::OwnedIoBuffer;
 use crate::object_manager::behavior::CONFIGURE_BIT;
 use crate::object_manager::manager::{InterfaceMask, Object, ObjectPayload};
 use kernel_sync::queues::AsyncRecvError;
 use kernel_sync::queues::async_mpmc::WaitRegistration;
+use kernel_types::dma::FromDevice;
 use kernel_types::object_manager::ObjectTag;
 use spin::Mutex;
-
 use super::request::{IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IoRequestOutput};
-use crate::memory::io_buffer::OwnedIoBuffer;
-use kernel_types::dma::FromDevice;
 
 struct DeliveryInner {
     completion: Option<IoRequestOutput>,
@@ -25,8 +27,8 @@ pub struct MessageDelivery {
     inner: Mutex<DeliveryInner>,
 }
 
-impl core::fmt::Debug for MessageDelivery {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for MessageDelivery {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result {
         formatter
             .debug_struct("MessageDelivery")
             .finish_non_exhaustive()
@@ -50,7 +52,7 @@ impl MessageDelivery {
                 return false;
             }
             inner.completion = Some(output);
-            core::mem::take(&mut inner.waiters)
+            take(&mut inner.waiters)
         };
         for waiter in waiters {
             waiter.wake();
@@ -95,7 +97,7 @@ impl Future for MessageSendFuture {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(mut message) = self.message.take() {
-            let erased: Arc<dyn core::any::Any + Send + Sync> = self.delivery.clone();
+            let erased: Arc<dyn Any + Send + Sync> = self.delivery.clone();
             let control = Object::new(ObjectTag::Generic, ObjectPayload::Generic(erased));
             let handle = self.target.read().create_user_handle_with_interface(
                 control,
@@ -139,7 +141,7 @@ impl Future for MqReceiveFuture {
             Poll::Ready(Err(AsyncRecvError::Empty)) | Poll::Pending => return Poll::Pending,
         };
 
-        let message_size = core::mem::size_of::<Message>();
+        let message_size = size_of::<Message>();
         if this
             .buffer
             .as_ref()
@@ -149,7 +151,7 @@ impl Future for MqReceiveFuture {
         }
 
         let bytes = unsafe {
-            core::slice::from_raw_parts(&message as *const Message as *const u8, message_size)
+            from_raw_parts(&message as *const Message as *const u8, message_size)
         };
         let mut buffer = this.buffer.take().unwrap();
         let result = buffer.copy_from_slice(bytes);

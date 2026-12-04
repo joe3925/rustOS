@@ -1,13 +1,17 @@
+use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
+use acpi::aml::AmlError;
+use alloc::collections::btree_map::BTreeMap;
+use alloc::sync::Arc;
+use core::hint::spin_loop;
+use core::ptr::NonNull;
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::paging::mmio::map_physical_pages;
 use crate::util::boot_info;
-use acpi;
-use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
-use alloc::{collections::btree_map::BTreeMap, sync::Arc};
-use core::ptr::NonNull;
-use spin::Mutex;
-
 use kernel_types::arch::PhysAddr;
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use spin::Mutex;
+#[cfg(target_arch = "x86_64")]
+use x86_64::instructions::port::Port;
 
 unsafe impl Send for AcpiFirmware {}
 unsafe impl Sync for AcpiFirmware {}
@@ -36,7 +40,7 @@ unsafe impl Send for ACPIImpl {}
 unsafe impl Sync for ACPIImpl {}
 #[derive(Clone)]
 pub struct ACPIImpl {
-    mappings: Arc<Mutex<BTreeMap<usize, kernel_types::memory::KernelMapping>>>,
+    mappings: Arc<Mutex<BTreeMap<usize, KernelMapping>>>,
 }
 impl ACPIImpl {
     pub fn new() -> Self {
@@ -59,7 +63,7 @@ impl Handler for ACPIImpl {
         let mapping = map_physical_pages(
             PhysAddr::new(physical).into(),
             mapped_length,
-            kernel_types::memory::PhysicalMappingCache::Cached,
+            PhysicalMappingCache::Cached,
         )
         .expect("Failed to map physical region for ACPI");
         let virtual_address = mapping.address().as_u64() + offset;
@@ -81,37 +85,37 @@ impl Handler for ACPIImpl {
     fn write_u64(&self, address: usize, value: u64) { unsafe { (address as *mut u64).write_volatile(value) } }
     fn read_io_u8(&self, port: u16) -> u8 {
         #[cfg(target_arch = "x86_64")]
-        unsafe { x86_64::instructions::port::Port::new(port).read() }
+        unsafe { Port::new(port).read() }
         #[cfg(not(target_arch = "x86_64"))]
         { let _ = port; 0 }
     }
     fn read_io_u16(&self, port: u16) -> u16 {
         #[cfg(target_arch = "x86_64")]
-        unsafe { x86_64::instructions::port::Port::new(port).read() }
+        unsafe { Port::new(port).read() }
         #[cfg(not(target_arch = "x86_64"))]
         { let _ = port; 0 }
     }
     fn read_io_u32(&self, port: u16) -> u32 {
         #[cfg(target_arch = "x86_64")]
-        unsafe { x86_64::instructions::port::Port::new(port).read() }
+        unsafe { Port::new(port).read() }
         #[cfg(not(target_arch = "x86_64"))]
         { let _ = port; 0 }
     }
     fn write_io_u8(&self, port: u16, value: u8) {
         #[cfg(target_arch = "x86_64")]
-        unsafe { x86_64::instructions::port::Port::new(port).write(value) }
+        unsafe { Port::new(port).write(value) }
         #[cfg(not(target_arch = "x86_64"))]
         { let _ = (port, value); }
     }
     fn write_io_u16(&self, port: u16, value: u16) {
         #[cfg(target_arch = "x86_64")]
-        unsafe { x86_64::instructions::port::Port::new(port).write(value) }
+        unsafe { Port::new(port).write(value) }
         #[cfg(not(target_arch = "x86_64"))]
         { let _ = (port, value); }
     }
     fn write_io_u32(&self, port: u16, value: u32) {
         #[cfg(target_arch = "x86_64")]
-        unsafe { x86_64::instructions::port::Port::new(port).write(value) }
+        unsafe { Port::new(port).write(value) }
         #[cfg(not(target_arch = "x86_64"))]
         { let _ = (port, value); }
     }
@@ -122,9 +126,9 @@ impl Handler for ACPIImpl {
     fn write_pci_u16(&self, _: PciAddress, _: u16, _: u16) {}
     fn write_pci_u32(&self, _: PciAddress, _: u16, _: u32) {}
     fn nanos_since_boot(&self) -> u64 { 0 }
-    fn stall(&self, microseconds: u64) { for _ in 0..microseconds.saturating_mul(100) { core::hint::spin_loop(); } }
+    fn stall(&self, microseconds: u64) { for _ in 0..microseconds.saturating_mul(100) { spin_loop(); } }
     fn sleep(&self, milliseconds: u64) { self.stall(milliseconds.saturating_mul(1000)); }
     fn create_mutex(&self) -> Handle { Handle(0) }
-    fn acquire(&self, _: Handle, _: u16) -> Result<(), acpi::aml::AmlError> { Ok(()) }
+    fn acquire(&self, _: Handle, _: u16) -> Result<(), AmlError> { Ok(()) }
     fn release(&self, _: Handle) {}
 }

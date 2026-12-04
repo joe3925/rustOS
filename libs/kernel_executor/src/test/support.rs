@@ -1,10 +1,16 @@
-extern crate std;
-
+use crate::global_async;
+use crate::global_async::{ExecutorDomain, ExecutorDomainConfig};
 use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, Job};
 use crate::worker_pool::{RuntimePool, WorkerPlatform};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use spin::Once;
+use std::{thread, thread_local};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
+use threadpool::ThreadPool;
 use worker_platform::StdWorkerPlatform;
+
+extern crate std;
 
 #[path = "worker_platform.rs"]
 mod worker_platform;
@@ -12,15 +18,15 @@ mod worker_platform;
 const EXECUTOR_MAX_SHARDS: usize = 32;
 
 pub(crate) static RUNTIME_POOL: OnceLock<RuntimePool<StdWorkerPlatform>> = OnceLock::new();
-static DEFAULT_DOMAIN: OnceLock<std::sync::Arc<crate::global_async::ExecutorDomain<TestExecutorPlatform>>> = OnceLock::new();
-static CANCELLATION_DOMAIN: OnceLock<std::sync::Arc<crate::global_async::ExecutorDomain<TestExecutorPlatform>>> = OnceLock::new();
-static BLOCKING_POOL: OnceLock<threadpool::ThreadPool> = OnceLock::new();
+static DEFAULT_DOMAIN: OnceLock<Arc<ExecutorDomain<TestExecutorPlatform>>> = OnceLock::new();
+static CANCELLATION_DOMAIN: OnceLock<Arc<ExecutorDomain<TestExecutorPlatform>>> = OnceLock::new();
+static BLOCKING_POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 pub enum TestExecutorPlatform {}
 
-pub type GlobalAsyncExecutor = crate::global_async::GlobalAsyncExecutor<TestExecutorPlatform>;
+pub type GlobalAsyncExecutor = global_async::GlobalAsyncExecutor<TestExecutorPlatform>;
 
-std::thread_local! {
+thread_local! {
     static EXECUTOR_CONTEXT: ExecutorThreadLocal<TestExecutorPlatform> = const { ExecutorThreadLocal::new() };
 }
 
@@ -28,15 +34,15 @@ impl ExecutorPlatform for TestExecutorPlatform {
     const PERSISTENT_RUNTIME_WORKERS: bool = true;
 
     fn global_executor() -> &'static GlobalAsyncExecutor {
-        static EXECUTOR: spin::Once<GlobalAsyncExecutor> = spin::Once::new();
+        static EXECUTOR: Once<GlobalAsyncExecutor> = Once::new();
         EXECUTOR.call_once(GlobalAsyncExecutor::new)
     }
 
-    fn default_domain() -> &'static crate::global_async::ExecutorDomain<Self> {
+    fn default_domain() -> &'static ExecutorDomain<Self> {
         DEFAULT_DOMAIN.get().expect("default domain not initialized").as_ref()
     }
 
-    fn cancellation_domain() -> &'static crate::global_async::ExecutorDomain<Self> {
+    fn cancellation_domain() -> &'static ExecutorDomain<Self> {
         CANCELLATION_DOMAIN.get().expect("cancellation domain not initialized").as_ref()
     }
 
@@ -46,10 +52,10 @@ impl ExecutorPlatform for TestExecutorPlatform {
 
     fn init_runtime(max_threads: usize, max_jobs: usize) {
         DEFAULT_DOMAIN.get_or_init(|| Self::global_executor().create_executor_domain(
-            crate::global_async::ExecutorDomainConfig::default(),
+            ExecutorDomainConfig::default(),
         ));
         CANCELLATION_DOMAIN.get_or_init(|| Self::global_executor().create_executor_domain(
-            crate::global_async::ExecutorDomainConfig::default(),
+            ExecutorDomainConfig::default(),
         ));
         let threads = max_threads.max(1);
         let _ = RUNTIME_POOL.set(RuntimePool::new(threads, max_jobs.max(1)));
@@ -57,7 +63,7 @@ impl ExecutorPlatform for TestExecutorPlatform {
 
     fn init_blocking(max_threads: usize) {
         let threads = max_threads.max(1);
-        let _ = BLOCKING_POOL.set(threadpool::ThreadPool::new(threads));
+        let _ = BLOCKING_POOL.set(ThreadPool::new(threads));
     }
 
     fn submit_runtime(job: Job) -> bool {
@@ -102,7 +108,7 @@ impl ExecutorPlatform for TestExecutorPlatform {
     }
 
     fn yield_now() {
-        std::thread::yield_now();
+        thread::yield_now();
     }
 
     fn print(string: &str) {
@@ -115,7 +121,7 @@ impl ExecutorPlatform for TestExecutorPlatform {
 }
 
 pub(crate) fn test_shard_count() -> usize {
-    std::thread::available_parallelism()
+    available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .clamp(1, EXECUTOR_MAX_SHARDS)
@@ -139,7 +145,7 @@ where
             start.elapsed() < timeout,
             "timed out waiting for executor test work to finish"
         );
-        std::thread::yield_now();
+        thread::yield_now();
     }
 }
 

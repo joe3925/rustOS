@@ -1,10 +1,7 @@
+use crate::test::support::{P, wait_until};
+use crate::workers::{BoundedThreadPool, Job, SubmitError, ThreadPool};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-use crate::test::support::{wait_until, P};
-use crate::workers::BoundedThreadPool;
-use crate::workers::Job;
-use crate::workers::SubmitError;
-use crate::workers::ThreadPool;
+use std::thread::yield_now;
 
 extern "C" fn increment(context: usize) {
     let counter = unsafe { &*(context as *const AtomicUsize) };
@@ -20,7 +17,7 @@ extern "C" fn block_until_released(context: usize) {
     let job = unsafe { &*(context as *const BlockingJob) };
     job.started.store(true, Ordering::SeqCst);
     while !job.release.load(Ordering::SeqCst) {
-        std::thread::yield_now();
+        yield_now();
     }
 }
 

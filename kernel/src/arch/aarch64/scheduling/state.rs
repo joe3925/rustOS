@@ -1,3 +1,5 @@
+use core::mem::{offset_of, size_of};
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(16))]
 pub struct TaskContext {
@@ -51,14 +53,14 @@ impl Default for FpuState {
 pub type TaskEntry = extern "C" fn(usize);
 
 const _: () = {
-    assert!(core::mem::size_of::<TaskContext>() == 272);
-    assert!(core::mem::offset_of!(TaskContext, x) == 0);
-    assert!(core::mem::offset_of!(TaskContext, sp) == 248);
-    assert!(core::mem::offset_of!(TaskContext, elr) == 256);
-    assert!(core::mem::offset_of!(TaskContext, spsr) == 264);
+    assert!(size_of::<TaskContext>() == 272);
+    assert!(offset_of!(TaskContext, x) == 0);
+    assert!(offset_of!(TaskContext, sp) == 248);
+    assert!(offset_of!(TaskContext, elr) == 256);
+    assert!(offset_of!(TaskContext, spsr) == 264);
 
-    assert!(core::mem::size_of::<FpuState>() == 528);
-    assert!(core::mem::offset_of!(FpuState, q) == 0);
-    assert!(core::mem::offset_of!(FpuState, fpcr) == 512);
-    assert!(core::mem::offset_of!(FpuState, fpsr) == 520);
+    assert!(size_of::<FpuState>() == 528);
+    assert!(offset_of!(FpuState, q) == 0);
+    assert!(offset_of!(FpuState, fpcr) == 512);
+    assert!(offset_of!(FpuState, fpsr) == 520);
 };

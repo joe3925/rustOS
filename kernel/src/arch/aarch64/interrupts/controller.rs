@@ -46,9 +46,9 @@ impl InterruptController {
         }
     }
 
-    pub(crate) fn unmask_spi(&self, intid: u32) {
+    pub(crate) fn unmask_spi(&self, intid: u32, target: PlatformCpuId) -> bool {
         match self {
-            Self::GicV3(gic) => gic.unmask_spi(intid),
+            Self::GicV3(gic) => gic.unmask_spi(intid, target),
         }
     }
 

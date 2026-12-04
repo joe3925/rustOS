@@ -1,11 +1,20 @@
-use crate::memory::device_mmu::DeviceMmuDiscoveryResult;
+use acpi::{AcpiTable, AcpiTables, Handler, PhysicalMapping};
+use acpi::sdt::{SdtHeader, Signature};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-
-use acpi::sdt::{SdtHeader, Signature};
-use acpi::{AcpiTable, AcpiTables, Handler, PhysicalMapping};
 use core::mem::size_of;
+use core::ptr::{read_unaligned, write_bytes};
+use core::slice::from_raw_parts;
+use crate::drivers::ACPI::ACPIImpl;
+use crate::memory::device_mmu::{
+    DeviceMmuAttachment, DeviceMmuBackend, DeviceMmuBackendInfo, DeviceMmuCapabilities,
+    DeviceMmuDeviceIdentity, DeviceMmuDiscoveryResult, DeviceMmuDomain, DeviceMmuDomainInfo,
+    DeviceMmuError, DeviceMmuMapPermissions, DeviceMmuResult,
+};
+use crate::memory::paging::map::{
+    allocate_auto_contiguous_kernel_mapping, allocate_auto_kernel_mapping, kernel_virt_to_phys,
+};
 use kernel_types::dma::{
     DMA_IOMMU_VENDOR_AMD_IVRS, DMA_IOMMU_VENDOR_INTEL_DMAR, DeviceMmuPlatformDeviceIdentity,
     DmaPciDeviceIdentity,
@@ -13,25 +22,13 @@ use kernel_types::dma::{
 use kernel_types::memory::KernelMapping;
 use raw_cpuid::CpuId;
 use spin::Mutex;
-use x86_64::structures::paging::PageTableFlags;
-use x86_64::{PhysAddr, VirtAddr};
-
-use crate::drivers::ACPI::ACPIImpl;
-use crate::memory::device_mmu::{
-    DeviceMmuAttachment, DeviceMmuBackend, DeviceMmuBackendInfo, DeviceMmuCapabilities,
-    DeviceMmuDeviceIdentity, DeviceMmuDomain, DeviceMmuDomainInfo, DeviceMmuError,
-    DeviceMmuMapPermissions, DeviceMmuResult,
-};
-use crate::memory::paging::map::{
-    allocate_auto_contiguous_kernel_mapping, allocate_auto_kernel_mapping,
-    kernel_virt_to_phys,
-};
-use crate::println;
-
+use super::page_table;
 use super::amd::AmdViBackend;
 use super::domain::{IommuDomain, IommuError};
 use super::intel::IntelVtdBackend;
-use super::page_table;
+use super::page_table::{X86IommuPageTableFormat, init_table_arena};
+use x86_64::{PhysAddr, VirtAddr};
+use x86_64::structures::paging::PageTableFlags;
 
 pub use super::domain::X86_IOVA_START;
 
@@ -62,7 +59,7 @@ pub(crate) fn alloc_zeroed_pages(num_pages: usize) -> Result<KernelMapping, Iomm
         .map_err(|_| IommuError::NoBackingFrame)?;
 
     unsafe {
-        core::ptr::write_bytes(mapping.address().as_mut_ptr::<u8>(), 0, size as usize);
+        write_bytes(mapping.address().as_mut_ptr::<u8>(), 0, size as usize);
     }
 
     Ok(mapping)
@@ -77,7 +74,7 @@ pub(crate) fn alloc_zeroed_pages_contiguous(
         .map_err(|_| IommuError::NoBackingFrame)?;
 
     unsafe {
-        core::ptr::write_bytes(mapping.address().as_mut_ptr::<u8>(), 0, size as usize);
+        write_bytes(mapping.address().as_mut_ptr::<u8>(), 0, size as usize);
     }
 
     let (_, phys) = kernel_virt_to_phys(mapping.address()).ok_or(IommuError::NoBackingFrame)?;
@@ -134,7 +131,7 @@ impl X86DeviceMmu {
     pub fn try_init_from_acpi(
         tables: &AcpiTables<ACPIImpl>,
     ) -> DeviceMmuDiscoveryResult<Option<Self>> {
-        page_table::init_table_arena()?;
+        init_table_arena()?;
 
         let Some(info) = try_discover_x86_iommu_from_acpi(tables)? else {
             return Ok(None);
@@ -159,7 +156,7 @@ impl X86DeviceMmu {
     }
 
     pub fn init_from_info(info: X86PlatformIommuInfo) -> DeviceMmuResult<Self> {
-        page_table::init_table_arena().map_err(map_iommu_error)?;
+        init_table_arena().map_err(map_iommu_error)?;
 
         match info {
             X86PlatformIommuInfo::Intel(info) => {
@@ -255,10 +252,10 @@ impl X86DeviceMmu {
         }
 
         let format = match self {
-            Self::Intel { .. } => page_table::X86IommuPageTableFormat::Intel {
+            Self::Intel { .. } => X86IommuPageTableFormat::Intel {
                 levels: raw.page_table_levels,
             },
-            Self::Amd { .. } => page_table::X86IommuPageTableFormat::Amd,
+            Self::Amd { .. } => X86IommuPageTableFormat::Amd,
         };
 
         page_table::map_range(raw.root_phys, iova, phys, len, permissions, format)
@@ -1194,7 +1191,7 @@ fn require_table<T: AcpiTable>(
 
 fn table_bytes<'a, H: Handler, T>(table: &'a PhysicalMapping<H, T>) -> &'a [u8] {
     unsafe {
-        core::slice::from_raw_parts(
+        from_raw_parts(
             table.virtual_start.as_ptr().cast::<u8>(),
             table.region_length,
         )
@@ -1204,7 +1201,7 @@ fn table_bytes<'a, H: Handler, T>(table: &'a PhysicalMapping<H, T>) -> &'a [u8] 
 fn read_packed<T: Copy>(bytes: &[u8], offset: usize) -> T {
     assert!(offset + size_of::<T>() <= bytes.len());
 
-    unsafe { core::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<T>()) }
+    unsafe { read_unaligned(bytes.as_ptr().add(offset).cast::<T>()) }
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> u16 {

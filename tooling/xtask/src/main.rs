@@ -1,24 +1,41 @@
+use artifacts::{
+    ArtifactManifest, BootArtifact, DriverPackageArtifact, KernelArtifact, KernelSdkArtifact,
+    PublishedKernel, StubArtifact,
+};
+use bench::BenchCommand;
+use config::{
+    BootPackageSource, BuildPlan, HostPlan, LaunchPlan, load_host, load_launch, load_platform,
+};
+use driver::{cargo_artifact, cargo_package_identity, cargo_target_dir, checkout_git, resolve_all};
+use dunce::canonicalize;
+use pgo::{configure, execute};
+use rustos_boot_image::{ImageRequest, create_uefi_image};
+use serde::Serialize;
+use serde_json::{Value, from_str, json, to_vec_pretty};
+use std::{env, fs};
+use std::env::{split_paths, var, var_os};
+use std::env::consts::{ARCH, OS};
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, copy, create_dir_all, read_to_string, remove_file, write};
+use std::io::{Read, Seek, SeekFrom, Write, stdout};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio, exit};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{sleep, spawn};
+use std::time::{Duration, Instant};
+use toml::to_string_pretty;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 mod artifacts;
 mod bench;
 mod config;
 mod driver;
+mod ide;
 mod pgo;
-
-use artifacts::{
-    ArtifactManifest, BootArtifact, KernelArtifact, KernelSdkArtifact, PublishedKernel,
-    StubArtifact,
-};
-use config::{BootPackageSource, BuildPlan, HostPlan, LaunchPlan};
-use serde::Serialize;
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
 
 const DEFAULT_GDB_PORT: u16 = 1234;
 const DEFAULT_SERIAL_PORT: u16 = 4321;
@@ -26,7 +43,7 @@ const DEFAULT_SERIAL_PORT: u16 = 4321;
 fn main() {
     if let Err(err) = try_main() {
         eprintln!("error: {err}");
-        std::process::exit(1);
+        exit(1);
     }
 }
 
@@ -36,17 +53,16 @@ fn try_main() -> Result<(), String> {
 
     match cli.command {
         CliCommand::Build(options) => {
-            if options.pgo {
-                if options.kernel_features.iter().any(|feature| feature == "kernel-correctness") {
-                    return Err("build --pgo cannot be combined with kernel-correctness".to_string());
-                }
-                pgo::enable_generation();
-            }
             let platform = options
                 .platform
                 .as_deref()
                 .ok_or_else(|| "build requires --platform NAME|FILE".to_string())?;
-            let plan = config::load_platform(&root, platform)?;
+            let plan = load_platform(&root, platform)?;
+            if options.pgo {
+                return execute(&root, &plan, options.release, options.offline,
+                    &options.kernel_features, options.pgo_profile.as_deref()).map(|_| ());
+            }
+
             build_platform(
                 &root,
                 &plan,
@@ -56,14 +72,14 @@ fn try_main() -> Result<(), String> {
             )?;
             Ok(())
         }
-        CliCommand::IrqCheck(options) => {
+        CliCommand::IrqCheck { options, build_output } => {
             let platform = options.platform.as_deref()
                 .ok_or_else(|| "irq-check requires --platform NAME|FILE".to_string())?;
-            let plan = config::load_platform(&root, platform)?;
+            let plan = load_platform(&root, platform)?;
             let output = root.join("target/irq-check").join(&plan.id).join(profile(options.release));
-            fs::create_dir_all(&output)
+            create_dir_all(&output)
                 .map_err(|error| format!("failed to create {}: {error}", output.display()))?;
-            fs::write(output.join("results.json"), b"{\"schema\":\"rustos.irq-check.v1\",\"complete\":false,\"results\":[]}")
+            write(output.join("results.json"), b"{\"schema\":\"rustos.irq-check.v1\",\"complete\":false,\"results\":[]}")
                 .map_err(|error| format!("failed to initialize IRQ results: {error}"))?;
             let mut kernel = kernel_command(
                 &root, &plan, options.release, options.offline, &options.kernel_features, "check",
@@ -75,10 +91,10 @@ fn try_main() -> Result<(), String> {
                 let manifest = match source {
                     BootPackageSource::LocalCargo { manifest } => manifest.clone(),
                     BootPackageSource::GitCargo { repository, revision, manifest } => {
-                        let checkout = driver::checkout_git(&root, repository, revision, options.offline)?;
-                        let checkout = dunce::canonicalize(&checkout)
+                        let checkout = checkout_git(&root, repository, revision, options.offline)?;
+                        let checkout = canonicalize(&checkout)
                             .map_err(|error| format!("failed to resolve driver checkout: {error}"))?;
-                        let manifest = dunce::canonicalize(checkout.join(manifest))
+                        let manifest = canonicalize(checkout.join(manifest))
                             .map_err(|error| format!("failed to resolve driver manifest: {error}"))?;
                         if !manifest.starts_with(&checkout) || !manifest.is_file() {
                             return Err(format!("git driver manifest escapes its checkout: {}", manifest.display()));
@@ -87,7 +103,7 @@ fn try_main() -> Result<(), String> {
                     }
                     BootPackageSource::LocalFiles { .. } => continue,
                 };
-                let (package_id, package_name) = driver::cargo_package_identity(&manifest)?;
+                let (package_id, package_name) = cargo_package_identity(&manifest)?;
                 let mut command = cargo(&root);
                 command.arg("check")
                     .arg("--manifest-path").arg(&manifest)
@@ -102,25 +118,75 @@ fn try_main() -> Result<(), String> {
             let mut results = Vec::new();
             let mut failed = 0;
             let total = checks.len();
-            for (component, target, command) in checks {
+            for (component, target, mut command) in checks {
                 let started = Instant::now();
-                let result = run(command, &format!("checking IRQ paths for {component}"));
+                let step = format!("checking IRQ paths for {component}");
+                let result = if !build_output {
+                    println!("Checking IRQ paths for {component}");
+                    command.args(["--quiet", "--message-format=json", "--color=never"]);
+                    match command.output() {
+                        Ok(output) => {
+                            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                match from_str::<Value>(line) {
+                                    Ok(message) if message["reason"] == "compiler-message" => {
+                                        let diagnostic = &message["message"];
+                                        if matches!(diagnostic["level"].as_str(), Some("error" | "failure-note")) {
+                                            if let Some(rendered) = diagnostic["rendered"].as_str() {
+                                                eprint!("{rendered}");
+                                            } else {
+                                                eprintln!("{diagnostic}");
+                                            }
+                                        }
+                                    }
+                                    Ok(message) if message["reason"].is_string() => {}
+                                    _ => eprintln!("{line}"),
+                                }
+                            }
+                            let mut warning = false;
+                            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                let text = line.trim_start();
+                                if text.starts_with("warning:") || text.starts_with("warning[") {
+                                    warning = true;
+                                    continue;
+                                }
+                                if warning && (line.is_empty() || line.starts_with(char::is_whitespace)) {
+                                    continue;
+                                }
+                                warning = false;
+                                if !text.starts_with("irq-check:") {
+                                    eprintln!("{line}");
+                                }
+                            }
+                            check_status(output.status, &step)
+                        }
+                        Err(error) => Err(format!("failed to start {step}: {error}")),
+                    }
+                } else {
+                    run(command, &step)
+                };
+                if !build_output {
+                    if let Err(error) = &result {
+                        eprintln!("error: {error}");
+                    }
+                }
                 if result.is_err() { failed += 1; }
-                results.push(serde_json::json!({
+                results.push(json!({
                     "component": component, "target": target,
                     "passed": result.is_ok(), "error": result.err(),
                     "seconds": started.elapsed().as_secs_f64(),
                 }));
-                let report = serde_json::json!({
+                let report = json!({
                     "schema": "rustos.irq-check.v1", "platform": plan.id,
                     "profile": profile(options.release), "complete": results.len() == total,
                     "passed": results.len() == total && failed == 0, "results": results,
                 });
-                let bytes = serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?;
-                fs::write(output.join("results.json"), bytes)
+                let bytes = to_vec_pretty(&report).map_err(|error| error.to_string())?;
+                write(output.join("results.json"), bytes)
                     .map_err(|error| format!("failed to write IRQ results: {error}"))?;
             }
-            println!("IRQ results: {}", output.join("results.json").display());
+            if build_output {
+                println!("IRQ results: {}", output.join("results.json").display());
+            }
             if failed == 0 { Ok(()) } else { Err(format!("IRQ checks failed for {failed} component(s)")) }
         }
         CliCommand::Qemu {
@@ -135,27 +201,26 @@ fn try_main() -> Result<(), String> {
                 .launch
                 .as_deref()
                 .ok_or_else(|| "qemu requires --launch NAME|FILE".to_string())?;
-            let plan = config::load_platform(&root, platform)?;
-            let launch = config::load_launch(&root, launch)?;
-            let host_selector = options.host.as_deref().unwrap_or(std::env::consts::OS);
-            let host = config::load_host(&root, host_selector)?;
+            let plan = load_platform(&root, platform)?;
+            let launch = load_launch(&root, launch)?;
+            let host_selector = options.host.as_deref().unwrap_or(OS);
+            let host = load_host(&root, host_selector)?;
             run_qemu(&root, &plan, &launch, &host, options, file_serial)
         }
         CliCommand::Bench(command) => bench::execute(&root, command),
-        CliCommand::Pgo(args) => pgo::execute(&root, args).map(|_| ()),
         CliCommand::Cargo(options) => {
             let platform = options
                 .platform
                 .as_deref()
                 .ok_or_else(|| "cargo requires --platform NAME|FILE".to_string())?;
-            let plan = config::load_platform(&root, platform)?;
+            let plan = load_platform(&root, platform)?;
             let release = options.args.iter().any(|arg| arg == "--release");
             let offline = options.args.iter().any(|arg| arg == "--offline");
 
             match options.component.as_str() {
                 "kernel" => {
                     let (package_id, package_name) =
-                        driver::cargo_package_identity(&plan.kernel.manifest)?;
+                        cargo_package_identity(&plan.kernel.manifest)?;
                     if package_name != plan.kernel.package {
                         return Err(format!(
                             "kernel manifest contains package `{package_name}`, expected `{}`",
@@ -195,7 +260,7 @@ fn try_main() -> Result<(), String> {
                             continue;
                         };
                         found = true;
-                        let (package_id, _) = driver::cargo_package_identity(manifest)?;
+                        let (package_id, _) = cargo_package_identity(manifest)?;
                         let mut command = cargo(&root);
                         command
                             .args(&options.args)
@@ -207,7 +272,7 @@ fn try_main() -> Result<(), String> {
                             .args(build_std_args())
                             .env(
                                 "CARGO_TARGET_DIR",
-                                driver::cargo_target_dir(&root, &plan.id, manifest),
+                                cargo_target_dir(&root, &plan.id, manifest),
                             )
                             .env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                         run(
@@ -224,7 +289,7 @@ fn try_main() -> Result<(), String> {
                 "stub" => {
                     build_platform(&root, &plan, release, offline, &[])?;
                     let (package_id, package_name) =
-                        driver::cargo_package_identity(&plan.stub.manifest)?;
+                        cargo_package_identity(&plan.stub.manifest)?;
                     if package_name != plan.stub.package {
                         return Err(format!(
                             "stub manifest contains package `{package_name}`, expected `{}`",
@@ -266,13 +331,15 @@ struct Cli {
 
 enum CliCommand {
     Build(BuildOptions),
-    IrqCheck(BuildOptions),
+    IrqCheck {
+        options: BuildOptions,
+        build_output: bool,
+    },
     Qemu {
         options: QemuOptions,
         file_serial: Option<PathBuf>,
     },
-    Bench(bench::BenchCommand),
-    Pgo(Vec<String>),
+    Bench(BenchCommand),
     Cargo(CargoOptions),
 }
 
@@ -285,6 +352,7 @@ struct CargoOptions {
 struct BuildOptions {
     release: bool,
     pgo: bool,
+    pgo_profile: Option<PathBuf>,
     offline: bool,
     platform: Option<String>,
     kernel_features: Vec<String>,
@@ -311,22 +379,25 @@ impl Cli {
         let mut args = args.into_iter().peekable();
 
         match args.peek().map(String::as_str) {
-            Some("pgo") => {
-                args.next();
-                Ok(Self { command: CliCommand::Pgo(args.collect()) })
-            }
             Some("build" | "irq-check") => {
                 let command = args.next().unwrap();
                 let mut release = false;
+                let mut build_output = false;
                 let mut offline = false;
                 let mut platform = None;
                 let mut kernel_features = Vec::new();
                 let mut pgo = false;
+                let mut pgo_profile = None;
 
                 while let Some(arg) = args.next() {
                     match arg.as_str() {
                         "--release" => release = true,
+                        "--build-output" if command == "irq-check" => build_output = true,
                         "--pgo" if command == "build" => pgo = true,
+                        "--pgo-profile" if command == "build" => {
+                            pgo_profile = Some(PathBuf::from(args.next().ok_or_else(||
+                                "--pgo-profile requires a directory".to_string())?));
+                        }
                         "--drivers" => {}
                         "--offline" => offline = true,
                         "--platform" => {
@@ -346,9 +417,12 @@ impl Cli {
                     }
                 }
 
-                let options = BuildOptions { release, pgo, offline, platform, kernel_features };
+                if pgo_profile.is_some() && !pgo {
+                    return Err("--pgo-profile requires --pgo".to_string());
+                }
+                let options = BuildOptions { release, pgo, pgo_profile, offline, platform, kernel_features };
                 Ok(Self { command: if command == "irq-check" {
-                    CliCommand::IrqCheck(options)
+                    CliCommand::IrqCheck { options, build_output }
                 } else { CliCommand::Build(options) } })
             }
             Some("qemu") => {
@@ -473,21 +547,20 @@ impl Cli {
 fn usage() -> String {
     [
         "usage:",
-        "  cargo run -p xtask -- build --platform NAME|FILE [--release] [--pgo] [--offline] [--kernel-feature NAME]",
-        "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME]",
+        "  cargo run -p xtask -- build --platform NAME|FILE [--release] [--pgo [--pgo-profile DIR]] [--offline] [--kernel-feature NAME]",
+        "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME] [--build-output]",
         "  cargo run -p xtask -- qemu --platform NAME|FILE --launch NAME|FILE [--host NAME|FILE] [--debug] [--detach] [--console-serial] [--file-serial PATH] [--dry-run] [--release] [--gdb-port PORT] [--lldb-meta]",
-        "  cargo run -p xtask -- bench [--platform NAME] [--launch NAME] [--profile dev|release] [--cpus 1,2,4] [--suite NAME,NAME] [--tag TAG,TAG] [--pgo [--merge] [--pgo-output DIR]] [--boot-image FILE] [--export-boot-image FILE] [--output FILE] [--boot-timeout-secs N] [--timeout-secs N] [--max-repetitions N] [--offline]",
+        "  cargo run -p xtask -- bench [--platform NAME] [--launch NAME] [--release|--debug] [--cpus 1,2,4] [--suite NAME,NAME] [--tag TAG,TAG] [--pgo [--merge] [--pgo-output DIR]] [--boot-image FILE] [--export-boot-image FILE] [--output FILE] [--boot-timeout-secs N] [--timeout-secs N] [--max-repetitions N] [--offline]",
         "  cargo run -p xtask -- bench compare --base FILE --head FILE [--output FILE]",
         "  cargo run -p xtask -- correctness [--cpus 1,2,4] [--suite NAME] [--tag TAG] [--output FILE]",
         "  cargo run -p xtask -- cargo --platform NAME|FILE kernel|drivers|stub -- CARGO_ARGS...",
-        "  cargo xtask pgo --platform NAME|FILE --profiles DIR [--profile dev|release] [--kernel-feature NAME] [--offline]",
+        "  irq-check shows component names and errors by default; --build-output shows full build output",
         "  bench builds the selected platform/profile image before running; --boot-image skips building",
         "  build --kernel-feature kernel-bench creates a benchmark image; RUSTOS_BENCH_TAGS and RUSTOS_BENCH_SUITES select its benchmarks",
         "",
-        "  build always ignores profiles; build --pgo instruments the kernel and drivers",
+        "  build --pgo applies the latest merged profiles for the selected platform and build profile",
         "  bench --pgo builds an instrumented image and writes raw profiles; add --merge to merge them",
-        "  PGO defaults to five boots with 4 CPUs; --cpus and --max-repetitions override this",
-        "  pgo --profiles DIR builds using those merged profiles; it never runs benchmarks",
+        "  PGO defaults to one boot with 4 CPUs; --cpus and --max-repetitions override this",
         "environment:",
         "  RUSTOS_QEMU       QEMU executable name or path; overrides launch and host discovery",
         "  RUSTOS_FIRMWARE   direct firmware path; bypasses candidate discovery",
@@ -555,7 +628,7 @@ fn run_qemu(
             root.join(path)
         };
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
+            create_dir_all(parent).map_err(|err| {
                 format!(
                     "failed to create file-serial directory {}: {err}",
                     parent.display()
@@ -578,62 +651,73 @@ fn build_platform(
     offline: bool,
     kernel_features: &[String],
 ) -> Result<BootArtifact, String> {
-    let output = artifact_root(root, plan, release);
-    fs::create_dir_all(&output)
-        .map_err(|err| format!("failed to create {}: {err}", output.display()))?;
+    let ide_output = std::sync::Mutex::new(Vec::new());
+    if let Err(error) = ide::refresh(root, offline, &[]) {
+        eprintln!("warning: cannot update rust-analyzer project: {error}");
+    }
+    let result = (|| {
+        let output = artifact_root(root, plan, release);
+        create_dir_all(&output)
+            .map_err(|err| format!("failed to create {}: {err}", output.display()))?;
 
-    println!("==> building kernel");
-    let kernel_artifact = build_kernel(root, plan, release, offline, kernel_features)?;
+        println!("==> building kernel");
+        let kernel_artifact = build_kernel(root, plan, release, offline, kernel_features, &ide_output)?;
 
-    println!("==> generating kernel SDK");
-    let sdk = create_kernel_sdk(root, plan, release)?;
+        println!("==> generating kernel SDK");
+        let sdk = create_kernel_sdk(root, plan, release)?;
 
-    println!("==> building drivers");
-    let mut drivers = driver::resolve_all(root, plan, &sdk, release, offline)?;
+        println!("==> building drivers");
+        let mut drivers = resolve_all(root, plan, &sdk, release, offline, &ide_output)?;
 
-    println!("==> publishing drivers");
-    publish_drivers(&output, &mut drivers)?;
-    let debug_search_paths = vec![output.join("drivers")];
+        println!("==> publishing drivers");
+        publish_drivers(&output, &mut drivers)?;
+        let debug_search_paths = vec![output.join("drivers")];
 
-    println!("==> writing boot package manifest");
-    let package_manifest = write_boot_package_manifest(&output, &drivers)?;
+        println!("==> writing boot package manifest");
+        let package_manifest = write_boot_package_manifest(&output, &drivers)?;
 
-    println!("==> building bootloader-visible kernel stub");
-    let stub = build_stub(root, plan, release, &kernel_artifact, &package_manifest)?;
+        println!("==> building bootloader-visible kernel stub");
+        let stub = build_stub(root, plan, release, &kernel_artifact, &package_manifest, &ide_output)?;
 
-    println!("==> creating UEFI boot image");
-    let image_path = output.join("image").join(&plan.bootloader.output);
-    let image = rustos_boot_image::create_uefi_image(rustos_boot_image::ImageRequest {
-        workspace_root: root,
-        platform_id: &plan.id,
-        stub: &stub.executable,
-        output: &image_path,
-        release,
-        offline,
-        bootloader: &plan.bootloader.spec,
-    })?;
+        println!("==> creating UEFI boot image");
+        let image_path = output.join("image").join(&plan.bootloader.output);
+        let image = create_uefi_image(ImageRequest {
+            workspace_root: root,
+            platform_id: &plan.id,
+            stub: &stub.executable,
+            output: &image_path,
+            release,
+            offline,
+            bootloader: &plan.bootloader.spec,
+        })?;
 
-    let boot = BootArtifact { image };
+        let boot = BootArtifact { image };
 
-    println!("==> writing artifact manifest");
-    publish_artifact_manifest(
-        plan,
-        release,
-        &output,
-        &kernel_artifact,
-        &sdk,
-        &drivers,
-        &stub,
-        &boot,
-        &debug_search_paths,
-    )?;
+        println!("==> writing artifact manifest");
+        publish_artifact_manifest(
+            plan,
+            release,
+            &output,
+            &kernel_artifact,
+            &sdk,
+            &drivers,
+            &stub,
+            &boot,
+            &debug_search_paths,
+        )?;
 
-    let metadata = output.join("pgo.json");
-    if metadata.exists() { fs::remove_file(metadata).map_err(|error| error.to_string())?; }
-    Ok(boot)
+        let metadata = output.join("pgo.json");
+        if metadata.exists() { remove_file(metadata).map_err(|error| error.to_string())?; }
+        Ok(boot)
+    })();
+    let observations = ide_output.into_inner().unwrap_or_default();
+    if let Err(error) = ide::refresh(root, offline, &observations) {
+        eprintln!("warning: cannot update rust-analyzer project: {error}");
+    }
+    result
 }
 fn artifact_root(root: &Path, plan: &BuildPlan, release: bool) -> PathBuf {
-    env::var_os("RUSTOS_PGO_ARTIFACT_ROOT")
+    var_os("RUSTOS_PGO_ARTIFACT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("target/rustos"))
         .join(&plan.id)
@@ -648,7 +732,7 @@ fn kernel_command(
     extra_features: &[String],
     action: &str,
 ) -> Result<Command, String> {
-    let (package_id, package_name) = driver::cargo_package_identity(&plan.kernel.manifest)?;
+    let (package_id, package_name) = cargo_package_identity(&plan.kernel.manifest)?;
     if package_name != plan.kernel.package {
         return Err(format!(
             "kernel manifest contains package `{package_name}`, expected `{}`",
@@ -676,7 +760,7 @@ fn kernel_command(
     }
     let mut features = plan.kernel.features.clone();
     if !extra_features.iter().any(|feature| feature == "kernel-correctness")
-        && pgo::configure(&mut kernel, root, plan, release, "kernel", &plan.kernel.target)?
+        && configure(&mut kernel, root, plan, release, "kernel", &plan.kernel.target)?
     {
         features.push("kernel-pgo".to_string());
         kernel.env("RUSTOS_BENCH_AUTORUN", if extra_features.iter().any(|feature| feature == "kernel-bench") { "1" } else { "0" });
@@ -704,16 +788,18 @@ fn build_kernel(
     release: bool,
     offline: bool,
     extra_features: &[String],
+    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<KernelArtifact, String> {
     let mut kernel = kernel_command(root, plan, release, offline, extra_features, "build")?;
     kernel.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
-    let (package_id, _) = driver::cargo_package_identity(&plan.kernel.manifest)?;
-    let kernel_pe = driver::cargo_artifact(
+    let (package_id, _) = cargo_package_identity(&plan.kernel.manifest)?;
+    let kernel_pe = cargo_artifact(
         kernel,
         &package_id,
         &plan.kernel.binary,
         "exe",
         "building PE kernel",
+        ide_output,
     )?;
     let output = artifact_root(root, plan, release).join("kernel");
     let published = output.join("kernel.exe");
@@ -739,8 +825,9 @@ fn build_stub(
     release: bool,
     kernel: &KernelArtifact,
     boot_packages: &Path,
+    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<StubArtifact, String> {
-    let (package_id, package_name) = driver::cargo_package_identity(&plan.stub.manifest)?;
+    let (package_id, package_name) = cargo_package_identity(&plan.stub.manifest)?;
     if package_name != plan.stub.package {
         return Err(format!(
             "stub manifest contains package `{package_name}`, expected `{}`",
@@ -770,12 +857,13 @@ fn build_stub(
     if release {
         stub.arg("--release");
     }
-    let executable = driver::cargo_artifact(
+    let executable = cargo_artifact(
         stub,
         &package_id,
         &plan.stub.binary,
         "",
         "building bootloader-visible kernel stub",
+        ide_output,
     )?;
     let published = artifact_root(root, plan, release)
         .join("stub")
@@ -806,7 +894,7 @@ fn create_kernel_sdk(
         });
     }
 
-    fs::create_dir_all(&target_dir).map_err(|err| {
+    create_dir_all(&target_dir).map_err(|err| {
         format!(
             "failed to create target directory {}: {err}",
             target_dir.display()
@@ -853,7 +941,7 @@ fn is_source_newer(source: &Path, artifact: &Path) -> Result<bool, String> {
 
 fn generate_kernel_def(root: &Path, def_path: &Path) -> Result<(), String> {
     let exports_path = root.join("kernel").join("src").join("exports.rs");
-    let contents = fs::read_to_string(&exports_path)
+    let contents = read_to_string(&exports_path)
         .map_err(|err| format!("failed to read {}: {err}", exports_path.display()))?;
     let export_macro = contents
         .find("export!")
@@ -877,40 +965,40 @@ fn generate_kernel_def(root: &Path, def_path: &Path) -> Result<(), String> {
         }
     }
 
-    fs::write(def_path, lines.join("\n"))
+    write(def_path, lines.join("\n"))
         .map_err(|err| format!("failed to write {}: {err}", def_path.display()))
 }
 
 #[derive(Serialize)]
 struct EmbeddedPackageManifest<'a> {
     schema: u32,
-    packages: &'a [artifacts::DriverPackageArtifact],
+    packages: &'a [DriverPackageArtifact],
 }
 
 fn write_boot_package_manifest(
     output: &Path,
-    packages: &[artifacts::DriverPackageArtifact],
+    packages: &[DriverPackageArtifact],
 ) -> Result<PathBuf, String> {
     let generated = output.join("generated");
-    fs::create_dir_all(&generated)
+    create_dir_all(&generated)
         .map_err(|err| format!("failed to create {}: {err}", generated.display()))?;
     let path = generated.join("boot-packages.toml");
-    let encoded = toml::to_string_pretty(&EmbeddedPackageManifest {
+    let encoded = to_string_pretty(&EmbeddedPackageManifest {
         schema: 1,
         packages,
     })
     .map_err(|err| format!("failed to encode boot package manifest: {err}"))?;
-    fs::write(&path, encoded)
+    write(&path, encoded)
         .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
     Ok(path)
 }
 
 fn publish_drivers(
     output: &Path,
-    packages: &mut [artifacts::DriverPackageArtifact],
+    packages: &mut [DriverPackageArtifact],
 ) -> Result<(), String> {
     let directory = output.join("drivers");
-    fs::create_dir_all(&directory)
+    create_dir_all(&directory)
         .map_err(|err| format!("failed to create {}: {err}", directory.display()))?;
     for package in packages {
         let binary = directory.join(package.binary.file_name().ok_or_else(|| {
@@ -945,7 +1033,7 @@ fn publish_artifact_manifest(
     output: &Path,
     kernel: &KernelArtifact,
     sdk: &KernelSdkArtifact,
-    drivers: &[artifacts::DriverPackageArtifact],
+    drivers: &[DriverPackageArtifact],
     stub: &StubArtifact,
     boot: &BootArtifact,
     debug_search_paths: &[PathBuf],
@@ -980,7 +1068,7 @@ fn publish_artifact_manifest(
     let encoded = serde_json::to_string_pretty(&manifest)
         .map_err(|err| format!("failed to encode artifact manifest: {err}"))?;
     let path = output.join("artifacts.json");
-    fs::write(&path, encoded).map_err(|err| format!("failed to write {}: {err}", path.display()))
+    write(&path, encoded).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
 fn stub_rustflags_env(target: &str) -> String {
@@ -1007,7 +1095,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn cargo(dir: &Path) -> Command {
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo = var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command.current_dir(dir);
 
@@ -1024,8 +1112,8 @@ fn configure_irq_check(
     plan: &BuildPlan,
     component: &str,
 ) -> Result<(), String> {
-    let executable = env::var_os("IRQ_CHECK").unwrap_or_else(|| "irq-check".into());
-    let instructions = "Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --tag v0.1.4 --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.";
+    let executable = var_os("IRQ_CHECK").unwrap_or_else(|| "irq-check".into());
+    let instructions = "Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev 42737910be3ff1ed0293bc95b9af1a8bcbe5ee7f --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.";
     let output = Command::new(&executable)
         .arg("--version")
         .output()
@@ -1050,10 +1138,10 @@ fn configure_irq_check(
             format!("Cannot check the irq-check interface: {error}.\n{instructions}")
         })?;
     if !interface.status.success()
-        || String::from_utf8_lossy(&interface.stdout).trim() != "strict-blocks-4"
+        || String::from_utf8_lossy(&interface.stdout).trim() != "irq-contracts-5"
     {
         return Err(format!(
-            "The interrupt checker does not support strict block checks. Rebuild it from the current source.\n{instructions}"
+            "The interrupt checker does not support IRQ Boolean contracts. Rebuild it from the current source.\n{instructions}"
         ));
     }
     let readiness = Command::new(&executable)
@@ -1061,14 +1149,14 @@ fn configure_irq_check(
         .output()
         .map_err(|error| format!("Cannot check irq-check: {error}.\n{instructions}"))?;
     if !readiness.status.success()
-        || !String::from_utf8_lossy(&readiness.stdout).contains("strict-blocks-4")
+        || !String::from_utf8_lossy(&readiness.stdout).contains("irq-contracts-5")
     {
         return Err(format!(
             "The interrupt checker cannot load its compiler driver: {}\n{instructions}",
             String::from_utf8_lossy(&readiness.stderr)
         ));
     }
-    if let Some(wrapper) = env::var_os("RUSTC_WRAPPER") {
+    if let Some(wrapper) = var_os("RUSTC_WRAPPER") {
         if !wrapper.is_empty() && wrapper != executable {
             return Err(
                 "RUSTC_WRAPPER is already set. Clear it so irq-check can check every dependency."
@@ -1103,7 +1191,7 @@ fn configure_irq_check(
         ("IRQ_CHECK_SCALAR_STEPS", "1000000"),
         ("IRQ_CHECK_ALTERNATIVES", "160"),
     ] {
-        if env::var_os(name).is_none() { checked.env(name, value); }
+        if var_os(name).is_none() { checked.env(name, value); }
     }
     *command = checked;
     Ok(())
@@ -1134,14 +1222,14 @@ fn copy_artifact(source: &Path, destination: &Path, what: &str) -> Result<(), St
         )
     })?;
 
-    fs::create_dir_all(destination_dir).map_err(|err| {
+    create_dir_all(destination_dir).map_err(|err| {
         format!(
             "failed to create stable {what} directory {}: {err}",
             destination_dir.display()
         )
     })?;
 
-    fs::copy(source, destination).map_err(|err| {
+    copy(source, destination).map_err(|err| {
         format!(
             "failed to copy {what} from {} to {}: {err}",
             source.display(),
@@ -1193,12 +1281,12 @@ fn validate_launch(
         && !launch
             .supported_host_arches
             .iter()
-            .any(|arch| arch == std::env::consts::ARCH)
+            .any(|arch| arch == ARCH)
     {
         return Err(format!(
             "launch `{}` does not support host architecture `{}`",
             launch.id,
-            std::env::consts::ARCH
+            ARCH
         ));
     }
     if options.debug && !launch.capabilities.debug {
@@ -1228,7 +1316,7 @@ fn load_artifact_manifest(
         plan.id,
         if release { " --release" } else { "" }
     );
-    let source = fs::read_to_string(&path).map_err(|err| {
+    let source = read_to_string(&path).map_err(|err| {
         format!(
             "cannot load artifacts for platform `{}` profile `{}` from {}: {err}\nrun: {build_command}",
             plan.id,
@@ -1236,7 +1324,7 @@ fn load_artifact_manifest(
             path.display()
         )
     })?;
-    let manifest: ArtifactManifest = serde_json::from_str(&source).map_err(|err| {
+    let manifest: ArtifactManifest = from_str(&source).map_err(|err| {
         format!(
             "failed to parse artifact manifest {}: {err}\nrun: {build_command}",
             path.display()
@@ -1321,7 +1409,7 @@ fn load_artifact_manifest(
 
 fn find_qemu(launch: &LaunchPlan, host: &HostPlan) -> Result<PathBuf, String> {
     if let Some(executable) =
-        env::var_os("RUSTOS_QEMU").filter(|value| !value.as_os_str().is_empty())
+        var_os("RUSTOS_QEMU").filter(|value| !value.as_os_str().is_empty())
     {
         let executable = executable.to_string_lossy();
         return find_in_path(&executable)
@@ -1395,8 +1483,8 @@ fn firmware_paths_from_qemu(qemu: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn env_path_list(name: &str) -> Option<Vec<PathBuf>> {
-    let value = env::var_os(name).filter(|value| !value.as_os_str().is_empty())?;
-    Some(env::split_paths(&value).collect())
+    let value = var_os(name).filter(|value| !value.as_os_str().is_empty())?;
+    Some(split_paths(&value).collect())
 }
 
 fn qemu_prefixes(qemu: &Path) -> Vec<PathBuf> {
@@ -1454,7 +1542,7 @@ fn default_system_disk(root: &Path) -> SystemDisk {
 }
 
 fn disk_format(path: &Path) -> String {
-    if let Ok(format) = env::var("RUSTOS_DISK_FORMAT") {
+    if let Ok(format) = var("RUSTOS_DISK_FORMAT") {
         return format;
     }
 
@@ -1499,8 +1587,8 @@ fn qemu_args_inner(
     options: &QemuOptions,
     file_serial: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
-    let memory = env::var("RUSTOS_QEMU_MEMORY").unwrap_or_else(|_| launch.defaults.memory.clone());
-    let cpus = env::var("RUSTOS_QEMU_SMP").unwrap_or_else(|_| launch.defaults.cpus.clone());
+    let memory = var("RUSTOS_QEMU_MEMORY").unwrap_or_else(|_| launch.defaults.memory.clone());
+    let cpus = var("RUSTOS_QEMU_SMP").unwrap_or_else(|_| launch.defaults.cpus.clone());
     let serial = qemu_serial_config(root, options, file_serial)?;
     let values = [
         ("memory", memory),
@@ -1611,7 +1699,7 @@ fn qemu_serial_config(
     }
 
     Ok(QemuSerialConfig {
-        primary: env::var("RUSTOS_QEMU_SERIAL").unwrap_or_else(|_| "null".to_string()),
+        primary: var("RUSTOS_QEMU_SERIAL").unwrap_or_else(|_| "null".to_string()),
         prefix_args: Vec::new(),
     })
 }
@@ -1685,9 +1773,9 @@ fn write_lldb_commands(
     let parent = output
         .parent()
         .ok_or_else(|| format!("LLDB command file has no parent: {}", output.display()))?;
-    fs::create_dir_all(parent)
+    create_dir_all(parent)
         .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-    fs::write(&output, format!("{}\n", commands.join("\n")))
+    write(&output, format!("{}\n", commands.join("\n")))
         .map_err(|err| format!("failed to write {}: {err}", output.display()))?;
     println!("Wrote LLDB commands to {}", output.display());
     Ok(())
@@ -1715,8 +1803,6 @@ fn spawn_qemu_detached(
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
         const DETACHED_PROCESS: u32 = 0x00000008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
 
@@ -1725,7 +1811,6 @@ fn spawn_qemu_detached(
 
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
 
@@ -1765,7 +1850,7 @@ fn run_qemu_foreground(
     let serial_log = qemu_console_serial_log_path(root);
 
     if let Some(parent) = serial_log.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
+        create_dir_all(parent).map_err(|err| {
             format!(
                 "failed to create serial log directory {}: {err}",
                 parent.display()
@@ -1773,13 +1858,13 @@ fn run_qemu_foreground(
         })?;
     }
 
-    fs::write(&serial_log, [])
+    write(&serial_log, [])
         .map_err(|err| format!("failed to clear {}: {err}", serial_log.display()))?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let tail_stop = Arc::clone(&stop);
     let tail_path = serial_log.clone();
-    let tail = thread::spawn(move || tail_serial_file(&tail_path, &tail_stop));
+    let tail = spawn(move || tail_serial_file(&tail_path, &tail_stop));
 
     let status_result = Command::new(qemu).args(args).current_dir(root).status();
 
@@ -1793,20 +1878,19 @@ fn run_qemu_foreground(
 }
 
 fn tail_serial_file(path: &Path, stop: &AtomicBool) {
-    use std::io::{Read, Seek, Write};
 
     let mut offset = 0u64;
     let mut buffer = [0u8; 4096];
 
     loop {
-        let mut file = match fs::File::open(path) {
+        let mut file = match File::open(path) {
             Ok(file) => file,
             Err(_) => {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
 
-                thread::sleep(Duration::from_millis(25));
+                sleep(Duration::from_millis(25));
                 continue;
             }
         };
@@ -1817,12 +1901,12 @@ fn tail_serial_file(path: &Path, stop: &AtomicBool) {
             }
         }
 
-        if file.seek(std::io::SeekFrom::Start(offset)).is_err() {
+        if file.seek(SeekFrom::Start(offset)).is_err() {
             if stop.load(Ordering::Acquire) {
                 return;
             }
 
-            thread::sleep(Duration::from_millis(25));
+            sleep(Duration::from_millis(25));
             continue;
         }
 
@@ -1832,19 +1916,19 @@ fn tail_serial_file(path: &Path, stop: &AtomicBool) {
                     return;
                 }
 
-                thread::sleep(Duration::from_millis(25));
+                sleep(Duration::from_millis(25));
             }
             Ok(read) => {
                 offset += read as u64;
-                let _ = std::io::stdout().write_all(&buffer[..read]);
-                let _ = std::io::stdout().flush();
+                let _ = stdout().write_all(&buffer[..read]);
+                let _ = stdout().flush();
             }
             Err(_) => {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
 
-                thread::sleep(Duration::from_millis(25));
+                sleep(Duration::from_millis(25));
             }
         }
     }
@@ -1864,7 +1948,7 @@ fn wait_for_qemu_to_settle(child: &mut Child) -> Result<(), String> {
             ));
         }
 
-        thread::sleep(Duration::from_millis(100));
+        sleep(Duration::from_millis(100));
     }
 
     Ok(())
@@ -1912,7 +1996,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn env_path(name: &str) -> Option<PathBuf> {
-    env::var_os(name)
+    var_os(name)
         .filter(|value| !value.as_os_str().is_empty())
         .map(PathBuf::from)
 }
@@ -1924,11 +2008,11 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         return Some(name_path.to_path_buf());
     }
 
-    find_executable(name, env::var_os("PATH")?)
+    find_executable(name, var_os("PATH")?)
 }
 
 fn find_executable(name: &str, path: OsString) -> Option<PathBuf> {
-    for dir in env::split_paths(&path) {
+    for dir in split_paths(&path) {
         let candidate = dir.join(name);
 
         if candidate.is_file() {

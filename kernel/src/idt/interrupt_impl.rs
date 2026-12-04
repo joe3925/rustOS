@@ -1,23 +1,40 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::array::from_fn;
 use core::cell::UnsafeCell;
 use core::future::Future;
+use core::marker::PhantomData;
+use core::mem::{MaybeUninit, forget, offset_of, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use core::ptr::{from_ref, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, compiler_fence};
 use core::task::{Context, Poll};
+use crate::platform;
+use crate::platform::{
+    ActivePlatform, InterruptPlatform, MAX_CPUS, bind_msi, current_cpu_id, current_is_in_interrupt,
+    current_percpu, current_platform_cpu_id, disable_interrupts, dynamic_vector_range,
+    enable_interrupts, enter_interrupt, interrupts_enabled, is_dynamic_vector, is_reserved_vector,
+    leave_interrupt, scheduler_ipi_vector, send_ipi, unbind_msi, unbind_wired_interrupt,
+    wired_interrupt_id, with_interrupts_disabled,
+};
+use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::scheduler::scheduler;
+use crate::structs::per_cpu::percpu_by_id;
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::irq::{
-    AtomicIrqMeta, DropHook, HardwareInterruptId, IrqBorrowedHandle, IrqFrame, IrqHandle,
-    IrqHandleInner, IrqIsrFn, IrqMeta, IrqWaitResult, MsiBinding, MsiBindingRequest,
-    WAITER_CLAIMED, WAITER_FREE, WAITER_MAX_TICKET, WAITER_PREPARING, WAITER_SIGNALED,
-    WAITER_WAITING, WaiterSlot,
+    AtomicIrqMeta, DropHook, HardwareInterruptId, IrqAction, IrqBorrowedHandle, IrqFrame, IrqHandle,
+    IrqHandleInner, IrqHandler, IrqHandlerDescriptor, IrqMeta, IrqWaitResult, MSI_TARGET_ANY,
+    MSI_TARGET_PLATFORM_CPU, MsiBinding, MsiBindingRequest, MsiTarget, WAITER_CLAIMED, WAITER_FREE,
+    WAITER_MAX_TICKET, WAITER_PREPARING, WAITER_SIGNALED, WAITER_WAITING, WaiterSlot,
 };
 use spin::{Mutex, Once};
-
-use crate::platform::{self, ActivePlatform, InterruptPlatform};
+#[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
+use crate::scheduling::state::State;
 
 pub type InterruptFrame = <ActivePlatform as InterruptPlatform>::InterruptFrame;
+pub(crate) type InterruptEntryOptions =
+    <ActivePlatform as InterruptPlatform>::InterruptEntryOptions;
 
 const SLOT_CLOSED: usize = 1 << (usize::BITS - 1);
 const SLOT_READERS: usize = SLOT_CLOSED - 1;
@@ -30,7 +47,17 @@ static BINDING_LIFECYCLE: Mutex<()> = Mutex::new(());
 pub extern "C" fn irq_handle_create(drop_hook: DropHook) -> IrqHandle {
     let inner = create_irq_handle_inner(drop_hook);
     irq_manager()
-        .install_handle(NO_VECTOR, NO_SOURCE, inner, dummy_isr, 0, false)
+        .install_handle(
+            NO_VECTOR,
+            NO_SOURCE,
+            inner,
+            IrqHandler::Hard(dummy_isr),
+            0,
+            false,
+            usize::MAX,
+            false,
+            &InterruptEntryOptions::default(),
+        )
         .unwrap_or_else(null_handle)
 }
 
@@ -202,9 +229,10 @@ fn poll_slot(handle: &IrqHandleInner, slot_index: usize, cx: &Context<'_>) -> Po
     Poll::Pending
 }
 
-pub(crate) fn create_irq_handle_inner(drop_hook: DropHook) -> IrqHandleInner {
-    assert!(!platform::current_is_in_interrupt());
-    IrqHandleInner {
+#[inline(never)]
+pub(crate) fn create_irq_handle_inner(drop_hook: DropHook) -> Box<IrqHandleInner> {
+    assert!(!current_is_in_interrupt());
+    Box::new(IrqHandleInner {
         drop_hook: Mutex::new(Some(drop_hook)),
         closed: AtomicBool::new(false),
         user_ctx: AtomicUsize::new(0),
@@ -213,8 +241,8 @@ pub(crate) fn create_irq_handle_inner(drop_hook: DropHook) -> IrqHandleInner {
         signal_active: AtomicUsize::new(0),
         waiter_ticket: AtomicUsize::new(0),
         last_meta: AtomicIrqMeta::new(),
-        waiters: core::array::from_fn(|_| WaiterSlot::new()),
-    }
+        waiters: from_fn(|_| WaiterSlot::new()),
+    })
 }
 
 pub(crate) fn irq_wait_future(handle: &IrqHandle) -> IrqWaitFuture {
@@ -288,48 +316,149 @@ impl Drop for IrqWaitFuture {
     }
 }
 
+#[repr(C)]
 struct IrqReg {
     id: usize,
     generation: usize,
     source: usize,
-    isr: IrqIsrFn,
+    handler: IrqHandlerDescriptor,
     ctx: usize,
-    inner: IrqHandleInner,
+    owner_cpu: usize,
+    inner: Box<IrqHandleInner>,
+    #[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
+    before_dispatch: Option<unsafe extern "C" fn(*mut State)>,
 }
 
 extern "C" fn dummy_isr(_: u32, _: u32, _: &mut IrqFrame, _: IrqBorrowedHandle, _: usize) -> bool {
     false
 }
 
-struct VectorSlot {
+#[repr(C)]
+pub(crate) struct VectorSlot {
+    single: AtomicPtr<IdMapEntry>,
+    local: AtomicPtr<AtomicPtr<IdMapEntry>>,
     head: AtomicPtr<IdMapEntry>,
     tail: AtomicPtr<IdMapEntry>,
     users: AtomicUsize,
+    owner_cpu: AtomicUsize,
 }
 
 impl VectorSlot {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            head: AtomicPtr::new(core::ptr::null_mut()),
-            tail: AtomicPtr::new(core::ptr::null_mut()),
+            single: AtomicPtr::new(null_mut()),
+            local: AtomicPtr::new(null_mut()),
+            head: AtomicPtr::new(null_mut()),
+            tail: AtomicPtr::new(null_mut()),
             users: AtomicUsize::new(0),
+            owner_cpu: AtomicUsize::new(usize::MAX),
         }
+    }
+
+    fn refresh_single(&self) {
+        let mut entry = self.head.load(Ordering::Relaxed);
+        let mut single: *mut IdMapEntry = null_mut();
+        while let Some(current) = unsafe { entry.as_ref() } {
+            if current.access.load(Ordering::Acquire) & SLOT_CLOSED == 0 {
+                if !single.is_null() {
+                    self.single.store(null_mut(), Ordering::Release);
+                    return;
+                }
+                single = entry;
+            }
+            entry = current.vector_next.load(Ordering::Relaxed);
+        }
+        self.single.store(single, Ordering::Release);
     }
 }
 
-struct IdMapEntry {
+#[unsafe(no_mangle)]
+pub(crate) static IRQ_VECTORS: [VectorSlot; MAX_INTERRUPT_IDS] =
+    [const { VectorSlot::new() }; MAX_INTERRUPT_IDS];
+
+#[repr(C)]
+pub(crate) struct IdMapEntry {
     access: AtomicUsize,
     id: AtomicUsize,
     vector: usize,
+    local_cpu: Option<usize>,
     next: Option<&'static IdMapEntry>,
     vector_next: AtomicPtr<IdMapEntry>,
-    registration: UnsafeCell<Option<IrqReg>>,
+    registration: UnsafeCell<MaybeUninit<IrqReg>>,
+    soft_pending: UnsafeCell<SoftPending>,
+}
+
+pub(crate) const IRQ_VECTOR_SIZE: usize = size_of::<VectorSlot>();
+pub(crate) const IRQ_VECTOR_SINGLE_OFF: usize = offset_of!(VectorSlot, single);
+pub(crate) const IRQ_VECTOR_LOCAL_OFF: usize = offset_of!(VectorSlot, local);
+pub(crate) const IRQ_ACCESS_OFF: usize = offset_of!(IdMapEntry, access);
+pub(crate) const IRQ_VECTOR_OFF: usize = offset_of!(IdMapEntry, vector);
+const IRQ_REGISTRATION_OFF: usize = offset_of!(IdMapEntry, registration);
+const IRQ_DESCRIPTOR_OFF: usize = IRQ_REGISTRATION_OFF + offset_of!(IrqReg, handler);
+pub(crate) const IRQ_KIND_OFF: usize = IRQ_DESCRIPTOR_OFF + offset_of!(IrqHandlerDescriptor, kind);
+pub(crate) const IRQ_HARD_OFF: usize = IRQ_DESCRIPTOR_OFF + offset_of!(IrqHandlerDescriptor, hard);
+pub(crate) const IRQ_TOP_OFF: usize = IRQ_DESCRIPTOR_OFF + offset_of!(IrqHandlerDescriptor, top);
+pub(crate) const IRQ_CONTEXT_OFF: usize = IRQ_REGISTRATION_OFF + offset_of!(IrqReg, ctx);
+pub(crate) const IRQ_INNER_OFF: usize = IRQ_REGISTRATION_OFF + offset_of!(IrqReg, inner);
+#[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
+pub(crate) const IRQ_BEFORE_DISPATCH_OFF: usize =
+    IRQ_REGISTRATION_OFF + offset_of!(IrqReg, before_dispatch);
+#[cfg(not(all(target_arch = "x86_64", feature = "kernel-bench")))]
+pub(crate) const IRQ_BEFORE_DISPATCH_OFF: usize = 0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SoftState {
+    Idle,
+    Queued,
+    Running,
+}
+
+struct SoftPending {
+    state: SoftState,
+    count: u64,
+    next: *mut IdMapEntry,
+}
+
+#[repr(C)]
+pub(crate) struct SoftIrqQueue {
+    head: AtomicPtr<IdMapEntry>,
+    tail: AtomicPtr<IdMapEntry>,
+}
+
+pub(crate) const SOFT_IRQ_QUEUE_HEAD_OFF: usize = offset_of!(SoftIrqQueue, head);
+
+impl SoftIrqQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            head: AtomicPtr::new(null_mut()),
+            tail: AtomicPtr::new(null_mut()),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Relaxed).is_null()
+    }
+
+    unsafe fn push_back(&self, entry: *mut IdMapEntry) {
+        unsafe { (*(*entry).soft_pending.get()).next = null_mut() };
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail.is_null() {
+            self.head.store(entry, Ordering::Relaxed);
+        } else {
+            unsafe { (*(*tail).soft_pending.get()).next = entry };
+        }
+        self.tail.store(entry, Ordering::Relaxed);
+    }
 }
 
 unsafe impl Sync for IdMapEntry {}
 
 impl IdMapEntry {
     fn try_read(&self) -> Option<IrqReadGuard<'_>> {
+        if self.local_cpu.is_some() {
+            return Some(IrqReadGuard { entry: self });
+        }
         let previous = self.access.fetch_add(1, Ordering::Acquire);
         let guard = IrqReadGuard { entry: self };
         if previous & SLOT_CLOSED != 0 {
@@ -347,13 +476,15 @@ impl Deref for IrqReadGuard<'_> {
     type Target = IrqReg;
 
     fn deref(&self) -> &IrqReg {
-        unsafe { (&*self.entry.registration.get()).as_ref().unwrap() }
+        unsafe { (&*self.entry.registration.get()).assume_init_ref() }
     }
 }
 
 impl Drop for IrqReadGuard<'_> {
     fn drop(&mut self) {
-        self.entry.access.fetch_sub(1, Ordering::Release);
+        if self.entry.local_cpu.is_none() {
+            self.entry.access.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -374,18 +505,18 @@ impl VectorAllocEntry {
 static VECTOR_ALLOC: Once<[VectorAllocEntry; 256]> = Once::new();
 
 fn vector_alloc_table() -> &'static [VectorAllocEntry; 256] {
-    VECTOR_ALLOC.call_once(|| core::array::from_fn(|_| VectorAllocEntry::new()))
+    VECTOR_ALLOC.call_once(|| from_fn(|_| VectorAllocEntry::new()))
 }
 
 struct VectorAllocator;
 
 impl VectorAllocator {
     fn is_dynamic(vector: u8) -> bool {
-        platform::is_dynamic_vector(vector)
+        is_dynamic_vector(vector)
     }
 
     fn alloc() -> Option<u8> {
-        for vec in platform::dynamic_vector_range() {
+        for vec in dynamic_vector_range() {
             if Self::reserve(vec) {
                 return Some(vec);
             }
@@ -442,7 +573,6 @@ impl VectorAllocator {
 }
 
 pub struct IrqManager {
-    vectors: [VectorSlot; MAX_INTERRUPT_IDS],
     id_map: AtomicPtr<IdMapEntry>,
     entries: Mutex<Vec<&'static IdMapEntry>>,
     next_id: AtomicUsize,
@@ -451,8 +581,7 @@ pub struct IrqManager {
 impl IrqManager {
     fn new() -> Self {
         Self {
-            vectors: core::array::from_fn(|_| VectorSlot::new()),
-            id_map: AtomicPtr::new(core::ptr::null_mut()),
+            id_map: AtomicPtr::new(null_mut()),
             entries: Mutex::new(Vec::new()),
             next_id: AtomicUsize::new(1),
         }
@@ -462,19 +591,52 @@ impl IrqManager {
         &self,
         vector: usize,
         source: usize,
-        inner: IrqHandleInner,
-        isr: IrqIsrFn,
+        inner: Box<IrqHandleInner>,
+        handler: IrqHandler,
         ctx: usize,
         exclusive: bool,
+        mut owner_cpu: usize,
+        cpu_local: bool,
+        _entry_options: &InterruptEntryOptions,
     ) -> Option<IrqHandle> {
-        assert!(!platform::current_is_in_interrupt());
+        assert!(!current_is_in_interrupt());
         let mut entries = self.entries.lock();
         let slot = if vector == NO_VECTOR {
             None
         } else {
-            let slot = self.vectors.get(vector)?;
-            if exclusive && slot.users.load(Ordering::Relaxed) != 0 {
-                return None;
+            let slot = IRQ_VECTORS.get(vector)?;
+            if cpu_local {
+                if !slot.head.load(Ordering::Relaxed).is_null() {
+                    return None;
+                }
+                if owner_cpu >= MAX_CPUS {
+                    return None;
+                }
+                let mut local = slot.local.load(Ordering::Relaxed);
+                if local.is_null() {
+                    let heads: Box<[_]> = (0..MAX_CPUS)
+                        .map(|_| AtomicPtr::new(null_mut()))
+                        .collect();
+                    local = Box::leak(heads).as_mut_ptr();
+                    slot.local.store(local, Ordering::Release);
+                }
+                if !unsafe { &*local.add(owner_cpu) }
+                    .load(Ordering::Relaxed)
+                    .is_null()
+                {
+                    return None;
+                }
+            } else {
+                if !slot.local.load(Ordering::Relaxed).is_null()
+                    || (exclusive && slot.users.load(Ordering::Relaxed) != 0)
+                {
+                    return None;
+                }
+                if slot.users.load(Ordering::Relaxed) == 0 {
+                    slot.owner_cpu.store(owner_cpu, Ordering::Relaxed);
+                } else {
+                    owner_cpu = slot.owner_cpu.load(Ordering::Relaxed);
+                }
             }
             Some(slot)
         };
@@ -483,25 +645,35 @@ impl IrqManager {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .ok()?;
         let handle = IrqHandle { id, generation: id };
-        let entry = if let Some(entry) = entries
-            .iter()
-            .copied()
-            .find(|entry| entry.vector == vector && entry.id.load(Ordering::Acquire) == 0)
-        {
+        let local_cpu = cpu_local.then_some(owner_cpu);
+        if let Some(slot) = slot {
+            slot.single.store(null_mut(), Ordering::Release);
+        }
+        let entry = if let Some(entry) = entries.iter().copied().find(|entry| {
+            entry.vector == vector
+                && entry.local_cpu == local_cpu
+                && entry.id.load(Ordering::Acquire) == 0
+        }) {
             entry
         } else {
             let entry: &'static IdMapEntry = Box::leak(Box::new(IdMapEntry {
                 access: AtomicUsize::new(SLOT_CLOSED),
                 id: AtomicUsize::new(0),
                 vector,
+                local_cpu,
                 next: unsafe { self.id_map.load(Ordering::Acquire).as_ref() },
-                vector_next: AtomicPtr::new(core::ptr::null_mut()),
-                registration: UnsafeCell::new(None),
+                vector_next: AtomicPtr::new(null_mut()),
+                registration: UnsafeCell::new(MaybeUninit::uninit()),
+                soft_pending: UnsafeCell::new(SoftPending {
+                    state: SoftState::Idle,
+                    count: 0,
+                    next: null_mut(),
+                }),
             }));
             entries.push(entry);
-            let address = core::ptr::from_ref(entry).cast_mut();
+            let address = from_ref(entry).cast_mut();
             self.id_map.store(address, Ordering::Release);
-            if let Some(slot) = slot {
+            if let Some(slot) = slot.filter(|_| !cpu_local) {
                 let tail = slot.tail.load(Ordering::Relaxed);
                 if let Some(tail) = unsafe { tail.as_ref() } {
                     tail.vector_next.store(address, Ordering::Release);
@@ -513,18 +685,32 @@ impl IrqManager {
             entry
         };
         unsafe {
-            *entry.registration.get() = Some(IrqReg {
+            (*entry.registration.get()).write(IrqReg {
                 id,
                 generation: id,
                 source,
-                isr,
+                handler: handler.descriptor(),
                 ctx,
+                owner_cpu,
                 inner,
+                #[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
+                before_dispatch: _entry_options.before_dispatch,
             });
+            *entry.soft_pending.get() = SoftPending {
+                state: SoftState::Idle,
+                count: 0,
+                next: null_mut(),
+            };
         }
         entry.id.store(id, Ordering::Release);
         entry.access.fetch_and(SLOT_READERS, Ordering::Release);
         if let Some(slot) = slot {
+            if cpu_local {
+                unsafe { &*slot.local.load(Ordering::Relaxed).add(owner_cpu) }
+                    .store(from_ref(entry).cast_mut(), Ordering::Release);
+            } else {
+                slot.refresh_single();
+            }
             slot.users.fetch_add(1, Ordering::Release);
         }
         Some(handle)
@@ -549,7 +735,7 @@ impl IrqManager {
     }
 
     fn unregister_handle(&self, handle: IrqHandle) {
-        assert!(!platform::current_is_in_interrupt());
+        assert!(!current_is_in_interrupt());
         if handle.is_null() {
             return;
         }
@@ -562,39 +748,53 @@ impl IrqManager {
         else {
             return;
         };
-        {
+        if entry.local_cpu.is_some() {
+            return;
+        }
+        let owner_cpu = {
             let Some(registration) = entry.try_read() else {
                 drop(entries);
                 drop(lifecycle);
                 while entry.id.load(Ordering::Acquire) == handle.id {
-                    if platform::interrupts_enabled() {
-                        crate::scheduling::runtime::runtime::yield_now();
-                    } else {
-                        core::hint::spin_loop();
-                    }
+                    assert!(interrupts_enabled(), "IRQ unregister cannot wait with interrupts disabled");
+                    yield_now();
                 }
                 return;
             };
             if registration.id != handle.id || registration.generation != handle.generation {
                 return;
             }
-        }
+            match registration.handler.kind {
+                1 => None,
+                _ => Some(registration.owner_cpu),
+            }
+        };
         entry.access.fetch_or(SLOT_CLOSED, Ordering::AcqRel);
+        if entry.vector != NO_VECTOR {
+            IRQ_VECTORS[entry.vector].refresh_single();
+        }
         drop(entries);
         drop(lifecycle);
+        if let Some(owner_cpu) = owner_cpu
+            && entry.access.load(Ordering::Acquire) & SLOT_READERS != 0
+        {
+            assert!(interrupts_enabled(), "IRQ unregister cannot wait with interrupts disabled");
+            let owner = percpu_by_id(owner_cpu).unwrap();
+            assert!(send_ipi(
+                *owner.platform_cpu_id.get().unwrap(),
+                scheduler_ipi_vector(),
+            ));
+        }
         while entry.access.load(Ordering::Acquire) & SLOT_READERS != 0 {
-            if platform::interrupts_enabled() {
-                crate::scheduling::runtime::runtime::yield_now();
-            } else {
-                core::hint::spin_loop();
-            }
+            assert!(interrupts_enabled(), "IRQ unregister cannot wait with interrupts disabled");
+            yield_now();
         }
         let lifecycle = BINDING_LIFECYCLE.lock();
-        let registration = unsafe { (&mut *entry.registration.get()).take().unwrap() };
+        let registration = unsafe { (*entry.registration.get()).assume_init_read() };
         if entry.vector != NO_VECTOR {
-            let slot = &self.vectors[entry.vector];
+            let slot = &IRQ_VECTORS[entry.vector];
             if slot.users.fetch_sub(1, Ordering::AcqRel) == 1 && registration.source != NO_SOURCE {
-                platform::unbind_wired_interrupt(HardwareInterruptId(registration.source as u32));
+                unbind_wired_interrupt(HardwareInterruptId(registration.source as u32));
             }
         }
         registration.inner.close();
@@ -603,7 +803,7 @@ impl IrqManager {
             hook.invoke();
         }
         let owns_vector = registration.source == NO_SOURCE
-            || platform::wired_interrupt_id(HardwareInterruptId(registration.source as u32))
+            || wired_interrupt_id(HardwareInterruptId(registration.source as u32))
                 .is_none();
         if entry.vector <= u8::MAX as usize
             && owns_vector
@@ -616,45 +816,32 @@ impl IrqManager {
         entry.id.store(0, Ordering::Release);
         drop(lifecycle);
     }
-
-    fn dispatch(&self, interrupt_id: u32, frame: &mut InterruptFrame) {
-        let cpu = platform::current_cpu_id() as u32;
-        let Some(slot) = self.vectors.get(interrupt_id as usize) else {
-            return;
-        };
-        let tail = slot.tail.load(Ordering::Acquire);
-        if tail.is_null() {
-            return;
-        }
-        let mut entry = slot.head.load(Ordering::Acquire);
-        while let Some(current) = unsafe { entry.as_ref() } {
-            if let Some(registration) = current.try_read() {
-                let frame = unsafe { &mut *(frame as *mut InterruptFrame as *mut IrqFrame) };
-                let claimed;
-                #[allow(unused_unsafe)]
-                #[cfg_attr(irq_check, irq::trusted(unsafe))]
-                unsafe {
-                    claimed = (registration.isr)(
-                        interrupt_id,
-                        cpu,
-                        frame,
-                        &registration.inner,
-                        registration.ctx,
-                    );
-                }
-                if claimed {
-                    break;
-                }
-            }
-            if entry == tail {
-                break;
-            }
-            entry = current.vector_next.load(Ordering::Acquire);
-        }
-    }
 }
 
 static IRQ_MANAGER: Once<IrqManager> = Once::new();
+
+pub(crate) fn register_local_interrupt(
+    interrupt_id: u32,
+    handler: IrqHandler,
+    options: InterruptEntryOptions,
+) {
+    let inner = create_irq_handle_inner(DropHook::new(dummy_drop, 0));
+    assert!(!interrupts_enabled());
+    ActivePlatform::configure_local_interrupt_entry(interrupt_id, &options);
+    irq_manager()
+        .install_handle(
+            interrupt_id as usize,
+            NO_SOURCE,
+            inner,
+            handler,
+            0,
+            true,
+            current_cpu_id(),
+            true,
+            &options,
+        )
+        .expect("cannot register local interrupt");
+}
 
 fn irq_manager() -> &'static IrqManager {
     IRQ_MANAGER.call_once(|| IrqManager::new())
@@ -668,18 +855,19 @@ extern "C" fn dummy_drop(_: usize) {}
 
 extern "C" fn msi_drop(vector: usize) {
     if let Ok(vector) = u8::try_from(vector) {
-        platform::unbind_msi(vector);
+        unbind_msi(vector);
     }
 }
 
 fn register_vector(
     vector: u8,
-    isr: IrqIsrFn,
+    handler: IrqHandler,
     ctx: usize,
     source: usize,
     drop_hook: DropHook,
+    owner_cpu: usize,
 ) -> IrqHandle {
-    if platform::is_reserved_vector(vector) {
+    if is_reserved_vector(vector) {
         return null_handle();
     }
 
@@ -691,9 +879,17 @@ fn register_vector(
 
     let inner = create_irq_handle_inner(drop_hook);
 
-    let Some(handle) =
-        irq_manager().install_handle(vector as usize, source, inner, isr, ctx, dynamic)
-    else {
+    let Some(handle) = irq_manager().install_handle(
+        vector as usize,
+        source,
+        inner,
+        handler,
+        ctx,
+        dynamic,
+        owner_cpu,
+        false,
+        &InterruptEntryOptions::default(),
+    ) else {
         if dynamic {
             VectorAllocator::release_after_unregister(vector);
         }
@@ -704,15 +900,44 @@ fn register_vector(
     handle
 }
 
-pub fn bind_wired_interrupt(source: HardwareInterruptId, isr: IrqIsrFn, ctx: usize) -> IrqHandle {
-    assert!(!platform::current_is_in_interrupt());
+pub fn bind_wired_interrupt(
+    source: HardwareInterruptId,
+    descriptor: &IrqHandlerDescriptor,
+    ctx: usize,
+) -> IrqHandle {
+    assert!(!current_is_in_interrupt());
+    let Some(handler) = descriptor.handler() else {
+        return null_handle();
+    };
+    if matches!(handler, IrqHandler::Soft(_)) {
+        return null_handle();
+    }
     let lifecycle = BINDING_LIFECYCLE.lock();
+    let mut owner_cpu = current_cpu_id();
+    if let Some(interrupt_id) = wired_interrupt_id(source) {
+        let Some(slot) = IRQ_VECTORS.get(interrupt_id as usize) else {
+            return null_handle();
+        };
+        if slot.users.load(Ordering::Acquire) != 0 {
+            owner_cpu = slot.owner_cpu.load(Ordering::Relaxed);
+        }
+    }
+    let Some(owner) = percpu_by_id(owner_cpu) else {
+        return null_handle();
+    };
+    #[cfg(target_arch = "x86_64")]
+    if !matches!(handler, IrqHandler::Hard(_))
+        && owner.soft_irq_stack_top.load(Ordering::Acquire) == 0
+    {
+        return null_handle();
+    }
+    let target = *owner.platform_cpu_id.get().unwrap();
     let (interrupt_id, handle, activate) =
-        if let Some(interrupt_id) = platform::wired_interrupt_id(source) {
+        if let Some(interrupt_id) = wired_interrupt_id(source) {
             if interrupt_id as usize >= MAX_INTERRUPT_IDS {
                 return null_handle();
             }
-            let activate = irq_manager().vectors[interrupt_id as usize]
+            let activate = IRQ_VECTORS[interrupt_id as usize]
                 .users
                 .load(Ordering::Acquire)
                 == 0;
@@ -721,9 +946,12 @@ pub fn bind_wired_interrupt(source: HardwareInterruptId, isr: IrqIsrFn, ctx: usi
                 interrupt_id as usize,
                 source.0 as usize,
                 inner,
-                isr,
+                handler,
                 ctx,
                 false,
+                owner_cpu,
+                false,
+                &InterruptEntryOptions::default(),
             ) else {
                 return null_handle();
             };
@@ -736,10 +964,11 @@ pub fn bind_wired_interrupt(source: HardwareInterruptId, isr: IrqIsrFn, ctx: usi
                 vector as u32,
                 register_vector(
                     vector,
-                    isr,
+                    handler,
                     ctx,
                     source.0 as usize,
                     DropHook::new(dummy_drop, 0),
+                    owner_cpu,
                 ),
                 true,
             )
@@ -747,7 +976,7 @@ pub fn bind_wired_interrupt(source: HardwareInterruptId, isr: IrqIsrFn, ctx: usi
     if handle.is_null() {
         return handle;
     }
-    if activate && !platform::bind_wired_interrupt(source, interrupt_id) {
+    if activate && !platform::bind_wired_interrupt(source, interrupt_id, target) {
         drop(lifecycle);
         irq_manager().unregister_handle(handle);
         return null_handle();
@@ -757,23 +986,46 @@ pub fn bind_wired_interrupt(source: HardwareInterruptId, isr: IrqIsrFn, ctx: usi
 
 pub fn bind_msi_interrupt(
     request: &MsiBindingRequest,
-    isr: IrqIsrFn,
+    descriptor: &IrqHandlerDescriptor,
     ctx: usize,
 ) -> Option<MsiBinding> {
-    assert!(!platform::current_is_in_interrupt());
+    assert!(!current_is_in_interrupt());
+    let handler = descriptor.handler()?;
+    let target = match request.target.mode {
+        MSI_TARGET_ANY => current_platform_cpu_id(),
+        MSI_TARGET_PLATFORM_CPU => request.target.platform_cpu_id,
+        _ => return None,
+    };
+    let owner = (0..MAX_CPUS)
+        .filter_map(percpu_by_id)
+        .find(|cpu| cpu.platform_cpu_id.get().copied() == Some(target));
+    let owner_cpu = owner.map(|cpu| cpu.cpu_id as usize).unwrap_or(usize::MAX);
+    if !matches!(handler, IrqHandler::Hard(_)) {
+        let owner = owner?;
+        #[cfg(target_arch = "x86_64")]
+        if owner.soft_irq_stack_top.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let _ = owner;
+    }
+    let request = MsiBindingRequest {
+        target: MsiTarget::platform_cpu(target),
+        ..*request
+    };
     let lifecycle = BINDING_LIFECYCLE.lock();
     let vector = VectorAllocator::alloc()?;
     let handle = register_vector(
         vector,
-        isr,
+        handler,
         ctx,
         NO_SOURCE,
         DropHook::new(msi_drop, vector as usize),
+        owner_cpu,
     );
     if handle.is_null() {
         return None;
     }
-    let Some(message) = platform::bind_msi(request, vector) else {
+    let Some(message) = bind_msi(&request, vector) else {
         drop(lifecycle);
         irq_manager().unregister_handle(handle);
         return None;
@@ -782,7 +1034,156 @@ pub fn bind_msi_interrupt(
 }
 
 pub fn irq_dispatch(interrupt_id: u32, frame: &mut InterruptFrame) {
-    irq_manager().dispatch(interrupt_id, frame);
+    let cpu = current_cpu_id() as u32;
+    let Some(slot) = IRQ_VECTORS.get(interrupt_id as usize) else {
+        return;
+    };
+    let local = slot.local.load(Ordering::Acquire);
+    let (mut entry, tail) = if !local.is_null() {
+        let entry = unsafe { &*local.add(cpu as usize) }.load(Ordering::Acquire);
+        (entry, entry)
+    } else {
+        (
+            slot.head.load(Ordering::Acquire),
+            slot.tail.load(Ordering::Acquire),
+        )
+    };
+    if tail.is_null() {
+        return;
+    }
+    while let Some(current) = unsafe { entry.as_ref() } {
+        if let Some(registration) = current.try_read() {
+            let frame = unsafe { &mut *(frame as *mut InterruptFrame as *mut IrqFrame) };
+            let action;
+            #[allow(unused_unsafe)]
+            #[cfg_attr(irq_check, irq::trusted(unsafe))]
+            unsafe {
+                action = match registration.handler.kind {
+                    1 => {
+                        let hard = registration.handler.hard.unwrap();
+                        if hard(
+                            interrupt_id,
+                            cpu,
+                            frame,
+                            &*registration.inner,
+                            registration.ctx,
+                        ) {
+                            IrqAction::Handled
+                        } else {
+                            IrqAction::NotMine
+                        }
+                    }
+                    2 => IrqAction::RunSoft,
+                    3 => registration.handler.top.unwrap()(
+                        interrupt_id,
+                        cpu,
+                        frame,
+                        &*registration.inner,
+                        registration.ctx,
+                    ),
+                    _ => unreachable!(),
+                };
+            }
+            if action == IrqAction::RunSoft {
+                forget(registration);
+                unsafe { queue_softirq(entry) };
+            }
+            if action != IrqAction::NotMine {
+                break;
+            }
+        }
+        if entry == tail {
+            break;
+        }
+        entry = current.vector_next.load(Ordering::Acquire);
+    }
+}
+
+#[cfg_attr(irq_check, irq::context)]
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn queue_softirq(entry: *mut IdMapEntry) {
+    assert!(!interrupts_enabled());
+    let current = unsafe { &*entry };
+    let registration = IrqReadGuard { entry: current };
+    assert_eq!(registration.owner_cpu, current_cpu_id());
+    let pending = unsafe { &mut *current.soft_pending.get() };
+    pending.count = pending
+        .count
+        .checked_add(1)
+        .expect("soft IRQ count overflow");
+    if pending.state == SoftState::Idle {
+        pending.state = SoftState::Queued;
+        unsafe { current_percpu().soft_irq_queue.push_back(entry) };
+        forget(registration);
+    }
+}
+
+#[cfg_attr(irq_check, irq::context)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn softirq_eligible() -> bool {
+    let cpu = current_percpu();
+    cpu.irq_depth.load(Ordering::Relaxed) <= 1
+        && !current_is_in_interrupt()
+        && !cpu.soft_irq_active.load(Ordering::Relaxed)
+        && !cpu.soft_irq_queue.is_empty()
+}
+
+#[cfg_attr(irq_check, irq::context)]
+pub(crate) extern "C" fn drain_softirqs() {
+    assert!(!interrupts_enabled());
+    if !softirq_eligible() {
+        return;
+    }
+    let cpu = current_percpu();
+    cpu.soft_irq_active.store(true, Ordering::Relaxed);
+    let guard = InterruptGuard::for_irq();
+    let queue = &cpu.soft_irq_queue;
+    loop {
+        let address = queue.head.load(Ordering::Relaxed);
+        let Some(entry) = (unsafe { address.as_ref() }) else {
+            break;
+        };
+        let count = {
+            let pending = unsafe { &mut *entry.soft_pending.get() };
+            queue.head.store(pending.next, Ordering::Relaxed);
+            if pending.next.is_null() {
+                queue.tail.store(null_mut(), Ordering::Relaxed);
+            }
+            pending.next = null_mut();
+            pending.state = SoftState::Running;
+            let count = pending.count.min(u32::MAX as u64) as u32;
+            pending.count -= count as u64;
+            count
+        };
+        let registration = IrqReadGuard { entry };
+        enable_interrupts();
+        if entry.access.load(Ordering::Acquire) & SLOT_CLOSED == 0 {
+            let callback = registration.handler.soft.unwrap();
+            let handle = from_ref(&*registration.inner);
+            let ctx = registration.ctx;
+            let owner_cpu = registration.owner_cpu as u32;
+            assert_ne!(count, 0);
+            #[allow(unused_unsafe)]
+            #[cfg_attr(irq_check, irq::trusted(unsafe))]
+            unsafe {
+                callback(entry.vector as u32, owner_cpu, count, handle, ctx);
+            }
+        }
+        disable_interrupts();
+        let pending = unsafe { &mut *entry.soft_pending.get() };
+        if entry.access.load(Ordering::Acquire) & SLOT_CLOSED != 0 {
+            pending.count = 0;
+        }
+        if pending.count == 0 {
+            pending.state = SoftState::Idle;
+        } else {
+            pending.state = SoftState::Queued;
+            unsafe { queue.push_back(address) };
+            forget(registration);
+        }
+    }
+    drop(guard);
+    cpu.soft_irq_active.store(false, Ordering::Relaxed);
 }
 
 pub fn irq_signal(handle: &IrqHandle, meta: IrqMeta) {
@@ -843,12 +1244,30 @@ pub unsafe fn irq_borrowed_signal_all(handle: IrqBorrowedHandle, meta: IrqMeta) 
 
 pub struct InterruptGuard {
     was_in_interrupt: bool,
+    irq_entry: bool,
+    _local: PhantomData<*mut ()>,
 }
 
 impl InterruptGuard {
+    pub(crate) fn for_irq() -> Self {
+        let context = &current_percpu().is_in_interrupt;
+        let was_in_interrupt = context.load(Ordering::Acquire);
+        context.store(true, Ordering::Release);
+        Self {
+            was_in_interrupt,
+            irq_entry: true,
+            _local: PhantomData,
+        }
+    }
+
     pub fn new() -> Self {
-        let was_in_interrupt = platform::enter_interrupt();
-        InterruptGuard { was_in_interrupt }
+        let was_in_interrupt = enter_interrupt();
+        let irq_entry = current_percpu().irq_depth.load(Ordering::Relaxed) != 0;
+        InterruptGuard {
+            was_in_interrupt,
+            irq_entry,
+            _local: PhantomData,
+        }
     }
 
     #[inline(always)]
@@ -859,6 +1278,53 @@ impl InterruptGuard {
 
 impl Drop for InterruptGuard {
     fn drop(&mut self) {
-        platform::leave_interrupt(self.was_in_interrupt);
+        if self.was_in_interrupt || self.irq_entry {
+            leave_interrupt(self.was_in_interrupt);
+            return;
+        }
+        leave_interrupt(self.was_in_interrupt);
+        compiler_fence(Ordering::SeqCst);
+        let cpu = current_percpu();
+        if cpu.soft_irq_queue.is_empty()
+            && !cpu.timer_reschedule_pending.load(Ordering::Relaxed)
+            && !cpu.yield_reschedule_pending.load(Ordering::Relaxed)
+            && !cpu.local_schedule_pending.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let enabled = interrupts_enabled();
+        with_interrupts_disabled(|| {
+            let cpu = current_percpu();
+            let direct = enabled && cpu.active_exception_fpu.load(Ordering::Relaxed) == 0;
+            if direct && !cpu.soft_irq_queue.is_empty() {
+                drain_softirqs();
+            }
+            if direct
+                && cpu.local_schedule_pending.load(Ordering::Relaxed)
+                && !scheduler()
+                    .cpu_is_idle(current_cpu_id())
+            {
+                cpu.local_schedule_pending.store(false, Ordering::Relaxed);
+            }
+            let reschedule = cpu.timer_reschedule_pending.load(Ordering::Relaxed)
+                || cpu.yield_reschedule_pending.load(Ordering::Relaxed)
+                || cpu.local_schedule_pending.load(Ordering::Relaxed);
+            if !direct
+                && (!cpu.soft_irq_queue.is_empty() || reschedule)
+                && !cpu.soft_irq_kick_pending.swap(true, Ordering::Relaxed)
+            {
+                assert!(send_ipi(
+                    *cpu.platform_cpu_id.get().unwrap(),
+                    scheduler_ipi_vector(),
+                ));
+            }
+            if direct && reschedule {
+                #[allow(unused_unsafe)]
+                #[cfg_attr(irq_check, irq::unreachable(unsafe))]
+                unsafe {
+                    yield_now();
+                }
+            }
+        });
     }
 }

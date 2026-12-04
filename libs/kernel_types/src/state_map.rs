@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +48,7 @@ impl<const BITS: usize> AtomicStateMap<BITS> {
 
     pub const fn required_bytes(entries: usize) -> Option<usize> {
         match Self::required_words(entries) {
-            Some(words) => words.checked_mul(core::mem::size_of::<AtomicU64>()),
+            Some(words) => words.checked_mul(size_of::<AtomicU64>()),
             None => None,
         }
     }

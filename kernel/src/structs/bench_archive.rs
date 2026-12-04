@@ -1,14 +1,13 @@
-use alloc::{string::String, vec::Vec};
+use alloc::string::String;
+use alloc::vec::Vec;
 use async_lock::{Mutex, MutexGuard};
-use kernel_types::{
-    bench_archive::{
-        BENCH_ARCHIVE_FORMAT, BenchArchiveFormat, BenchArchiveRecordKind, BenchArchiveRecordMeta,
-    },
-    error::{FileErrorKind, KernelError},
-    fs::{OpenFlags, Path},
-};
-
+use crate::error::error;
 use crate::file_system::file::File;
+use kernel_types::bench_archive::{
+    BENCH_ARCHIVE_FORMAT, BenchArchiveFormat, BenchArchiveRecordKind, BenchArchiveRecordMeta,
+};
+use kernel_types::error::{FileErrorKind, KernelError};
+use kernel_types::fs::{OpenFlags, Path};
 
 pub trait BenchArchiveFormatExt {
     fn open_append_only(&self, path: String) -> BenchArchive;
@@ -164,7 +163,7 @@ impl BenchArchivePersist<'_> {
     ) -> Result<(), KernelError> {
         let path_bytes = record.path.as_bytes();
         if path_bytes.len() > u32::MAX as usize {
-            return Err(crate::error::error(FileErrorKind::BadPath));
+            return Err(error(FileErrorKind::BadPath));
         }
 
         let sequence = self.state.next_record_sequence;
@@ -193,7 +192,7 @@ async fn append_exact(file: &mut File, bytes: &[u8]) -> Result<(), KernelError> 
     if written == bytes.len() {
         Ok(())
     } else {
-        Err(crate::error::error(FileErrorKind::FileTooLarge))
+        Err(error(FileErrorKind::FileTooLarge))
     }
 }
 

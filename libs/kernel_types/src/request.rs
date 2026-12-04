@@ -1,3 +1,23 @@
+use alloc::format;
+use alloc::alloc::{alloc, dealloc, handle_alloc_error};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::alloc::Layout;
+use core::any::type_name;
+use core::fmt::{Debug, Formatter};
+use core::marker::PhantomData;
+use core::mem::{MaybeUninit, align_of, size_of};
+use core::ptr::{drop_in_place, null_mut, read, write};
+use core::slice::{from_raw_parts, from_raw_parts_mut};
+use core::str::{from_utf8_unchecked, from_utf8_unchecked_mut};
+use core::sync::atomic::{AtomicPtr, Ordering};
+use crate::{
+    EvtFsAppend, EvtFsClose, EvtFsCreate, EvtFsDelete, EvtFsFlush, EvtFsGetInfo, EvtFsOpen,
+    EvtFsRead, EvtFsReadDir, EvtFsRemoveDir, EvtFsRename, EvtFsSeek, EvtFsSetLen, EvtFsWrite,
+    EvtFsZeroRange, for_each_fs_operation,
+};
 use crate::async_ffi::AbiFuture;
 use crate::device::DeviceObject;
 use crate::dma::{FromDevice, IoBuffer, ToDevice};
@@ -11,22 +31,6 @@ use crate::fs::{
 };
 use crate::io::{FsOps, IoHandler};
 use crate::pnp::DriverStep;
-use crate::{
-    EvtFsAppend, EvtFsClose, EvtFsCreate, EvtFsDelete, EvtFsFlush, EvtFsGetInfo, EvtFsOpen,
-    EvtFsRead, EvtFsReadDir, EvtFsRemoveDir, EvtFsRename, EvtFsSeek, EvtFsSetLen, EvtFsWrite,
-    EvtFsZeroRange,
-};
-use core::sync::atomic::{AtomicPtr, Ordering};
-
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::{
-    alloc::Layout,
-    marker::PhantomData,
-    mem::{MaybeUninit, align_of, size_of},
-    ptr::null_mut,
-};
 
 #[macro_export]
 macro_rules! for_each_fs_operation {
@@ -196,8 +200,8 @@ impl InlineBuffer {
     }
 }
 
-impl core::fmt::Debug for InlineBuffer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for InlineBuffer {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("InlineBuffer").finish_non_exhaustive()
     }
 }
@@ -467,12 +471,12 @@ unsafe impl<'data> RequestPayload<'data> for [u8] {
 
     #[inline]
     unsafe extern "C" fn shared_from_raw_parts<'a>(parts: RequestPayloadRawParts) -> &'a Self {
-        unsafe { core::slice::from_raw_parts(parts.data as *const u8, parts.metadata) }
+        unsafe { from_raw_parts(parts.data as *const u8, parts.metadata) }
     }
 
     #[inline]
     unsafe extern "C" fn mut_from_raw_parts<'a>(parts: RequestPayloadRawParts) -> &'a mut Self {
-        unsafe { core::slice::from_raw_parts_mut(parts.data, parts.metadata) }
+        unsafe { from_raw_parts_mut(parts.data, parts.metadata) }
     }
 }
 
@@ -500,14 +504,14 @@ unsafe impl<'data> RequestPayload<'data> for str {
 
     #[inline]
     unsafe extern "C" fn shared_from_raw_parts<'a>(parts: RequestPayloadRawParts) -> &'a Self {
-        let bytes = unsafe { core::slice::from_raw_parts(parts.data as *const u8, parts.metadata) };
-        unsafe { core::str::from_utf8_unchecked(bytes) }
+        let bytes = unsafe { from_raw_parts(parts.data as *const u8, parts.metadata) };
+        unsafe { from_utf8_unchecked(bytes) }
     }
 
     #[inline]
     unsafe extern "C" fn mut_from_raw_parts<'a>(parts: RequestPayloadRawParts) -> &'a mut Self {
-        let bytes = unsafe { core::slice::from_raw_parts_mut(parts.data, parts.metadata) };
-        unsafe { core::str::from_utf8_unchecked_mut(bytes) }
+        let bytes = unsafe { from_raw_parts_mut(parts.data, parts.metadata) };
+        unsafe { from_utf8_unchecked_mut(bytes) }
     }
 }
 
@@ -542,8 +546,8 @@ pub struct IoctlData<'data> {
     _marker: PhantomData<&'data ()>,
 }
 
-impl<'data> core::fmt::Debug for IoctlData<'data> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl<'data> Debug for IoctlData<'data> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoctlData")
             .field("tag", &self.tag)
             .field("size", &self.size)
@@ -621,7 +625,7 @@ pub const fn strip_lifetimes_and_borrows(input: &[u8], out: &mut [u8; 512]) -> u
 }
 pub fn type_name_stripped<T>() -> String {
     let mut buf = [0u8; 512];
-    let len = strip_lifetimes_and_borrows(core::any::type_name::<T>().as_bytes(), &mut buf);
+    let len = strip_lifetimes_and_borrows(type_name::<T>().as_bytes(), &mut buf);
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
 // SAFETY: IoctlData exclusively owns its inline or heap allocation, and RequestPayload is Send.
@@ -648,7 +652,7 @@ pub const fn type_tag<T: ?Sized>() -> u64 {
     }
 
     let mut buf = [0u8; 512];
-    let len = strip_lifetimes_and_borrows(core::any::type_name::<T>().as_bytes(), &mut buf);
+    let len = strip_lifetimes_and_borrows(type_name::<T>().as_bytes(), &mut buf);
     fnv1a(&buf, len)
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -686,7 +690,7 @@ impl<'data> IoctlData<'data> {
 
         /// Typed dropper that only runs T's destructor (no deallocation)
         extern "C" fn typed_dropper<T>(ptr: *mut u8) {
-            unsafe { core::ptr::drop_in_place(ptr as *mut T) };
+            unsafe { drop_in_place(ptr as *mut T) };
         }
 
         if size <= INLINE_THRESHOLD && align <= INLINE_ALIGN {
@@ -709,21 +713,21 @@ impl<'data> IoctlData<'data> {
 
             unsafe {
                 let dst = result.inline.as_mut_ptr() as *mut T;
-                core::ptr::write(dst, value);
+                write(dst, value);
             }
 
             result
         } else {
             // HEAP PATH: Allocate with correct Layout
             let layout = Layout::new::<T>();
-            let ptr = unsafe { alloc::alloc::alloc(layout) };
+            let ptr = unsafe { alloc(layout) };
 
             if ptr.is_null() {
-                alloc::alloc::handle_alloc_error(layout);
+                handle_alloc_error(layout);
             }
 
             unsafe {
-                core::ptr::write(ptr as *mut T, value);
+                write(ptr as *mut T, value);
             }
 
             Self {
@@ -841,7 +845,7 @@ impl<'data> IoctlData<'data> {
         if let StorageMode::HeapTyped = self.mode {
             if !self.data_ptr.is_null() {
                 unsafe {
-                    alloc::alloc::dealloc(self.data_ptr, self.heap_layout);
+                    dealloc(self.data_ptr, self.heap_layout);
                 }
             }
         }
@@ -853,7 +857,7 @@ impl<'data> IoctlData<'data> {
         let value = match self.mode {
             StorageMode::Inline => unsafe {
                 let ptr = self.inline.as_ptr() as *const T;
-                core::ptr::read(ptr)
+                read(ptr)
             },
 
             StorageMode::HeapTyped => {
@@ -861,10 +865,10 @@ impl<'data> IoctlData<'data> {
                     return None;
                 }
 
-                let value = unsafe { core::ptr::read(self.data_ptr as *const T) };
+                let value = unsafe { read(self.data_ptr as *const T) };
 
                 unsafe {
-                    alloc::alloc::dealloc(self.data_ptr, self.heap_layout);
+                    dealloc(self.data_ptr, self.heap_layout);
                 }
 
                 value
@@ -961,7 +965,7 @@ impl<'data> Drop for IoctlData<'data> {
 
                     // Deallocate with stored Layout
                     unsafe {
-                        alloc::alloc::dealloc(self.data_ptr, self.heap_layout);
+                        dealloc(self.data_ptr, self.heap_layout);
                     }
                 }
             }
@@ -971,8 +975,8 @@ impl<'data> Drop for IoctlData<'data> {
 
 impl<'data> IoctlData<'data> {
     /// Print metadata without the actual data payload
-    pub fn print_meta(&self) -> alloc::string::String {
-        alloc::format!(
+    pub fn print_meta(&self) -> String {
+        format!(
             "IoctlData {{ tag: {:?}, size: {}, mode: {:?} }}",
             self.tag,
             self.size,
@@ -1012,7 +1016,7 @@ impl<'io> Read<'io> {
         loop {
             let curr_ref = unsafe { &*curr };
             let old = curr_ref.next.compare_exchange(
-                core::ptr::null_mut(),
+                null_mut(),
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -1118,7 +1122,7 @@ impl<'io> Write<'io> {
         loop {
             let curr_ref = unsafe { &*curr };
             let old = curr_ref.next.compare_exchange(
-                core::ptr::null_mut(),
+                null_mut(),
                 next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -1299,7 +1303,7 @@ macro_rules! define_fs_request_operations {
     };
 }
 
-crate::for_each_fs_operation!(define_fs_request_operations);
+for_each_fs_operation!(define_fs_request_operations);
 
 #[repr(C)]
 pub struct FsPayload<'data, O: FsOperation> {

@@ -1,13 +1,11 @@
-use crate::scheduling::state::State;
+use alloc::fmt::{Display, Formatter, Result};
 use core::hint::black_box;
 use core::sync::atomic::Ordering;
-
-use super::super::memory::paging::tables::kernel_cr3;
 use crate::panic_exception;
-use crate::println;
+use crate::scheduling::state::State;
 use crate::scheduling::task::{KernelStackFaultResolution, resolve_current_kernel_stack_fault};
-use crate::util::{PANIC_ACTIVE, exception_panic};
-use alloc::{fmt, format};
+use crate::util::PANIC_ACTIVE;
+use super::super::memory::paging::tables::kernel_cr3;
 use x86_64::registers::control::{Cr2, Cr3};
 use x86_64::structures::idt::{InterruptStackFrame, PageFaultErrorCode};
 
@@ -35,7 +33,7 @@ pub(crate) fn debug_exception(stack_frame: &mut State) {
 #[unsafe(no_mangle)]
 pub(crate) fn non_maskable_interrupt(stack_frame: &mut State) {
     if PANIC_ACTIVE.load(Ordering::Acquire) {
-        loop {}
+        panic!("CPU stopped for panic");
     }
 }
 
@@ -43,7 +41,6 @@ pub(crate) fn non_maskable_interrupt(stack_frame: &mut State) {
 #[unsafe(no_mangle)]
 pub(crate) fn breakpoint_exception(stack_frame: &mut State) {
     if cfg!(debug_assertions) {
-        println!("EXCEPTION: BREAKPOINT\n");
         black_box(0);
     } else {
         panic_exception!(
@@ -251,8 +248,8 @@ struct DecodedGpfErrorCode {
     index: u64,
 }
 
-impl fmt::Display for DecodedGpfErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for DecodedGpfErrorCode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let source = match self.source_bits {
             0 => "GDT",
             1 => "IDT",

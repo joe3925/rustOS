@@ -1,11 +1,9 @@
+
 use alloc::vec::Vec;
-use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
-use kernel_types::memory::PhysicalMappingCache;
-use kernel_types::memory::{KernelMapping, RangeReservation};
-use kernel_types::status::{PageMapError, PageMapFailure};
-
 use crate::platform::{ActivePlatform, PageTableFrameAllocator, PagingPlatform};
-
+use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache, RangeReservation};
+use kernel_types::status::{PageMapError, PageMapFailure};
 use super::address_space::{AddressSpaceRoot, kernel_address_space_root};
 use super::frame_alloc::{KernelFrameAllocator, KernelPageTableFrameAllocator};
 use super::layout::{
@@ -58,7 +56,7 @@ pub(crate) fn allocate_auto_contiguous_kernel_mapping(
         )
     } {
         unsafe {
-            KernelFrameAllocator::release_reserved_mapping_frame(
+            KernelFrameAllocator::free_mapping_frame(
                 phys_base,
                 MappingSize {
                     bytes: aligned_size,
@@ -196,18 +194,18 @@ unsafe fn map_range_inner(
                         break;
                     }
                     Err(err) if should_try_smaller_mapping(&err) => {
-                        KernelFrameAllocator::release_reserved_mapping_frame(phys, *mapping_size);
+                        KernelFrameAllocator::free_mapping_frame(phys, *mapping_size);
                         continue;
                     }
                     Err(err) if ignore_already_mapped && is_already_mapped(&err) => {
-                        KernelFrameAllocator::release_reserved_mapping_frame(phys, *mapping_size);
+                        KernelFrameAllocator::free_mapping_frame(phys, *mapping_size);
                         virt += mapping_size.bytes;
                         remaining -= mapping_size.bytes;
                         mapped_this_leaf = true;
                         break;
                     }
                     Err(err) => {
-                        KernelFrameAllocator::release_reserved_mapping_frame(phys, *mapping_size);
+                        KernelFrameAllocator::free_mapping_frame(phys, *mapping_size);
                         if !ignore_already_mapped {
                             unsafe {
                                 rollback_mapped_range(

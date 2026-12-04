@@ -1,9 +1,12 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::{self, Display, Write};
-
+use core::fmt;
+use core::fmt::{Arguments, Debug, Display, Error, Formatter, Write};
+use core::panic::Location;
 use crate::dma::IoBufferError;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use core::arch::asm;
 
 pub const MAX_ERROR_BACKTRACE_DEPTH: usize = 64;
 
@@ -148,7 +151,7 @@ impl BacktraceStatus {
 }
 
 impl Display for BacktraceStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         if self.0 == 0 {
             return f.write_str("complete");
         }
@@ -232,13 +235,13 @@ impl KernelError {
     #[track_caller]
     pub fn from_parts(
         kind: ErrorKind,
-        message: Option<fmt::Arguments<'_>>,
+        message: Option<Arguments<'_>>,
         backtrace: Option<ErrorBacktrace>,
     ) -> Self {
         let (message, message_location) = match message {
             Some(message) => match (
                 try_format(message),
-                try_capture_error_location(core::panic::Location::caller()),
+                try_capture_error_location(Location::caller()),
             ) {
                 (Some(message), Some(location)) => (Some(message), Some(location)),
                 _ => {
@@ -303,13 +306,13 @@ impl KernelError {
     where
         C: Display,
     {
-        self.with_context_at(context, core::panic::Location::caller())
+        self.with_context_at(context, Location::caller())
     }
 
     fn with_context_at<C>(
         mut self,
         context: C,
-        location: &'static core::panic::Location<'static>,
+        location: &'static Location<'static>,
     ) -> Self
     where
         C: Display,
@@ -454,7 +457,7 @@ impl PartialEq for KernelError {
 impl Eq for KernelError {}
 
 impl Display for KernelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.kind)?;
         if let Some(message) = self.message() {
             write!(f, "\n\nMessage:\n  ")?;
@@ -501,8 +504,8 @@ impl Display for KernelError {
     }
 }
 
-impl fmt::Debug for KernelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for KernelError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         Display::fmt(self, f)
     }
 }
@@ -510,7 +513,7 @@ impl fmt::Debug for KernelError {
 impl KernelError {
     fn fmt_summary(
         &self,
-        formatter: &mut fmt::Formatter<'_>,
+        formatter: &mut Formatter<'_>,
         continuation_indent: &str,
     ) -> fmt::Result {
         write!(formatter, "{}", self.kind)?;
@@ -542,7 +545,7 @@ impl KernelError {
 }
 
 impl Display for ErrorKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Driver(kind) => write!(f, "driver error: {kind:?}"),
             Self::File(kind) => write!(f, "file error: {kind:?}"),
@@ -584,7 +587,7 @@ impl<T> ResultErrorContext<T> for Result<T, KernelError> {
         C: Display,
         F: FnOnce() -> C,
     {
-        let location = core::panic::Location::caller();
+        let location = Location::caller();
         self.map_err(|error| error.with_context_at(context(), location))
     }
 }
@@ -638,7 +641,7 @@ fn try_clone_str(value: &str) -> Option<String> {
     Some(output)
 }
 
-fn try_format(arguments: fmt::Arguments<'_>) -> Option<String> {
+fn try_format(arguments: Arguments<'_>) -> Option<String> {
     struct FallibleString {
         output: String,
         allocation_failed: bool,
@@ -648,7 +651,7 @@ fn try_format(arguments: fmt::Arguments<'_>) -> Option<String> {
         fn write_str(&mut self, value: &str) -> fmt::Result {
             if self.output.try_reserve(value.len()).is_err() {
                 self.allocation_failed = true;
-                return Err(fmt::Error);
+                return Err(Error);
             }
             self.output.push_str(value);
             Ok(())
@@ -667,7 +670,7 @@ fn try_format(arguments: fmt::Arguments<'_>) -> Option<String> {
 }
 
 fn write_indented(
-    formatter: &mut fmt::Formatter<'_>,
+    formatter: &mut Formatter<'_>,
     value: &str,
     continuation_indent: &str,
 ) -> fmt::Result {
@@ -684,7 +687,7 @@ fn write_indented(
 }
 
 fn write_context_location(
-    formatter: &mut fmt::Formatter<'_>,
+    formatter: &mut Formatter<'_>,
     context: &ErrorContext,
 ) -> fmt::Result {
     formatter.write_str("[")?;
@@ -701,7 +704,7 @@ fn write_context_location(
 }
 
 fn write_error_location(
-    formatter: &mut fmt::Formatter<'_>,
+    formatter: &mut Formatter<'_>,
     location: &ErrorLocation,
 ) -> fmt::Result {
     formatter.write_str("[")?;
@@ -718,7 +721,7 @@ fn write_error_location(
 }
 
 fn try_capture_error_location(
-    location: &'static core::panic::Location<'static>,
+    location: &'static Location<'static>,
 ) -> Option<ErrorLocation> {
     let instruction_pointer = capture_instruction_pointer();
     Some(ErrorLocation {
@@ -749,7 +752,7 @@ fn capture_instruction_pointer() -> usize {
     {
         let instruction_pointer: usize;
         unsafe {
-            core::arch::asm!(
+            asm!(
                 "lea {}, [rip]",
                 out(reg) instruction_pointer,
                 options(nomem, nostack, preserves_flags),
@@ -762,7 +765,7 @@ fn capture_instruction_pointer() -> usize {
     {
         let instruction_pointer: usize;
         unsafe {
-            core::arch::asm!(
+            asm!(
                 "adr {}, .",
                 out(reg) instruction_pointer,
                 options(nomem, nostack, preserves_flags),

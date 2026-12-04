@@ -1,22 +1,27 @@
 // We explictly use File::close everywhere here because its used in early boot and nested block on is forbiden.
-use alloc::format;
+use alloc::{format, vec};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-
+use crate::println;
+use crate::error::error;
+use crate::file_system::file::File;
+use crate::file_system::file_provider::{Provider, ProviderKind, install_file_provider};
 use kernel_sync::locks::AsyncMutex;
-use kernel_types::error::{KernelError, RegistryErrorKind, ResultErrorContext};
+use kernel_types::error::{
+    ErrorKind, FileErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
+};
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::status::Data;
 use prost::Message;
+use reg::get_value;
 use registry_format::{
     BootOwnership, CreateKey, DeleteKey, DeleteValue, Delta, Key, Registry, RegistryBatch,
-    RegistrySnapshot, SetValue, Value,
+    RegistrySnapshot, SetValue, Value, decode_frame, delta, encode_frame, reconcile, value,
 };
+use registry_format::reconcile::{canonical_path, decode_owned_snapshot, merge};
 use spin::{Once, RwLock};
-
-use crate::error::error;
-use crate::file_system::file::File;
-use crate::println;
+#[cfg(feature = "boot-timings")]
+use crate::structs::stopwatch::Stopwatch;
 
 const REG_PATH: &str = "C:\\system\\registry\\registry.pb";
 const WAL_PATH: &str = "C:\\system\\registry\\registry.wal";
@@ -31,8 +36,6 @@ const SNAPSHOT_PATHS: [&str; 2] = [
 ];
 const OWNED_SNAPSHOT_VERSION: u32 = 2;
 const MIN_CHECKPOINT_BYTES: u64 = 256 * 1024;
-use crate::file_system::file_provider::{Provider, ProviderKind, install_file_provider};
-
 const CLASS_LIST: &[(&str, &str)] = &[
     ("disk", "Block storage"),
     ("volume", "Mountable partitions"),
@@ -93,12 +96,12 @@ static REGISTRY: Once<RegistryStore> = Once::new();
 
 fn value_from_data(data: &Data) -> Value {
     let value = match data {
-        Data::U32(value) => registry_format::value::Value::U32(*value),
-        Data::U64(value) => registry_format::value::Value::U64(*value),
-        Data::I32(value) => registry_format::value::Value::I32(*value),
-        Data::I64(value) => registry_format::value::Value::I64(*value),
-        Data::Bool(value) => registry_format::value::Value::Bool(*value),
-        Data::Str(value) => registry_format::value::Value::Str(value.clone()),
+        Data::U32(value) => value::Value::U32(*value),
+        Data::U64(value) => value::Value::U64(*value),
+        Data::I32(value) => value::Value::I32(*value),
+        Data::I64(value) => value::Value::I64(*value),
+        Data::Bool(value) => value::Value::Bool(*value),
+        Data::Str(value) => value::Value::Str(value.clone()),
     };
     Value { value: Some(value) }
 }
@@ -108,12 +111,12 @@ fn data_from_value(value: Value) -> Result<Data, KernelError> {
         .value
         .ok_or_else(|| error(RegistryErrorKind::EncodingFailed))?
     {
-        registry_format::value::Value::U32(value) => Ok(Data::U32(value)),
-        registry_format::value::Value::U64(value) => Ok(Data::U64(value)),
-        registry_format::value::Value::I32(value) => Ok(Data::I32(value)),
-        registry_format::value::Value::I64(value) => Ok(Data::I64(value)),
-        registry_format::value::Value::Bool(value) => Ok(Data::Bool(value)),
-        registry_format::value::Value::Str(value) => Ok(Data::Str(value)),
+        value::Value::U32(value) => Ok(Data::U32(value)),
+        value::Value::U64(value) => Ok(Data::U64(value)),
+        value::Value::I32(value) => Ok(Data::I32(value)),
+        value::Value::I64(value) => Ok(Data::I64(value)),
+        value::Value::Bool(value) => Ok(Data::Bool(value)),
+        value::Value::Str(value) => Ok(Data::Str(value)),
     }
 }
 
@@ -165,7 +168,7 @@ impl RegistryStore {
         }
 
         let delta = Delta {
-            delta: Some(registry_format::delta::Delta::CreateKey(CreateKey {
+            delta: Some(delta::Delta::CreateKey(CreateKey {
                 path: path.clone(),
             })),
         };
@@ -182,8 +185,8 @@ impl RegistryStore {
             let mut state = self.state.write();
             if state.bootstrap {
                 state.boot_deletes.push(Delta {
-                    delta: Some(registry_format::delta::Delta::DeleteKey(DeleteKey {
-                        path: registry_format::reconcile::canonical_path(path),
+                    delta: Some(delta::Delta::DeleteKey(DeleteKey {
+                        path: canonical_path(path),
                     })),
                 });
             }
@@ -194,7 +197,7 @@ impl RegistryStore {
         }
 
         let delta = Delta {
-            delta: Some(registry_format::delta::Delta::DeleteKey(DeleteKey {
+            delta: Some(delta::Delta::DeleteKey(DeleteKey {
                 path: path.to_string(),
             })),
         };
@@ -222,7 +225,7 @@ impl RegistryStore {
         }
 
         let delta = Delta {
-            delta: Some(registry_format::delta::Delta::SetValue(SetValue {
+            delta: Some(delta::Delta::SetValue(SetValue {
                 key_path: key_path.to_string(),
                 name: name.to_string(),
                 data: Some(value.clone()),
@@ -243,8 +246,8 @@ impl RegistryStore {
             let mut state = self.state.write();
             if state.bootstrap {
                 state.boot_deletes.push(Delta {
-                    delta: Some(registry_format::delta::Delta::DeleteValue(DeleteValue {
-                        key_path: registry_format::reconcile::canonical_path(key_path),
+                    delta: Some(delta::Delta::DeleteValue(DeleteValue {
+                        key_path: canonical_path(key_path),
                         name: name.to_string(),
                     })),
                 });
@@ -263,7 +266,7 @@ impl RegistryStore {
         }
 
         let delta = Delta {
-            delta: Some(registry_format::delta::Delta::DeleteValue(DeleteValue {
+            delta: Some(delta::Delta::DeleteValue(DeleteValue {
                 key_path: key_path.to_string(),
                 name: name.to_string(),
             })),
@@ -434,7 +437,7 @@ fn fresh_registry() -> Registry {
 }
 
 fn decode_snapshot(bytes: &[u8]) -> Result<(Registry, u64), KernelError> {
-    let (last_wal_seq, payload, frame_len) = registry_format::decode_frame(bytes, SNAPSHOT_VERSION)
+    let (last_wal_seq, payload, frame_len) = decode_frame(bytes, SNAPSHOT_VERSION)
         .map_err(|_| error(RegistryErrorKind::EncodingFailed))?;
 
     if frame_len != bytes.len() {
@@ -458,7 +461,7 @@ async fn read_file(path: &str) -> Result<Vec<u8>, KernelError> {
     )
     .await?;
 
-    let mut bytes = alloc::vec![0; file.size as usize];
+    let mut bytes = vec![0; file.size as usize];
 
     let mut offset = 0;
     while offset < bytes.len() {
@@ -509,8 +512,8 @@ async fn persist_snapshot_at(path: &str, bytes: &[u8]) -> Result<(), KernelError
 
         Err(error)
             if error.kind()
-                == kernel_types::error::ErrorKind::File(
-                    kernel_types::error::FileErrorKind::AlreadyExists,
+                == ErrorKind::File(
+                    FileErrorKind::AlreadyExists,
                 ) =>
         {
             File::open_on(
@@ -562,7 +565,7 @@ async fn persist_snapshot_at(path: &str, bytes: &[u8]) -> Result<(), KernelError
 
 fn missing(error: &KernelError) -> bool {
     error.kind()
-        == kernel_types::error::ErrorKind::File(kernel_types::error::FileErrorKind::PathNotFound)
+        == ErrorKind::File(FileErrorKind::PathNotFound)
 }
 
 async fn open_wal() -> Result<File, KernelError> {
@@ -592,7 +595,7 @@ async fn open_wal() -> Result<File, KernelError> {
 }
 
 async fn append_wal(io: &mut RegistryIo, seq: u64, delta: &Delta) -> Result<(), KernelError> {
-    let record = registry_format::encode_frame(WAL_VERSION, seq, delta)
+    let record = encode_frame(WAL_VERSION, seq, delta)
         .map_err(|_| error(RegistryErrorKind::EncodingFailed))?;
     if io.wal.is_none() {
         io.wal = Some(open_wal().await?);
@@ -615,7 +618,7 @@ async fn append_wal(io: &mut RegistryIo, seq: u64, delta: &Delta) -> Result<(), 
 }
 
 fn encode_owned_snapshot(state: &RegistryState) -> Result<Vec<u8>, KernelError> {
-    registry_format::encode_frame(
+    encode_frame(
         OWNED_SNAPSHOT_VERSION,
         state.wal_seq,
         &RegistrySnapshot {
@@ -650,7 +653,7 @@ async fn load_registry_state() -> Result<(RegistryState, u64, bool), KernelError
         };
         let decoded = (|| {
             let (seq, registry, ownership) =
-                registry_format::reconcile::decode_owned_snapshot(&bytes, REGISTRY_SCHEMA_VERSION)
+                decode_owned_snapshot(&bytes, REGISTRY_SCHEMA_VERSION)
                     .ok()?;
             let mut state = empty_state(registry, false);
             state.wal_seq = seq;
@@ -691,7 +694,7 @@ async fn load_registry_state() -> Result<(RegistryState, u64, bool), KernelError
         return Err(error(RegistryErrorKind::EncodingFailed)
             .with_context("WAL exists without a registry snapshot"));
     }
-    let replay = registry_format::reconcile::replay(
+    let replay = reconcile::replay(
         &mut state.registry,
         &mut state.ownership,
         state.wal_seq,
@@ -921,7 +924,7 @@ pub async fn rebind_and_persist_after_provider_switch() -> Result<bool, KernelEr
         return Ok(false);
     }
     #[cfg(feature = "boot-timings")]
-    let timing = crate::structs::stopwatch::Stopwatch::start();
+    let timing = Stopwatch::start();
     let (mut runtime, file_len, is_new) = load_registry_state().await?;
     #[cfg(feature = "boot-timings")]
     let load_ms = timing.elapsed_millis();
@@ -929,7 +932,7 @@ pub async fn rebind_and_persist_after_provider_switch() -> Result<bool, KernelEr
     let previous = runtime.ownership.clone();
     let ownership = {
         let boot = store.state.read();
-        registry_format::reconcile::merge(
+        merge(
             &mut runtime.registry,
             &previous,
             &boot.registry,
@@ -942,22 +945,22 @@ pub async fn rebind_and_persist_after_provider_switch() -> Result<bool, KernelEr
         .map(|delta| Delta {
             delta: Some(match delta {
                 RegDelta::CreateKey { path } => {
-                    registry_format::delta::Delta::CreateKey(CreateKey { path })
+                    delta::Delta::CreateKey(CreateKey { path })
                 }
                 RegDelta::DeleteKey { path } => {
-                    registry_format::delta::Delta::DeleteKey(DeleteKey { path })
+                    delta::Delta::DeleteKey(DeleteKey { path })
                 }
                 RegDelta::SetValue {
                     key_path,
                     name,
                     data,
-                } => registry_format::delta::Delta::SetValue(SetValue {
+                } => delta::Delta::SetValue(SetValue {
                     key_path,
                     name,
                     data: Some(value_from_data(&data)),
                 }),
                 RegDelta::DeleteValue { key_path, name } => {
-                    registry_format::delta::Delta::DeleteValue(DeleteValue { key_path, name })
+                    delta::Delta::DeleteValue(DeleteValue { key_path, name })
                 }
             }),
         })
@@ -988,7 +991,7 @@ pub async fn rebind_and_persist_after_provider_switch() -> Result<bool, KernelEr
             .checked_add(1)
             .ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?;
         let batch = Delta {
-            delta: Some(registry_format::delta::Delta::Batch(RegistryBatch {
+            delta: Some(delta::Delta::Batch(RegistryBatch {
                 changes,
                 boot_ownership: Some(ownership.clone()),
             })),
@@ -1020,7 +1023,7 @@ pub async fn rebind_and_persist_after_provider_switch() -> Result<bool, KernelEr
 
 pub async fn is_first_boot() -> bool {
     matches!(
-        reg::get_value("SYSTEM/SETUP", "FirstBoot").await,
+        get_value("SYSTEM/SETUP", "FirstBoot").await,
         Some(Data::Bool(true))
     )
 }

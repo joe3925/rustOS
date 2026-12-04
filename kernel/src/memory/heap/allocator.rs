@@ -1,26 +1,33 @@
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use core::cmp::min;
+use core::mem::{forget, size_of};
+use core::ptr::copy_nonoverlapping;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::println;
 use crate::memory::heap::bootstrap_allocator::BootstrapAllocator;
-use crate::memory::heap::mimalloc;
+use crate::memory::heap::mimalloc::{
+    enable_mimalloc_impl, get_mimalloc_free_memory, mimalloc_alloc, mimalloc_alloc_stats,
+    mimalloc_alloc_stats_reset, mimalloc_alloc_zeroed, mimalloc_collect, mimalloc_commit_stats,
+    mimalloc_commit_stats_reset, mimalloc_dealloc, mimalloc_realloc, mimalloc_thread_done_impl,
+};
 use crate::memory::paging::frame_alloc::total_usable_bytes;
 use crate::memory::paging::stack::StackSize;
-use crate::platform;
-use crate::println;
+use crate::platform::current_is_in_interrupt;
 use crate::scheduling::runtime::runtime::yield_now;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::Task;
 use crate::structs::stopwatch::Stopwatch;
-use alloc::boxed::Box;
-use alloc::format;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::alloc::{GlobalAlloc, Layout};
-use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use spin::Mutex;
+use super::heap::mimalloc_heap_start;
 
 pub struct KernelAllocator {
     bootstrap: BootstrapAllocator,
     mimalloc_enabled: AtomicBool,
-    enable_lock: spin::Mutex<()>,
+    enable_lock: Mutex<()>,
 }
 
 impl KernelAllocator {
@@ -28,7 +35,7 @@ impl KernelAllocator {
         Self {
             bootstrap: BootstrapAllocator::new(),
             mimalloc_enabled: AtomicBool::new(false),
-            enable_lock: spin::Mutex::new(()),
+            enable_lock: Mutex::new(()),
         }
     }
 
@@ -40,7 +47,7 @@ impl KernelAllocator {
         let _guard = self.enable_lock.lock();
         if !self.mimalloc_enabled.load(Ordering::Acquire) {
             unsafe {
-                mimalloc::enable_mimalloc_impl();
+                enable_mimalloc_impl();
             }
             self.mimalloc_enabled.store(true, Ordering::Release);
         }
@@ -54,17 +61,17 @@ impl KernelAllocator {
     pub fn mimalloc_thread_done(&self) {
         if self.mimalloc_enabled() {
             debug_assert!(
-                !platform::current_is_in_interrupt(),
+                !current_is_in_interrupt(),
                 "mimalloc_thread_done called from interrupt, this shouldn't happen"
             );
             unsafe {
-                mimalloc::mimalloc_thread_done_impl();
+                mimalloc_thread_done_impl();
             }
         }
     }
 
     pub fn free_memory(&self) -> usize {
-        self.bootstrap.free_memory() + mimalloc::get_mimalloc_free_memory()
+        self.bootstrap.free_memory() + get_mimalloc_free_memory()
     }
 }
 
@@ -73,10 +80,10 @@ unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 { unsafe {
         if self.mimalloc_enabled() {
             debug_assert!(
-                !platform::current_is_in_interrupt(),
+                !current_is_in_interrupt(),
                 "Cannot accses allocator from interrupt"
             );
-            mimalloc::mimalloc_alloc(layout)
+            mimalloc_alloc(layout)
         } else {
             self.bootstrap.alloc(layout)
         }
@@ -86,10 +93,10 @@ unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 { unsafe {
         if self.mimalloc_enabled() {
             debug_assert!(
-                !platform::current_is_in_interrupt(),
+                !current_is_in_interrupt(),
                 "Cannot accses allocator from interrupt"
             );
-            mimalloc::mimalloc_alloc_zeroed(layout)
+            mimalloc_alloc_zeroed(layout)
         } else {
             self.bootstrap.alloc_zeroed(layout)
         }
@@ -101,12 +108,12 @@ unsafe impl GlobalAlloc for KernelAllocator {
             return;
         }
 
-        if ptr.addr() >= super::heap::mimalloc_heap_start() {
+        if ptr.addr() >= mimalloc_heap_start() {
             debug_assert!(
-                !platform::current_is_in_interrupt(),
+                !current_is_in_interrupt(),
                 "Cannot accses allocator from interrupt"
             );
-            mimalloc::mimalloc_dealloc(ptr, layout)
+            mimalloc_dealloc(ptr, layout)
         } else {
             self.bootstrap.dealloc(ptr, layout)
         }
@@ -118,20 +125,20 @@ unsafe impl GlobalAlloc for KernelAllocator {
             return self.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
         }
 
-        if ptr.addr() >= super::heap::mimalloc_heap_start() {
+        if ptr.addr() >= mimalloc_heap_start() {
             debug_assert!(
-                !platform::current_is_in_interrupt(),
+                !current_is_in_interrupt(),
                 "Cannot accses allocator from interrupt"
             );
-            mimalloc::mimalloc_realloc(ptr, layout, new_size)
+            mimalloc_realloc(ptr, layout, new_size)
         } else {
             let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
             let new_ptr = self.alloc(new_layout);
             if !new_ptr.is_null() {
-                core::ptr::copy_nonoverlapping(
+                copy_nonoverlapping(
                     ptr,
                     new_ptr,
-                    core::cmp::min(layout.size(), new_size),
+                    min(layout.size(), new_size),
                 );
                 self.bootstrap.dealloc(ptr, layout);
             }
@@ -236,7 +243,7 @@ pub fn test_full_heap_parallel() {
                 name,
                 0,
             );
-            core::mem::forget(ctx_arg);
+            forget(ctx_arg);
 
             tasks.push(task.clone());
             scheduler().add_task(task);
@@ -315,12 +322,12 @@ pub fn test_full_heap_parallel() {
 }
 
 fn reset_parallel_heap_test_stats() {
-    crate::memory::heap::mimalloc::mimalloc_commit_stats_reset();
-    crate::memory::heap::mimalloc::mimalloc_alloc_stats_reset();
+    mimalloc_commit_stats_reset();
+    mimalloc_alloc_stats_reset();
 }
 
 fn force_heap_collection() {
-    crate::memory::heap::mimalloc::mimalloc_collect(true);
+    mimalloc_collect(true);
 }
 
 fn print_parallel_heap_test_result(
@@ -330,8 +337,8 @@ fn print_parallel_heap_test_result(
     push_total_ms: usize,
     verify_ms: usize,
 ) {
-    let commit_stats = crate::memory::heap::mimalloc::mimalloc_commit_stats();
-    let alloc_stats = crate::memory::heap::mimalloc::mimalloc_alloc_stats();
+    let commit_stats = mimalloc_commit_stats();
+    let alloc_stats = mimalloc_alloc_stats();
     let commit_ms = Stopwatch::from_cycles(commit_stats.cycles).as_millis();
     let alloc_ms = Stopwatch::from_cycles(alloc_stats.alloc_cycles).as_millis();
     let realloc_ms = Stopwatch::from_cycles(alloc_stats.realloc_cycles).as_millis();

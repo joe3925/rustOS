@@ -1,20 +1,23 @@
-use crate::async_ffi::AbiFuture;
-use crate::device::DeviceObject;
-use crate::pnp::DriverStep;
-use kernel_sync::queues::waiter_queue::RawWaiterQueue;
-use crate::request::{
-    DeviceControl, Flush, FlushDirty, FlushOwner, Fs as FsRequest, FsAppend, FsClose, FsCreate,
-    FsDelete, FsFlush, FsGetInfo, FsOpen, FsRead, FsReadDir, FsRemoveDir, FsRename, FsSeek,
-    FsSetLen, FsWrite, FsZeroRange, Read, Write,
-};
+use alloc::sync::Arc;
+use core::fmt;
+use core::fmt::{Debug, Formatter};
+use core::sync::atomic::AtomicU64;
 use crate::{
     EvtFsAppend, EvtFsClose, EvtFsCreate, EvtFsDelete, EvtFsFlush, EvtFsGetInfo, EvtFsOpen,
     EvtFsRead, EvtFsReadDir, EvtFsRemoveDir, EvtFsRename, EvtFsSeek, EvtFsSetLen, EvtFsWrite,
     EvtFsZeroRange, EvtIoDeviceControl, EvtIoFlush, EvtIoFlushDirty, EvtIoFlushOwner, EvtIoRead,
-    EvtIoWrite,
+    EvtIoWrite, for_each_fs_operation,
 };
-use alloc::sync::Arc;
-use core::sync::atomic::AtomicU64;
+use crate::async_ffi::AbiFuture;
+use crate::device::DeviceObject;
+use crate::error::KernelError;
+use crate::pnp::DriverStep;
+use crate::request::{
+    DeviceControl, Flush, FlushDirty, FlushOwner, Fs, FsAppend, FsClose, FsCreate, FsDelete,
+    FsFlush, FsGetInfo, FsOpen, FsRead, FsReadDir, FsRemoveDir, FsRename, FsSeek, FsSetLen, FsWrite,
+    FsZeroRange, Read, Write,
+};
+use kernel_sync::queues::waiter_queue::RawWaiterQueue;
 
 pub type IoTarget = Arc<DeviceObject>;
 
@@ -83,8 +86,8 @@ pub struct IoHandler<T> {
     pub waiters: RawWaiterQueue,
 }
 
-impl<T> core::fmt::Debug for IoHandler<T> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl<T> Debug for IoHandler<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoHandler")
             .field("depth", &self.depth)
             .finish()
@@ -109,7 +112,7 @@ pub trait DeviceRead {
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Read<'io>,
-    ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
+    ) -> AbiFuture<Result<DriverStep, KernelError>>;
 }
 
 pub trait DeviceWrite {
@@ -118,7 +121,7 @@ pub trait DeviceWrite {
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Write<'io>,
-    ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
+    ) -> AbiFuture<Result<DriverStep, KernelError>>;
 }
 
 pub trait DeviceFlush {
@@ -127,7 +130,7 @@ pub trait DeviceFlush {
     extern "C" fn handler<'a>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Flush,
-    ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
+    ) -> AbiFuture<Result<DriverStep, KernelError>>;
 }
 
 pub trait DeviceFlushDirty {
@@ -136,7 +139,7 @@ pub trait DeviceFlushDirty {
     extern "C" fn handler<'a>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut FlushDirty,
-    ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
+    ) -> AbiFuture<Result<DriverStep, KernelError>>;
 }
 
 pub trait DeviceFlushOwner {
@@ -145,7 +148,7 @@ pub trait DeviceFlushOwner {
     extern "C" fn handler<'a>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut FlushOwner,
-    ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
+    ) -> AbiFuture<Result<DriverStep, KernelError>>;
 }
 
 pub trait DeviceControlHandler {
@@ -154,7 +157,7 @@ pub trait DeviceControlHandler {
     extern "C" fn handler<'a, 'data>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut DeviceControl<'data>,
-    ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
+    ) -> AbiFuture<Result<DriverStep, KernelError>>;
 }
 
 #[repr(C)]
@@ -209,7 +212,7 @@ macro_rules! define_fs_io_operations {
 
                 extern "C" fn $method<'a, 'data>(
                     dev: &'a Arc<DeviceObject>,
-                    req: &'a mut FsRequest<'data, $op>,
+                    req: &'a mut Fs<'data, $op>,
                 ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
             )+
         }
@@ -275,7 +278,7 @@ macro_rules! define_fs_io_operations {
     };
 }
 
-crate::for_each_fs_operation!(define_fs_io_operations);
+for_each_fs_operation!(define_fs_io_operations);
 
 macro_rules! define_device_ops {
     (

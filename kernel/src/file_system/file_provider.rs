@@ -1,16 +1,14 @@
-use crate::println;
+use alloc::vec;
+use core::hint::cold_path;
 use core::sync::atomic::{AtomicU8, Ordering};
-use kernel_types::{
-    dma::{FromDevice, IoBuffer, ToDevice},
-    error::{FileErrorKind, KernelError},
-    fs::{Path, *},
-};
+use crate::drivers::drive::vfs::Vfs;
+use crate::error::error;
+use crate::file_system::bootstrap_filesystem::BootstrapProvider;
+use crate::util::take_boot_packages;
+use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
+use kernel_types::error::{FileErrorKind, KernelError};
+use kernel_types::fs::{*, Path};
 use spin::Lazy;
-
-use crate::{
-    drivers::drive::vfs::Vfs, file_system::bootstrap_filesystem::BootstrapProvider,
-    static_handlers::print, util::take_boot_packages,
-};
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -49,7 +47,7 @@ pub(crate) fn provider() -> Provider {
 
 #[inline]
 fn bootstrap<T>(f: impl FnOnce() -> T) -> T {
-    core::hint::cold_path();
+    cold_path();
     f()
 }
 
@@ -119,14 +117,14 @@ impl Provider {
     ) -> Result<FsReadResult, KernelError> {
         match self {
             Provider::Bootstrap => bootstrap(|| {
-                let mut bytes = alloc::vec![0; buffer.len()];
+                let mut bytes = vec![0; buffer.len()];
                 let result = BOOTSTRAP_PROVIDER.read_at_sync(file_id, offset, &mut bytes);
                 if result.error.is_none()
                     && let Err(e) = buffer.copy_from_slice(0, &bytes[..result.bytes_read])
                 {
                     return Ok(FsReadResult {
                         bytes_read: 0,
-                        error: Some(crate::error::error(FileErrorKind::BufferError(e))),
+                        error: Some(error(FileErrorKind::BufferError(e))),
                     });
                 }
                 Ok(result)
@@ -152,11 +150,11 @@ impl Provider {
     ) -> Result<FsWriteResult, KernelError> {
         match self {
             Provider::Bootstrap => bootstrap(|| {
-                let mut bytes = alloc::vec![0; buffer.len()];
+                let mut bytes = vec![0; buffer.len()];
                 if let Err(e) = buffer.copy_to_slice(0, &mut bytes) {
                     return Ok(FsWriteResult {
                         written: 0,
-                        error: Some(crate::error::error(FileErrorKind::BufferError(e))),
+                        error: Some(error(FileErrorKind::BufferError(e))),
                     });
                 }
                 Ok(BOOTSTRAP_PROVIDER.write_at_sync(file_id, offset, &bytes))
@@ -302,12 +300,12 @@ impl Provider {
     ) -> Result<FsAppendResult, KernelError> {
         match self {
             Provider::Bootstrap => bootstrap(|| {
-                let mut bytes = alloc::vec![0; buffer.len()];
+                let mut bytes = vec![0; buffer.len()];
                 if let Err(e) = buffer.copy_to_slice(0, &mut bytes) {
                     return Ok(FsAppendResult {
                         written: 0,
                         new_size: 0,
-                        error: Some(crate::error::error(FileErrorKind::BufferError(e))),
+                        error: Some(error(FileErrorKind::BufferError(e))),
                     });
                 }
                 Ok(BOOTSTRAP_PROVIDER.append_sync(file_id, &bytes))

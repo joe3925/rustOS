@@ -1,42 +1,37 @@
-use kernel_api::pnp::QueryId;
-use kernel_api::pnp::QueryResources;
-use kernel_api::pnp::ResourceSet;
-use kernel_api::pnp::StartDevice;
+use alloc::vec;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use aml::{Handle, Handler, PciAddress, PhysicalMapping};
+use aml::aml::{AmlError, Interpreter};
+use aml::aml::namespace::AmlName;
+use aml::aml::object::{Object, WrappedObject};
+use aml::sdt::mcfg::Mcfg;
+use core::hint::spin_loop;
+use core::mem::size_of;
+use core::ptr::{NonNull, read_volatile, write_volatile};
+use core::slice::from_raw_parts;
+use core::str::FromStr;
 use crate::alloc::format;
 use crate::pdo::AcpiPdoExt;
-use alloc::{
-    collections::BTreeMap,
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
-use aml::aml::Interpreter;
-use aml::aml::namespace::AmlName;
-use aml::aml::object::{Object as AmlValue, WrappedObject};
-use aml::{Handler, PciAddress, PhysicalMapping, Handle};
-use core::{ptr::{read_volatile, write_volatile}, str::FromStr};
-use aml::sdt::mcfg::Mcfg;
-use kernel_api::device::DevNode;
-use kernel_api::device::DeviceInit;
-use kernel_api::device::DeviceObject;
+use kernel_api::{println, request_handler};
+use kernel_api::device::{DevNode, DeviceInit, DeviceObject};
+use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::pci::EcamSegment;
 use kernel_api::kernel_types::pnp::DeviceIds;
-use kernel_api::memory::{
-    KernelMapping, PhysAddr, PhysicalMappingCache, map_physical_pages,
+use kernel_api::memory::{KernelMapping, PhysAddr, PhysicalMappingCache, map_physical_pages};
+use kernel_api::pnp::{
+    DriverStep, PnpOp, PnpOps, QueryId, QueryIdType, QueryResources, ResourceKind, ResourceSet,
+    StartDevice, get_acpi_tables, pnp_create_child_devnode_and_pdo_with_init,
 };
-use kernel_api::pnp::DriverStep;
-use kernel_api::pnp::PnpOp;
-use kernel_api::pnp::PnpOps;
-use kernel_api::pnp::QueryIdType;
-use kernel_api::pnp::ResourceKind;
-use kernel_api::pnp::get_acpi_tables;
-use kernel_api::pnp::pnp_create_child_devnode_and_pdo_with_init;
-use kernel_api::request_handler;
+use spin::{Mutex, RwLock};
+
 pub const PAGE_SIZE: usize = 4096;
 #[derive(Clone)]
 #[repr(C)]
 pub struct KernelAmlHandler {
-    pub mappings: Arc<spin::Mutex<BTreeMap<usize, KernelMapping>>>,
+    pub mappings: Arc<Mutex<BTreeMap<usize, KernelMapping>>>,
 }
 pub type AmlContext = Interpreter<KernelAmlHandler>;
 
@@ -72,7 +67,7 @@ fn map_phys_window(
     let base = paddr - off;
     let size = round_up(off + bytes, PAGE_SIZE);
     let mapping = map_physical_pages(PhysAddr::new(base as u64), size as u64, cache).unwrap_or_else(|e| {
-        kernel_api::println!("[ACPI] map_phys_window failed: {:?}", e);
+        println!("[ACPI] map_phys_window failed: {:?}", e);
         panic!("map_phys_window failed");
     });
 
@@ -83,7 +78,7 @@ fn map_phys_window(
 unsafe fn mmio_read<T: Copy>(paddr: usize) -> T {
     let (mapping, off) = map_phys_window(
         paddr,
-        core::mem::size_of::<T>(),
+        size_of::<T>(),
         PhysicalMappingCache::Uncached,
     );
     let ptr = (mapping.address().as_u64() as usize + off) as *const u8;
@@ -95,7 +90,7 @@ unsafe fn mmio_read<T: Copy>(paddr: usize) -> T {
 unsafe fn mmio_write<T: Copy>(paddr: usize, val: T) {
     let (mapping, off) = map_phys_window(
         paddr,
-        core::mem::size_of::<T>(),
+        size_of::<T>(),
         PhysicalMappingCache::Uncached,
     );
     let ptr = (mapping.address().as_u64() as usize + off) as *mut u8;
@@ -107,7 +102,7 @@ fn ecam_cfg_phys_addr(seg: u16, bus: u8, dev: u8, func: u8, off: u16) -> Option<
     let tables = get_acpi_tables();
     let map = tables.find_table::<Mcfg>()?;
     let raw = unsafe {
-        core::slice::from_raw_parts(
+        from_raw_parts(
             map.virtual_start.as_ptr() as *const u8,
             map.region_length,
         )
@@ -128,7 +123,7 @@ impl Handler for KernelAmlHandler {
         self.mappings.lock().insert(virtual_start, mapping);
         PhysicalMapping {
             physical_start: physical_address,
-            virtual_start: core::ptr::NonNull::new(virtual_start as *mut T).unwrap(),
+            virtual_start: NonNull::new(virtual_start as *mut T).unwrap(),
             region_length: size,
             mapped_length,
             handler: self.clone(),
@@ -244,10 +239,10 @@ impl Handler for KernelAmlHandler {
     }
 
     fn nanos_since_boot(&self) -> u64 { 0 }
-    fn stall(&self, microseconds: u64) { for _ in 0..microseconds.saturating_mul(100) { core::hint::spin_loop(); } }
+    fn stall(&self, microseconds: u64) { for _ in 0..microseconds.saturating_mul(100) { spin_loop(); } }
     fn sleep(&self, milliseconds: u64) { self.stall(milliseconds.saturating_mul(1000)); }
     fn create_mutex(&self) -> Handle { Handle(0) }
-    fn acquire(&self, _: Handle, _: u16) -> Result<(), aml::aml::AmlError> { Ok(()) }
+    fn acquire(&self, _: Handle, _: u16) -> Result<(), AmlError> { Ok(()) }
     fn release(&self, _: Handle) {}
 }
 
@@ -256,9 +251,9 @@ fn sta_present(ctx: &mut AmlContext, dev: &AmlName) -> bool {
         Ok(p) => p,
         Err(_) => return true,
     };
-    let val = match ctx.evaluate(path, alloc::vec![]) {
+    let val = match ctx.evaluate(path, vec![]) {
         Ok(value) => match &*value {
-            AmlValue::Integer(x) => *x as u32,
+            Object::Integer(x) => *x as u32,
             _ => 0x0F,
         },
         _ => 0x0F,
@@ -267,10 +262,9 @@ fn sta_present(ctx: &mut AmlContext, dev: &AmlName) -> bool {
 }
 
 pub fn read_ids(ctx: &mut AmlContext, dev: &AmlName) -> (Option<String>, Vec<String>) {
-    use aml::aml::object::Object as AmlValue;
 
     fn read_obj(ctx: &mut AmlContext, p: &AmlName) -> Option<WrappedObject> {
-        ctx.evaluate(p.clone(), alloc::vec![]).ok()
+        ctx.evaluate(p.clone(), vec![]).ok()
     }
 
     let mut hid: Option<String> = None;
@@ -278,8 +272,8 @@ pub fn read_ids(ctx: &mut AmlContext, dev: &AmlName) -> (Option<String>, Vec<Str
         && let Some(v) = read_obj(ctx, &hid_path)
     {
         match &*v {
-            AmlValue::String(s) => hid = Some(format!("ACPI\\{}", s)),
-            AmlValue::Integer(i) => hid = Some(format!("ACPI\\{}", pnp_id_from_u32(*i as u32))),
+            Object::String(s) => hid = Some(format!("ACPI\\{}", s)),
+            Object::Integer(i) => hid = Some(format!("ACPI\\{}", pnp_id_from_u32(*i as u32))),
             _ => {}
         }
     }
@@ -289,13 +283,13 @@ pub fn read_ids(ctx: &mut AmlContext, dev: &AmlName) -> (Option<String>, Vec<Str
         && let Some(v) = read_obj(ctx, &cid_path)
     {
         match &*v {
-            AmlValue::String(s) => cids.push(format!("ACPI\\{}", s)),
-            AmlValue::Integer(i) => cids.push(format!("ACPI\\{}", pnp_id_from_u32(*i as u32))),
-            AmlValue::Package(pk) => {
+            Object::String(s) => cids.push(format!("ACPI\\{}", s)),
+            Object::Integer(i) => cids.push(format!("ACPI\\{}", pnp_id_from_u32(*i as u32))),
+            Object::Package(pk) => {
                 for it in pk.iter() {
                     match &**it {
-                        AmlValue::String(s) => cids.push(format!("ACPI\\{}", s.clone())),
-                        AmlValue::Integer(i) => {
+                        Object::String(s) => cids.push(format!("ACPI\\{}", s.clone())),
+                        Object::Integer(i) => {
                             cids.push(format!("ACPI\\{}", pnp_id_from_u32(*i as u32)))
                         }
                         _ => {}
@@ -318,16 +312,16 @@ const BUS_HIDS: &[&str] = &["ACPI\\PNP0A03", "ACPI\\PNP0A08"];
 
 fn read_uid(ctx: &mut AmlContext, dev: &AmlName) -> Option<String> {
     let path = AmlName::from_str(&(dev.as_string() + "._UID")).ok()?;
-    let value = ctx.evaluate(path, alloc::vec![]).ok()?;
+    let value = ctx.evaluate(path, vec![]).ok()?;
     match &*value {
-        AmlValue::String(s) => Some(s.to_string()),
-        AmlValue::Integer(i) => Some(format!("{}", i)),
+        Object::String(s) => Some(s.to_string()),
+        Object::Integer(i) => Some(format!("{}", i)),
         _ => None,
     }
 }
 
 pub fn create_pnp_bus_from_acpi(
-    ctx_lock: &Arc<spin::RwLock<AmlContext>>,
+    ctx_lock: &Arc<RwLock<AmlContext>>,
     parent_dev_node: &Arc<DevNode>,
     dev_name: AmlName,
 ) -> bool {
@@ -342,7 +336,7 @@ pub fn create_pnp_bus_from_acpi(
     };
     let hid = hid_raw.to_ascii_uppercase();
 
-    let mut hardware_ids = alloc::vec::Vec::new();
+    let mut hardware_ids = Vec::new();
     hardware_ids.push(hid.clone());
 
     for cid in cids.iter_mut() {
@@ -377,8 +371,8 @@ pub fn create_pnp_bus_from_acpi(
     let mut ext = AcpiPdoExt {
         acpi_path: dev_name.clone(),
         ctx: ctx_lock.clone(),
-        ecam: alloc::vec::Vec::new(),
-        prt: alloc::vec::Vec::new(),
+        ecam: Vec::new(),
+        prt: Vec::new(),
     };
 
     // Compute ECAM coverage, then write into the dev-ext
@@ -387,10 +381,10 @@ pub fn create_pnp_bus_from_acpi(
     let (sb, eb) = bus_range_from_crs(&mut ctx, &dev_name).unwrap_or((bbn, 0xFF));
 
     let tables = get_acpi_tables();
-    let mut ecam = alloc::vec::Vec::new();
+    let mut ecam = Vec::new();
     if let Some(map) = tables.find_table::<Mcfg>() {
         let raw = unsafe {
-            core::slice::from_raw_parts(
+            from_raw_parts(
                 map.virtual_start.as_ptr() as *const u8,
                 map.region_length,
             )
@@ -468,9 +462,9 @@ fn ser_irq(vector: u32, level: bool, sharable: bool) -> [u8; 12] {
 #[inline]
 fn read_int_method(ctx: &mut AmlContext, dev: &AmlName, suffix: &str) -> Option<u64> {
     let p = AmlName::from_str(&(dev.as_string() + "." + suffix)).ok()?;
-    let value = ctx.evaluate(p, alloc::vec![]).ok()?;
+    let value = ctx.evaluate(p, vec![]).ok()?;
     match &*value {
-        AmlValue::Integer(n) => Some(*n),
+        Object::Integer(n) => Some(*n),
         _ => None,
     }
 }
@@ -487,9 +481,9 @@ fn append_ecam(out: &mut Vec<u8>, base: u64, seg: u16, sb: u8, eb: u8) {
 
 fn irqs_from_crs(ctx: &mut AmlContext, link: &AmlName) -> Option<Vec<u32>> {
     let crs_path = AmlName::from_str(&(link.as_string() + "._CRS")).ok()?;
-    let crs_val = ctx.evaluate(crs_path, alloc::vec![]).ok()?;
+    let crs_val = ctx.evaluate(crs_path, vec![]).ok()?;
 
-    let AmlValue::Buffer(buf) = &*crs_val else {
+    let Object::Buffer(buf) = &*crs_val else {
         return None;
     };
 
@@ -568,7 +562,6 @@ pub struct PrtEntry {
 /// Evaluate the _PRT method for a PCI host bridge and return routing entries.
 /// Hardwired GSIs (Source == 0) are used directly; link devices are resolved via their _CRS.
 pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
-    use aml::aml::object::Object as AmlValue;
     let mut out = Vec::new();
 
     let prt_path = match AmlName::from_str(&(dev.as_string() + "._PRT")) {
@@ -576,14 +569,14 @@ pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
         Err(_) => return out,
     };
 
-    let Ok(val) = ctx.evaluate(prt_path, alloc::vec![]) else { return out; };
+    let Ok(val) = ctx.evaluate(prt_path, vec![]) else { return out; };
 
-    let AmlValue::Package(entries) = &*val else {
+    let Object::Package(entries) = &*val else {
         return out;
     };
 
     for entry in entries.iter() {
-        let AmlValue::Package(fields) = &**entry else {
+        let Object::Package(fields) = &**entry else {
             continue;
         };
         if fields.len() < 4 {
@@ -592,27 +585,27 @@ pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
 
         // Field 0: Address - device in high word, 0xFFFF in low word
         let address = match &*fields[0] {
-            AmlValue::Integer(n) => *n,
+            Object::Integer(n) => *n,
             _ => continue,
         };
         let device = ((address >> 16) & 0xFF) as u8;
 
         // Field 1: Pin (0=INTA, 1=INTB, 2=INTC, 3=INTD)
         let pin = match &*fields[1] {
-            AmlValue::Integer(n) => *n as u8,
+            Object::Integer(n) => *n as u8,
             _ => continue,
         };
 
         let source_index = match &*fields[3] {
-            AmlValue::Integer(n) => *n as usize,
+            Object::Integer(n) => *n as usize,
             _ => continue,
         };
 
         // Field 2: Source - 0/"" means hardwired GSI, otherwise link device name
         let gsi = match &*fields[2] {
-            AmlValue::Integer(0) => u16::try_from(source_index).ok(),
-            AmlValue::String(s) if s.is_empty() => u16::try_from(source_index).ok(),
-            AmlValue::String(source) => {
+            Object::Integer(0) => u16::try_from(source_index).ok(),
+            Object::String(s) if s.is_empty() => u16::try_from(source_index).ok(),
+            Object::String(source) => {
                 let link = AmlName::from_str(source).ok();
                 let irqs = link
                     .as_ref()
@@ -648,8 +641,8 @@ pub fn append_prt_list(out: &mut Vec<u8>, entries: &[PrtEntry]) {
 
 fn bus_range_from_crs(ctx: &mut AmlContext, dev: &AmlName) -> Option<(u8, u8)> {
     let crs = AmlName::from_str(&(dev.as_string() + "._CRS")).ok()?;
-    let value = ctx.evaluate(crs, alloc::vec![]).ok()?;
-    let AmlValue::Buffer(b) = &*value else {
+    let value = ctx.evaluate(crs, vec![]).ok()?;
+    let Object::Buffer(b) = &*value else {
         return None;
     };
     let mut bytes = b.as_slice();
@@ -706,8 +699,8 @@ fn bus_range_from_crs(ctx: &mut AmlContext, dev: &AmlName) -> Option<(u8, u8)> {
     Some((lo?, hi?))
 }
 
-fn parse_mcfg(raw: &[u8]) -> alloc::vec::Vec<McfgSeg> {
-    let mut v = alloc::vec::Vec::new();
+fn parse_mcfg(raw: &[u8]) -> Vec<McfgSeg> {
+    let mut v = Vec::new();
     if raw.len() < 44 {
         return v;
     }
@@ -735,12 +728,11 @@ pub fn append_ecam_list(out: &mut Vec<u8>, segs: &[McfgSeg]) {
 }
 
 pub(crate) fn build_query_resources_blob(ctx: &mut AmlContext, dev: &AmlName) -> Option<Vec<u8>> {
-    use aml::aml::object::Object as AmlValue;
 
     let crs_path = AmlName::from_str(&(dev.as_string() + "._CRS")).ok()?;
-    let val = ctx.evaluate(crs_path, alloc::vec![]).ok()?;
+    let val = ctx.evaluate(crs_path, vec![]).ok()?;
     let buf = match &*val {
-        AmlValue::Buffer(b) => b,
+        Object::Buffer(b) => b,
         _ => return None,
     };
 
@@ -930,7 +922,7 @@ pub async fn acpi_pdo_query_resources<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryResources,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let pext: &AcpiPdoExt = &dev.try_devext().expect("Failed to get devext");
 
     let ctx_lock = &pext.ctx;
@@ -957,7 +949,7 @@ pub async fn acpi_pdo_query_id<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
     req: &'b mut QueryId,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let pext: &AcpiPdoExt = &dev.try_devext().expect("Failed to get devext");
 
     let ty = req.id_type;
@@ -980,8 +972,8 @@ pub async fn acpi_pdo_query_id<'req, 'data, 'b>(
             if let Some(h) = hid_opt {
                 req.ids.push(h);
             } else {
-                return Err(kernel_api::error::error(
-                    kernel_api::error::DriverErrorKind::NoSuchDevice,
+                return Err(error(
+                    DriverErrorKind::NoSuchDevice,
                 ));
             }
         }
@@ -989,8 +981,8 @@ pub async fn acpi_pdo_query_id<'req, 'data, 'b>(
             if let Some(dn) = dev.dev_node.get().unwrap().upgrade() {
                 req.ids.push(dn.instance_path.clone());
             } else {
-                return Err(kernel_api::error::error(
-                    kernel_api::error::DriverErrorKind::NoSuchDevice,
+                return Err(error(
+                    DriverErrorKind::NoSuchDevice,
                 ));
             }
         }
@@ -1004,6 +996,6 @@ pub async fn acpi_pdo_start<'req, 'data, 'b>(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
     _req: &'b mut StartDevice,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
 }

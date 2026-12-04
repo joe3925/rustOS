@@ -1,37 +1,33 @@
-use crate::platform::user_vm_layout;
-use alloc::{
-    collections::btree_map::BTreeMap,
-    string::{String, ToString},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::format;
+use alloc::collections::btree_map::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::fmt::{Debug, Formatter};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll};
+use crate::executable::pe_loadable::PELoader;
+use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
+use crate::memory::paging::layout::align_up_to_base_page;
+use crate::memory::user_pins::UserMemoryPins;
+use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload};
+use crate::platform::{enable_interrupts_and_halt, user_vm_layout};
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::TaskHandle;
+use crate::util::generate_guid;
 use kernel_sync::queues::{AsyncMpmcQueue, AsyncRecvError};
 use kernel_sync::queues::async_mpmc::WaitRegistration;
+use kernel_types::guid_to_string;
+use kernel_types::arch::{PageFlags, VirtAddr};
+use kernel_types::device::ModuleHandle;
+use kernel_types::fs::Path;
+use kernel_types::memory::{PeInfo, RangeManager};
 use kernel_types::object_manager::ObjectTag;
+use kernel_types::status::{LoadError, PageMapError};
 use kernel_types::status::LoadError::NoSuchSymbol;
-use kernel_types::{
-    device::ModuleHandle, fs::Path, guid_to_string, memory::PeInfo, status::PageMapError,
-};
 use lazy_static::lazy_static;
 use spin::{Mutex, RwLock};
-
-use crate::{
-    executable::pe_loadable::PELoader,
-    object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload},
-    platform,
-    scheduling::task::TaskHandle,
-    util::generate_guid,
-};
-use crate::{
-    memory::paging::address_space::AddressSpaceRoot,
-    memory::user_pins::UserMemoryPins,
-    scheduling::scheduler::scheduler,
-};
-use kernel_types::arch::{PageFlags, VirtAddr};
-
-use kernel_types::status::LoadError;
 
 type ObjectRef = Arc<Object>;
 pub type ProgramHandle = Arc<RwLock<Program>>;
@@ -60,8 +56,8 @@ pub struct MessageQueue {
     pub(crate) queue: AsyncMpmcQueue<Message>,
 }
 
-impl core::fmt::Debug for MessageQueue {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for MessageQueue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("MessageQueue")
             .field("queued", &self.queue.len())
             .field("closed", &self.queue.is_closed())
@@ -320,7 +316,7 @@ pub struct Program {
     pub managed_threads: Mutex<Vec<TaskHandle>>,
     pub modules: RwLock<Vec<ModuleHandle>>,
     pub address_space_root: AddressSpaceRoot,
-    pub tracker: Arc<kernel_types::memory::RangeManager>,
+    pub tracker: Arc<RangeManager>,
 
     pub handle_table: RwLock<HandleTable>,
     pub working_dir: Path,
@@ -337,7 +333,7 @@ impl Program {
         image_path: Path,
         image_base: VirtAddr,
         address_space_root: AddressSpaceRoot,
-        tracker: Arc<kernel_types::memory::RangeManager>,
+        tracker: Arc<RangeManager>,
     ) -> Self {
         let working_dir = image_path.parent().unwrap_or(image_path.clone());
         Self {
@@ -424,7 +420,7 @@ impl Program {
     fn private_mapping_flags(&self) -> PageFlags {
         let flags = PageFlags::PRESENT | PageFlags::WRITABLE;
         if self.address_space_root
-            == crate::memory::paging::address_space::kernel_address_space_root()
+            == kernel_address_space_root()
         {
             flags
         } else {
@@ -433,7 +429,7 @@ impl Program {
     }
 
     pub fn unmap_user_vm(&self, virt_addr: VirtAddr, size: usize) -> Result<(), PageMapError> {
-        let size = crate::memory::paging::layout::align_up_to_base_page(size as u64)
+        let size = align_up_to_base_page(size as u64)
             .ok_or(PageMapError::NoMemory())?;
 
         if size == 0 {
@@ -588,7 +584,7 @@ impl Program {
         let managed = self.managed_threads.lock();
 
         loop {
-            platform::enable_interrupts_and_halt();
+            enable_interrupts_and_halt();
 
             let mut running = managed.len() + 1;
 
@@ -694,14 +690,14 @@ impl Program {
 
     pub fn new_mq(&self) -> ObjectRef {
         let qh = Arc::new(MessageQueue::new());
-        let base = alloc::format!("\\Process\\{}\\Resources\\Queues", self.pid);
+        let base = format!("\\Process\\{}\\Resources\\Queues", self.pid);
         let _ = OBJECT_MANAGER.mkdir_p("\\Process");
-        let _ = OBJECT_MANAGER.mkdir_p(alloc::format!("\\Process\\{}", self.pid));
+        let _ = OBJECT_MANAGER.mkdir_p(format!("\\Process\\{}", self.pid));
         let _ = OBJECT_MANAGER.mkdir_p(base.clone());
 
         let name = guid_to_string(&generate_guid());
         let q_obj = Object::with_name(ObjectTag::Queue, name.clone(), ObjectPayload::Queue(qh));
-        let _ = OBJECT_MANAGER.link(alloc::format!("{}\\{}", base, name), &q_obj);
+        let _ = OBJECT_MANAGER.link(format!("{}\\{}", base, name), &q_obj);
         q_obj
     }
 
@@ -785,21 +781,19 @@ impl ProgramManager {
         let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
         prog.pid = pid;
         if let Some(ref mut task) = prog.main_thread {
-            platform::with_interrupts_disabled(move || {
-                task.inner.write().parent_pid = pid;
-            });
+            task.inner.write().parent_pid = pid;
         }
 
         let handle = Arc::new(RwLock::new(prog));
         self.programs.write().insert(pid, handle.clone());
 
-        let proc_dir = alloc::format!("\\Process\\{}", pid);
-        let resource_dir = alloc::format!("{}\\Resources", proc_dir);
-        let queue_dir = alloc::format!("{}\\Queues", resource_dir);
-        let thread_dir = alloc::format!("{}\\Threads", resource_dir);
-        let completion_dir = alloc::format!("{}\\CompletionQueues", resource_dir);
-        let endpoint_dir = alloc::format!("{}\\IoEndpoints", resource_dir);
-        let module_dir = alloc::format!("{}\\Modules", resource_dir);
+        let proc_dir = format!("\\Process\\{}", pid);
+        let resource_dir = format!("{}\\Resources", proc_dir);
+        let queue_dir = format!("{}\\Queues", resource_dir);
+        let thread_dir = format!("{}\\Threads", resource_dir);
+        let completion_dir = format!("{}\\CompletionQueues", resource_dir);
+        let endpoint_dir = format!("{}\\IoEndpoints", resource_dir);
+        let module_dir = format!("{}\\Modules", resource_dir);
         let _ = OBJECT_MANAGER.mkdir_p("\\Process");
         let _ = OBJECT_MANAGER.mkdir_p(proc_dir.clone());
         let _ = OBJECT_MANAGER.mkdir_p(resource_dir);
@@ -814,14 +808,14 @@ impl ProgramManager {
             "Program".to_string(),
             ObjectPayload::Program(handle.clone()),
         );
-        let _ = OBJECT_MANAGER.link(alloc::format!("{}\\Program", proc_dir), &prog_obj);
+        let _ = OBJECT_MANAGER.link(format!("{}\\Program", proc_dir), &prog_obj);
 
         let dq_obj = Object::with_name(
             ObjectTag::Queue,
             "DefaultQueue".to_string(),
             ObjectPayload::Queue(handle.read().default_queue.clone()),
         );
-        let _ = OBJECT_MANAGER.link(alloc::format!("{}\\Default", queue_dir), &dq_obj);
+        let _ = OBJECT_MANAGER.link(format!("{}\\Default", queue_dir), &dq_obj);
 
         if let Some(main_thread) = handle.read().main_thread.clone() {
             let thread_obj = Object::with_name(
@@ -830,7 +824,7 @@ impl ProgramManager {
                 ObjectPayload::Thread(main_thread.clone()),
             );
             let _ = OBJECT_MANAGER.link(
-                alloc::format!("{}\\{}", thread_dir, main_thread.task_id()),
+                format!("{}\\{}", thread_dir, main_thread.task_id()),
                 &thread_obj,
             );
         }
@@ -843,7 +837,7 @@ impl ProgramManager {
                 name.clone(),
                 ObjectPayload::Module(module),
             );
-            let _ = OBJECT_MANAGER.link(alloc::format!("{}\\{}", module_dir, name), &module_obj);
+            let _ = OBJECT_MANAGER.link(format!("{}\\{}", module_dir, name), &module_obj);
         }
 
         pid
@@ -883,7 +877,7 @@ impl ProgramManager {
             .write()
             .remove(&pid)
             .ok_or(LoadError::BadPID)?;
-        let _ = OBJECT_MANAGER.retire_subtree(alloc::format!("\\Process\\{}", pid));
+        let _ = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{}", pid));
         handle.write().handle_table.write().drain();
         handle.write().kill()?;
         Ok(())

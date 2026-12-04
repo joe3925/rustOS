@@ -1,7 +1,9 @@
-use crate::domain::{BatchSlot, ExecutorDomain};
-use crate::global_async::WorkerShared;
-use crate::growable_slab::SlabHandle;
 use core::cell::{Cell, RefCell};
+use core::marker::PhantomData;
+use core::ptr::null;
+use crate::domain::{BatchSlot, ExecutorDomain};
+use crate::global_async::{GlobalAsyncExecutor, WorkerShared};
+use crate::growable_slab::SlabHandle;
 
 pub use kernel_sync::workers::thread_pool::{Job, JobFn};
 
@@ -29,14 +31,14 @@ pub(crate) struct SlabCache {
 impl SlabCache {
     pub const fn new() -> Self {
         Self {
-            owner: core::ptr::null(),
+            owner: null(),
             entries: [SlabCacheEntry {
                 handle: SlabHandle {
                     shard: 0,
                     local_index: 0,
                     generation: 0,
                 },
-                slot: core::ptr::null(),
+                slot: null(),
             }; 8],
             len: 0,
             flush: None,
@@ -60,9 +62,9 @@ impl<E: ExecutorPlatform> ExecutorThreadLocal<E> {
         Self {
             current: Cell::new(None),
             current_wake: Cell::new(0),
-            worker: Cell::new(core::ptr::null()),
-            batch: Cell::new(core::ptr::null()),
-            active_domain: Cell::new(core::ptr::null()),
+            worker: Cell::new(null()),
+            batch: Cell::new(null()),
+            active_domain: Cell::new(null()),
             ready_cursor: Cell::new(0),
             allocation_cursor: Cell::new(0),
             caches: RefCell::new([const { SlabCache::new() }; 1]),
@@ -83,7 +85,7 @@ pub(crate) struct ExecutorBatchGuard<E: ExecutorPlatform> {
 
 impl<E: ExecutorPlatform> Drop for ExecutorBatchGuard<E> {
     fn drop(&mut self) {
-        crate::global_async::GlobalAsyncExecutor::<E>::global().release_local_batch::<false>(false);
+        GlobalAsyncExecutor::<E>::global().release_local_batch::<false>(false);
         with_executor_local::<E, _>(|tls| {
             tls.active_domain.set(self.previous_domain);
             tls.batch.set(self.previous_batch);
@@ -98,10 +100,10 @@ pub(crate) struct ExecutorSuspendGuard<E: ExecutorPlatform> {
 
 impl<E: ExecutorPlatform> ExecutorSuspendGuard<E> {
     pub(crate) fn enter() -> Self {
-        crate::global_async::GlobalAsyncExecutor::<E>::global().release_local_batch::<true>(true);
+        GlobalAsyncExecutor::<E>::global().release_local_batch::<true>(true);
         with_executor_local::<E, _>(|tls| Self {
-            worker: tls.worker.replace(core::ptr::null()),
-            domain: tls.active_domain.replace(core::ptr::null()),
+            worker: tls.worker.replace(null()),
+            domain: tls.active_domain.replace(null()),
         })
     }
 }
@@ -120,7 +122,7 @@ pub fn current_executor_context<E: ExecutorPlatform>() -> Option<CurrentExecutor
 }
 
 pub struct CurrentExecutorContextGuard<E: ExecutorPlatform> {
-    _platform: core::marker::PhantomData<fn() -> E>,
+    _platform: PhantomData<fn() -> E>,
     previous: Option<CurrentExecutorContext>,
 }
 
@@ -130,7 +132,7 @@ impl<E: ExecutorPlatform> CurrentExecutorContextGuard<E> {
 
         Self {
             previous,
-            _platform: core::marker::PhantomData,
+            _platform: PhantomData,
         }
     }
 }
@@ -144,7 +146,7 @@ impl<E: ExecutorPlatform> Drop for CurrentExecutorContextGuard<E> {
 pub(crate) struct PollContextGuard<E: ExecutorPlatform> {
     pub(crate) previous: Option<CurrentExecutorContext>,
     pub(crate) previous_wake: usize,
-    pub(crate) _platform: core::marker::PhantomData<(fn() -> E, *const ())>,
+    pub(crate) _platform: PhantomData<(fn() -> E, *const ())>,
 }
 
 impl<E: ExecutorPlatform> Drop for PollContextGuard<E> {
@@ -162,7 +164,7 @@ pub trait ExecutorPlatform: Sized + Send + Sync + 'static {
     #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
     fn scheduler_time_ns() -> u64;
 
-    fn global_executor() -> &'static crate::global_async::GlobalAsyncExecutor<Self>;
+    fn global_executor() -> &'static GlobalAsyncExecutor<Self>;
     fn default_domain() -> &'static ExecutorDomain<Self>;
     fn cancellation_domain() -> &'static ExecutorDomain<Self>;
     fn with_executor_local<R>(f: impl FnOnce(&ExecutorThreadLocal<Self>) -> R) -> R;
@@ -177,7 +179,6 @@ pub trait ExecutorPlatform: Sized + Send + Sync + 'static {
     }
     fn runtime_search<const START: bool>() -> bool { false }
 
-    fn with_scheduler_critical<R>(f: impl FnOnce() -> R) -> R { f() }
     fn submit_blocking(job: Job);
     fn submit_blocking_many(jobs: &[Job]);
     fn try_steal_blocking_one() -> bool;

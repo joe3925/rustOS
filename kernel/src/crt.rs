@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use core::ptr;
+use core::ptr::{addr_of, null};
 
 #[unsafe(no_mangle)]
 pub static mut _tls_index: u32 = 0;
@@ -36,21 +36,21 @@ static mut _tls_end: usize = 0;
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".CRT$XLA")]
-static __xl_a: TlsCallback = TlsCallback(ptr::null());
+static __xl_a: TlsCallback = TlsCallback(null());
 
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".CRT$XLZ")]
-static __xl_z: TlsCallback = TlsCallback(ptr::null());
+static __xl_z: TlsCallback = TlsCallback(null());
 
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".rdata$T")]
 static _tls_used: ImageTlsDirectory64 = ImageTlsDirectory64 {
-    start_address_of_raw_data: ptr::addr_of!(_tls_start).cast(),
-    end_address_of_raw_data: ptr::addr_of!(_tls_end).cast(),
-    address_of_index: ptr::addr_of!(_tls_index).cast(),
-    address_of_callbacks: unsafe { ptr::addr_of!(__xl_a).add(1).cast() },
+    start_address_of_raw_data: addr_of!(_tls_start).cast(),
+    end_address_of_raw_data: addr_of!(_tls_end).cast(),
+    address_of_index: addr_of!(_tls_index).cast(),
+    address_of_callbacks: unsafe { addr_of!(__xl_a).add(1).cast() },
     size_of_zero_fill: 0,
     characteristics: 0,
 };

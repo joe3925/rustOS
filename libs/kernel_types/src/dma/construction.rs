@@ -1,5 +1,7 @@
-use super::backing::{BackingMemory, LeaseHandle, LeaseSlot, LeaseSnapshot};
+use core::iter::once;
+use slice::{from_raw_parts, from_raw_parts_mut};
 use super::*;
+use super::backing::{BackingMemory, LeaseHandle, LeaseSlot, LeaseSnapshot};
 
 struct VirtualFrameTranslation {
     phys_addr: u64,
@@ -62,7 +64,7 @@ pub(super) fn build_backing_into<'data>(
             };
 
             let byte_len = build_virtual_backing_from_iter(
-                core::iter::once((bytes.as_ptr() as usize, bytes.len())),
+                once((bytes.as_ptr() as usize, bytes.len())),
                 extents,
                 frames,
             )?;
@@ -77,7 +79,7 @@ pub(super) fn build_backing_into<'data>(
             };
 
             let byte_len = build_virtual_backing_from_iter(
-                core::iter::once((bytes.as_mut_ptr() as usize, bytes.len())),
+                once((bytes.as_mut_ptr() as usize, bytes.len())),
                 extents,
                 frames,
             )?;
@@ -501,7 +503,7 @@ pub(super) fn checked_slice<'a>(
     if end > backing_len {
         return None;
     }
-    Some(unsafe { slice::from_raw_parts(ptr.add(offset), len) })
+    Some(unsafe { from_raw_parts(ptr.add(offset), len) })
 }
 
 pub(super) fn checked_slice_mut<'a>(
@@ -514,5 +516,5 @@ pub(super) fn checked_slice_mut<'a>(
     if end > backing_len {
         return None;
     }
-    Some(unsafe { slice::from_raw_parts_mut(ptr.add(offset), len) })
+    Some(unsafe { from_raw_parts_mut(ptr.add(offset), len) })
 }

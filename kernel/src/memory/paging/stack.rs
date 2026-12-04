@@ -4,7 +4,7 @@ use kernel_types::status::PageMapError;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::layout::{align_up, base_page_size, supported_mapping_sizes};
-use super::map::{map_kernel_range, unmap_kernel_reserved_range_unchecked};
+use super::map::{map_kernel_range, unmap_kernel_range_unchecked};
 use super::virt_tracker::reserve_auto_kernel_range_aligned;
 
 #[derive(Debug)]
@@ -23,7 +23,7 @@ impl Drop for KernelStack {
     fn drop(&mut self) {
         let start = self.mapped_start.load(Ordering::Acquire);
         unsafe {
-            unmap_kernel_reserved_range_unchecked(
+            unmap_kernel_range_unchecked(
                 VirtAddr::new(start),
                 self.reservation.end().as_u64() - start,
             );

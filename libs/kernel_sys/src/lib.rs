@@ -1,49 +1,53 @@
 #![no_std]
 #![allow(improper_ctypes, improper_ctypes_definitions)]
-extern crate alloc;
-
-use acpi::PhysicalMapping;
-use alloc::string::String;
+use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
+use acpi::aml::AmlError;
 use alloc::collections::btree_map::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt;
 use core::alloc::Layout;
+use core::fmt::{Debug, Formatter};
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
 use core::time::Duration;
+use kernel_types::{ClassEventCallback, DpcFn};
+use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::async_ffi::AbiFuture;
 use kernel_types::benchmark::{
     BenchCoreId, BenchMetricDirection, BenchMetricUnit, BenchObjectId, BenchRunHandle, BenchSpanId,
     BenchSuiteDescriptor, BenchTag, BenchWindowConfig, BenchWindowHandle,
 };
-use kernel_types::dma::IoBufferBacking;
+use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
 use kernel_types::dma::{
     DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
-    DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity,
+    DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBufferBacking,
 };
 use kernel_types::error::{DriverErrorKind, ErrorBacktrace, KernelError};
-use kernel_types::irq::{
-    DropHook, HardwareInterruptId, IrqHandle, IrqIsrFn, IrqMeta, IrqWaitResult,
-    MsiBinding, MsiBindingRequest,
-};
-use kernel_types::object_manager::OmError;
-use kernel_types::pci::PciConfigAddress;
-use kernel_types::runtime::BlockOnContext;
-
-use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
-use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
 use kernel_types::fdt::FdtHeader;
 use kernel_types::fs::{File, OpenFlags, Path};
 use kernel_types::io::IoTarget;
+use kernel_types::irq::{
+    DropHook, HardwareInterruptId, IrqHandle, IrqHandlerDescriptor, IrqMeta, IrqWaitResult,
+    MsiBinding, MsiBindingRequest, PlatformCpuId,
+};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use kernel_types::object_manager::OmError;
+use kernel_types::pci::PciConfigAddress;
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
+use kernel_types::runtime::{BlockOnContext, TaskCancellationGuard};
 use kernel_types::status::{Data, PageMapError, TaskError};
-use kernel_types::{ClassEventCallback, DpcFn};
+use spin::Mutex;
+
+extern crate alloc;
 
 #[link(name = "kernel")]
 unsafe extern "C" {
     // Memory / Core
     pub fn kernel_alloc(layout: Layout) -> *mut u8;
     pub fn kernel_free(ptr: *mut u8, layout: Layout);
+    #[cfg_attr(irq_check, irq::forbidden)]
     pub fn print(s: &str);
     pub fn panic_common(mod_name: &'static str, info: &PanicInfo) -> !;
     pub fn random_number() -> u64;
@@ -66,12 +70,12 @@ unsafe extern "C" {
     // IRQ
     pub fn kernel_interrupt_bind_wired(
         source: HardwareInterruptId,
-        isr: IrqIsrFn,
+        handler: &IrqHandlerDescriptor,
         ctx: usize,
     ) -> IrqHandle;
     pub fn kernel_interrupt_bind_msi(
         request: &MsiBindingRequest,
-        isr: IrqIsrFn,
+        handler: &IrqHandlerDescriptor,
         ctx: usize,
         out: &mut MsiBinding,
     ) -> bool;
@@ -116,16 +120,16 @@ unsafe extern "C" {
     pub fn allocate_auto_kernel_mapping(
         size: u64,
         flags: PageFlags,
-    ) -> Result<kernel_types::memory::KernelMapping, PageMapError>;
+    ) -> Result<KernelMapping, PageMapError>;
     pub fn allocate_auto_contiguous_kernel_mapping(
         size: u64,
         flags: PageFlags,
-    ) -> Result<kernel_types::memory::KernelMapping, PageMapError>;
+    ) -> Result<KernelMapping, PageMapError>;
     pub fn map_physical_pages(
         phys: PhysAddr,
         size: u64,
-        cache: kernel_types::memory::PhysicalMappingCache,
-    ) -> Result<kernel_types::memory::KernelMapping, PageMapError>;
+        cache: PhysicalMappingCache,
+    ) -> Result<KernelMapping, PageMapError>;
     pub fn resolve_virtual_range_frame(
         root: AddressSpaceRoot,
         addr: VirtAddr,
@@ -189,7 +193,7 @@ unsafe extern "C" {
     pub fn pnp_create_device_symlink_top(
         instance_path: String,
         link_path: String,
-    ) -> Result<(), kernel_types::object_manager::OmError>;
+    ) -> Result<(), OmError>;
     pub fn pnp_remove_symlink(link_path: String) -> Result<(), DriverErrorKind>;
 
     pub fn pnp_create_control_device_with_init(name: String, init: DeviceInit)
@@ -212,8 +216,8 @@ unsafe extern "C" {
         relation: DeviceRelationType,
     ) -> AbiFuture<Result<(), KernelError>>;
 
-    pub fn get_acpi_tables() -> Arc<acpi::AcpiTables<KernelAcpiHandler>>;
-    pub fn kernel_platform_cpu_ids() -> Vec<kernel_types::irq::PlatformCpuId>;
+    pub fn get_acpi_tables() -> Arc<AcpiTables<KernelAcpiHandler>>;
+    pub fn kernel_platform_cpu_ids() -> Vec<PlatformCpuId>;
 
     // Bench (drivers)
     pub fn bench_kernel_window_create(cfg: BenchWindowConfig) -> BenchWindowHandle;
@@ -247,7 +251,7 @@ unsafe extern "C" {
     pub fn kernel_spawn_joinable_abi(fut: AbiFuture<()>) -> AbiFuture<bool>;
     pub fn kernel_spawn_detached_abi(fut: AbiFuture<()>);
     pub fn kernel_block_on_context() -> BlockOnContext;
-    pub fn kernel_task_cancellation_guard() -> kernel_types::runtime::TaskCancellationGuard;
+    pub fn kernel_task_cancellation_guard() -> TaskCancellationGuard;
     pub fn kernel_spawn_blocking_raw(trampoline: extern "C" fn(usize, bool), ctx: usize);
 
     // Routing FFI (sync - for kernel_routing crate)
@@ -258,16 +262,16 @@ unsafe extern "C" {
 #[repr(C)]
 #[derive(Clone)]
 pub struct KernelAcpiHandler {
-    mappings: Arc<spin::Mutex<BTreeMap<usize, kernel_types::memory::KernelMapping>>>,
+    mappings: Arc<Mutex<BTreeMap<usize, KernelMapping>>>,
 }
 
-impl core::fmt::Debug for KernelAcpiHandler {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for KernelAcpiHandler {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("KernelAcpiHandler").finish()
     }
 }
 
-impl acpi::Handler for KernelAcpiHandler {
+impl Handler for KernelAcpiHandler {
     unsafe fn map_physical_region<T>(
         &self,
         physical_address: usize,
@@ -278,10 +282,10 @@ impl acpi::Handler for KernelAcpiHandler {
         let physical = physical_address as u64 - offset;
         let mapped_length = (size as u64 + offset + page_size - 1) & !(page_size - 1);
         let mapping = unsafe {
-            crate::map_physical_pages(
+            map_physical_pages(
                 PhysAddr::new(physical),
                 mapped_length,
-                kernel_types::memory::PhysicalMappingCache::Cached,
+                PhysicalMappingCache::Cached,
             )
             .expect("failed to map io space for ACPI")
         };
@@ -328,30 +332,30 @@ impl acpi::Handler for KernelAcpiHandler {
     fn write_io_u8(&self, _: u16, _: u8) {}
     fn write_io_u16(&self, _: u16, _: u16) {}
     fn write_io_u32(&self, _: u16, _: u32) {}
-    fn read_pci_u8(&self, _: acpi::PciAddress, _: u16) -> u8 {
+    fn read_pci_u8(&self, _: PciAddress, _: u16) -> u8 {
         u8::MAX
     }
-    fn read_pci_u16(&self, _: acpi::PciAddress, _: u16) -> u16 {
+    fn read_pci_u16(&self, _: PciAddress, _: u16) -> u16 {
         u16::MAX
     }
-    fn read_pci_u32(&self, _: acpi::PciAddress, _: u16) -> u32 {
+    fn read_pci_u32(&self, _: PciAddress, _: u16) -> u32 {
         u32::MAX
     }
-    fn write_pci_u8(&self, _: acpi::PciAddress, _: u16, _: u8) {}
-    fn write_pci_u16(&self, _: acpi::PciAddress, _: u16, _: u16) {}
-    fn write_pci_u32(&self, _: acpi::PciAddress, _: u16, _: u32) {}
+    fn write_pci_u8(&self, _: PciAddress, _: u16, _: u8) {}
+    fn write_pci_u16(&self, _: PciAddress, _: u16, _: u16) {}
+    fn write_pci_u32(&self, _: PciAddress, _: u16, _: u32) {}
     fn nanos_since_boot(&self) -> u64 {
         0
     }
     fn stall(&self, _: u64) {}
     fn sleep(&self, _: u64) {}
-    fn create_mutex(&self) -> acpi::Handle {
-        acpi::Handle(0)
+    fn create_mutex(&self) -> Handle {
+        Handle(0)
     }
-    fn acquire(&self, _: acpi::Handle, _: u16) -> Result<(), acpi::aml::AmlError> {
+    fn acquire(&self, _: Handle, _: u16) -> Result<(), AmlError> {
         Ok(())
     }
-    fn release(&self, _: acpi::Handle) {}
+    fn release(&self, _: Handle) {}
 }
 
 #[repr(C)]

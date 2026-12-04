@@ -1,14 +1,19 @@
 use core::task::{Context, Poll};
-
+use crate::sync::atomic::{AtomicUsize, Ordering};
+use crossbeam_queue::SegQueue;
+use core::task::Waker;
+#[cfg(any(loom, feature = "loom"))]
+use loom::future::AtomicWaker;
+#[cfg(any(loom, feature = "loom"))]
+use loom::sync::Arc;
+#[cfg(any(loom, feature = "loom"))]
+use loom::thread::yield_now;
 #[cfg(not(any(loom, feature = "loom")))]
 use alloc::sync::Arc;
-use crossbeam_queue::SegQueue;
+#[cfg(not(any(loom, feature = "loom")))]
+use core::hint::spin_loop;
 #[cfg(not(any(loom, feature = "loom")))]
 use futures_core::task::__internal::AtomicWaker;
-#[cfg(any(loom, feature = "loom"))]
-use loom::{future::AtomicWaker, sync::Arc};
-
-use crate::sync::atomic::{AtomicUsize, Ordering};
 
 const CLOSED: usize = 1usize << (usize::BITS - 1);
 const PRODUCER_MASK: usize = !CLOSED;
@@ -20,9 +25,9 @@ const FINISHED: usize = 3;
 #[inline]
 fn wait_for_producer() {
     #[cfg(any(loom, feature = "loom"))]
-    loom::thread::yield_now();
+    yield_now();
     #[cfg(not(any(loom, feature = "loom")))]
-    core::hint::spin_loop();
+    spin_loop();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,12 +43,12 @@ struct Waiter {
 
 impl Waiter {
     #[cfg(not(any(loom, feature = "loom")))]
-    fn register(&self, waker: &core::task::Waker) {
+    fn register(&self, waker: &Waker) {
         self.waker.register(waker);
     }
 
     #[cfg(any(loom, feature = "loom"))]
-    fn register(&self, waker: &core::task::Waker) {
+    fn register(&self, waker: &Waker) {
         self.waker.register(waker.clone());
     }
 }
@@ -243,11 +248,11 @@ impl<T> Drop for AsyncMpmcQueue<T> {
 
 #[cfg(all(test, feature = "std", not(any(loom, feature = "loom"))))]
 mod tests {
-    use super::{AsyncMpmcQueue, AsyncRecvError};
     use alloc::sync::Arc;
     use alloc::task::Wake;
     use core::task::{Context, Waker};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::{AsyncMpmcQueue, AsyncRecvError};
 
     struct Counter(AtomicUsize);
 

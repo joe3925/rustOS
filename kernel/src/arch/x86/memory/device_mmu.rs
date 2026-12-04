@@ -6,6 +6,8 @@ use super::super::platform::X86Platform;
 use super::iommu::backend::X86DeviceMmu;
 
 impl DeviceMmuPlatform for X86Platform {
+    type Backend = X86DeviceMmu;
+
     fn discover_device_mmu(
         machine: &MachineInfo,
     ) -> DeviceMmuDiscoveryResult<Option<DeviceMmuSystem>> {

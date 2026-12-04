@@ -1,11 +1,15 @@
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
-
+use crate::arch::VirtAddr;
 use crate::device::{DeviceInit, DeviceObject};
 use crate::dma::{
     Bidirectional, IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc,
     IoBufferDmaMappingLayout, IoBufferDmaSegment, IoBufferError, PhysicalFrameExtent,
 };
+use std::thread;
+use std::sync::Barrier;
+use std::thread::yield_now;
 
 const TEST_FRAME_SIZE: u64 = 512 * 8;
 const TEST_GRANULE: usize = TEST_FRAME_SIZE as usize;
@@ -27,7 +31,7 @@ fn device() -> Arc<DeviceObject> {
 }
 
 fn frame(phys_addr: u64) -> PhysicalFrameExtent {
-    unsafe { PhysicalFrameExtent::new(phys_addr, TEST_FRAME_SIZE, crate::arch::VirtAddr::new(0)) }
+    unsafe { PhysicalFrameExtent::new(phys_addr, TEST_FRAME_SIZE, VirtAddr::new(0)) }
 }
 
 fn backing_from_frames<'a>(
@@ -64,7 +68,7 @@ fn physical_iobuffer_validates_frame_layout_and_iterates_regions() {
     let buffer = backing.create_phys_to_device(0, 6000).unwrap();
     assert_eq!(buffer.len(), 6000);
 
-    let regions: alloc::vec::Vec<_> = buffer.regions().collect();
+    let regions: Vec<_> = buffer.regions().collect();
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0].frame_offset(), 128);
     assert_eq!(regions[0].len(), 6000);
@@ -434,8 +438,6 @@ fn redescribe_replaces_overlap_state_with_an_empty_map() {
 
 #[test]
 fn concurrent_overlap_and_disjoint_claims_are_exclusive() {
-    use std::sync::{Arc, Barrier};
-    use std::thread;
 
     let bytes = [0u8; 2048];
     let backing = IoBufferBacking::new(
@@ -468,7 +470,7 @@ fn concurrent_overlap_and_disjoint_claims_are_exclusive() {
             let backing = &backing;
             scope.spawn(move || {
                 let lease = backing.create_to_device(index * 128, 128).unwrap();
-                std::thread::yield_now();
+                yield_now();
                 drop(lease);
             });
         }

@@ -1,5 +1,6 @@
 use kernel_types::arch::PhysAddr;
-use crate::sync_platform::IrqSafeMutex;
+use spin::Mutex;
+use core::sync::atomic::{AtomicU16, Ordering};
 use kernel_types::irq::{
     MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
     MsiBindingRequest, MsiMessage,
@@ -32,7 +33,8 @@ pub(super) struct GicV2m {
     physical_base: u64,
     spi_base: u32,
     spi_count: u32,
-    state: IrqSafeMutex<State>,
+    state: Mutex<State>,
+    dispatch: [AtomicU16; MAX_BINDINGS],
 }
 
 impl GicV2m {
@@ -58,7 +60,8 @@ impl GicV2m {
             physical_base,
             spi_base,
             spi_count,
-            state: IrqSafeMutex::new(State {
+            dispatch: [const { AtomicU16::new(u16::MAX) }; MAX_BINDINGS],
+            state: Mutex::new(State {
                 bindings: [None; MAX_BINDINGS],
             }),
         })
@@ -85,6 +88,7 @@ impl GicV2m {
         let index = (0..self.spi_count as usize).find(|index| state.bindings[*index].is_none())?;
         let intid = self.spi_base + index as u32;
         state.bindings[index] = Some(Binding { vector, intid });
+        self.dispatch[index].store(vector as u16, Ordering::Release);
         Some(MsiBinding {
             message: MsiMessage::new(self.physical_base + MSI_SETSPI_NS, intid),
             spi: Some((intid, target)),
@@ -97,6 +101,7 @@ impl GicV2m {
             .bindings
             .iter()
             .position(|slot| slot.is_some_and(|binding| binding.vector == vector))?;
+        self.dispatch[index].store(u16::MAX, Ordering::Release);
         state.bindings[index].take().map(|binding| binding.intid)
     }
 
@@ -110,15 +115,12 @@ impl GicV2m {
             .map(|binding| binding.intid)
     }
 
-    pub(super) fn vector_for_spi(&self, intid: u32) -> Option<u8> {
+    pub(super) fn vector_for_spi(&self, intid: u32) -> Option<u32> {
         let index = intid.checked_sub(self.spi_base)? as usize;
-        self.state
-            .lock()
-            .bindings
-            .get(index)
-            .copied()
-            .flatten()
-            .filter(|binding| binding.intid == intid)
-            .map(|binding| binding.vector)
+        if index >= self.spi_count as usize {
+            return None;
+        }
+        let vector = self.dispatch[index].load(Ordering::Acquire);
+        Some(if vector == u16::MAX { u32::MAX } else { u32::from(vector) })
     }
 }

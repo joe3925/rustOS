@@ -1,5 +1,6 @@
 use core::alloc::{GlobalAlloc, Layout};
 use kernel_sys::{kernel_alloc, kernel_free};
+
 pub struct KernelAllocator;
 unsafe impl GlobalAlloc for KernelAllocator {
     #[inline]

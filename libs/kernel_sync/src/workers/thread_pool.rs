@@ -1,14 +1,14 @@
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use alloc::format;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
-
 use crate::channels::mpmc::{
-    bounded_mpmc_channel, mpmc_channel, BoundedReceiver, BoundedSendError, BoundedSender,
-    Receiver, RecvError, Sender, TryRecvError,
+    BoundedReceiver, BoundedSendError, BoundedSender, Receiver, RecvError, Sender, TryRecvError,
+    bounded_mpmc_channel, mpmc_channel,
 };
 use crate::platform::contract::Platform;
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub type JobFn = extern "C" fn(usize);
 
@@ -213,7 +213,7 @@ where
                 _platform: PhantomData,
             });
 
-            let name: String = alloc::format!("thread_pool_worker_{i}");
+            let name: String = format!("thread_pool_worker_{i}");
             P::spawn_thread(
                 name,
                 worker_entry::<P, Q>,

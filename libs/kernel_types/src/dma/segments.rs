@@ -1,3 +1,6 @@
+use core::cmp;
+use core::iter::FusedIterator;
+use core::marker::PhantomData;
 use super::*;
 
 pub struct IoBufferRegion<'a> {
@@ -207,7 +210,7 @@ impl<'a> Iterator for IoBufferDmaSegmentIter<'a> {
     }
 }
 
-impl core::iter::FusedIterator for IoBufferDmaSegmentIter<'_> {}
+impl FusedIterator for IoBufferDmaSegmentIter<'_> {}
 
 impl<'a> IoBufferDmaSegmentIter<'a> {
     fn next_uncropped(&mut self) -> Option<IoBufferDmaSegment> {
@@ -638,7 +641,7 @@ impl<'a> DmaBufferView<'a> {
 pub struct DmaBufferRegionIter<'a, 'view> {
     extents: &'a [IoBufferExtent],
     frames: &'a [PhysicalFrameExtent],
-    marker: core::marker::PhantomData<&'view ()>,
+    marker: PhantomData<&'view ()>,
     extent_index: usize,
     logical_cursor: usize,
     view_start: usize,
@@ -655,7 +658,7 @@ impl<'a, 'view> DmaBufferRegionIter<'a, 'view> {
         Self {
             extents,
             frames,
-            marker: core::marker::PhantomData,
+            marker: PhantomData,
             extent_index: 0,
             logical_cursor: 0,
             view_start,
@@ -687,8 +690,8 @@ impl<'a, 'view> DmaBufferRegionIter<'a, 'view> {
             self.logical_cursor = extent_end;
             self.extent_index += 1;
 
-            let start = core::cmp::max(extent_start, self.view_start);
-            let end = core::cmp::min(extent_end, self.view_end);
+            let start = cmp::max(extent_start, self.view_start);
+            let end = cmp::min(extent_end, self.view_end);
 
             if start >= end {
                 continue;

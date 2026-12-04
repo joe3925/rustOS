@@ -1,6 +1,7 @@
 use alloc::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
-use core::{fmt, ptr};
-
+use core::fmt::{Debug, Formatter, Result};
+use core::mem::{align_of, offset_of, size_of};
+use core::ptr::copy_nonoverlapping;
 use spin::Once;
 
 #[repr(C)]
@@ -13,7 +14,7 @@ unsafe extern "C" {
     static _mi_heap_empty: u8;
 }
 
-const _: () = assert!(core::mem::offset_of!(KernelThreadSlots, mimalloc_heap) == 8);
+const _: () = assert!(offset_of!(KernelThreadSlots, mimalloc_heap) == 8);
 
 #[inline]
 pub(super) unsafe fn mimalloc_heap_for_thread(thread_pointer: u64) -> u64 {
@@ -64,7 +65,7 @@ impl KernelTls {
         unsafe {
             let tls_block = (allocation as *mut u8).add(layout.tls_block_offset);
             if layout.raw_data_size != 0 {
-                ptr::copy_nonoverlapping(
+                copy_nonoverlapping(
                     layout.template_start as *const u8,
                     tls_block,
                     layout.raw_data_size,
@@ -94,8 +95,8 @@ impl Drop for KernelTls {
     }
 }
 
-impl fmt::Debug for KernelTls {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Debug for KernelTls {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.debug_struct("KernelTls")
             .field("allocation", &format_args!("{:#x}", self.allocation))
             .field("allocation_layout", &self.allocation_layout)
@@ -140,8 +141,8 @@ fn detect_kernel_tls_layout(directory: TlsDirectory) -> Option<KernelTlsLayout> 
         0xE => 8192,
         _ => 1,
     }
-    .max(core::mem::align_of::<u64>());
-    let tls_block_offset = core::mem::size_of::<KernelThreadSlots>()
+    .max(align_of::<u64>());
+    let tls_block_offset = size_of::<KernelThreadSlots>()
         .checked_add(align - 1)
         .expect("kernel TLS layout overflow")
         / align

@@ -1,8 +1,9 @@
 use alloc::boxed::Box;
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::ptr;
+use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[repr(C)]
@@ -27,14 +28,14 @@ struct DetachedTreiberValues<'a, T> {
 impl<T> Drop for DetachedTreiberValues<'_, T> {
     fn drop(&mut self) {
         let count = self.values.len();
-        let mut head = ptr::null_mut();
-        let mut tail: *mut TreiberNode<T> = ptr::null_mut();
+        let mut head = null_mut();
+        let mut tail: *mut TreiberNode<T> = null_mut();
 
         while let Some(data) = self.values.pop() {
             let node = Box::into_raw(Box::new(TreiberNode {
                 data: UnsafeCell::new(MaybeUninit::new(data)),
                 next: AtomicPtr::new(head),
-                retired_next: AtomicPtr::new(ptr::null_mut()),
+                retired_next: AtomicPtr::new(null_mut()),
             }));
             if tail.is_null() {
                 tail = node;
@@ -55,8 +56,8 @@ unsafe impl<T: Send> Sync for TreiberStack<T> {}
 impl<T> TreiberStack<T> {
     pub const fn new() -> Self {
         Self {
-            head: AtomicPtr::new(ptr::null_mut()),
-            retired: AtomicPtr::new(ptr::null_mut()),
+            head: AtomicPtr::new(null_mut()),
+            retired: AtomicPtr::new(null_mut()),
             len: AtomicUsize::new(0),
         }
     }
@@ -72,8 +73,8 @@ impl<T> TreiberStack<T> {
     pub fn push(&self, data: T) {
         let node = Box::into_raw(Box::new(TreiberNode {
             data: UnsafeCell::new(MaybeUninit::new(data)),
-            next: AtomicPtr::new(ptr::null_mut()),
-            retired_next: AtomicPtr::new(ptr::null_mut()),
+            next: AtomicPtr::new(null_mut()),
+            retired_next: AtomicPtr::new(null_mut()),
         }));
 
         self.len.fetch_add(1, Ordering::Release);
@@ -128,7 +129,7 @@ impl<T> TreiberStack<T> {
     }
 
     fn detach_values(&self) -> DetachedTreiberValues<'_, T> {
-        let mut node = self.head.swap(ptr::null_mut(), Ordering::AcqRel);
+        let mut node = self.head.swap(null_mut(), Ordering::AcqRel);
         let mut detached = DetachedTreiberValues {
             stack: self,
             values: Vec::new(),
@@ -230,7 +231,7 @@ impl<T> BoundedTreiberStack<T> {
         Self::try_new(capacity).expect("failed to allocate BoundedTreiberStack")
     }
 
-    pub fn try_new(capacity: usize) -> Result<Self, alloc::collections::TryReserveError> {
+    pub fn try_new(capacity: usize) -> Result<Self, TryReserveError> {
         if capacity >= NULL_INDEX as usize {
             panic!("BoundedTreiberStack capacity too large");
         }

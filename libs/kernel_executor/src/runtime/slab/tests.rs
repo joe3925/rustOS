@@ -1,21 +1,26 @@
 #[cfg(not(any(loom, feature = "loom")))]
 mod threaded {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::future::Future;
+    use core::mem::take;
+    use core::pin::Pin;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
+    use crate::runtime::runtime::spawn_detached;
     use crate::runtime::slab::config::SlabConfigBuilder;
     use crate::runtime::slab::ptr::enqueue_slab_task;
     use crate::runtime::slab::task_slab::get_task_table;
-    use alloc::{sync::Arc, vec::Vec};
-    use core::future::Future;
-    use core::pin::Pin;
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use core::task::{Context, Poll};
+    use crate::runtime::waker::create_slab_task_waker;
+    use crate::test_support::{global_runtime_lock, init_threaded_runtime, wait_until};
+    use crate::test_support::TestExecutorPlatform;
+    use std::{sync, thread};
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use crate::runtime::runtime::spawn_detached;
-
     struct GatedDetachedFuture {
         gate: Arc<AtomicBool>,
-        wakers: Arc<Mutex<Vec<core::task::Waker>>>,
+        wakers: Arc<Mutex<Vec<Waker>>>,
         completed: Arc<AtomicUsize>,
     }
 
@@ -50,20 +55,20 @@ mod threaded {
 
     #[test]
     fn joinable_slot_wakers_are_equivalent_under_thread_contention() {
-        let _guard = crate::test::support::global_runtime_lock();
-        crate::test::support::init_threaded_runtime();
+        let _guard = global_runtime_lock();
+        init_threaded_runtime();
 
-        let slab = get_task_table::<crate::test_support::TestExecutorPlatform>();
+        let slab = get_task_table::<TestExecutorPlatform>();
         let handle = slab.allocate().expect("expected a joinable slab slot");
         let (shard_idx, local_idx, generation) = handle.indices();
         assert!(slab.get_slot(shard_idx, local_idx, generation).is_some());
-        let wakers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wakers = sync::Arc::new(Mutex::new(Vec::new()));
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             for _ in 0..32 {
                 let wakers = wakers.clone();
                 scope.spawn(move || {
-                    let waker = crate::runtime::waker::create_slab_task_waker::<crate::test_support::TestExecutorPlatform>(
+                    let waker = create_slab_task_waker::<TestExecutorPlatform>(
                         shard_idx, local_idx, generation,
                     );
                     wakers.lock().expect("waker result lock").push(waker);
@@ -86,10 +91,10 @@ mod threaded {
     // stale waker or by a direct stale refcount increment.
     #[test]
     fn stale_joinable_generation_cannot_reacquire_freed_slot() {
-        let _guard = crate::test::support::global_runtime_lock();
-        crate::test::support::init_threaded_runtime();
+        let _guard = global_runtime_lock();
+        init_threaded_runtime();
 
-        let slab = get_task_table::<crate::test_support::TestExecutorPlatform>();
+        let slab = get_task_table::<TestExecutorPlatform>();
         let handle = slab.allocate().expect("expected a joinable slab slot");
         let (shard_idx, local_idx, generation) = handle.indices();
 
@@ -101,7 +106,7 @@ mod threaded {
             !slab.increment_ref(shard_idx, local_idx, generation),
             "stale joinable generation reacquired a freed slot"
         );
-        enqueue_slab_task::<crate::test_support::TestExecutorPlatform>(
+        enqueue_slab_task::<TestExecutorPlatform>(
             shard_idx, local_idx, generation,
         );
         assert!(
@@ -112,33 +117,33 @@ mod threaded {
 
     #[test]
     fn global_slab_has_capacity_after_default_initialization() {
-        let _guard = crate::test::support::global_runtime_lock();
-        crate::test::support::init_threaded_runtime();
+        let _guard = global_runtime_lock();
+        init_threaded_runtime();
 
-        assert!(get_task_table::<crate::test_support::TestExecutorPlatform>().capacity() >= 64);
+        assert!(get_task_table::<TestExecutorPlatform>().capacity() >= 64);
     }
 
     // This test exists to verify the detached slab exhaustion path. It holds every
     // first published chunk pending, forces growth, then wakes all tasks.
     #[test]
     fn task_table_grows_for_detached_tasks() {
-        let _guard = crate::test::support::global_runtime_lock();
-        crate::test::support::init_threaded_runtime();
+        let _guard = global_runtime_lock();
+        init_threaded_runtime();
 
-        let tasks = get_task_table::<crate::test_support::TestExecutorPlatform>().capacity() + 64;
+        let tasks = get_task_table::<TestExecutorPlatform>().capacity() + 64;
         let gate = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicUsize::new(0));
         let wakers = Arc::new(Mutex::new(Vec::with_capacity(tasks)));
 
         for _ in 0..tasks {
-            spawn_detached::<crate::test_support::TestExecutorPlatform, _>(GatedDetachedFuture {
+            spawn_detached::<TestExecutorPlatform, _>(GatedDetachedFuture {
                 gate: gate.clone(),
                 wakers: wakers.clone(),
                 completed: completed.clone(),
             });
         }
 
-        crate::test::support::wait_until(Duration::from_secs(10), || {
+        wait_until(Duration::from_secs(10), || {
             wakers
                 .lock()
                 .expect("gated detached future waker lock")
@@ -149,14 +154,14 @@ mod threaded {
         gate.store(true, Ordering::Release);
         let stored_wakers = {
             let mut guard = wakers.lock().expect("gated detached future waker lock");
-            core::mem::take(&mut *guard)
+            take(&mut *guard)
         };
 
         for waker in stored_wakers {
             waker.wake();
         }
 
-        crate::test::support::wait_until(Duration::from_secs(10), || {
+        wait_until(Duration::from_secs(10), || {
             completed.load(Ordering::Acquire) == tasks
         });
     }
@@ -164,25 +169,31 @@ mod threaded {
 
 #[cfg(any(loom, feature = "loom"))]
 mod loom {
-    use super::super::slot::{TaskSlot, WAKER_SET, WAKER_TAKEN, WAKER_UPDATING, WakeAction};
-    use crate::sync::exhaustive_model;
     use core::mem::ManuallyDrop;
     use core::task::{RawWaker, RawWakerVTable, Waker};
+    use crate::runtime::task::{
+        STATE_COMPLETED, STATE_IDLE, STATE_NOTIFIED, STATE_POLLING, STATE_QUEUED,
+    };
+    use crate::sync::{Arc, exhaustive_model};
+    use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use loom::thread::{spawn, yield_now};
+    use std::sync;
+    use super::super::slot::{TaskSlot, WAKER_SET, WAKER_TAKEN, WAKER_UPDATING, WakeAction};
 
     struct ReadyNode {
-        next: crate::sync::atomic::AtomicUsize,
+        next: AtomicUsize,
     }
 
-    fn model_push(head: &crate::sync::atomic::AtomicUsize, node: &ReadyNode, id: usize) {
-        let mut current = head.load(crate::sync::atomic::Ordering::Relaxed);
+    fn model_push(head: &AtomicUsize, node: &ReadyNode, id: usize) {
+        let mut current = head.load(Ordering::Relaxed);
         loop {
             node.next
-                .store(current, crate::sync::atomic::Ordering::Relaxed);
+                .store(current, Ordering::Relaxed);
             match head.compare_exchange(
                 current,
                 id,
-                crate::sync::atomic::Ordering::Release,
-                crate::sync::atomic::Ordering::Relaxed,
+                Ordering::Release,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => return,
                 Err(actual) => current = actual,
@@ -191,40 +202,40 @@ mod loom {
     }
 
     fn model_pop(
-        head: &crate::sync::atomic::AtomicUsize,
+        head: &AtomicUsize,
         current: &mut usize,
         first: &ReadyNode,
         second: &ReadyNode,
     ) -> Option<usize> {
         if *current == 0 {
-            *current = head.swap(0, crate::sync::atomic::Ordering::Acquire);
+            *current = head.swap(0, Ordering::Acquire);
         }
         let id = *current;
         if id == 0 {
             return None;
         }
         let node = if id == 1 { first } else { second };
-        *current = node.next.load(crate::sync::atomic::Ordering::Relaxed);
+        *current = node.next.load(Ordering::Relaxed);
         Some(id)
     }
 
     #[test]
     fn loom_intrusive_ready_stack_publishes_each_task_once() {
         exhaustive_model(|| {
-            let head = crate::sync::Arc::new(crate::sync::atomic::AtomicUsize::new(0));
-            let first = crate::sync::Arc::new(ReadyNode {
-                next: crate::sync::atomic::AtomicUsize::new(0),
+            let head = Arc::new(AtomicUsize::new(0));
+            let first = Arc::new(ReadyNode {
+                next: AtomicUsize::new(0),
             });
-            let second = crate::sync::Arc::new(ReadyNode {
-                next: crate::sync::atomic::AtomicUsize::new(0),
+            let second = Arc::new(ReadyNode {
+                next: AtomicUsize::new(0),
             });
 
             let head_a = head.clone();
             let first_a = first.clone();
-            let producer_a = loom::thread::spawn(move || model_push(&head_a, &first_a, 1));
+            let producer_a = spawn(move || model_push(&head_a, &first_a, 1));
             let head_b = head.clone();
             let second_b = second.clone();
-            let producer_b = loom::thread::spawn(move || model_push(&head_b, &second_b, 2));
+            let producer_b = spawn(move || model_push(&head_b, &second_b, 2));
 
             producer_a.join().expect("first producer panicked");
             producer_b.join().expect("second producer panicked");
@@ -240,35 +251,35 @@ mod loom {
     #[test]
     fn loom_sharded_ready_heads_preserve_cross_shard_work() {
         exhaustive_model(|| {
-            let heads = crate::sync::Arc::new([
-                crate::sync::atomic::AtomicUsize::new(0),
-                crate::sync::atomic::AtomicUsize::new(0),
+            let heads = Arc::new([
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
             ]);
-            let first = crate::sync::Arc::new(ReadyNode {
-                next: crate::sync::atomic::AtomicUsize::new(0),
+            let first = Arc::new(ReadyNode {
+                next: AtomicUsize::new(0),
             });
-            let second = crate::sync::Arc::new(ReadyNode {
-                next: crate::sync::atomic::AtomicUsize::new(0),
+            let second = Arc::new(ReadyNode {
+                next: AtomicUsize::new(0),
             });
-            let seen = crate::sync::Arc::new(crate::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::new(AtomicUsize::new(0));
 
             let heads_a = heads.clone();
             let first_a = first.clone();
-            let producer_a = loom::thread::spawn(move || model_push(&heads_a[0], &first_a, 1));
+            let producer_a = spawn(move || model_push(&heads_a[0], &first_a, 1));
             let heads_b = heads.clone();
             let second_b = second.clone();
-            let producer_b = loom::thread::spawn(move || model_push(&heads_b[1], &second_b, 2));
+            let producer_b = spawn(move || model_push(&heads_b[1], &second_b, 2));
 
             let consumer_heads = heads.clone();
             let consumer_first = first.clone();
             let consumer_second = second.clone();
             let consumer_seen = seen.clone();
-            let consumer = loom::thread::spawn(move || {
+            let consumer = spawn(move || {
                 for head in consumer_heads.iter() {
                     if let Some(id) = model_pop(head, &mut 0, &consumer_first, &consumer_second) {
                         let bit = 1usize << id;
                         let previous =
-                            consumer_seen.fetch_or(bit, crate::sync::atomic::Ordering::AcqRel);
+                            consumer_seen.fetch_or(bit, Ordering::AcqRel);
                         assert_eq!(previous & bit, 0);
                     }
                 }
@@ -281,47 +292,47 @@ mod loom {
             for head in heads.iter() {
                 if let Some(id) = model_pop(head, &mut 0, &first, &second) {
                     let bit = 1usize << id;
-                    let previous = seen.fetch_or(bit, crate::sync::atomic::Ordering::AcqRel);
+                    let previous = seen.fetch_or(bit, Ordering::AcqRel);
                     assert_eq!(previous & bit, 0);
                 }
             }
 
             assert_eq!(
-                seen.load(crate::sync::atomic::Ordering::Acquire),
+                seen.load(Ordering::Acquire),
                 (1usize << 1) | (1usize << 2)
             );
         });
     }
 
     struct ModelWakeCounter {
-        wakes: crate::sync::atomic::AtomicUsize,
+        wakes: AtomicUsize,
     }
 
     unsafe fn clone_model_waker(ptr: *const ()) -> RawWaker {
         let arc =
-            ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-        let cloned = std::sync::Arc::clone(&arc);
+            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
+        let cloned = sync::Arc::clone(&arc);
         RawWaker::new(
-            std::sync::Arc::into_raw(cloned).cast::<()>(),
+            sync::Arc::into_raw(cloned).cast::<()>(),
             &MODEL_WAKER_VTABLE,
         )
     }
 
     unsafe fn wake_model_waker(ptr: *const ()) {
-        let arc = unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) };
+        let arc = unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) };
         arc.wakes
-            .fetch_add(1, crate::sync::atomic::Ordering::AcqRel);
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     unsafe fn wake_model_waker_by_ref(ptr: *const ()) {
         let arc =
-            ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
+            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
         arc.wakes
-            .fetch_add(1, crate::sync::atomic::Ordering::AcqRel);
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     unsafe fn drop_model_waker(ptr: *const ()) {
-        drop(unsafe { std::sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
+        drop(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
     }
 
     static MODEL_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
@@ -331,9 +342,9 @@ mod loom {
         drop_model_waker,
     );
 
-    fn model_waker(counter: std::sync::Arc<ModelWakeCounter>) -> Waker {
+    fn model_waker(counter: sync::Arc<ModelWakeCounter>) -> Waker {
         let raw = RawWaker::new(
-            std::sync::Arc::into_raw(counter).cast::<()>(),
+            sync::Arc::into_raw(counter).cast::<()>(),
             &MODEL_WAKER_VTABLE,
         );
         unsafe { Waker::from_raw(raw) }
@@ -345,40 +356,40 @@ mod loom {
     #[test]
     fn loom_joinable_wake_waits_for_in_progress_waker_update() {
         exhaustive_model(|| {
-            let slot = crate::sync::Arc::new(TaskSlot::new());
-            let counter = std::sync::Arc::new(ModelWakeCounter {
-                wakes: crate::sync::atomic::AtomicUsize::new(0),
+            let slot = Arc::new(TaskSlot::new());
+            let counter = sync::Arc::new(ModelWakeCounter {
+                wakes: AtomicUsize::new(0),
             });
             let waker = model_waker(counter.clone());
 
             slot.waker_state
-                .store(WAKER_UPDATING, crate::sync::atomic::Ordering::Release);
+                .store(WAKER_UPDATING, Ordering::Release);
 
             let wake_slot = slot.clone();
-            let wake_thread = loom::thread::spawn(move || {
+            let wake_thread = spawn(move || {
                 wake_slot.wake_join_handle();
             });
 
             let finish_slot = slot.clone();
-            let finish_thread = loom::thread::spawn(move || {
+            let finish_thread = spawn(move || {
                 unsafe {
                     (*finish_slot.join_waker.get()).write(waker);
                 }
                 finish_slot
                     .waker_state
-                    .store(WAKER_SET, crate::sync::atomic::Ordering::Release);
+                    .store(WAKER_SET, Ordering::Release);
             });
 
             finish_thread.join().expect("waker install thread panicked");
             wake_thread.join().expect("wake thread panicked");
 
             assert_eq!(
-                counter.wakes.load(crate::sync::atomic::Ordering::Acquire),
+                counter.wakes.load(Ordering::Acquire),
                 1
             );
             assert_eq!(
                 slot.waker_state
-                    .load(crate::sync::atomic::Ordering::Acquire),
+                    .load(Ordering::Acquire),
                 WAKER_TAKEN
             );
         });
@@ -390,50 +401,50 @@ mod loom {
     #[test]
     fn loom_joinable_pending_poll_gets_completion_wake() {
         exhaustive_model(|| {
-            let slot = crate::sync::Arc::new(TaskSlot::new());
-            let counter = std::sync::Arc::new(ModelWakeCounter {
-                wakes: crate::sync::atomic::AtomicUsize::new(0),
+            let slot = Arc::new(TaskSlot::new());
+            let counter = sync::Arc::new(ModelWakeCounter {
+                wakes: AtomicUsize::new(0),
             });
             let returned_pending =
-                crate::sync::Arc::new(crate::sync::atomic::AtomicBool::new(false));
+                Arc::new(AtomicBool::new(false));
             let waker = model_waker(counter.clone());
 
             let waiter_slot = slot.clone();
             let waiter_pending = returned_pending.clone();
-            let waiter = loom::thread::spawn(move || {
+            let waiter = spawn(move || {
                 if !waiter_slot.is_completed() {
-                    loom::thread::yield_now();
+                    yield_now();
                     waiter_slot.update_join_waker(&waker);
-                    loom::thread::yield_now();
+                    yield_now();
 
                     if !waiter_slot.is_completed() {
-                        waiter_pending.store(true, crate::sync::atomic::Ordering::Release);
+                        waiter_pending.store(true, Ordering::Release);
                     }
                 }
             });
 
             let complete_slot = slot.clone();
-            let completer = loom::thread::spawn(move || {
-                loom::thread::yield_now();
+            let completer = spawn(move || {
+                yield_now();
                 complete_slot.state.store(
-                    crate::runtime::task::STATE_COMPLETED,
-                    crate::sync::atomic::Ordering::Release,
+                    STATE_COMPLETED,
+                    Ordering::Release,
                 );
-                loom::thread::yield_now();
+                yield_now();
                 complete_slot.wake_join_handle();
             });
 
             waiter.join().expect("join handle poll thread panicked");
             completer.join().expect("completion thread panicked");
 
-            if returned_pending.load(crate::sync::atomic::Ordering::Acquire) {
+            if returned_pending.load(Ordering::Acquire) {
                 assert_eq!(
-                    counter.wakes.load(crate::sync::atomic::Ordering::Acquire),
+                    counter.wakes.load(Ordering::Acquire),
                     1
                 );
                 assert_eq!(
                     slot.waker_state
-                        .load(crate::sync::atomic::Ordering::Acquire),
+                        .load(Ordering::Acquire),
                     WAKER_TAKEN
                 );
             }
@@ -445,38 +456,38 @@ mod loom {
     #[test]
     fn loom_task_slot_notify_idle_race_requeues() {
         exhaustive_model(|| {
-            let slot = crate::sync::Arc::new(TaskSlot::new());
+            let slot = Arc::new(TaskSlot::new());
             slot.state.store(
-                crate::runtime::task::STATE_POLLING,
-                crate::sync::atomic::Ordering::Release,
+                STATE_POLLING,
+                Ordering::Release,
             );
 
             let poll_slot = slot.clone();
-            let poller = loom::thread::spawn(move || {
+            let poller = spawn(move || {
                 let prev = poll_slot.state.compare_exchange(
-                    crate::runtime::task::STATE_POLLING,
-                    crate::runtime::task::STATE_IDLE,
-                    crate::sync::atomic::Ordering::AcqRel,
-                    crate::sync::atomic::Ordering::Acquire,
+                    STATE_POLLING,
+                    STATE_IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
                 );
 
-                if let Err(crate::runtime::task::STATE_NOTIFIED) = prev {
+                if let Err(STATE_NOTIFIED) = prev {
                     poll_slot.state.store(
-                        crate::runtime::task::STATE_QUEUED,
-                        crate::sync::atomic::Ordering::Release,
+                        STATE_QUEUED,
+                        Ordering::Release,
                     );
                 }
             });
 
             let notify_slot = slot.clone();
-            let notifier = loom::thread::spawn(move || notify_slot.record_wake());
+            let notifier = spawn(move || notify_slot.record_wake());
 
             poller.join().expect("poller thread panicked");
             let action = notifier.join().expect("notifier thread panicked");
 
             assert_eq!(
-                slot.state.load(crate::sync::atomic::Ordering::Acquire),
-                crate::runtime::task::STATE_QUEUED
+                slot.state.load(Ordering::Acquire),
+                STATE_QUEUED
             );
             assert!(matches!(
                 action,

@@ -1,14 +1,16 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use kernel_types::{
-    arch::{PageFlags, VirtAddr},
-    dma::PhysicalFrameExtent,
-    status::PageMapError,
-};
+use crate::memory::paging::address_space::AddressSpaceRoot;
+use crate::memory::paging::map::{map_user_range_locked, unmap_user_range_locked};
+use crate::memory::paging::types::PhysicalMemoryIter;
+use crate::platform::{ActivePlatform, PagingPlatform};
+use kernel_types::arch::{PageFlags, VirtAddr};
+use kernel_types::dma::PhysicalFrameExtent;
+use kernel_types::memory::RangeManager;
+use kernel_types::status::PageMapError;
 use spin::{Mutex, MutexGuard};
 use toml::map::IntoIter;
-
-use crate::memory::paging::{address_space::AddressSpaceRoot, types::PhysicalMemoryIter};
 
 #[derive(Debug)]
 struct PinNode {
@@ -169,7 +171,7 @@ impl Default for PinTree {
 #[derive(Debug)]
 struct DeferredTeardown {
     root: AddressSpaceRoot,
-    tracker: Arc<kernel_types::memory::RangeManager>,
+    tracker: Arc<RangeManager>,
 }
 
 impl PinTree {
@@ -210,6 +212,7 @@ impl UserMemoryPins {
         UserMemoryLock {
             owner: self,
             tree: self.tree.lock(),
+            executable_writes: false,
         }
     }
 
@@ -218,7 +221,7 @@ impl UserMemoryPins {
     pub fn teardown_or_defer(
         &self,
         root: AddressSpaceRoot,
-        tracker: Arc<kernel_types::memory::RangeManager>,
+        tracker: Arc<RangeManager>,
     ) {
         let mut tree = self.tree.lock();
         if tree.root.is_some() {
@@ -233,9 +236,56 @@ impl UserMemoryPins {
 pub struct UserMemoryLock<'a> {
     owner: &'a Arc<UserMemoryPins>,
     tree: MutexGuard<'a, PinTree>,
+    executable_writes: bool,
 }
 
 impl UserMemoryLock<'_> {
+    pub unsafe fn access_bytes(
+        &mut self,
+        start: VirtAddr,
+        len: usize,
+        writable: bool,
+        require_user: bool,
+        mut access: impl FnMut(*mut u8, usize, usize),
+    ) -> Result<(), ()> {
+        if self.tree.deferred_teardown.is_some() {
+            return Err(());
+        }
+        let end = start.as_u64().checked_add(len as u64).ok_or(())?;
+        let info = &crate::util::boot_info().arch_info;
+        for apply in [false, true] {
+            let mut cursor = start.as_u64();
+            while cursor < end {
+                let mapping = crate::platform::resolve_mapping_in_root(
+                    self.owner.address_space_root,
+                    VirtAddr::new(cursor),
+                ).ok_or(())?;
+                if (writable && !mapping.writable) || (require_user && !mapping.user_accessible) {
+                    return Err(());
+                }
+                let count = (end - cursor).min(mapping.mapping_size - cursor % mapping.mapping_size);
+                let phys = mapping.phys_addr.as_u64();
+                if phys.checked_add(count).ok_or(())? > info.physical_memory_len {
+                    return Err(());
+                }
+                let address = info.physical_memory_offset.checked_add(phys).ok_or(())?;
+                if apply {
+                    access(address as *mut u8, (cursor - start.as_u64()) as usize, count as usize);
+                    if writable && mapping.executable {
+                        unsafe {
+                            ActivePlatform::clean_executable_mapping_write(
+                                VirtAddr::new(address), count as usize,
+                            );
+                        }
+                        self.executable_writes = true;
+                    }
+                }
+                cursor += count;
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_pinned(&self, start: u64, end: u64) -> bool {
         start < end && self.tree.overlaps(start, end)
     }
@@ -260,7 +310,7 @@ impl UserMemoryLock<'_> {
         flags: PageFlags,
     ) -> Result<(), PageMapError> {
         unsafe {
-            crate::memory::paging::map::map_user_range_locked(
+            map_user_range_locked(
                 self.owner.address_space_root,
                 addr,
                 size,
@@ -276,11 +326,19 @@ impl UserMemoryLock<'_> {
         size: u64,
     ) -> Result<(), PageMapError> {
         unsafe {
-            crate::memory::paging::map::unmap_user_range_locked(
+            unmap_user_range_locked(
                 self.owner.address_space_root,
                 addr,
                 size,
             )
+        }
+    }
+}
+
+impl Drop for UserMemoryLock<'_> {
+    fn drop(&mut self) {
+        if self.executable_writes {
+            ActivePlatform::finish_executable_mapping_writes();
         }
     }
 }
@@ -338,10 +396,10 @@ impl Drop for UserRangePin {
     }
 }
 
-fn teardown_user_mappings(root: AddressSpaceRoot, tracker: &kernel_types::memory::RangeManager) {
+fn teardown_user_mappings(root: AddressSpaceRoot, tracker: &RangeManager) {
     unsafe {
         for (start, size) in tracker.get_allocations() {
-            crate::memory::paging::map::unmap_user_range_locked(root, VirtAddr::new(start), size)
+            unmap_user_range_locked(root, VirtAddr::new(start), size)
                 .expect("failed to tear down user mapping");
         }
     }

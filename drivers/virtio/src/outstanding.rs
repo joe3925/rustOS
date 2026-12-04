@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
+use core::ptr::drop_in_place;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-
 use crate::completion::CompletionToken;
 use kernel_api::kernel_types::dma::{IoBuffer, IoBufferAccess};
 
@@ -170,7 +170,7 @@ where
 
     unsafe fn drop_initialized<'data>(&self, index: usize) {
         unsafe {
-            core::ptr::drop_in_place(self.ptr(index));
+            drop_in_place(self.ptr(index));
         }
         self.release(index);
     }
@@ -368,7 +368,7 @@ impl SubmittedCompletionPool {
 
     unsafe fn drop_initialized<'completion>(&self, index: usize) {
         unsafe {
-            core::ptr::drop_in_place(self.ptr(index));
+            drop_in_place(self.ptr(index));
         }
         self.release(index);
     }

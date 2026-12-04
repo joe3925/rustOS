@@ -1,17 +1,15 @@
 use core::mem::size_of;
-
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::platform::{AddressSpacePlatform, PageTableFrameAllocator};
+use crate::util::boot_info;
 use kernel_types::arch::AddressSpaceRoot;
 use kernel_types::memory::PhysicalMappingCache;
 use kernel_types::status::PageMapError;
+use super::super::super::platform::X86Platform;
+use super::tables::{init_kernel_cr3, kernel_cr3};
 use x86_64::PhysAddr;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{PageTable, PhysFrame};
-
-use crate::platform::{AddressSpacePlatform, PageTableFrameAllocator};
-use crate::util::boot_info;
-
-use super::super::super::platform::X86Platform;
-use super::tables::{init_kernel_cr3, kernel_cr3};
 
 impl AddressSpacePlatform for X86Platform {
     fn init_kernel_root() {
@@ -47,7 +45,7 @@ impl AddressSpacePlatform for X86Platform {
             .allocate_page_table_frame()
             .ok_or(PageMapError::NoMemory())?;
 
-        let root_virt = crate::memory::paging::mmio::map_physical_pages(
+        let root_virt = map_physical_pages(
             root_phys,
             size_of::<PageTable>() as u64,
             PhysicalMappingCache::Cached,

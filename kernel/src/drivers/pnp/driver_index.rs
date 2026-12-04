@@ -1,13 +1,15 @@
-use crate::drivers::driver_install::{self};
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use crate::drivers::driver_install::parse_driver_toml;
 use crate::registry::reg::{get_value, list_keys};
-use alloc::string::ToString;
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use kernel_types::device::DriverPackage;
 use kernel_types::error::KernelError;
 use kernel_types::fs::Path;
-use kernel_types::pnp::BootType;
-use kernel_types::pnp::DriverRole;
+use kernel_types::pnp::{BootType, DriverRole};
 use kernel_types::status::Data;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MatchClass {
     Exact,
@@ -137,7 +139,7 @@ pub async fn build_hw_index() -> Result<HwIndex, KernelError> {
             _ => BootType::Demand,
         };
 
-        let dt = match driver_install::parse_driver_toml(&Path::from_string(&toml_path)).await {
+        let dt = match parse_driver_toml(&Path::from_string(&toml_path)).await {
             Ok(d) => d,
             Err(_) => continue,
         };

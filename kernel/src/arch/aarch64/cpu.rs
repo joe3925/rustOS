@@ -1,22 +1,29 @@
-use alloc::boxed::Box;
-use alloc::vec::Vec;
-use core::arch::{asm, global_asm};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-use aarch64_cpu::asm::barrier::{ISH, SY, dsb, isb};
 use aarch64_cpu::asm::wfi;
+use aarch64_cpu::asm::barrier::{ISH, SY, dsb, isb};
 use aarch64_cpu::registers::{
     CNTFRQ_EL0, CNTVCT_EL0, MPIDR_EL1, PAR_EL1, Readable, SCTLR_EL1, TPIDR_EL1, VBAR_EL1, Writeable,
 };
-use kernel_types::irq::PlatformCpuId;
-
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::arch::{asm, global_asm};
+use core::cell::UnsafeCell;
+use core::hint::spin_loop;
+use core::mem::size_of;
+use core::ptr::{addr_of, addr_of_mut, write_bytes};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::machine::{PsciConduit, machine_info};
 use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
-use crate::platform::{AddressSpacePlatform, CpuPlatform, CpuStartupError};
+use crate::platform::{
+    AddressSpacePlatform, CpuPlatform, CpuStartupError, enable_interrupts,
+    enable_interrupts_and_halt, init_periodic_timer,
+};
 use crate::scheduling::scheduler::scheduler;
 use crate::structs::per_cpu::{PerCpu, alloc_or_get_percpu};
-use crate::util::{CORE_LOCK, KERNEL_INITIALIZED};
-
+use crate::util::{CORE_LOCK, KERNEL_INITIALIZED, PANIC_ACTIVE, boot_info};
+use kernel_types::irq::PlatformCpuId;
+use super::debug::{init_debug_metadata_transport, poll_rx_once};
+use super::interrupts::entry::aarch64_exception_vectors;
+use super::interrupts::init::init_current_cpu_interrupts;
 use super::platform::Aarch64Platform;
 
 const MPIDR_AFFINITY_MASK: u64 = 0x0000_00ff_00ff_ffff;
@@ -82,7 +89,7 @@ struct ApStartupRecord {
 }
 
 #[repr(C, align(64))]
-struct SharedStartupRecord(core::cell::UnsafeCell<ApStartupRecord>);
+struct SharedStartupRecord(UnsafeCell<ApStartupRecord>);
 
 unsafe impl Sync for SharedStartupRecord {}
 
@@ -90,7 +97,7 @@ static mut AP_TTBR0_L0: StartupTable = StartupTable([0; 512]);
 static mut AP_TTBR0_L1: StartupTable = StartupTable([0; 512]);
 static mut AP_TTBR0_L2: StartupTable = StartupTable([0; 512]);
 static AP_STARTUP_RECORD: SharedStartupRecord =
-    SharedStartupRecord(core::cell::UnsafeCell::new(ApStartupRecord {
+    SharedStartupRecord(UnsafeCell::new(ApStartupRecord {
         ttbr0_el1: 0,
         ttbr1_el1: 0,
         tcr_el1: 0,
@@ -192,10 +199,7 @@ impl CpuPlatform for Aarch64Platform {
     const MAX_CPUS: usize = 256;
 
     fn current_cpu_id() -> usize {
-        *Self::current_percpu()
-            .cpu_id
-            .get()
-            .expect("current CPU has no dense ID")
+        Self::current_percpu().cpu_id as usize
     }
 
     fn current_platform_cpu_id() -> PlatformCpuId {
@@ -232,7 +236,7 @@ impl CpuPlatform for Aarch64Platform {
         percpu.tls_array_pointer.store(0, Ordering::Relaxed);
         percpu.mimalloc_heap.store(0, Ordering::Relaxed);
         unsafe { set_per_cpu(percpu as *const PerCpu) };
-        super::interrupts::init::init_current_cpu_interrupts();
+        init_current_cpu_interrupts();
         let exception_stack_top = Box::leak(Box::new(
             allocate_kernel_stack(StackSize::Medium)
                 .expect("failed to allocate AArch64 exception stack"),
@@ -280,10 +284,10 @@ impl CpuPlatform for Aarch64Platform {
                     status: -1,
                 })?,
             ));
-            let boot = crate::util::boot_info();
+            let boot = boot_info();
             unsafe {
                 AP_STARTUP_RECORD.0.get().write(ApStartupRecord {
-                    ttbr0_el1: physical_address(core::ptr::addr_of!(AP_TTBR0_L0) as u64)?,
+                    ttbr0_el1: physical_address(addr_of!(AP_TTBR0_L0) as u64)?,
                     ttbr1_el1: boot.arch_info.ttbr1_el1,
                     tcr_el1: startup_tcr(boot.arch_info.tcr_el1),
                     mair_el1: boot.arch_info.mair_el1,
@@ -293,7 +297,7 @@ impl CpuPlatform for Aarch64Platform {
                     cpu_id: processor.cpu_id as u64,
                 });
             }
-            clean_to_poc(record_virt, core::mem::size_of::<ApStartupRecord>());
+            clean_to_poc(record_virt, size_of::<ApStartupRecord>());
             synchronize_instruction_range(
                 trampoline_virt,
                 trampoline_end.saturating_sub(trampoline_virt) as usize,
@@ -312,7 +316,7 @@ impl CpuPlatform for Aarch64Platform {
     }
 
     fn halt() -> ! {
-        super::debug::init_debug_metadata_transport();
+        init_debug_metadata_transport();
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
             asm!(
@@ -321,7 +325,7 @@ impl CpuPlatform for Aarch64Platform {
             );
         }
         loop {
-            super::debug::poll_rx_once();
+            poll_rx_once();
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
             unsafe { wfi() };
         }
@@ -345,7 +349,7 @@ fn physical_address(virtual_address: u64) -> Result<u64, CpuStartupError> {
             status: -1,
         })
     } else {
-        let output_bits = crate::util::boot_info().arch_info.output_addr_bits.min(52);
+        let output_bits = boot_info().arch_info.output_addr_bits.min(52);
         if output_bits < 32 {
             return Err(CpuStartupError {
                 platform_cpu_id: None,
@@ -376,8 +380,8 @@ fn prepare_identity_translation(entry_phys: u64, record_phys: u64) -> Result<(),
             status: -1,
         });
     }
-    let l1_phys = physical_address(core::ptr::addr_of!(AP_TTBR0_L1) as u64)?;
-    let l2_phys = physical_address(core::ptr::addr_of!(AP_TTBR0_L2) as u64)?;
+    let l1_phys = physical_address(addr_of!(AP_TTBR0_L1) as u64)?;
+    let l2_phys = physical_address(addr_of!(AP_TTBR0_L2) as u64)?;
     let l0_index = ((entry_phys >> 39) & 0x1ff) as usize;
     let l1_index = ((entry_phys >> 30) & 0x1ff) as usize;
     let entry_l2_index = ((entry_phys >> 21) & 0x1ff) as usize;
@@ -392,9 +396,9 @@ fn prepare_identity_translation(entry_phys: u64, record_phys: u64) -> Result<(),
         });
     }
     unsafe {
-        core::ptr::write_bytes(core::ptr::addr_of_mut!(AP_TTBR0_L0.0).cast::<u8>(), 0, 4096);
-        core::ptr::write_bytes(core::ptr::addr_of_mut!(AP_TTBR0_L1.0).cast::<u8>(), 0, 4096);
-        core::ptr::write_bytes(core::ptr::addr_of_mut!(AP_TTBR0_L2.0).cast::<u8>(), 0, 4096);
+        write_bytes(addr_of_mut!(AP_TTBR0_L0.0).cast::<u8>(), 0, 4096);
+        write_bytes(addr_of_mut!(AP_TTBR0_L1.0).cast::<u8>(), 0, 4096);
+        write_bytes(addr_of_mut!(AP_TTBR0_L2.0).cast::<u8>(), 0, 4096);
         AP_TTBR0_L0.0[l0_index] = l1_phys | TABLE_DESCRIPTOR;
         AP_TTBR0_L1.0[l1_index] = l2_phys | TABLE_DESCRIPTOR;
         AP_TTBR0_L2.0[entry_l2_index] = (entry_phys & !(TWO_MIB - 1))
@@ -406,9 +410,9 @@ fn prepare_identity_translation(entry_phys: u64, record_phys: u64) -> Result<(),
             | BLOCK_ACCESS_FLAG
             | BLOCK_INNER_SHAREABLE;
     }
-    clean_to_poc(core::ptr::addr_of!(AP_TTBR0_L0) as u64, 4096);
-    clean_to_poc(core::ptr::addr_of!(AP_TTBR0_L1) as u64, 4096);
-    clean_to_poc(core::ptr::addr_of!(AP_TTBR0_L2) as u64, 4096);
+    clean_to_poc(addr_of!(AP_TTBR0_L0) as u64, 4096);
+    clean_to_poc(addr_of!(AP_TTBR0_L1) as u64, 4096);
+    clean_to_poc(addr_of!(AP_TTBR0_L2) as u64, 4096);
     Ok(())
 }
 
@@ -468,7 +472,7 @@ fn wait_for_handshake(
                 status: -1,
             });
         }
-        core::hint::spin_loop();
+        spin_loop();
     }
 }
 
@@ -527,7 +531,7 @@ fn instruction_cache_line_size() -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn aarch64_secondary_entry(cpu_id: u64) -> ! {
     let cpu_id = cpu_id as usize;
-    VBAR_EL1.set(&raw const super::interrupts::entry::aarch64_exception_vectors as u64);
+    VBAR_EL1.set(&raw const aarch64_exception_vectors as u64);
     isb(SY);
     unsafe {
         <Aarch64Platform as AddressSpacePlatform>::switch_root(
@@ -539,16 +543,22 @@ extern "C" fn aarch64_secondary_entry(cpu_id: u64) -> ! {
     mark_handshake(cpu_id);
     CORE_LOCK.fetch_sub(1, Ordering::SeqCst);
     while !KERNEL_INITIALIZED.load(Ordering::SeqCst) {
-        core::hint::spin_loop();
+        if PANIC_ACTIVE.load(Ordering::Acquire) {
+            panic!("CPU stopped for panic");
+        }
+        spin_loop();
     }
     while AP_SCHEDULER_TURN.load(Ordering::Acquire) != cpu_id {
-        core::hint::spin_loop();
+        if PANIC_ACTIVE.load(Ordering::Acquire) {
+            panic!("CPU stopped for panic");
+        }
+        spin_loop();
     }
-    crate::platform::init_periodic_timer();
+    init_periodic_timer();
     scheduler().init_core(cpu_id);
     AP_SCHEDULER_TURN.fetch_add(1, Ordering::Release);
-    crate::platform::enable_interrupts();
+    enable_interrupts();
     loop {
-        crate::platform::enable_interrupts_and_halt();
+        enable_interrupts_and_halt();
     }
 }

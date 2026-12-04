@@ -1,12 +1,19 @@
 use bootloader::{BootConfig, UefiBoot};
+use fatfs::{Dir, FileSystem, FormatVolumeOptions, FsOptions, ReadWriteSeek, format_volume};
+use gpt::GptConfig;
+use gpt::disk::LogicalBlockSize;
+use gpt::mbr::ProtectiveMBR;
+use gpt::partition_types::EFI;
 use serde::Deserialize;
-use serde_json::Value;
-use std::env;
+use serde_json::{Value, from_str};
+use std::fs;
+use std::env::{join_paths, split_paths, temp_dir, var_os};
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, Seek, Write};
+use std::fs::{File, OpenOptions, create_dir_all, read_dir};
+use std::io::{Seek, SeekFrom, Write, copy};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tempfile::NamedTempFile;
 
 const AARCH64_BOOTLOADER_REPOSITORY: &str = "https://github.com/joe3925/aarch64-bootloader.git";
 const AARCH64_BOOTLOADER_BRANCH: &str = "main";
@@ -85,7 +92,7 @@ fn require_uefi(firmware: &str, provider: &str) -> Result<(), String> {
 
 fn ensure_output_parent(output: &Path) -> Result<(), String> {
     if let Some(parent) = output.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
+        create_dir_all(parent).map_err(|err| {
             format!(
                 "failed to create boot image directory {}: {err}",
                 parent.display()
@@ -192,7 +199,7 @@ fn build_aarch64_bootloader(
     request: &ImageRequest<'_>,
     layout: &Aarch64ImageLayout,
 ) -> Result<PathBuf, String> {
-    let source_dir = env::temp_dir()
+    let source_dir = temp_dir()
         .join("rustos-aarch64-bootloader")
         .join(AARCH64_BOOTLOADER_BRANCH);
     if !source_dir.join(".git").is_dir() {
@@ -203,7 +210,7 @@ fn build_aarch64_bootloader(
             ));
         }
         if let Some(parent) = source_dir.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
+            create_dir_all(parent).map_err(|err| {
                 format!(
                     "failed to create AArch64 bootloader source directory {}: {err}",
                     parent.display()
@@ -252,7 +259,7 @@ fn build_aarch64_bootloader(
     }
     let manifest = source_dir.join("bootloader/Cargo.toml");
 
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo = var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let target_dir = request
         .workspace_root
         .join("target/cargo")
@@ -299,7 +306,7 @@ fn build_aarch64_bootloader(
 
 fn emit_cargo_diagnostics(stdout: &str) {
     for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<Value>(line) else {
+        let Ok(message) = from_str::<Value>(line) else {
             continue;
         };
         if let Some(rendered) = message
@@ -315,7 +322,7 @@ fn emit_cargo_diagnostics(stdout: &str) {
 fn find_cargo_executable(stdout: &str, package: &str) -> Option<PathBuf> {
     stdout
         .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|line| from_str::<Value>(line).ok())
         .find_map(|message| {
             if message.get("reason")?.as_str()? != "compiler-artifact"
                 || message.get("target")?.get("name")?.as_str()? != package
@@ -331,7 +338,7 @@ fn find_cargo_executable(stdout: &str, package: &str) -> Option<PathBuf> {
 }
 
 pub fn path_with_rust_linkers() -> Option<OsString> {
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let output = Command::new(rustc)
         .args(["--print", "sysroot"])
         .output()
@@ -342,7 +349,7 @@ pub fn path_with_rust_linkers() -> Option<OsString> {
     let sysroot = String::from_utf8_lossy(&output.stdout);
     let rustlib = PathBuf::from(sysroot.trim()).join("lib").join("rustlib");
     let mut paths = Vec::new();
-    for entry in fs::read_dir(rustlib).ok()?.flatten() {
+    for entry in read_dir(rustlib).ok()?.flatten() {
         let bin = entry.path().join("bin");
         let gcc_ld = bin.join("gcc-ld");
         if gcc_ld.is_dir() {
@@ -352,8 +359,8 @@ pub fn path_with_rust_linkers() -> Option<OsString> {
             paths.push(bin);
         }
     }
-    paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-    env::join_paths(paths).ok()
+    paths.extend(split_paths(&var_os("PATH").unwrap_or_default()));
+    join_paths(paths).ok()
 }
 
 fn create_aarch64_image(
@@ -368,20 +375,20 @@ fn create_aarch64_image(
         file_len(stub, "AArch64 stub")?,
         config.len() as u64,
     ])?;
-    let fat_file = tempfile::NamedTempFile::new()
+    let fat_file = NamedTempFile::new()
         .map_err(|err| format!("failed to create temporary FAT image: {err}"))?;
     fat_file
         .as_file()
         .set_len(partition_size)
         .map_err(|err| format!("failed to size temporary FAT image: {err}"))?;
-    fatfs::format_volume(
+    format_volume(
         fat_file.as_file(),
-        fatfs::FormatVolumeOptions::new().volume_label(*b"RUSTOSBOOT "),
+        FormatVolumeOptions::new().volume_label(*b"RUSTOSBOOT "),
     )
     .map_err(|err| format!("failed to format AArch64 EFI partition: {err}"))?;
 
     {
-        let filesystem = fatfs::FileSystem::new(fat_file.as_file(), fatfs::FsOptions::new())
+        let filesystem = FileSystem::new(fat_file.as_file(), FsOptions::new())
             .map_err(|err| format!("failed to open AArch64 EFI partition: {err}"))?;
         let root = filesystem.root_dir();
         write_host_file(&root, AARCH64_EFI_PATH, bootloader)?;
@@ -415,8 +422,8 @@ fn file_len(path: &Path, what: &str) -> Result<u64, String> {
         .map_err(|err| format!("failed to read {what} {}: {err}", path.display()))
 }
 
-fn write_host_file<T: fatfs::ReadWriteSeek>(
-    root: &fatfs::Dir<'_, T>,
+fn write_host_file<T: ReadWriteSeek>(
+    root: &Dir<'_, T>,
     image_path: &str,
     source: &Path,
 ) -> Result<(), String> {
@@ -426,13 +433,13 @@ fn write_host_file<T: fatfs::ReadWriteSeek>(
     destination
         .truncate()
         .map_err(|err| format!("failed to truncate FAT file {image_path}: {err}"))?;
-    io::copy(&mut source_file, &mut destination)
+    copy(&mut source_file, &mut destination)
         .map_err(|err| format!("failed to copy {} to {image_path}: {err}", source.display()))?;
     Ok(())
 }
 
-fn write_bytes<T: fatfs::ReadWriteSeek>(
-    root: &fatfs::Dir<'_, T>,
+fn write_bytes<T: ReadWriteSeek>(
+    root: &Dir<'_, T>,
     image_path: &str,
     contents: &[u8],
 ) -> Result<(), String> {
@@ -445,8 +452,8 @@ fn write_bytes<T: fatfs::ReadWriteSeek>(
         .map_err(|err| format!("failed to write FAT file {image_path}: {err}"))
 }
 
-fn create_fat_file<'a, T: fatfs::ReadWriteSeek>(
-    root: &fatfs::Dir<'a, T>,
+fn create_fat_file<'a, T: ReadWriteSeek>(
+    root: &Dir<'a, T>,
     image_path: &str,
 ) -> Result<fatfs::File<'a, T>, String> {
     let normalized = image_path.trim_start_matches('/');
@@ -469,7 +476,7 @@ fn create_fat_file<'a, T: fatfs::ReadWriteSeek>(
 }
 
 fn create_gpt_disk(fat_image: &Path, output: &Path) -> Result<(), String> {
-    let mut disk = fs::OpenOptions::new()
+    let mut disk = OpenOptions::new()
         .create(true)
         .truncate(true)
         .read(true)
@@ -483,14 +490,14 @@ fn create_gpt_disk(fat_image: &Path, output: &Path) -> Result<(), String> {
     disk.set_len(disk_size)
         .map_err(|err| format!("failed to size GPT image {}: {err}", output.display()))?;
 
-    let mbr = gpt::mbr::ProtectiveMBR::with_lb_size(
+    let mbr = ProtectiveMBR::with_lb_size(
         u32::try_from((disk_size / 512).saturating_sub(1)).unwrap_or(u32::MAX),
     );
     mbr.overwrite_lba0(&mut disk)
         .map_err(|err| format!("failed to write protective MBR: {err}"))?;
 
-    let block_size = gpt::disk::LogicalBlockSize::Lb512;
-    let mut table = gpt::GptConfig::new()
+    let block_size = LogicalBlockSize::Lb512;
+    let mut table = GptConfig::new()
         .writable(true)
         .initialized(false)
         .logical_block_size(block_size)
@@ -500,7 +507,7 @@ fn create_gpt_disk(fat_image: &Path, output: &Path) -> Result<(), String> {
         .update_partitions(Default::default())
         .map_err(|err| format!("failed to initialize GPT partitions: {err}"))?;
     let id = table
-        .add_partition("boot", partition_size, gpt::partition_types::EFI, 0, None)
+        .add_partition("boot", partition_size, EFI, 0, None)
         .map_err(|err| format!("failed to add EFI System Partition: {err}"))?;
     let start = table
         .partitions()
@@ -512,9 +519,9 @@ fn create_gpt_disk(fat_image: &Path, output: &Path) -> Result<(), String> {
         .write()
         .map_err(|err| format!("failed to write GPT: {err}"))?;
 
-    disk.seek(io::SeekFrom::Start(start))
+    disk.seek(SeekFrom::Start(start))
         .map_err(|err| format!("failed to seek to EFI System Partition: {err}"))?;
-    io::copy(
+    copy(
         &mut File::open(fat_image)
             .map_err(|err| format!("failed to reopen temporary FAT image: {err}"))?,
         &mut disk,

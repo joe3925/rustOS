@@ -1,25 +1,26 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-
 use crate::platform::contract::{Platform, ThreadEntry};
 use crate::queues::WaitState;
+use std::{thread, thread_local};
+use std::thread::{Builder, Thread, park, yield_now};
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct StdTask {
     id: u64,
     wait_next: WaitState,
-    thread: ::std::thread::Thread,
+    thread: Thread,
 }
 
 impl StdTask {
     fn current() -> Arc<Self> {
-        ::std::thread_local! {
+        thread_local! {
             static CURRENT_TASK: Arc<StdTask> = Arc::new(StdTask {
                 id: NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
                 wait_next: WaitState::new(0),
-                thread: ::std::thread::current(),
+                thread: thread::current(),
             });
         }
 
@@ -69,22 +70,11 @@ impl Platform for StdPlatform {
 
     #[inline]
     fn park_current() {
-        ::std::thread::park();
+        park();
     }
-
-    #[inline]
-    fn interrupts_enabled() -> bool {
-        false
-    }
-
-    #[inline]
-    fn disable_interrupts() {}
-
-    #[inline]
-    fn enable_interrupts() {}
 
     fn spawn_thread(name: String, entry: ThreadEntry, context: usize, _cpu: usize) {
-        ::std::thread::Builder::new()
+        Builder::new()
             .name(name)
             .spawn(move || entry(context))
             .expect("failed to spawn std sync worker");
@@ -92,7 +82,7 @@ impl Platform for StdPlatform {
 
     #[inline]
     fn spin_loop() {
-        ::std::thread::yield_now();
+        yield_now();
     }
 }
 

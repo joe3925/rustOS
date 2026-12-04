@@ -1,17 +1,19 @@
 use acpi::AcpiTables;
 use acpi::sdt::fadt::Fadt;
 use acpi::sdt::madt::{Madt, MadtEntry};
+use alloc::vec;
 use alloc::vec::Vec;
-use core::slice;
-use device_tree::{DeviceTree, Node};
-
+use core::mem::size_of;
+use core::slice::from_raw_parts;
 use crate::drivers::ACPI::ACPIImpl;
 use crate::machine::{
-    CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInterruptInfo,
-    MachineProcessorInfo, PsciConduit,
+    CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInterruptControllerInfo,
+    MachineInterruptInfo, MachineProcessorInfo, PsciConduit,
 };
 use crate::platform::MachinePlatform;
-
+use device_tree::{DeviceTree, Node};
+use kernel_types::fdt::FdtHeader;
+use super::cpu::{current_hardware_id, normalize_mpidr};
 use super::platform::Aarch64Platform;
 
 impl MachinePlatform for Aarch64Platform {
@@ -37,7 +39,7 @@ impl MachinePlatform for Aarch64Platform {
         })?;
         Some(MachineInterruptInfo {
             local_interrupt_controller_address: distributor.1,
-            interrupt_controllers: alloc::vec![crate::machine::MachineInterruptControllerInfo {
+            interrupt_controllers: vec![MachineInterruptControllerInfo {
                 id: distributor.0.try_into().ok()?,
                 address: distributor.1,
                 global_system_interrupt_base: 0,
@@ -48,10 +50,10 @@ impl MachinePlatform for Aarch64Platform {
 
 fn boot_cpu_topology() -> MachineCpuTopology {
     MachineCpuTopology {
-        processors: alloc::vec![MachineProcessorInfo {
+        processors: vec![MachineProcessorInfo {
             cpu_id: 0,
             platform_cpu_id: 0,
-            hardware_id: super::cpu::current_hardware_id(),
+            hardware_id: current_hardware_id(),
             is_boot_processor: true,
         }],
         psci_conduit: None,
@@ -67,7 +69,7 @@ fn discover_acpi_topology(
     let Some(madt) = tables.find_table::<Madt>() else {
         return Ok(None);
     };
-    let boot_hardware_id = super::cpu::current_hardware_id();
+    let boot_hardware_id = current_hardware_id();
     let mut discovered = Vec::new();
     for entry in madt.get().entries() {
         if let MadtEntry::Gicc(gicc) = entry {
@@ -75,7 +77,7 @@ fn discover_acpi_topology(
             if flags & 1 == 0 && flags & (1 << 3) == 0 {
                 continue;
             }
-            let hardware_id = super::cpu::normalize_mpidr(gicc.mpidr);
+            let hardware_id = normalize_mpidr(gicc.mpidr);
             let platform_cpu_id = gicc.processor_uid;
             if discovered.iter().any(|processor: &MachineProcessorInfo| {
                 processor.hardware_id == hardware_id || processor.platform_cpu_id == platform_cpu_id
@@ -123,18 +125,18 @@ fn discover_fdt_topology(
         return Ok(None);
     };
     let header = unsafe { &*header_ptr };
-    if header.magic() != kernel_types::fdt::FdtHeader::MAGIC {
+    if header.magic() != FdtHeader::MAGIC {
         return Err(CpuTopologyError {
             reason: "FDT has an invalid magic value",
         });
     }
     let length = header.total_size() as usize;
-    if length < core::mem::size_of::<kernel_types::fdt::FdtHeader>() {
+    if length < size_of::<FdtHeader>() {
         return Err(CpuTopologyError {
             reason: "FDT is shorter than its header",
         });
     }
-    let blob = unsafe { slice::from_raw_parts(header_ptr.cast::<u8>(), length) };
+    let blob = unsafe { from_raw_parts(header_ptr.cast::<u8>(), length) };
     let tree = DeviceTree::load(blob).map_err(|_| CpuTopologyError {
         reason: "FDT parsing failed",
     })?;
@@ -147,7 +149,7 @@ fn discover_fdt_topology(
             reason: "FDT CPU address cell count is unsupported",
         });
     }
-    let boot_hardware_id = super::cpu::current_hardware_id();
+    let boot_hardware_id = current_hardware_id();
     let mut discovered = Vec::new();
     for node in cpus.children.iter() {
         if node.prop_str("device_type").ok() != Some("cpu") {
@@ -172,7 +174,7 @@ fn discover_fdt_topology(
                 });
             }
         };
-        let hardware_id = super::cpu::normalize_mpidr(hardware_id);
+        let hardware_id = normalize_mpidr(hardware_id);
         if hardware_id != boot_hardware_id && node.prop_str("enable-method").ok() != Some("psci") {
             return Err(CpuTopologyError {
                 reason: "FDT CPU node does not use PSCI startup",

@@ -1,9 +1,10 @@
-use crate::drivers::ACPI::{ACPIImpl, AcpiFirmware};
-use crate::memory::device_mmu::DeviceMmuSystem;
-use crate::util::boot_info;
 use acpi::AcpiTables;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use crate::drivers::ACPI::{ACPIImpl, AcpiFirmware};
+use crate::memory::device_mmu::DeviceMmuSystem;
+use crate::platform::{discover_cpu_topology, discover_interrupt_info_from_acpi};
+use crate::util::boot_info;
 use kernel_types::fdt::FdtHeader;
 use kernel_types::irq::PlatformCpuId;
 use spin::Once;
@@ -23,11 +24,11 @@ pub struct MachineInfo {
 impl MachineInfo {
     pub(crate) fn discover() -> Self {
         let firmware = FirmwareResources::discover();
-        let cpu_topology = crate::platform::discover_cpu_topology(&firmware)
+        let cpu_topology = discover_cpu_topology(&firmware)
             .unwrap_or_else(|error| panic!("CPU topology discovery failed: {:?}", error));
         let interrupt_info = firmware
             .acpi_tables()
-            .and_then(|tables| crate::platform::discover_interrupt_info_from_acpi(tables.as_ref()));
+            .and_then(|tables| discover_interrupt_info_from_acpi(tables.as_ref()));
 
         Self {
             firmware,

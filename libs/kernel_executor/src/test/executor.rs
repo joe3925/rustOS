@@ -1,21 +1,29 @@
-use alloc::{format, string::ToString, sync::Arc, vec::Vec};
+use alloc::format;
+use alloc::string::ToString;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::future::Future;
-use core::mem::{align_of, size_of, size_of_val};
+use core::mem::{align_of, size_of, size_of_val, take};
 use core::pin::Pin;
+use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use crate::runtime::runtime::{JoinAll, block_on, spawn_join_owned};
+use crate::runtime::slab::constants::{INLINE_FUTURE_ALIGN, JOINABLE_STORAGE_SIZE};
+use crate::test_support::{
+    TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, test_shard_count, wait_until,
+};
+use std::{eprintln, thread};
+use std::env::var;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::exit;
 use std::sync::{Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
-
-use crate::runtime::runtime::{block_on, spawn_join_owned as spawn, JoinAll};
-use crate::runtime::slab::constants::{INLINE_FUTURE_ALIGN, JOINABLE_STORAGE_SIZE};
+use tokio::{net, sync, task};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener as TokioTcpListener;
-use tokio::net::TcpStream as TokioTcpStream;
 use tokio::runtime::{Builder, Handle};
-use tokio::sync::{Mutex as TokioMutex, Semaphore};
+use tokio::sync::Semaphore;
 
 const DEFAULT_HTTP_STRESS_TASKS: usize = 300_000;
 const REQUESTS_PER_TASK: usize = 3;
@@ -61,7 +69,7 @@ impl HttpStressFutureSet {
 
 struct ProgressWatchdog {
     stop: Arc<(Mutex<bool>, Condvar)>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl ProgressWatchdog {
@@ -69,7 +77,7 @@ impl ProgressWatchdog {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_for_thread = stop.clone();
 
-        let thread = std::thread::Builder::new()
+        let thread = thread::Builder::new()
             .name(format!("executor stress watchdog: {label}"))
             .spawn(move || {
                 let mut last_progress = progress.load(Ordering::Acquire);
@@ -94,7 +102,7 @@ impl ProgressWatchdog {
 
                     let current_progress = progress.load(Ordering::Acquire);
                     if current_progress == last_progress {
-                        std::eprintln!(
+                        eprintln!(
                             "executor stress watchdog failed {label}: no progress for {:?}; progress counter stayed at {current_progress}",
                             WATCHDOG_INTERVAL
                         );
@@ -179,7 +187,7 @@ impl AsyncStartGate {
         let waiters = {
             let mut guard = self.waiters.lock().expect("async start gate waiters lock");
             self.open.store(true, Ordering::Release);
-            core::mem::take(&mut *guard)
+            take(&mut *guard)
         };
 
         for waker in waiters {
@@ -245,7 +253,7 @@ impl Future for YieldRounds {
 struct LocalHttpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    accept_task: tokio::task::JoinHandle<()>,
+    accept_task: task::JoinHandle<()>,
 }
 
 impl LocalHttpServer {
@@ -264,7 +272,7 @@ impl LocalHttpServer {
         let accept_task = {
             let _guard = tokio.enter();
             let listener =
-                TokioTcpListener::from_std(listener).expect("convert executor stress listener");
+                net::TcpListener::from_std(listener).expect("convert executor stress listener");
             tokio.spawn(run_http_server(listener, stop_for_task, progress))
         };
 
@@ -289,7 +297,7 @@ impl Drop for LocalHttpServer {
 }
 
 async fn run_http_server(
-    listener: TokioTcpListener,
+    listener: net::TcpListener,
     stop: Arc<AtomicBool>,
     progress: Arc<AtomicUsize>,
 ) {
@@ -305,7 +313,7 @@ async fn run_http_server(
     }
 }
 
-async fn handle_http_connection(mut stream: TokioTcpStream, progress: Arc<AtomicUsize>) {
+async fn handle_http_connection(mut stream: net::TcpStream, progress: Arc<AtomicUsize>) {
     loop {
         let Some((task_id, round)) = read_http_request(&mut stream).await else {
             return;
@@ -328,7 +336,7 @@ async fn handle_http_connection(mut stream: TokioTcpStream, progress: Arc<Atomic
     }
 }
 
-async fn read_http_request(stream: &mut TokioTcpStream) -> Option<(usize, usize)> {
+async fn read_http_request(stream: &mut net::TcpStream) -> Option<(usize, usize)> {
     let mut request = Vec::with_capacity(1024);
     let mut buf = [0u8; 512];
 
@@ -347,7 +355,7 @@ async fn read_http_request(stream: &mut TokioTcpStream) -> Option<(usize, usize)
         }
     }
 
-    let request = core::str::from_utf8(&request).unwrap_or("");
+    let request = from_utf8(&request).unwrap_or("");
     let path = request
         .lines()
         .next()
@@ -381,7 +389,7 @@ async fn http_get_value(
     task_id: usize,
     round: usize,
     permits: Arc<Semaphore>,
-    connections: Arc<TokioMutex<Vec<TokioTcpStream>>>,
+    connections: Arc<sync::Mutex<Vec<net::TcpStream>>>,
     progress: Arc<AtomicUsize>,
 ) -> u64 {
     let _permit = permits
@@ -392,7 +400,7 @@ async fn http_get_value(
 
     let mut stream = match connections.lock().await.pop() {
         Some(stream) => stream,
-        None => TokioTcpStream::connect(addr)
+        None => net::TcpStream::connect(addr)
             .await
             .expect("connect executor stress HTTP server"),
     };
@@ -410,14 +418,14 @@ async fn http_get_value(
     progress.fetch_add(1, Ordering::AcqRel);
     connections.lock().await.push(stream);
 
-    let body = core::str::from_utf8(&body).expect("executor stress HTTP response body not UTF-8");
+    let body = from_utf8(&body).expect("executor stress HTTP response body not UTF-8");
 
     body.trim()
         .parse()
         .expect("executor stress HTTP response body not u64")
 }
 
-async fn read_http_body(stream: &mut TokioTcpStream) -> Vec<u8> {
+async fn read_http_body(stream: &mut net::TcpStream) -> Vec<u8> {
     let mut response = Vec::with_capacity(256);
     let mut buf = [0u8; 256];
     let header_end = loop {
@@ -436,7 +444,7 @@ async fn read_http_body(stream: &mut TokioTcpStream) -> Vec<u8> {
         }
     };
 
-    let headers = core::str::from_utf8(&response[..header_end])
+    let headers = from_utf8(&response[..header_end])
         .expect("executor stress HTTP response headers not UTF-8");
     let content_length = headers
         .lines()
@@ -469,7 +477,7 @@ async fn run_executor_http_task(
     tokio: Handle,
     addr: SocketAddr,
     permits: Arc<Semaphore>,
-    connections: Arc<TokioMutex<Vec<TokioTcpStream>>>,
+    connections: Arc<sync::Mutex<Vec<net::TcpStream>>>,
     progress: Arc<AtomicUsize>,
 ) -> u64 {
     progress.fetch_add(1, Ordering::AcqRel);
@@ -508,15 +516,15 @@ async fn run_executor_http_task(
 }
 
 fn stress_task_total() -> usize {
-    std::env::var("KERNEL_EXECUTOR_HTTP_STRESS_TASKS")
+    var("KERNEL_EXECUTOR_HTTP_STRESS_TASKS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_HTTP_STRESS_TASKS)
 }
 
 fn stress_network_concurrency() -> usize {
-    let default = super::support::test_shard_count() * NETWORK_CONCURRENCY_PER_SHARD;
-    std::env::var("KERNEL_EXECUTOR_HTTP_STRESS_CONCURRENCY")
+    let default = test_shard_count() * NETWORK_CONCURRENCY_PER_SHARD;
+    var("KERNEL_EXECUTOR_HTTP_STRESS_CONCURRENCY")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
@@ -594,21 +602,21 @@ where
 }
 
 fn run_saturated_executor_http_test(future_set: HttpStressFutureSet) {
-    let _guard = super::support::global_runtime_lock();
-    super::support::init_threaded_runtime();
+    let _guard = global_runtime_lock();
+    init_threaded_runtime();
 
     let task_count = stress_task_total();
     let progress = Arc::new(AtomicUsize::new(0));
     let tokio = Arc::new(
         Builder::new_multi_thread()
-            .worker_threads(super::support::test_shard_count().max(2))
+            .worker_threads(test_shard_count().max(2))
             .enable_io()
             .build()
             .expect("build executor stress Tokio runtime"),
     );
     let server = LocalHttpServer::start(tokio.handle(), progress.clone());
     let permits = Arc::new(Semaphore::new(stress_network_concurrency()));
-    let connections = Arc::new(TokioMutex::new(Vec::with_capacity(
+    let connections = Arc::new(sync::Mutex::new(Vec::with_capacity(
         stress_network_concurrency(),
     )));
     let gate = Arc::new(AsyncStartGate::new());
@@ -633,13 +641,13 @@ fn run_saturated_executor_http_test(future_set: HttpStressFutureSet) {
                 assert_future_exceeds_joinable_inline_storage(&future);
                 saw_large = true;
             }
-            handles.push(spawn::<crate::test_support::TestExecutorPlatform, _, _>(future));
+            handles.push(spawn_join_owned::<TestExecutorPlatform, _, _>(future));
         } else {
             if !saw_inline {
                 assert_future_fits_joinable_inline_storage(&future);
                 saw_inline = true;
             }
-            handles.push(spawn::<crate::test_support::TestExecutorPlatform, _, _>(future));
+            handles.push(spawn_join_owned::<TestExecutorPlatform, _, _>(future));
         }
 
         progress.fetch_add(1, Ordering::AcqRel);
@@ -648,14 +656,14 @@ fn run_saturated_executor_http_test(future_set: HttpStressFutureSet) {
     assert_eq!(saw_inline, future_set.expects_inline());
     assert_eq!(saw_large, future_set.expects_large());
 
-    super::support::wait_until(Duration::from_secs(60), || {
+    wait_until(Duration::from_secs(60), || {
         gate.parked_count() == task_count
     });
     gate.open();
     progress.fetch_add(1, Ordering::AcqRel);
 
     let watchdog = ProgressWatchdog::start(future_set.label(), progress.clone());
-    let results = block_on::<crate::test_support::TestExecutorPlatform, _>(async {
+    let results = block_on::<TestExecutorPlatform, _>(async {
         JoinAll::new(handles).await
     });
     drop(watchdog);

@@ -1,8 +1,9 @@
 use acpi::sdt::madt::{Madt, MadtEntry};
-use device_tree::{DeviceTree, Node};
-
+use core::slice::from_raw_parts;
 use crate::machine::machine_info;
 use crate::util::boot_info;
+use device_tree::{DeviceTree, Node};
+use kernel_types::fdt::FdtHeader;
 
 #[derive(Clone, Copy)]
 pub(super) struct GicDescription {
@@ -79,9 +80,9 @@ fn discover_gicv3_acpi() -> Option<GicDescription> {
 
 fn discover_gicv3_fdt() -> Option<GicDescription> {
     let header = boot_info().fdt_header.into_option()?;
-    let header = unsafe { &*header.cast::<kernel_types::fdt::FdtHeader>() };
+    let header = unsafe { &*header.cast::<FdtHeader>() };
     let blob = unsafe {
-        core::slice::from_raw_parts(
+        from_raw_parts(
             header as *const _ as *const u8,
             header.total_size() as usize,
         )

@@ -1,31 +1,41 @@
-use crate::platform::ExecutorPlatform;
-use crate::thread_state::BlockOnThreadState;
-use alloc::{boxed::Box, collections::VecDeque, sync::Arc, task::Wake, vec::Vec};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use alloc::task::Wake;
+use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::future::Future;
-use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::hint::{cold_path, spin_loop};
+use core::marker::{PhantomData, PhantomPinned};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 use core::pin::Pin;
+use core::ptr::{drop_in_place, with_exposed_provenance_mut};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use crossbeam_queue::ArrayQueue;
-#[cfg(not(any(loom, feature = "loom")))]
-use futures_core::task::__internal::AtomicWaker;
-pub use kernel_sync::completion::TaskOutcome;
-use kernel_sync::completion::{CompletionPermit, TaskCompletion, TaskToken};
-#[cfg(any(loom, feature = "loom"))]
-use loom::future::AtomicWaker;
-
-pub use super::blocking::{BlockingJoin, spawn_blocking, spawn_blocking_many};
-
+use crate::cancellation::TaskCancellationGuard;
 use crate::future_allocation::FutureAllocation;
-use crate::global_async::GlobalAsyncExecutor;
-use crate::platform::{Job, with_executor_local};
+use crate::global_async::{ExecutorDomain, ExecutorDomainId, GlobalAsyncExecutor};
+use crate::platform::{
+    ExecutorPlatform, ExecutorSuspendGuard, ExecutorThreadLocal, Job, current_executor_context,
+    with_executor_local,
+};
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
+use crate::thread_state::BlockOnThreadState;
+use crossbeam_queue::ArrayQueue;
+use kernel_sync::completion::{CompletionPermit, TaskCompletion, TaskToken};
+use super::slab::ptr::{decode_slab_task_ptr, enqueue_slab_task};
 use super::slab::slot::{RESULT_ABANDONED, RESULT_CLAIMED, TaskSlot};
 use super::slab::task_slab::{SlotHandle, TaskTable, get_task_table};
+#[cfg(any(loom, feature = "loom"))]
+use loom::lazy_static;
+#[cfg(any(loom, feature = "loom"))]
+use loom::future::AtomicWaker;
+#[cfg(not(any(loom, feature = "loom")))]
+use futures_core::task::__internal::AtomicWaker;
+
+pub use kernel_sync::completion::TaskOutcome;
+pub use super::blocking::{BlockingJoin, spawn_blocking, spawn_blocking_many};
 
 pub(crate) fn submit_blocking<E: ExecutorPlatform>(trampoline: extern "C" fn(usize), ctx: usize) {
     E::submit_blocking(Job {
@@ -39,12 +49,12 @@ pub(crate) fn submit_blocking_many<E: ExecutorPlatform>(jobs: &[Job]) {
 }
 
 pub fn yield_now<E: ExecutorPlatform>() {
-    let _suspend = crate::platform::ExecutorSuspendGuard::<E>::enter();
+    let _suspend = ExecutorSuspendGuard::<E>::enter();
     E::yield_now();
 }
 
 pub extern "C" fn try_steal_blocking_one<E: ExecutorPlatform>() -> bool {
-    let _suspend = crate::platform::ExecutorSuspendGuard::<E>::enter();
+    let _suspend = ExecutorSuspendGuard::<E>::enter();
     E::try_steal_blocking_one()
 }
 
@@ -98,13 +108,13 @@ pub(crate) fn drain_retired_block_on_states<E: ExecutorPlatform>() {
     if !has_retired_block_on_states::<E>() {
         return;
     }
-    core::hint::cold_path();
+    cold_path();
     let mut retired = GlobalAsyncExecutor::<E>::global()
         .retired_block_on_states
         .swap(0, Ordering::Acquire);
     while retired != 0 {
         let state = unsafe {
-            Box::from_raw(core::ptr::with_exposed_provenance_mut::<BlockOnWakeState>(
+            Box::from_raw(with_exposed_provenance_mut::<BlockOnWakeState>(
                 retired,
             ))
         };
@@ -184,7 +194,7 @@ pub fn block_on<E: ExecutorPlatform, F>(future: F) -> F::Output
 where
     F: Future,
 {
-    let _suspend = crate::platform::ExecutorSuspendGuard::<E>::enter();
+    let _suspend = ExecutorSuspendGuard::<E>::enter();
     let waker = block_on_waker::<E>(None);
     let ptr = waker.data().cast::<BlockOnWakeState>().cast_mut();
     let state = unsafe { &*ptr };
@@ -213,14 +223,14 @@ where
 
 pub struct JoinStorage<T> {
     output: UnsafeCell<MaybeUninit<TaskOutcome<T>>>,
-    _pin: core::marker::PhantomPinned,
+    _pin: PhantomPinned,
 }
 
 impl<T> JoinStorage<T> {
     pub const fn new() -> Self {
         Self {
             output: UnsafeCell::new(MaybeUninit::uninit()),
-            _pin: core::marker::PhantomPinned,
+            _pin: PhantomPinned,
         }
     }
 
@@ -262,7 +272,7 @@ where
 #[inline(always)]
 fn reserve_future<E: ExecutorPlatform, F>(
     slab: &'static TaskTable<E>,
-    local: &crate::platform::ExecutorThreadLocal<E>,
+    local: &ExecutorThreadLocal<E>,
     future: F,
     refs: u32,
     layout: Layout,
@@ -281,7 +291,7 @@ fn reserve_future<E: ExecutorPlatform, F>(
 }
 
 pub fn spawn_in_executor_domain<'a, E: ExecutorPlatform, F, T>(
-    domain: &crate::global_async::ExecutorDomain<E>,
+    domain: &ExecutorDomain<E>,
     storage: Pin<&'a mut JoinStorage<T>>,
     future: F,
 ) -> JoinHandle<'a, T, E>
@@ -397,7 +407,7 @@ impl<T: Send + 'static, E: ExecutorPlatform> Drop for JoinHandle<'_, T, E> {
                 }
                 if ptr == RESULT_CLAIMED {
                     while !slot.is_completed() {
-                        core::hint::spin_loop();
+                        spin_loop();
                     }
                     unsafe { (&*self.storage).drop_output() };
                     break;
@@ -455,7 +465,7 @@ where
 
 #[doc(hidden)]
 pub fn spawn_join_owned_in_executor_domain<E: ExecutorPlatform, F, T>(
-    domain: &crate::global_async::ExecutorDomain<E>,
+    domain: &ExecutorDomain<E>,
     future: F,
 ) -> OwnedJoinHandle<T, E>
 where
@@ -470,8 +480,8 @@ where
     let handle = with_executor_local::<E, _>(|local| {
         let slab = executor.task_table.get().expect("task table not initialized");
         let layout = Layout::from_size_align(
-            core::mem::size_of::<F>().max(core::mem::size_of::<JoinStorage<T>>()),
-            core::mem::align_of::<F>().max(core::mem::align_of::<JoinStorage<T>>()),
+            size_of::<F>().max(size_of::<JoinStorage<T>>()),
+            align_of::<F>().max(align_of::<JoinStorage<T>>()),
         ).expect("owned task layout overflow");
         let (allocation, slot_handle, slot) =
             reserve_future::<E, _>(slab, local, future, 3, layout.pad_to_align());
@@ -505,7 +515,7 @@ where
 }
 
 pub fn spawn_detached_in_executor_domain<E: ExecutorPlatform, F>(
-    domain: &crate::global_async::ExecutorDomain<E>,
+    domain: &ExecutorDomain<E>,
     future: F,
 ) where
     F: Future<Output = ()> + Send + 'static,
@@ -529,7 +539,7 @@ pub fn spawn_detached_in_executor_domain<E: ExecutorPlatform, F>(
 
 unsafe fn release_unpublished_future<F>(allocation: FutureAllocation) {
     unsafe {
-        core::ptr::drop_in_place(allocation.ptr.as_ptr().cast::<F>());
+        drop_in_place(allocation.ptr.as_ptr().cast::<F>());
         allocation.release();
     }
 }
@@ -563,7 +573,7 @@ static RETIRED_JOIN_WAKERS: RetiredJoinWakers = RetiredJoinWakers {
 };
 
 #[cfg(any(loom, feature = "loom"))]
-loom::lazy_static! {
+lazy_static! {
     static ref RETIRED_JOIN_WAKERS: RetiredJoinWakers = RetiredJoinWakers {
         pending: AtomicBool::new(false),
         entries: Mutex::new(VecDeque::new()),
@@ -806,7 +816,7 @@ pub enum SpawnToPortError {
 }
 
 pub fn try_spawn_to_port_in_executor_domain<E: ExecutorPlatform, F, P, T>(
-    domain: &crate::global_async::ExecutorDomain<E>,
+    domain: &ExecutorDomain<E>,
     make_future: impl FnOnce() -> F,
     completion_key: u64,
     permit: P,
@@ -823,8 +833,8 @@ where
     }
     let executor = GlobalAsyncExecutor::<E>::global();
     let allocation = FutureAllocation::allocate(
-        core::mem::size_of::<PortFuture<F, P, T>>(),
-        core::mem::align_of::<PortFuture<F, P, T>>(),
+        size_of::<PortFuture<F, P, T>>(),
+        align_of::<PortFuture<F, P, T>>(),
     )
     .ok_or(SpawnToPortError::FutureAllocationFailed)?;
     unsafe {
@@ -845,7 +855,7 @@ where
     };
     let token = TaskToken::from_raw(handle.encoded_ptr()).expect("invalid reserved task token");
     unsafe { (*allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>()).token = token.raw() };
-    unsafe { slot.init_detached::<PortFuture<F, P, T>>(crate::global_async::ExecutorDomainId::from_raw(0), allocation) };
+    unsafe { slot.init_detached::<PortFuture<F, P, T>>(ExecutorDomainId::from_raw(0), allocation) };
     on_spawn(token);
     with_executor_local::<E, _>(|local| {
         slot.domain_id.store(domain.id().raw(), Ordering::Release);
@@ -859,7 +869,7 @@ where
 }
 
 pub fn abort_task<E: ExecutorPlatform>(token: TaskToken) -> bool {
-    let Some((shard, local, generation)) = super::slab::ptr::decode_slab_task_ptr(token.raw())
+    let Some((shard, local, generation)) = decode_slab_task_ptr(token.raw())
     else {
         return false;
     };
@@ -871,21 +881,21 @@ pub fn abort_task<E: ExecutorPlatform>(token: TaskToken) -> bool {
         .get_slot(shard, local, generation)
         .is_some_and(|slot| slot.request_abort());
     if result {
-        super::slab::ptr::enqueue_slab_task::<E>(shard, local, generation);
+        enqueue_slab_task::<E>(shard, local, generation);
     }
     slab.decrement_ref::<false>(shard, local, generation);
     result
 }
 
-pub fn task_cancellation_guard<E: ExecutorPlatform>() -> crate::cancellation::TaskCancellationGuard {
-    let token = crate::platform::current_executor_context::<E>().map_or(0, |context| context.task_id);
-    if let Some((shard, local, generation)) = super::slab::ptr::decode_slab_task_ptr(token) {
+pub fn task_cancellation_guard<E: ExecutorPlatform>() -> TaskCancellationGuard {
+    let token = current_executor_context::<E>().map_or(0, |context| context.task_id);
+    if let Some((shard, local, generation)) = decode_slab_task_ptr(token) {
         let table = get_task_table::<E>();
         assert!(table.increment_ref(shard, local, generation));
         let slot = table.get_slot(shard, local, generation).expect("cancellation task missing");
         slot.cancellation_guards.fetch_add(1, Ordering::AcqRel);
     }
-    crate::cancellation::TaskCancellationGuard {
+    TaskCancellationGuard {
         token,
         cancelled: task_cancellation_requested::<E>,
         release: release_task_cancellation_guard::<E>,
@@ -893,7 +903,7 @@ pub fn task_cancellation_guard<E: ExecutorPlatform>() -> crate::cancellation::Ta
 }
 
 extern "C" fn task_cancellation_requested<E: ExecutorPlatform>(token: usize) -> bool {
-    let Some((shard, local, generation)) = super::slab::ptr::decode_slab_task_ptr(token) else {
+    let Some((shard, local, generation)) = decode_slab_task_ptr(token) else {
         return false;
     };
     get_task_table::<E>().get_slot(shard, local, generation)
@@ -901,7 +911,7 @@ extern "C" fn task_cancellation_requested<E: ExecutorPlatform>(token: usize) -> 
 }
 
 extern "C" fn release_task_cancellation_guard<E: ExecutorPlatform>(token: usize) {
-    let Some((shard, local, generation)) = super::slab::ptr::decode_slab_task_ptr(token) else {
+    let Some((shard, local, generation)) = decode_slab_task_ptr(token) else {
         return;
     };
     let table = get_task_table::<E>();
@@ -909,7 +919,7 @@ extern "C" fn release_task_cancellation_guard<E: ExecutorPlatform>(token: usize)
     let previous = slot.cancellation_guards.fetch_sub(1, Ordering::AcqRel);
     assert!(previous != 0);
     if previous == 1 && slot.cancellation_requested() {
-        super::slab::ptr::enqueue_slab_task::<E>(shard, local, generation);
+        enqueue_slab_task::<E>(shard, local, generation);
     }
     table.decrement_ref::<false>(shard, local, generation);
 }

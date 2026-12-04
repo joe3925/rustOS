@@ -1,11 +1,12 @@
+use crate::channels::mpmc::{RecvError, SendError, TryRecvError, mpmc_channel};
+use crate::test::support::{P, recv_timeout};
 use std::sync::Arc;
-
-use crate::channels::mpmc::{RecvError, SendError, TryRecvError};
-use crate::test::support::{recv_timeout, P};
+use std::sync::mpsc::channel;
+use std::thread::spawn;
 
 #[test]
 fn try_recv_send_recv_and_disconnect() {
-    let (sender, receiver) = crate::channels::mpmc::mpmc_channel::<P, i32>();
+    let (sender, receiver) = mpmc_channel::<P, i32>();
 
     assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
     sender.send(1).unwrap();
@@ -23,7 +24,7 @@ fn try_recv_send_recv_and_disconnect() {
 
 #[test]
 fn dropping_receiver_disconnects_senders() {
-    let (sender, receiver) = crate::channels::mpmc::mpmc_channel::<P, i32>();
+    let (sender, receiver) = mpmc_channel::<P, i32>();
 
     drop(receiver);
 
@@ -33,11 +34,11 @@ fn dropping_receiver_disconnects_senders() {
 
 #[test]
 fn blocking_recv_is_woken_by_send() {
-    let (sender, receiver) = crate::channels::mpmc::mpmc_channel::<P, usize>();
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (sender, receiver) = mpmc_channel::<P, usize>();
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
 
-    let handle = std::thread::spawn(move || {
+    let handle = spawn(move || {
         ready_tx.send(()).unwrap();
         done_tx.send(receiver.recv()).unwrap();
     });
@@ -51,14 +52,14 @@ fn blocking_recv_is_woken_by_send() {
 
 #[test]
 fn concurrent_producers_deliver_every_message() {
-    let (sender, receiver) = crate::channels::mpmc::mpmc_channel::<P, usize>();
+    let (sender, receiver) = mpmc_channel::<P, usize>();
     let producers = 4usize;
     let per_producer = 128usize;
     let mut handles = Vec::new();
 
     for producer in 0..producers {
         let sender = sender.clone();
-        handles.push(std::thread::spawn(move || {
+        handles.push(spawn(move || {
             for n in 0..per_producer {
                 sender.send(producer * per_producer + n).unwrap();
             }
@@ -84,17 +85,17 @@ fn concurrent_producers_deliver_every_message() {
 
 #[test]
 fn cloned_receivers_compete_without_duplicates() {
-    let (sender, receiver) = crate::channels::mpmc::mpmc_channel::<P, usize>();
+    let (sender, receiver) = mpmc_channel::<P, usize>();
     let receiver = Arc::new(receiver);
     let consumers = 4usize;
     let messages = 256usize;
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (out_tx, out_rx) = channel();
     let mut handles = Vec::new();
 
     for _ in 0..consumers {
         let receiver = receiver.as_ref().clone();
         let out_tx = out_tx.clone();
-        handles.push(std::thread::spawn(move || {
+        handles.push(spawn(move || {
             while let Ok(value) = receiver.recv() {
                 out_tx.send(value).unwrap();
             }

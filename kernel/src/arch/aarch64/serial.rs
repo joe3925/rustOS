@@ -1,10 +1,11 @@
-use crate::platform::ConsolePlatform;
+use core::hint::spin_loop;
+use core::mem::forget;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::platform::ConsolePlatform;
 use kernel_types::arch::PhysAddr;
-use crate::sync_platform::IrqSafeMutex;
 use kernel_types::memory::PhysicalMappingCache;
 use kernel_types::status::PageMapError;
-
 use super::platform::Aarch64Platform;
 
 const UART_BASE: usize = 0x0900_0000;
@@ -19,7 +20,6 @@ const UART_TX_FULL: u32 = 1 << 5;
 const META_PREFIX: &[u8] = b"\x1eRUSTOS_META ";
 
 static UART_VIRT_BASE: AtomicUsize = AtomicUsize::new(UART_BASE);
-static WRITE_LOCK: IrqSafeMutex<()> = IrqSafeMutex::new(());
 
 #[inline]
 fn register(index: usize) -> *mut u32 {
@@ -41,8 +41,11 @@ fn try_write_byte_unlocked(byte: u8) -> bool {
 
 #[inline]
 fn write_byte_unlocked(byte: u8) {
-    while !try_write_byte_unlocked(byte) {
-        core::hint::spin_loop();
+    for _ in 0..100_000 {
+        if try_write_byte_unlocked(byte) {
+            return;
+        }
+        spin_loop();
     }
 }
 
@@ -50,19 +53,6 @@ fn write_bytes_unlocked(bytes: &[u8]) {
     for &byte in bytes {
         write_byte_unlocked(byte);
     }
-}
-
-pub(crate) fn write_byte(byte: u8) {
-    let _guard = WRITE_LOCK.lock();
-    write_byte_unlocked(byte);
-}
-
-pub(crate) fn try_write_byte(byte: u8) -> bool {
-    let Some(_guard) = WRITE_LOCK.try_lock() else {
-        return false;
-    };
-
-    try_write_byte_unlocked(byte)
 }
 
 pub(crate) fn try_read_byte() -> Option<u8> {
@@ -73,50 +63,46 @@ pub(crate) fn try_read_byte() -> Option<u8> {
     }
 }
 
-pub(crate) fn write_metadata_bytes(bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
-    }
-
-    let _guard = WRITE_LOCK.lock();
-
-    let mut start = 0;
-
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte != b'\n' {
-            continue;
+impl ConsolePlatform for Aarch64Platform {
+    fn serial_write_metadata_bytes(bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
         }
 
-        write_bytes_unlocked(META_PREFIX);
-        write_bytes_unlocked(&bytes[start..=index]);
+        let mut start = 0;
 
-        start = index + 1;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte != b'\n' {
+                continue;
+            }
+
+            write_bytes_unlocked(META_PREFIX);
+            write_bytes_unlocked(&bytes[start..=index]);
+
+            start = index + 1;
+        }
+
+        if start < bytes.len() {
+            write_bytes_unlocked(META_PREFIX);
+            write_bytes_unlocked(&bytes[start..]);
+        }
     }
 
-    if start < bytes.len() {
-        write_bytes_unlocked(META_PREFIX);
-        write_bytes_unlocked(&bytes[start..]);
-    }
-}
-
-impl ConsolePlatform for Aarch64Platform {
     fn init_early_serial_mapping() -> Result<(), PageMapError> {
-        let mapped = crate::memory::paging::mmio::map_physical_pages(
+        let mapped = map_physical_pages(
             PhysAddr::new(UART_BASE as u64),
             UART_MAPPING_SIZE,
             PhysicalMappingCache::Uncached,
         )?;
 
         UART_VIRT_BASE.store(mapped.address().as_u64() as usize, Ordering::Release);
-        core::mem::forget(mapped);
+        forget(mapped);
 
         Ok(())
     }
 
     fn serial_write_bytes(bytes: &[u8]) {
-        super::debug::poll_rx_once();
 
-        let _guard = WRITE_LOCK.lock();
         write_bytes_unlocked(bytes);
     }
 }

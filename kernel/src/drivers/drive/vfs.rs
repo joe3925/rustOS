@@ -1,16 +1,20 @@
-use crate::drivers::pnp::manager::PNP_MANAGER;
-use crate::error::error;
-use crate::println;
-use alloc::string::ToString;
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::format;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::marker::PhantomData;
+use core::str::from_utf8_unchecked;
 use core::sync::atomic::{AtomicU64, Ordering};
+use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::error::{error, error_with_message};
+use kernel_routing::IoRequest;
+use kernel_routing::io::send_down_stack;
 use kernel_sync::locks::{AsyncRwLock, AsyncRwLockReadGuard, AsyncRwLockWriteGuard};
 use kernel_types::error::{
     DriverErrorKind, ErrorKind, FileErrorKind, KernelError, ResultErrorContext,
 };
-use kernel_types::fs::{Path, *};
+use kernel_types::fs::{*, Path};
 use kernel_types::io::IoTarget;
 use kernel_types::request::{
     Fs, FsAppend, FsClose, FsCreate, FsDelete, FsFlush, FsGetInfo, FsOpen, FsOperation, FsPayload,
@@ -122,11 +126,11 @@ impl Vfs {
         if let Some(d) = user_path.symlink {
             let label_buf: [u8; 2] = [d as u8, b':'];
             // SAFETY: d is a validated ASCII drive letter, so [d, ':'] is valid UTF-8
-            let label_str = unsafe { core::str::from_utf8_unchecked(&label_buf) };
+            let label_str = unsafe { from_utf8_unchecked(&label_buf) };
             let symlink = match self.blocking_read(&self.label_map).get(label_str) {
                 Some(s) => s.clone(),
                 None => {
-                    alloc::format!("\\GLOBAL\\StorageDevices\\{}", d)
+                    format!("\\GLOBAL\\StorageDevices\\{}", d)
                 }
             };
             // Build the fs_path from components (without drive)
@@ -155,7 +159,7 @@ impl Vfs {
     ) -> Result<O::Result, KernelError>
     where
         O: FsOperation + 'data,
-        Fs<'data, O>: kernel_routing::IoRequest,
+        Fs<'data, O>: IoRequest,
     {
         let mut request_handle = Fs::<O> {
             payload: FsPayload {
@@ -169,18 +173,18 @@ impl Vfs {
             None => PNP_MANAGER
                 .resolve_targetio_from_symlink_ref(volume_symlink)
                 .ok_or_else(|| {
-                    crate::error::error_with_message(
+                    error_with_message(
                         DriverErrorKind::NoSuchDevice,
                         format_args!("filesystem target `{volume_symlink}` was not found"),
                     )
                 })?,
         };
-        kernel_routing::io::send_down_stack(target, &mut request_handle)
+        send_down_stack(target, &mut request_handle)
             .await
             .with_context(|| format!("forwarding filesystem request to `{volume_symlink}`"))?;
 
         request_handle.payload.result.take().ok_or_else(|| {
-            crate::error::error_with_message(
+            error_with_message(
                 DriverErrorKind::InvalidParameter,
                 format_args!("filesystem driver for `{volume_symlink}` completed without a result"),
             )
@@ -399,7 +403,7 @@ impl Vfs {
         let (destination_symlink, destination) = self.resolve_path(p.dst).map_err(error)?;
         if source_symlink != destination_symlink {
             return Ok(FsRenameResult {
-                error: Some(crate::error::error_with_message(
+                error: Some(error_with_message(
                     FileErrorKind::BadPath,
                     format_args!("cross-volume rename is not supported"),
                 )),

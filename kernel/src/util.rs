@@ -1,8 +1,20 @@
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-extern crate rand_xoshiro;
-
+use alloc::{format, vec};
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Arguments;
+use core::hint::spin_loop;
+use core::marker::PhantomData;
+use core::mem::size_of;
+use core::panic::PanicInfo;
+use core::str::from_utf8;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
+use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println, registry};
+use crate::arch::debug_transport::RX_CONTEXT_READY;
 use crate::benchmarking::BenchWindow;
-use crate::console::Screen;
+use crate::console::{Screen, panic_println};
 use crate::drivers::driver_install::install_prepacked_drivers;
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::executable::program::{PROGRAM_MANAGER, Program};
@@ -10,9 +22,8 @@ use crate::exports::EXPORTS;
 use crate::file_system::file_provider::{
     ProviderKind, initialize_bootstrap_provider, install_file_provider,
 };
-use crate::lazy_static;
+use crate::machine::{MACHINE_INFO, MachineInfo, machine_info};
 use crate::memory::dma::init_dma_manager;
-use crate::memory::heap::allocator::test_full_heap_parallel;
 use crate::memory::heap::heap::{enable_mimalloc, heap_capacity_bytes, init_heap};
 use crate::memory::paging::address_space::{
     init_kernel_address_space_root, kernel_address_space_root, switch_address_space_root,
@@ -24,33 +35,19 @@ use crate::memory::paging::map::unmap_kernel_reserved_range_unchecked;
 use crate::memory::paging::stack::StackSize;
 use crate::memory::paging::virt_tracker::KERNEL_RANGE_MANAGER;
 use crate::platform::{
-    ActivePlatform, ConsolePlatform, breakpoint, broadcast_panic_stop, calibrate_boot_timer,
+    ActivePlatform, CpuPlatform, breakpoint, broadcast_panic_stop, calibrate_boot_timer,
     current_cpu_id, current_is_in_interrupt, current_platform_cpu_id, cycle_counter,
-    disable_interrupts, enable_interrupts, enable_interrupts_and_halt, fatal_reset, halt,
+    disable_interrupts, enable_interrupts, enable_interrupts_and_halt, fatal_reset,
     init_boot_processor, init_current_cpu_local_state, init_early_serial_mapping,
     init_periodic_timer, processor_count, start_secondary_cpus,
 };
-use crate::profiling::backtrace::{self, Backtrace};
-use crate::registry::init as init_registry;
-use crate::scheduling::runtime::runtime::yield_now;
-use crate::scheduling::scheduler::{SCHEDULER, Scheduler, scheduler};
+use crate::profiling::backtrace::Backtrace;
+use crate::scheduling::runtime::runtime::{KernelExecutorPlatform, yield_now};
+use crate::scheduling::scheduler::{SCHEDULER, Scheduler, scheduler, start_reaper};
 use crate::scheduling::state::State;
 use crate::scheduling::task::Task;
 use crate::structs::stopwatch::Stopwatch;
-use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println};
-use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::{vec, vec::Vec};
-use core::cmp::max;
-use core::fmt::Write;
-use core::hint::spin_loop;
-use core::marker::PhantomData;
-use core::mem::size_of;
-use core::panic::PanicInfo;
-use core::str::from_utf8;
-use core::sync::atomic::AtomicU8;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use kernel_abi::FrameBuffer;
+use kernel_abi::{BootByteSlice, BootPackage, FrameBuffer, MAX_BOOT_PACKAGES};
 use kernel_executor::global_async::GlobalAsyncExecutor;
 use kernel_executor::runtime::runtime::spawn_detached;
 use kernel_types::arch::VirtAddr;
@@ -59,8 +56,11 @@ use kernel_types::fs::Path;
 use kernel_types::memory::{Module, PeInfo, PeSectionInfo};
 use rand_core::{RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
-use spin::rwlock::RwLock;
 use spin::{Mutex, Once};
+use spin::rwlock::RwLock;
+
+extern crate rand_xoshiro;
+
 pub(crate) static KERNEL_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub static CORE_LOCK: AtomicUsize = AtomicUsize::new(0);
 pub static INIT_LOCK: Mutex<usize> = Mutex::new(0);
@@ -69,7 +69,10 @@ pub static TOTAL_TIME: Once<Stopwatch> = Once::new();
 pub static PANIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_RUNTIME_READY: AtomicBool = AtomicBool::new(false);
 
-static PANIC_OWNER: Once<u32> = Once::new();
+static PANIC_OWNER: AtomicU64 = AtomicU64::new(u64::MAX);
+static PANIC_CPUS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
+static PANIC_CPUS_STOPPED: [AtomicU64; ActivePlatform::MAX_CPUS.div_ceil(64)] =
+    [const { AtomicU64::new(0) }; ActivePlatform::MAX_CPUS.div_ceil(64)];
 pub static PANIC_STATE: Once<State> = Once::new();
 const TLS_SELF_TEST_PENDING: u8 = 0;
 const TLS_SELF_TEST_PASS: u8 = 1;
@@ -104,9 +107,7 @@ pub unsafe fn init() {
         let _init_lock = INIT_LOCK.lock();
         init_heap();
         init_early_serial_mapping().expect("failed to map the early serial device");
-        crate::console::PRINT_QUEUE
-            .call_once(|| crossbeam_queue::ArrayQueue::new(crate::console::PRINT_QUEUE_SLOTS));
-        crate::machine::MACHINE_INFO.call_once(crate::machine::MachineInfo::discover);
+        MACHINE_INFO.call_once(MachineInfo::discover);
         Screen::clear_framebuffer();
         init_boot_processor();
 
@@ -115,7 +116,7 @@ pub unsafe fn init() {
         init_dma_manager();
         calibrate_boot_timer();
         TOTAL_TIME.call_once(Stopwatch::start);
-        let cpu_count = crate::machine::machine_info()
+        let cpu_count = machine_info()
             .cpu_topology()
             .processors
             .len();
@@ -123,6 +124,7 @@ pub unsafe fn init() {
         // The BSP owns CPU 0. Register it before APs can register their cores,
         // since scheduler core registration requires contiguous CPU IDs.
         scheduler().init_core(current_cpu_id());
+        PANIC_CPUS_EXPECTED.store(cpu_count.saturating_sub(1), Ordering::Relaxed);
         start_secondary_cpus()
             .unwrap_or_else(|error| panic!("secondary CPU startup failed: {:?}", error));
     }
@@ -130,7 +132,7 @@ pub unsafe fn init() {
     while CORE_LOCK.load(Ordering::SeqCst) != 0 {
         spin_loop();
     }
-    crate::arch::debug_transport::RX_CONTEXT_READY.store(true, Ordering::Release);
+    RX_CONTEXT_READY.store(true, Ordering::Release);
 
     init_periodic_timer();
     PANIC_RUNTIME_READY.store(true, Ordering::Release);
@@ -153,8 +155,8 @@ pub extern "C" fn kernel_main(ctx: usize) {
     enable_mimalloc();
     initialize_bootstrap_provider();
     reclaim_kernel_stub();
-    crate::scheduling::scheduler::start_reaper();
-    resize_bitmap_for_ram(boot_usable_bytes()).expect(&alloc::format!(
+    start_reaper();
+    resize_bitmap_for_ram(boot_usable_bytes()).expect(&format!(
         "Failed to resize phys frame bitmap to capacity {}",
         boot_usable_bytes()
     ));
@@ -184,7 +186,7 @@ pub extern "C" fn kernel_main(ctx: usize) {
     let _pid = PROGRAM_MANAGER.add_program(program);
 
     spawn_detached::<KernelExecutorPlatform, _>(async move {
-        init_registry().await.expect("Failed to init registry");
+        registry::init().await.expect("Failed to init registry");
         install_prepacked_drivers()
             .await
             .expect("failed to install prepacked drivers");
@@ -258,13 +260,17 @@ fn kernel_pe_info() -> PeInfo {
 }
 #[inline(never)]
 fn halt_loop() -> ! {
-    halt()
+    loop {
+        spin_loop();
+    }
 }
 
 fn current_cpu_owns_panic() -> bool {
-    let current_cpu = current_platform_cpu_id();
-    PANIC_OWNER.call_once(|| current_cpu);
-    PANIC_OWNER.get().is_some_and(|owner| *owner == current_cpu)
+    let current_cpu = u64::from(current_platform_cpu_id());
+    match PANIC_OWNER.compare_exchange(u64::MAX, current_cpu, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(owner) => owner == current_cpu,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -272,121 +278,90 @@ fn current_cpu_owns_panic() -> bool {
 pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
     #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
     unsafe {
+        disable_interrupts();
         if !PANIC_RUNTIME_READY.load(Ordering::Acquire) {
-            let mut writer = EarlyPanicWriter;
-            let _ = writeln!(writer, "=== EARLY KERNEL PANIC [{}] ===", mod_name);
-            let _ = writeln!(writer, "{}", info);
-            halt_loop()
+            if PANIC_ACTIVE.swap(true, Ordering::AcqRel) {
+                halt_loop();
+            }
+            panic_println!(serial_only, "\n=== EARLY KERNEL PANIC [{}] ===", mod_name);
+            panic_println!(serial_only, "{}", info);
+            halt_loop();
         }
 
-        if !current_cpu_owns_panic() {
-            halt_loop()
+        let owns_panic = current_cpu_owns_panic();
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[cfg_attr(irq_check, irq::trusted(unsafe))]
+            unsafe {
+                core::arch::asm!("mfence", options(nostack, preserves_flags));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[cfg_attr(irq_check, irq::trusted(unsafe))]
+            unsafe {
+                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            }
         }
 
-        if PANIC_ACTIVE.swap(true, Ordering::SeqCst) {
-            halt_loop()
+        if !owns_panic {
+            let cpu = current_cpu_id();
+            PANIC_CPUS_STOPPED[cpu / 64].fetch_or(1 << (cpu % 64), Ordering::Release);
+            halt_loop();
+        }
+
+        if PANIC_ACTIVE.swap(true, Ordering::AcqRel) {
+            halt_loop();
         }
 
         let panic_in_interrupt = current_is_in_interrupt();
         let panic_scheduler_cpu = current_cpu_id();
-
-        disable_interrupts();
-        let panic_task = scheduler().try_get_current_task(panic_scheduler_cpu);
-        unsafe {
-            switch_address_space_root(kernel_address_space_root());
+        let stop_wait = Stopwatch::start();
+        broadcast_panic_stop();
+        while PANIC_CPUS_STOPPED.iter()
+            .map(|word| word.load(Ordering::Acquire).count_ones() as usize)
+            .sum::<usize>() != PANIC_CPUS_EXPECTED.load(Ordering::Relaxed)
+        {
+            if stop_wait.elapsed() >= Duration::from_secs(1) {
+                panic_println!(serial_only, "\n=== KERNEL PANIC [{}] ===", mod_name);
+                panic_println!(serial_only, "Timed out waiting for CPUs to stop");
+                panic_println!(serial_only, "{}", info);
+                halt_loop();
+            }
+            spin_loop();
         }
+        KERNEL_INITIALIZED.store(false, Ordering::SeqCst);
+        panic_println!("\n=== KERNEL PANIC [{}] ===", mod_name);
+        panic_println!("is in interrupt: {:#?}", panic_in_interrupt);
+        panic_println!("{}", info);
+
+        let panic_task = scheduler().try_get_current_task(panic_scheduler_cpu);
+        switch_address_space_root(kernel_address_space_root());
         let backtrace = if let Some(state) = PANIC_STATE.get() {
             Backtrace::from_state(state, panic_task.as_deref())
         } else {
             Backtrace::capture_with_task(panic_task.as_deref())
         };
-        println!("Panic-site backtrace status: {:?}", backtrace.status());
-        println!("Panic-site backtrace:");
+        panic_println!("Panic-site backtrace status: {:?}", backtrace.status());
+        panic_println!("Panic-site backtrace:");
         for trace in backtrace.iter() {
-            println!("{:#X}", trace.instruction_pointer().as_u64());
+            panic_println!("{:#X}", trace.instruction_pointer().as_u64());
         }
-        crate::KERNEL_INITIALIZED.store(false, Ordering::SeqCst);
-
-        println!("=== KERNEL PANIC [{}] ===", mod_name);
-        println!("is in interrupt: {:#?}", panic_in_interrupt);
-        println!("{}", info);
-        println!("Panic-site backtrace:");
-        for trace in backtrace.iter() {
-            println!("{:#X}", trace.instruction_pointer().as_u64())
-        }
-        // let dump = dump_scheduler();
-        // println!("--- Running tasks at panic ---");
-        // for (cpu_id, slot) in dump.current_tasks.iter().enumerate().take(dump.num_cores) {
-        //     if let Some(task) = slot {
-        //         let name = unsafe { task_name_panic(task) };
-        //         println!(
-        //             "  CPU {}: \"{}\" (id={})",
-        //             cpu_id,
-        //             name,
-        //             task.id.load(Ordering::Relaxed)
-        //         );
-        //     } else {
-        //         println!("  CPU {}: <idle>", cpu_id);
-        //     }
-        // }
-        // println!("--- Tasks in run queue and ipi queue ---");
-        // for (cpu_id, queue) in dump.run_queues.iter().enumerate().take(dump.num_cores) {
-        //     let some_count = queue.tasks.iter().filter(|task| task.is_some()).count();
-        //     println!(
-        //         "  CPU {}: run_queue={} (captured={}, total_before_drain={})",
-        //         cpu_id, some_count, queue.captured, queue.total_before_drain
-        //     );
-        // }
-
-        // for (cpu_id, queue) in dump.ipi_queues.iter().enumerate().take(dump.num_cores) {
-        //     let some_count = queue.tasks.iter().filter(|task| task.is_some()).count();
-        //     println!(
-        //         "  CPU {}: ipi_queue={} (captured={}, total_before_drain={})",
-        //         cpu_id, some_count, queue.captured, queue.total_before_drain
-        //     );
-        // }
-        // for (cpu_id, task) in dump.current_tasks.iter().enumerate().take(dump.num_cores) {
-        //     match task {
-        //         Some(task) => {
-        //             let stack_size = task.stack_size.load(Ordering::Acquire);
-        //             let guard_page = task.guard_page.load(Ordering::Acquire);
-
-        //             println!(
-        //                 "  CPU {}: current_task stack_size={} guard_page={:#x}",
-        //                 cpu_id, stack_size, guard_page
-        //             );
-        //         }
-        //         None => {
-        //             println!("  CPU {}: current_task=None", cpu_id);
-        //         }
-        //     }
-        // }
-        broadcast_panic_stop();
-
-        halt_loop()
+        halt_loop();
     }
 }
 
-struct EarlyPanicWriter;
-
-impl Write for EarlyPanicWriter {
-    fn write_str(&mut self, value: &str) -> core::fmt::Result {
-        <ActivePlatform as ConsolePlatform>::serial_write_bytes(value.as_bytes());
-        Ok(())
-    }
-}
 #[macro_export]
 macro_rules! panic_exception {
     ($state:expr, $($message:tt)*) => {
-        exception_panic(format!($($message)*), $state)
+        $crate::util::exception_panic(core::format_args!($($message)*), $state)
     };
 }
-pub fn exception_panic(message: String, state: &State) -> ! {
-    if !current_cpu_owns_panic() {
-        halt_loop()
-    }
 
-    PANIC_STATE.call_once(|| *state);
+pub fn exception_panic(message: Arguments<'_>, state: &State) -> ! {
+    if PANIC_RUNTIME_READY.load(Ordering::Acquire) && current_cpu_owns_panic() {
+        PANIC_STATE.call_once(|| *state);
+    }
     panic!("{}", message)
 }
 
@@ -512,10 +487,6 @@ pub struct BootPkg {
 }
 
 pub fn take_boot_packages() -> Vec<BootPkg> {
-    use alloc::collections::BTreeSet;
-    use alloc::string::String;
-    use core::mem::size_of;
-    use kernel_abi::MAX_BOOT_PACKAGES;
 
     let boot = boot_info();
     let packages = &boot.boot_packages;
@@ -526,7 +497,7 @@ pub fn take_boot_packages() -> Vec<BootPkg> {
         packages.as_ptr() as usize,
         packages
             .len()
-            .saturating_mul(size_of::<kernel_abi::BootPackage>()),
+            .saturating_mul(size_of::<BootPackage>()),
         boot.stub_base,
         boot.stub_size,
         "boot package table",
@@ -564,7 +535,7 @@ pub fn take_boot_packages() -> Vec<BootPkg> {
 }
 
 fn copy_stub_bytes(
-    bytes: &kernel_abi::BootByteSlice,
+    bytes: &BootByteSlice,
     stub_base: u64,
     stub_size: u64,
     what: &str,

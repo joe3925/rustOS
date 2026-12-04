@@ -1,6 +1,7 @@
+use core::fmt::Debug;
+use core::future::Future;
 use kernel_api::async_ffi::AbiFuture;
-use kernel_api::kernel_types::dma::{IoBufferBacking, IoBufferError};
-use kernel_api::kernel_types::dma::{FromDevice, IoBuffer};
+use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferBacking, IoBufferError};
 use kernel_api::request::{Read, Write};
 
 #[derive(Debug, Clone, Copy)]
@@ -93,7 +94,7 @@ impl<E: Clone> Clone for CacheError<E> {
 }
 
 pub trait VolumeCacheBackend: Send + Sync + 'static {
-    type Error: Send + Sync + core::fmt::Debug + 'static;
+    type Error: Send + Sync + Debug + 'static;
 
     /// Exclusive byte limit for requests to this volume.
     fn volume_len(&self) -> u64;
@@ -108,14 +109,14 @@ pub trait VolumeCacheBackend: Send + Sync + 'static {
         lba: u64,
         blocks: usize,
         buffer: IoBuffer<'buffer, 'buffer, FromDevice>,
-    ) -> impl core::future::Future<Output = Result<usize, Self::Error>> + Send;
+    ) -> impl Future<Output = Result<usize, Self::Error>> + Send;
 
     fn write_request<'a, 'req, 'data>(
         &'a self,
         req: &'a mut Write<'data>,
     ) -> AbiFuture<Result<(), Self::Error>>;
 
-    fn flush_device<'a>(&'a self) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send + 'a;
+    fn flush_device<'a>(&'a self) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
 
     fn dma_map_cache(&self, backing: &mut IoBufferBacking) -> AbiFuture<Result<(), Self::Error>>;
 }

@@ -1,24 +1,28 @@
-use crate::blk::{SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT};
+use alloc::format;
+use alloc::sync::Arc;
+use core::future::poll_fn;
+use core::hint::{cold_path, unlikely};
+use core::task::Poll;
+use crate::{check_blk_status, drain_queue_completions, map_request_buffer, wait_completion_hybrid};
+use crate::blk::{
+    BLK_MAX_DATA_SEGMENTS_PER_REQUEST, SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+};
 use crate::dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
 use crate::outstanding::{
     PendingBlockOp, PendingOpBatch, PendingOpLease, PendingOpPool, SubmittedCompletion,
     SubmittedCompletionBatch, VIRTIO_QUEUE_BATCH_LIMIT,
 };
-use crate::{
-    check_blk_status, drain_queue_completions, map_request_buffer, wait_completion_hybrid,
-};
-use alloc::sync::Arc;
-use core::hint::{cold_path, unlikely};
+use crate::virtqueue::Virtqueue;
+use kernel_api::request_handler;
 use kernel_api::device::DeviceObject;
-use kernel_api::kernel_types::dma::IoBufferAccess;
 use kernel_api::error::{
     DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
-use kernel_api::kernel_types::dma::IoBufferDmaSegment;
+use kernel_api::kernel_types::dma::{IoBufferAccess, IoBufferDmaSegment};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceFlush, DeviceRead, DeviceWrite};
 use kernel_api::pnp::DriverStep;
 use kernel_api::request::{DeviceControl, Flush, Read, Write};
-use kernel_api::request_handler;
+use kernel_api::runtime::task_cancellation_guard;
 
 pub(crate) struct VirtioPdoIo;
 
@@ -27,7 +31,7 @@ impl DeviceRead for VirtioPdoIo {
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
         req: &'b mut Read<'data>,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
+    ) -> Result<DriverStep, KernelError> {
         virtio_pdo_read_impl(pdo, req).await
     }
 }
@@ -37,7 +41,7 @@ impl DeviceWrite for VirtioPdoIo {
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
         req: &'b mut Write<'data>,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
+    ) -> Result<DriverStep, KernelError> {
         virtio_pdo_write_impl(pdo, req).await
     }
 }
@@ -47,7 +51,7 @@ impl DeviceFlush for VirtioPdoIo {
     async fn handler<'req, 'b>(
         pdo: &Arc<DeviceObject>,
         req: &'b mut Flush,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
+    ) -> Result<DriverStep, KernelError> {
         virtio_pdo_flush_impl(pdo, req).await
     }
 }
@@ -57,9 +61,9 @@ impl DeviceControlHandler for VirtioPdoIo {
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
         req: &'b mut DeviceControl<'data>,
-    ) -> Result<DriverStep, kernel_api::error::KernelError> {
-        Err(kernel_api::error::error(
-            kernel_api::error::DriverErrorKind::NotImplemented,
+    ) -> Result<DriverStep, KernelError> {
+        Err(error(
+            DriverErrorKind::NotImplemented,
         ))
         //virtio_pdo_ioctl_impl(pdo, req).await
     }
@@ -176,7 +180,7 @@ fn next_indirect_chunk_len(
             continue;
         }
 
-        if desc_count == crate::blk::BLK_MAX_DATA_SEGMENTS_PER_REQUEST {
+        if desc_count == BLK_MAX_DATA_SEGMENTS_PER_REQUEST {
             break;
         }
 
@@ -256,20 +260,20 @@ impl PendingBlockCursor {
 }
 
 #[inline]
-fn notify_queue(inner: &DevExtInner, vq: &crate::virtqueue::Virtqueue) {
+fn notify_queue(inner: &DevExtInner, vq: &Virtqueue) {
     unsafe { vq.notify(inner.notify_base, inner.notify_off_multiplier) };
 }
 
 async fn yield_once() {
     let mut done = false;
 
-    core::future::poll_fn(|cx| {
+    poll_fn(|cx| {
         if done {
-            core::task::Poll::Ready(())
+            Poll::Ready(())
         } else {
             done = true;
             cx.waker().wake_by_ref();
-            core::task::Poll::Pending
+            Poll::Pending
         }
     })
     .await;
@@ -340,7 +344,7 @@ where
     }
 
     let mut cursor = PendingBlockCursor::new(ops);
-    let cancellation = kernel_api::runtime::task_cancellation_guard();
+    let cancellation = task_cancellation_guard();
 
     while !cursor.done(ops) {
         if cancellation.is_cancelled() {
@@ -424,7 +428,7 @@ where
                         }
 
                         return Err(error(status)).with_context(|| {
-                                alloc::format!(
+                                format!(
                                     "building virtio-blk {operation} descriptors at sector {} for {} bytes",
                                     cursor.sector,
                                     remaining
@@ -520,7 +524,7 @@ fn validate_common_block_io(offset: u64, len: usize) -> Result<(), DriverErrorKi
 pub(crate) async fn virtio_pdo_read_impl<'req, 'data, 'b>(
     pdo: &Arc<DeviceObject>,
     req: &'b mut Read<'data>,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let (parent, inner) = match get_parent_inner(pdo) {
         Ok(v) => v,
         Err(status) => {
@@ -556,7 +560,7 @@ pub(crate) async fn virtio_pdo_read_impl<'req, 'data, 'b>(
             match validate_common_block_io(offset, len) {
                 Ok(()) => {}
                 Err(error_kind) => {
-                    return Err(error(error_kind).with_context(alloc::format!(
+                    return Err(error(error_kind).with_context(format!(
                         "validating virtio-blk read at offset {offset} with length {len}: offset and length must be 512-byte aligned"
                     )));
                 }
@@ -567,7 +571,7 @@ pub(crate) async fn virtio_pdo_read_impl<'req, 'data, 'b>(
                 Some(_) | None => {
                     cold_path();
                     return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        alloc::format!(
+                        format!(
                             "virtio-blk read at offset {offset} requested {len} bytes without a sufficiently large buffer"
                         ),
                     ));
@@ -602,7 +606,7 @@ pub(crate) async fn virtio_pdo_read_impl<'req, 'data, 'b>(
                 None => {
                     cold_path();
                     return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        alloc::format!(
+                        format!(
                             "virtio-blk read buffer disappeared at offset {offset} with length {len}"
                         ),
                     ));
@@ -613,7 +617,7 @@ pub(crate) async fn virtio_pdo_read_impl<'req, 'data, 'b>(
                 Ok(buffer) => buffer,
                 Err(error_kind) => {
                     cold_path();
-                    return Err(error(error_kind).with_context(alloc::format!(
+                    return Err(error(error_kind).with_context(format!(
                         "DMA-mapping virtio-blk read at offset {offset} with length {len}"
                     )));
                 }
@@ -641,7 +645,7 @@ pub(crate) async fn virtio_pdo_read_impl<'req, 'data, 'b>(
 pub(crate) async fn virtio_pdo_write_impl<'req, 'data, 'b>(
     pdo: &Arc<DeviceObject>,
     req: &'b mut Write<'data>,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     let (parent, inner) = match get_parent_inner(pdo) {
         Ok(v) => v,
         Err(status) => {
@@ -684,7 +688,7 @@ pub(crate) async fn virtio_pdo_write_impl<'req, 'data, 'b>(
             match validate_common_block_io(offset, len) {
                 Ok(()) => {}
                 Err(error_kind) => {
-                    return Err(error(error_kind).with_context(alloc::format!(
+                    return Err(error(error_kind).with_context(format!(
                         "validating virtio-blk write at offset {offset} with length {len}: offset and length must be 512-byte aligned"
                     )));
                 }
@@ -695,7 +699,7 @@ pub(crate) async fn virtio_pdo_write_impl<'req, 'data, 'b>(
                 Some(_) | None => {
                     cold_path();
                     return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        alloc::format!(
+                        format!(
                             "virtio-blk write at offset {offset} requested {len} bytes without a sufficiently large buffer"
                         ),
                     ));
@@ -730,7 +734,7 @@ pub(crate) async fn virtio_pdo_write_impl<'req, 'data, 'b>(
                 None => {
                     cold_path();
                     return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        alloc::format!(
+                        format!(
                             "virtio-blk write buffer disappeared at offset {offset} with length {len}"
                         ),
                     ));
@@ -741,7 +745,7 @@ pub(crate) async fn virtio_pdo_write_impl<'req, 'data, 'b>(
                 Ok(buffer) => buffer,
                 Err(error_kind) => {
                     cold_path();
-                    return Err(error(error_kind).with_context(alloc::format!(
+                    return Err(error(error_kind).with_context(format!(
                         "DMA-mapping virtio-blk write at offset {offset} with length {len}"
                     )));
                 }
@@ -769,6 +773,6 @@ pub(crate) async fn virtio_pdo_write_impl<'req, 'data, 'b>(
 pub(crate) async fn virtio_pdo_flush_impl<'req, 'b>(
     _pdo: &Arc<DeviceObject>,
     req: &'b mut Flush,
-) -> Result<DriverStep, kernel_api::error::KernelError> {
+) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
 }

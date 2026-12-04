@@ -1,9 +1,8 @@
 use alloc::boxed::Box;
-use core::ptr;
+use core::ptr::with_exposed_provenance_mut;
 use core::sync::atomic::Ordering;
-use portable_atomic::AtomicU128;
-
 use crate::block_dev::BlockDev;
+use portable_atomic::AtomicU128;
 
 pub(crate) struct ReaderSlot {
     pub reader: BlockDev,
@@ -64,7 +63,7 @@ impl ReaderPool {
                         None
                     } else {
                         Some(unsafe {
-                            Box::from_raw(ptr::with_exposed_provenance_mut(before.head))
+                            Box::from_raw(with_exposed_provenance_mut(before.head))
                         })
                     };
                 }
@@ -101,7 +100,7 @@ impl ReaderPool {
                     Err(actual) => old = actual,
                 }
             }
-            node = ptr::with_exposed_provenance_mut(next);
+            node = with_exposed_provenance_mut(next);
         }
     }
 }
@@ -126,7 +125,7 @@ impl Drop for ReaderPool {
         let mut head = ReaderPoolState::unpack(*self.state.get_mut()).head;
         while head != 0 {
             let slot: Box<ReaderSlot> =
-                unsafe { Box::from_raw(ptr::with_exposed_provenance_mut(head)) };
+                unsafe { Box::from_raw(with_exposed_provenance_mut(head)) };
             head = slot.next;
         }
     }

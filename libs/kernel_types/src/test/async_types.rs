@@ -1,21 +1,23 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::future::Future;
-use core::pin::Pin;
+use core::pin::{Pin, pin};
+use core::ptr::null;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
 use kernel_sync::locks::{AsyncMutex, AsyncRwLock};
 
 fn noop_waker() -> Waker {
     unsafe fn clone(_: *const ()) -> RawWaker {
-        RawWaker::new(core::ptr::null(), &VTABLE)
+        RawWaker::new(null(), &VTABLE)
     }
     unsafe fn wake(_: *const ()) {}
     unsafe fn wake_by_ref(_: *const ()) {}
     unsafe fn drop(_: *const ()) {}
 
     static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-    unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+    unsafe { Waker::from_raw(RawWaker::new(null(), &VTABLE)) }
 }
 
 fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
@@ -49,7 +51,7 @@ fn async_mutex_try_lock_enforces_exclusive_access() {
 fn async_mutex_future_pending_then_ready_after_unlock() {
     let lock = AsyncMutex::new(10usize);
     let guard = lock.try_lock().unwrap();
-    let mut wait = core::pin::pin!(lock.lock());
+    let mut wait = pin!(lock.lock());
 
     assert!(matches!(poll_once(&mut wait), Poll::Pending));
     drop(guard);
@@ -108,7 +110,7 @@ fn async_rwlock_allows_many_readers_or_one_writer() {
 fn async_rwlock_write_future_waits_for_readers() {
     let lock = AsyncRwLock::new(1usize);
     let reader = lock.try_read().unwrap();
-    let mut write = core::pin::pin!(lock.write());
+    let mut write = pin!(lock.write());
 
     assert!(matches!(poll_once(&mut write), Poll::Pending));
     drop(reader);

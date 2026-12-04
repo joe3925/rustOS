@@ -1,43 +1,43 @@
 use core::time::Duration;
+use crate::platform::{cycle_counter, cycle_counter_frequency_hz};
+use kernel_types::runtime;
 
-use crate::platform;
-use kernel_types::runtime::Stopwatch as StopwatchState;
 #[repr(C)]
 pub struct Stopwatch {
-    inner: StopwatchState,
+    inner: runtime::Stopwatch,
 }
 
 impl Stopwatch {
     #[inline(always)]
     pub fn start() -> Self {
-        let freq = platform::cycle_counter_frequency_hz();
+        let freq = cycle_counter_frequency_hz();
         assert!(freq != 0, "platform cycle counter not calibrated");
 
         Stopwatch {
-            inner: StopwatchState::new(platform::cycle_counter(), freq),
+            inner: runtime::Stopwatch::new(cycle_counter(), freq),
         }
     }
     #[inline(always)]
     pub fn from_cycles(cycles: u64) -> Duration {
-        let freq = platform::cycle_counter_frequency_hz();
+        let freq = cycle_counter_frequency_hz();
         assert!(freq != 0, "platform cycle counter not calibrated");
 
-        StopwatchState::duration_from_cycles(cycles, freq)
+        runtime::Stopwatch::duration_from_cycles(cycles, freq)
     }
     #[inline(always)]
     pub fn reset(&mut self) {
-        let freq = platform::cycle_counter_frequency_hz();
+        let freq = cycle_counter_frequency_hz();
         assert!(freq != 0, "platform cycle counter not calibrated");
 
-        self.inner = StopwatchState::new(platform::cycle_counter(), freq);
+        self.inner = runtime::Stopwatch::new(cycle_counter(), freq);
     }
     #[inline(always)]
     pub fn elapsed(&self) -> Duration {
-        self.inner.elapsed_at(platform::cycle_counter())
+        self.inner.elapsed_at(cycle_counter())
     }
     #[inline(always)]
     pub fn elapsed_cycles(&self) -> u64 {
-        platform::cycle_counter() - self.inner.start_cycles()
+        cycle_counter() - self.inner.start_cycles()
     }
 
     #[inline(always)]

@@ -1,17 +1,17 @@
+use alloc::format;
 use alloc::string::ToString;
-use kernel_types::{
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{BenchRunHandle, BenchSuiteStatus},
-};
-
-use super::{bench_case_end, bench_case_fail, bench_case_start, task_batch::run_task_batch};
+use crate::platform::processor_count;
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{BenchRunHandle, BenchSuiteStatus};
+use super::{bench_case_end, bench_case_fail, bench_case_start};
+use super::task_batch::run_task_batch;
 
 pub(super) extern "C" fn executor_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
     async move {
         if !bench_case_start(handle, "correctness".to_string()) {
             return BenchSuiteStatus::Failed;
         }
-        let task_count = 2_048usize.saturating_mul(crate::platform::processor_count().max(1));
+        let task_count = 2_048usize.saturating_mul(processor_count().max(1));
         let expected = (0..task_count as u64).fold(0u64, |sum, value| {
             sum.wrapping_add(correctness_value(value))
         });
@@ -20,7 +20,7 @@ pub(super) extern "C" fn executor_suite(handle: BenchRunHandle) -> AbiFuture<Ben
             if actual != expected {
                 bench_case_fail(
                     handle,
-                    alloc::format!(
+                    format!(
                         "executor checksum mismatch: expected={expected:#x}, actual={actual:#x}"
                     ),
                 );

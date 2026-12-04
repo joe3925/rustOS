@@ -1,5 +1,8 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 use crossbeam_queue::ArrayQueue;
 
@@ -22,7 +25,7 @@ impl<P: WorkerPlatform> Worker<P> {
             if self.sleeping.load(Ordering::Acquire) == 0 {
                 return;
             }
-            core::hint::spin_loop();
+            spin_loop();
         }
         let _ = self.sleeping.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
         while self.sleeping.load(Ordering::Acquire) != 0 {

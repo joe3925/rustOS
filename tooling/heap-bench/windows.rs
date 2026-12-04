@@ -1,8 +1,12 @@
+use std::thread;
+use std::env::args;
+use std::sync::Barrier;
+use std::thread::available_parallelism;
+use std::time::Instant;
+use workload::{CASES, PAIRS_PER_WORKER, SAMPLES, run_worker, sample_window};
+
 #[path = "../../kernel/src/benchmarking/heap/workload.rs"]
 mod workload;
-
-use std::{sync::Barrier, thread, time::Instant};
-use workload::{CASES, PAIRS_PER_WORKER, SAMPLES, run_worker, sample_window};
 
 unsafe extern "C" {
     fn mi_malloc(size: usize) -> *mut u8;
@@ -23,12 +27,12 @@ struct ProcessorNumber {
 }
 
 fn main() {
-    let workers: usize = std::env::args()
+    let workers: usize = args()
         .nth(1)
         .expect("supply the worker count")
         .parse()
         .unwrap();
-    assert!(workers > 0 && workers <= thread::available_parallelism().unwrap().get());
+    assert!(workers > 0 && workers <= available_parallelism().unwrap().get());
     let origin = Instant::now();
     for (case, sizes) in CASES {
         let barrier = Barrier::new(workers);

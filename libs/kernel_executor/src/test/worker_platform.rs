@@ -1,11 +1,13 @@
+use core::cell::Cell;
+use std::{format, thread_local};
+use std::thread::Builder;
+use super::WorkerPlatform;
 #[cfg(not(windows))]
 use ::std::sync::{Condvar, Mutex};
-use core::cell::Cell;
 #[cfg(windows)]
 use core::ffi::c_void;
-use std::format;
-
-use super::WorkerPlatform;
+#[cfg(windows)]
+use core::ptr::{null, null_mut};
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -38,7 +40,7 @@ impl Drop for WaitHandle {
     }
 }
 
-::std::thread_local! {
+thread_local! {
     static WORKER_INDEX: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
@@ -51,7 +53,7 @@ impl WorkerPlatform for StdWorkerPlatform {
     fn create_wait_handle() -> Self::WaitHandle {
         #[cfg(windows)]
         {
-            let event = unsafe { CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null()) };
+            let event = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
             assert!(!event.is_null(), "failed to create runtime worker event");
             WaitHandle(event as usize)
         }
@@ -114,7 +116,7 @@ impl WorkerPlatform for StdWorkerPlatform {
 
     #[inline]
     fn spawn_worker(index: usize, work: impl FnOnce() + Send + 'static) {
-        ::std::thread::Builder::new()
+        Builder::new()
             .name(format!("executor_worker_{index}"))
             .spawn(work)
             .expect("failed to spawn executor worker");

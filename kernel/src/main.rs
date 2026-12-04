@@ -16,6 +16,21 @@
 #![feature(thread_local)]
 #![feature(specialization)]
 
+use alloc::{format, vec};
+use core::panic::PanicInfo;
+use core::ptr::{addr_of_mut, copy_nonoverlapping};
+use crate::platform::{ActivePlatform, Platform};
+use crate::util::{KERNEL_INITIALIZED, panic_common};
+use kernel_abi::{
+    BootInfo, FrameBuffer, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
+    KernelSymbols, MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS, MAX_KERNEL_IMPORT_SYMBOLS,
+    MAX_KERNEL_SECTIONS, MAX_KERNEL_SYMBOL_STRING_BYTES, MemoryRegion, MemoryRegions, Optional,
+    RUSTOS_BOOT_INFO_MAGIC,
+};
+use lazy_static::lazy_static;
+use spin::{Mutex, Once};
+use util::init;
+
 extern crate alloc;
 
 mod arch;
@@ -42,22 +57,6 @@ mod structs;
 mod sync_platform;
 mod syscalls;
 mod util;
-
-use crate::util::{KERNEL_INITIALIZED, panic_common};
-
-use alloc::{format, vec};
-use core::panic::PanicInfo;
-use core::ptr::{addr_of_mut, copy_nonoverlapping};
-use kernel_abi::RUSTOS_BOOT_INFO_MAGIC;
-use kernel_abi::{
-    BootInfo, FrameBuffer, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
-    KernelSymbols, MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS, MAX_KERNEL_IMPORT_SYMBOLS,
-    MAX_KERNEL_SECTIONS, MAX_KERNEL_SYMBOL_STRING_BYTES, MemoryRegion, MemoryRegions, Optional,
-};
-use lazy_static::lazy_static;
-use spin::{Mutex, Once};
-
-use crate::platform::{ActivePlatform, Platform};
 
 pub type ActiveBootInfo = BootInfo<<ActivePlatform as Platform>::BootArchInfo>;
 
@@ -100,7 +99,7 @@ pub extern "C" fn kernel_pe_entry(boot_info: *const ActiveBootInfo) -> ! {
     }
     unsafe {
         BOOT_INFO.call_once(|| SharedBootInfo(copy_boot_info(boot_info)));
-        util::init();
+        init();
     }
 
     loop {}
@@ -273,7 +272,7 @@ pub fn test_runner(tests: &[&dyn Fn()]) {
 }
 const fn get_rva(addr: usize) -> usize {
     let base =
-        <crate::platform::ActivePlatform as crate::platform::Platform>::KERNEL_IMAGE_BASE as usize;
+        <ActivePlatform as Platform>::KERNEL_IMAGE_BASE as usize;
     addr - base
 }
 #[macro_export]

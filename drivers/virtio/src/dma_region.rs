@@ -1,9 +1,11 @@
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::ptr::NonNull;
-use kernel_api::error::{DriverErrorKind, KernelError, error_with_message};
-
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ptr::{NonNull, write_bytes};
+use core::slice::from_raw_parts_mut;
 use kernel_api::device::DeviceObject;
-use kernel_api::dma::{self, dma_base_page_size};
+use kernel_api::dma::{dma_base_page_size, map_buffer};
+use kernel_api::error::{DriverErrorKind, KernelError, error_with_message};
 use kernel_api::kernel_types::dma::{
     Bidirectional, DmaMappingStrategy, IoBuffer, IoBufferBacking, IoBufferBackingConfig,
     IoBufferBackingDesc,
@@ -96,7 +98,7 @@ impl ContiguousDmaRegion {
         let base_va = mapping.address();
 
         unsafe {
-            core::ptr::write_bytes(base_va.as_u64() as *mut u8, 0, alloc_bytes);
+            write_bytes(base_va.as_u64() as *mut u8, 0, alloc_bytes);
         }
 
         let mut region = Self {
@@ -128,7 +130,7 @@ impl ContiguousDmaRegion {
             }
 
             let buf_ptr = (base_va.as_u64() as *mut u8).wrapping_add(byte_offset);
-            let buf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, byte_len) };
+            let buf = unsafe { from_raw_parts_mut(buf_ptr, byte_len) };
 
             let backing = match IoBufferBacking::new(
                 IoBufferBackingDesc::SliceMut(buf),
@@ -168,7 +170,7 @@ impl ContiguousDmaRegion {
                 }
             };
 
-            let mapped = match dma::map_buffer(device, buffer, DmaMappingStrategy::SingleContiguous)
+            let mapped = match map_buffer(device, buffer, DmaMappingStrategy::SingleContiguous)
             {
                 Ok(mapped) => mapped,
                 Err((buffer, error)) => {

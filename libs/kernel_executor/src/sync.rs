@@ -1,3 +1,14 @@
+#[cfg(all(not(any(loom, feature = "loom")), any(test, loom, feature = "loom", feature = "hosted")))]
+use std::sync::PoisonError;
+#[cfg(all(test, any(loom, feature = "loom")))]
+use loom::model::Builder;
+#[cfg(all(test, any(loom, feature = "loom")))]
+use std::env::var;
+#[cfg(any(loom, feature = "loom"))]
+use loom::sync::MutexGuard;
+#[cfg(any(loom, feature = "loom"))]
+use loom::thread::yield_now;
+
 #[cfg(any(loom, feature = "loom"))]
 pub mod atomic {
     pub use loom::sync::atomic::{
@@ -27,11 +38,11 @@ impl<T> Mutex<T> {
         Self(loom::sync::Mutex::new(value))
     }
 
-    pub fn try_lock(&self) -> Option<loom::sync::MutexGuard<'_, T>> {
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         self.0.try_lock().ok()
     }
 
-    pub fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
+    pub fn lock(&self) -> MutexGuard<'_, T> {
         self.0.lock().expect("loom mutex poisoned")
     }
 }
@@ -42,7 +53,7 @@ pub use core::hint::spin_loop;
 #[cfg(any(loom, feature = "loom"))]
 #[inline]
 pub fn spin_loop() {
-    loom::thread::yield_now();
+    yield_now();
 }
 
 #[cfg(all(test, any(loom, feature = "loom")))]
@@ -50,8 +61,8 @@ const DEFAULT_LOOM_MAX_BRANCHES: usize = 10_000_000;
 
 #[cfg(all(test, any(loom, feature = "loom")))]
 fn loom_max_branches() -> usize {
-    std::env::var("KERNEL_EXECUTOR_LOOM_MAX_BRANCHES")
-        .or_else(|_| std::env::var("LOOM_MAX_BRANCHES"))
+    var("KERNEL_EXECUTOR_LOOM_MAX_BRANCHES")
+        .or_else(|_| var("LOOM_MAX_BRANCHES"))
         .map(|v| {
             v.parse()
                 .expect("invalid value for Loom max branch setting")
@@ -64,7 +75,7 @@ pub(crate) fn exhaustive_model<F>(f: F)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    let mut builder = loom::model::Builder::new();
+    let mut builder = Builder::new();
 
     // Use full scheduler exploration for executor tests. The branch cap only
     // overrides Loom's low 1,000-branch default and can be raised for longer
@@ -97,6 +108,6 @@ impl<T> SchedulerMutex<T> {
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

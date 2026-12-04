@@ -1,12 +1,13 @@
+use crate::global_async::GlobalAsyncExecutor;
+use crate::growable_slab::{MAX_LOCAL_SLOTS, SLAB_GENERATION_BITS};
+use crate::platform::{ExecutorPlatform, POLL_NOTIFIED};
 use super::slot::{PollResult, TaskSlot, WakeAction};
+use super::super::waker::create_slab_task_waker;
 use super::task_slab::{TaskTable, get_task_table};
-use crate::growable_slab::MAX_LOCAL_SLOTS;
-use crate::platform::ExecutorPlatform;
-use crate::platform::POLL_NOTIFIED;
 
 const PTR_SHARD_BITS: usize = 3;
 const PTR_LOCAL_BITS: usize = MAX_LOCAL_SLOTS.ilog2() as usize;
-const PTR_GEN_BITS: usize = crate::growable_slab::SLAB_GENERATION_BITS as usize;
+const PTR_GEN_BITS: usize = SLAB_GENERATION_BITS as usize;
 
 const PTR_SHARD_SHIFT: usize = 0;
 const PTR_LOCAL_SHIFT: usize = PTR_SHARD_SHIFT + PTR_SHARD_BITS;
@@ -51,7 +52,7 @@ pub(crate) extern "C" fn poll_slab_task<E: ExecutorPlatform>(
         return;
     };
 
-    let waker = super::super::waker::create_slab_task_waker::<E>(shard_idx, local_idx, generation);
+    let waker = create_slab_task_waker::<E>(shard_idx, local_idx, generation);
 
     let refs = match slot.poll_once::<E>(&waker, shard_idx, local_idx, generation) {
         PollResult::Pending => 1,
@@ -74,7 +75,7 @@ pub fn enqueue_slab_task<E: ExecutorPlatform>(shard_idx: usize, local_idx: usize
     if slot.record_wake() == WakeAction::Enqueue {
         if let Some(domain_id) = slot.executor_domain_id() {
             let task_id = encode_slab_task_ptr(shard_idx as u8, local_idx as u32, generation);
-            let executor = crate::global_async::GlobalAsyncExecutor::<E>::global();
+            let executor = GlobalAsyncExecutor::<E>::global();
             let accepted = executor.with_executor_domain(domain_id, |domain, tls| {
                 executor.enqueue_task::<false, false, false>(domain, tls, task_id, slot);
                 true
@@ -94,7 +95,9 @@ pub extern "C" fn slab_task_poll_trampoline<E: ExecutorPlatform>(ctx: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_LOCAL_SLOTS, POLL_NOTIFIED, PTR_GEN_MASK, decode_slab_task_ptr, encode_slab_task_ptr};
+    use super::{
+        MAX_LOCAL_SLOTS, POLL_NOTIFIED, PTR_GEN_MASK, decode_slab_task_ptr, encode_slab_task_ptr,
+    };
 
     #[test]
     fn task_pointer_round_trips_max_slab_indices() {

@@ -1,9 +1,10 @@
 use acpi::PhysicalMapping;
+use crate::memory::paging::address_space::AddressSpaceRoot;
+use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
+use crate::platform::resolve_mapping_in_root;
 use hashbrown::hash_table::Iter;
 use kernel_types::arch::{PhysAddr, VirtAddr};
 use kernel_types::dma::PhysicalFrameExtent;
-
-use crate::memory::paging::address_space::AddressSpaceRoot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappingSize {
@@ -42,6 +43,7 @@ pub struct ResolvedMapping {
     pub phys_addr: PhysAddr,
     pub user_accessible: bool,
     pub writable: bool,
+    pub executable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +65,7 @@ impl TlbShootdownRange {
         Self {
             start,
             size,
-            stride: crate::memory::paging::layout::base_page_size(),
+            stride: base_page_size(),
         }
     }
 
@@ -90,13 +92,13 @@ impl PhysicalMemoryIter {
     }
     /// While an iter can be created for any sized virtual range, its returned extents will always be page aligned and at least page sized.
     pub fn new(addr_space_root: AddressSpaceRoot, base_address: VirtAddr, len: u64) -> Self {
-        let page_size = crate::memory::paging::layout::base_page_size();
+        let page_size = base_page_size();
         let page_offset = base_address.as_u64() % page_size;
         let base_address = VirtAddr::new(base_address.as_u64() - page_offset);
         let len = if len == 0 {
             0
         } else {
-            crate::memory::paging::layout::align_up_to_base_page(
+            align_up_to_base_page(
                 len.checked_add(page_offset).expect("physical range length"),
             )
             .expect("physical range page length")
@@ -122,7 +124,7 @@ impl Iterator for PhysicalMemoryIter {
             Some(mapping) => mapping,
             None => {
                 let mapping =
-                    crate::platform::resolve_mapping_in_root(self.addr_space_root, self.cursor)?;
+                    resolve_mapping_in_root(self.addr_space_root, self.cursor)?;
 
                 self.cursor += mapping.mapping_size;
                 mapping
@@ -135,7 +137,7 @@ impl Iterator for PhysicalMemoryIter {
 
         while self.cursor - self.base_address < self.len {
             let Some(mapping) =
-                crate::platform::resolve_mapping_in_root(self.addr_space_root, self.cursor)
+                resolve_mapping_in_root(self.addr_space_root, self.cursor)
             else {
                 break;
             };

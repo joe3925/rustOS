@@ -1,16 +1,21 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
+use crate::{align_up, record_allocated_frame_range};
 use goblin::pe::tls::ImageTlsDirectory;
 use kernel_abi::{
-    BootArchInfo as KernelBootArchInfo, BootInfo, BootPackages, KernelSections, KernelSymbols,
-    KernelTextSection, MemoryRegionKind, MemoryRegions, Optional,
+    BootInfo, BootPackages, KernelSections, KernelSymbols, KernelTextSection, MemoryRegionKind,
+    MemoryRegions, Optional,
 };
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::Aarch64Platform;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::x86::X86Platform;
 
 #[cfg(target_arch = "x86_64")]
-pub type ActivePlatform = crate::arch::x86::X86Platform;
+pub type ActivePlatform = X86Platform;
 
 #[cfg(target_arch = "aarch64")]
-pub type ActivePlatform = crate::arch::aarch64::Aarch64Platform;
+pub type ActivePlatform = Aarch64Platform;
 
 #[derive(Clone, Copy)]
 pub struct LoadedKernel {
@@ -57,7 +62,7 @@ pub struct BootInfoParts<TlsDirectory> {
 }
 
 pub trait Platform {
-    type BootArchInfo: KernelBootArchInfo;
+    type BootArchInfo: kernel_abi::BootArchInfo;
 
     const NAME: &'static str;
 
@@ -157,7 +162,7 @@ impl<P: BootloaderPlatform> BootFrameSource<P> {
             if region.kind != MemoryRegionKind::Usable || region.end <= region.start {
                 return Ok(());
             }
-            let start = crate::align_up(
+            let start = align_up(
                 region.start.max(NEXT_BOOT_FRAME.load(Ordering::SeqCst)),
                 frame_size,
             );
@@ -170,7 +175,7 @@ impl<P: BootloaderPlatform> BootFrameSource<P> {
         .ok()?;
         let frame = best?;
         NEXT_BOOT_FRAME.store(frame.checked_add(frame_size)?, Ordering::SeqCst);
-        crate::record_allocated_frame_range(frame, frame_size).ok()?;
+        record_allocated_frame_range(frame, frame_size).ok()?;
         Some(frame)
     }
 }

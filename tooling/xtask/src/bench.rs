@@ -1,28 +1,34 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{
-    cmp::Ordering as CmpOrdering,
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{BufRead, BufReader, Read, Write},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
-
 use crate::{
-    QemuOptions, SystemDisk, assert_exists, build_platform, config, find_firmware, find_qemu,
-    qemu_args, system_disk,
+    DEFAULT_GDB_PORT, QemuOptions, SystemDisk, assert_exists, build_platform, find_firmware,
+    find_qemu, find_tool_in_augmented_path, load_artifact_manifest, qemu_args, system_disk,
 };
+use crate::config::{BuildPlan, LaunchPlan, load_host, load_launch, load_platform};
+use crate::pgo::{check_merge_tool, collect, default_output, enable_generation};
+use fatfs::{FileSystem, FsOptions};
+use fscommon::StreamSlice;
+use gpt::GptConfig;
+use gpt::disk::LogicalBlockSize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, from_slice, from_str, from_value, json, to_value, to_vec_pretty};
+use std::{cmp, process};
+use std::collections::{BTreeMap, BTreeSet};
+use std::env::{set_var, var, var_os};
+use std::env::consts::{EXE_SUFFIX, OS};
+use std::fmt::Arguments;
+use std::fs::{
+    File, OpenOptions, copy, create_dir_all, metadata, read, read_to_string, remove_file, write,
+};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
+use std::thread::{sleep, spawn};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Console output is optional: a closed pipe or non-blocking terminal must not
 // abort a benchmark or discard the profiles being collected.
-pub(super) fn best_effort_output(writer: &mut impl Write, args: std::fmt::Arguments<'_>) {
+pub(super) fn best_effort_output(writer: &mut impl Write, args: Arguments<'_>) {
     let _ = writeln!(writer, "{args}");
 }
 
@@ -131,13 +137,8 @@ impl BenchOptions {
                 "--pgo" if !correctness => pgo = true,
                 "--merge" if !correctness => merge = true,
                 "--pgo-output" if !correctness => pgo_output = Some(PathBuf::from(next_value(&mut args, "--pgo-output")?)),
-                "--profile" => {
-                    release = match next_value(&mut args, "--profile")?.as_str() {
-                        "release" => true,
-                        "dev" | "debug" => false,
-                        value => return Err(format!("Unsupported build profile `{value}`")),
-                    };
-                }
+                "--release" => release = true,
+                "--debug" => release = false,
                 "--platform" => {
                     platform = next_value(&mut args, "--platform")?;
                 }
@@ -225,7 +226,7 @@ impl BenchOptions {
             if !cpus_explicit {
                 cpus = vec![4];
             }
-            max_repetitions.get_or_insert(5);
+            max_repetitions.get_or_insert(1);
         }
 
         Ok(Self {
@@ -282,8 +283,8 @@ struct ProtocolEvent {
     payload: Value,
 }
 
-fn existing_image(root: &Path, platform: &config::BuildPlan, release: bool) -> Result<PathBuf, String> {
-    crate::load_artifact_manifest(root, platform, release)
+fn existing_image(root: &Path, platform: &BuildPlan, release: bool) -> Result<PathBuf, String> {
+    load_artifact_manifest(root, platform, release)
         .map(|artifacts| artifacts.boot_image)
         .map_err(|error| format!("{error}\nBuild a benchmark image explicitly with: cargo xtask build --platform {}{} --kernel-feature kernel-bench", platform.id, if release { " --release" } else { "" }))
 }
@@ -299,41 +300,41 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     } else {
         "RUSTOS_BENCH\t"
     };
-    let platform = config::load_platform(root, &options.platform)?;
+    let platform = load_platform(root, &options.platform)?;
     if options.merge {
-        crate::pgo::check_merge_tool()?;
+        check_merge_tool()?;
     }
     let pgo_output = if options.pgo {
         let directory = match &options.pgo_output {
             Some(path) => resolve(root, path),
-            None => crate::pgo::default_output(root, &platform, options.release)?,
+            None => default_output(root, &platform, options.release)?,
         };
         if directory.exists() { return Err(format!("Use a new PGO output directory: {}", directory.display())); }
         Some(directory)
     } else { None };
-    let launch = config::load_launch(root, &options.launch)?;
-    let host = config::load_host(
+    let launch = load_launch(root, &options.launch)?;
+    let host = load_host(
         root,
-        options.host.as_deref().unwrap_or(std::env::consts::OS),
+        options.host.as_deref().unwrap_or(OS),
     )?;
 
     let boot_image = if let Some(path) = &options.boot_image {
         resolve(root, path)
     } else if options.correctness {
         unsafe {
-            std::env::set_var("RUSTOS_CORRECTNESS_SUITES", options.suites.join(","));
-            std::env::set_var("RUSTOS_CORRECTNESS_TAGS", options.tags.join(","));
+            set_var("RUSTOS_CORRECTNESS_SUITES", options.suites.join(","));
+            set_var("RUSTOS_CORRECTNESS_TAGS", options.tags.join(","));
         }
         build_platform(root, &platform, options.release, options.offline, &["kernel-correctness".to_string()])?;
-        crate::load_artifact_manifest(root, &platform, options.release)?.boot_image
+        load_artifact_manifest(root, &platform, options.release)?.boot_image
     } else {
         if options.pgo {
-            crate::pgo::enable_generation();
+            enable_generation();
         }
         unsafe {
-            std::env::set_var("RUSTOS_BENCH_SUITES", options.suites.join(","));
-            std::env::set_var("RUSTOS_BENCH_TAGS", options.tags.join(","));
-            std::env::set_var("RUSTOS_BENCH_AUTORUN", "1");
+            set_var("RUSTOS_BENCH_SUITES", options.suites.join(","));
+            set_var("RUSTOS_BENCH_TAGS", options.tags.join(","));
+            set_var("RUSTOS_BENCH_AUTORUN", "1");
         }
         build_platform(root, &platform, options.release, options.offline, &["kernel-bench".to_string()])?;
         existing_image(root, &platform, options.release)?
@@ -347,10 +348,10 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     if let Some(export) = &options.export_boot_image {
         let export = resolve(root, export);
         if let Some(parent) = export.parent() {
-            fs::create_dir_all(parent)
+            create_dir_all(parent)
                 .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
         }
-        fs::copy(&boot_image, &export)
+        copy(&boot_image, &export)
             .map_err(|err| format!("failed to export boot image to {}: {err}", export.display()))?;
     }
 
@@ -362,18 +363,18 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     let bench_dir = output
         .parent()
         .ok_or_else(|| format!("benchmark output has no parent: {}", output.display()))?;
-    fs::create_dir_all(bench_dir)
+    create_dir_all(bench_dir)
         .map_err(|err| format!("failed to create {}: {err}", bench_dir.display()))?;
 
     let mut runs = Vec::new();
     for cpus in options.cpus {
         let disk_path = bench_dir.join(format!("system-{cpus}cpu.img"));
         if !options.correctness {
-            let sibling = qemu.with_file_name(format!("qemu-img{}", std::env::consts::EXE_SUFFIX));
+            let sibling = qemu.with_file_name(format!("qemu-img{}", EXE_SUFFIX));
             let image_tool = if sibling.is_file() {
                 sibling
             } else {
-                crate::find_tool_in_augmented_path("qemu-img")
+                find_tool_in_augmented_path("qemu-img")
                     .ok_or_else(|| "Install qemu-img to convert the benchmark disk to raw format".to_string())?
             };
             let status = Command::new(image_tool)
@@ -381,11 +382,11 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
                 .arg(&seed_disk.path).arg(&disk_path)
                 .status().map_err(|error| format!("Cannot convert the benchmark disk: {error}"))?;
             if !status.success() {
-                let _ = fs::remove_file(&disk_path);
+                let _ = remove_file(&disk_path);
                 return Err(format!("Benchmark disk conversion failed: {status}"));
             }
         } else {
-            fs::copy(&seed_disk.path, &disk_path).map_err(|err| {
+            copy(&seed_disk.path, &disk_path).map_err(|err| {
                 format!(
                     "failed to clone benchmark disk {} to {}: {err}",
                     seed_disk.path.display(),
@@ -434,7 +435,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
                 suite_boots = match suite_boot_plan(&topology) {
                     Ok(plan) => plan,
                     Err(error) => {
-                        let _ = fs::remove_file(&disk.path);
+                        let _ = remove_file(&disk.path);
                         return Err(error);
                     }
                 };
@@ -445,7 +446,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             }
             repetition += 1;
         }
-        if let Err(err) = fs::remove_file(&disk.path) {
+        if let Err(err) = remove_file(&disk.path) {
             eprintln!(
                 "warning: failed to remove temporary benchmark disk {}: {err}",
                 disk.path.display()
@@ -463,9 +464,9 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         protocol_version: 1,
         runs,
     };
-    let encoded = serde_json::to_vec_pretty(&report)
+    let encoded = to_vec_pretty(&report)
         .map_err(|err| format!("failed to encode benchmark report: {err}"))?;
-    fs::write(&output, encoded)
+    write(&output, encoded)
         .map_err(|err| format!("failed to write {}: {err}", output.display()))?;
 
     if report
@@ -474,7 +475,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         .all(|run| run.complete && run.status == "passed")
     {
         if let Some(directory) = &pgo_output {
-            crate::pgo::collect(&serde_json::to_value(&report).map_err(|error| error.to_string())?, bench_dir, directory, &platform, options.release, options.merge)?;
+            collect(&to_value(&report).map_err(|error| error.to_string())?, bench_dir, directory, &platform, options.release, options.merge)?;
         }
         print_status!("{mode} results: {}", output.display());
         Ok(())
@@ -501,8 +502,8 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
 #[allow(clippy::too_many_arguments)]
 fn run_topology(
     root: &Path,
-    platform: &config::BuildPlan,
-    launch: &config::LaunchPlan,
+    platform: &BuildPlan,
+    launch: &LaunchPlan,
     qemu: &Path,
     firmware: &Path,
     boot_image: &Path,
@@ -523,20 +524,20 @@ fn run_topology(
         detach: false,
         dry_run: false,
         console_serial: false,
-        gdb_port: crate::DEFAULT_GDB_PORT,
+        gdb_port: DEFAULT_GDB_PORT,
         lldb_meta: false,
         platform: Some(platform.id.clone()),
         launch: Some(launch.id.clone()),
         host: None,
     };
     // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("RUSTOS_QEMU_SMP", cpus.to_string()) };
+    unsafe { set_var("RUSTOS_QEMU_SMP", cpus.to_string()) };
     // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { std::env::set_var("RUSTOS_QEMU_SERIAL", "stdio") };
+    unsafe { set_var("RUSTOS_QEMU_SERIAL", "stdio") };
     let mut args = qemu_args(root, launch, firmware, boot_image, disk, &qemu_options)?;
     let output_id = format!("run-{:x}-{}-{cpus}-{repetition}",
         SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos(),
-        std::process::id());
+        process::id());
     if protocol_prefix == "RUSTOS_BENCH\t" {
         args.push("-fw_cfg".into());
         args.push(format!("name=opt/rustos/bench-output,string={output_id}").into());
@@ -558,7 +559,7 @@ fn run_topology(
     }
 
     // Write each serial line as it arrives rather than waiting for QEMU to exit.
-    let mut serial_output = fs::File::create(&serial_log)
+    let mut serial_output = File::create(&serial_log)
         .map_err(|err| format!("failed to create {}: {err}", serial_log.display()))?;
     let mut child = Command::new(qemu)
         .args(args)
@@ -571,8 +572,8 @@ fn run_topology(
         .stdout
         .take()
         .ok_or_else(|| "failed to capture QEMU serial output".to_string())?;
-    let (sender, receiver) = mpsc::channel();
-    let reader_thread = thread::spawn(move || {
+    let (sender, receiver) = channel();
+    let reader_thread = spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let line = line.and_then(|line| {
                 writeln!(serial_output, "{line}")?;
@@ -621,8 +622,8 @@ fn run_topology(
 
         if protocol_prefix == "RUSTOS_BENCH\t" && (!suite_names.is_empty() || !tags.is_empty()) && benchmark_started {
             if let Some(start) = events.iter().find(|event| event.kind == "run_start") {
-                if start.payload.get("requested_suites") != Some(&serde_json::json!(suite_names))
-                    || start.payload.get("requested_tags") != Some(&serde_json::json!(tags))
+                if start.payload.get("requested_suites") != Some(&json!(suite_names))
+                    || start.payload.get("requested_tags") != Some(&json!(tags))
                 {
                     selection_error = Some("The image does not acknowledge the requested benchmark filter; rebuild it with runtime selection support".to_string());
                     let _ = child.kill();
@@ -634,7 +635,7 @@ fn run_topology(
         if pgo && benchmark_started {
             if let Some(start) = events.iter().find(|event| event.kind == "run_start") {
                 if start.payload.get("pgo") != Some(&Value::Bool(true)) {
-                    selection_error = Some("bench --pgo requires an instrumented image with runtime PGO support; use build --pgo --kernel-feature kernel-bench first".to_string());
+                    selection_error = Some("bench --pgo requires an instrumented image with runtime PGO support; omit --boot-image to build an instrumented image".to_string());
                     let _ = child.kill();
                     break;
                 }
@@ -666,7 +667,7 @@ fn run_topology(
             status = "timeout".to_string();
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        sleep(Duration::from_millis(20));
     }
     let _ = child.wait();
     reader_thread
@@ -755,11 +756,11 @@ fn read_disk_output(
     cpus: usize,
     repetition: usize,
 ) -> Result<Vec<ProtocolEvent>, String> {
-    let disk_size = fs::metadata(disk_path)
+    let disk_size = metadata(disk_path)
         .map_err(|error| format!("Cannot read {}: {error}", disk_path.display()))?.len();
     let mut partitions = Vec::new();
-    for block_size in [gpt::disk::LogicalBlockSize::Lb512, gpt::disk::LogicalBlockSize::Lb4096] {
-        if let Ok(disk) = gpt::GptConfig::new().writable(false).logical_block_size(block_size).open(disk_path) {
+    for block_size in [LogicalBlockSize::Lb512, LogicalBlockSize::Lb4096] {
+        if let Ok(disk) = GptConfig::new().writable(false).logical_block_size(block_size).open(disk_path) {
             let sector_size = u64::from(block_size);
             for partition in disk.partitions().values() {
                 let start = partition.first_lba.checked_mul(sector_size);
@@ -774,7 +775,7 @@ fn read_disk_output(
         }
     }
     if partitions.is_empty() {
-        let mut disk = fs::File::open(disk_path).map_err(|error| error.to_string())?;
+        let mut disk = File::open(disk_path).map_err(|error| error.to_string())?;
         let mut mbr = [0; 512];
         disk.read_exact(&mut mbr).map_err(|error| format!("Cannot read the disk header: {error}"))?;
         if mbr[510..] == [0x55, 0xaa] {
@@ -799,16 +800,16 @@ fn read_disk_output(
     let files_directory = format!("{cpus}cpu-repetition-{repetition}.files");
     let destination = output_directory.join(&files_directory);
     for (start, end) in partitions {
-        let disk = fs::File::open(disk_path).map_err(|error| error.to_string())?;
-        let partition = fscommon::StreamSlice::new(disk, start, end).map_err(|error| error.to_string())?;
-        let filesystem = match fatfs::FileSystem::new(partition, fatfs::FsOptions::new().update_accessed_date(false)) {
+        let disk = File::open(disk_path).map_err(|error| error.to_string())?;
+        let partition = StreamSlice::new(disk, start, end).map_err(|error| error.to_string())?;
+        let filesystem = match FileSystem::new(partition, FsOptions::new().update_accessed_date(false)) {
             Ok(filesystem) => filesystem,
             Err(_) => continue,
         };
         let root = filesystem.root_dir();
         let report_file = match root.open_file(&report_path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("Cannot open {report_path}: {error}")),
         };
         let mut encoded = Vec::new();
@@ -817,12 +818,12 @@ fn read_disk_output(
         if encoded.len() > 16 * 1024 * 1024 {
             return Err("The disk report exceeds 16 MiB".to_string());
         }
-        let report: Value = serde_json::from_slice(&encoded)
+        let report: Value = from_slice(&encoded)
             .map_err(|error| format!("Invalid disk report: {error}"))?;
         if report["schema"] != "rustos.bench-disk.v1" || report["output_id"] != output_id {
             return Err("The disk report does not match this boot".to_string());
         }
-        let mut events: Vec<ProtocolEvent> = serde_json::from_value(report["events"].clone())
+        let mut events: Vec<ProtocolEvent> = from_value(report["events"].clone())
             .map_err(|error| format!("Invalid disk report events: {error}"))?;
         let first = events.first().ok_or_else(|| "The disk report has no events".to_string())?;
         if first.kind != "run_start" || first.payload["output_id"] != output_id
@@ -839,8 +840,8 @@ fn read_disk_output(
         {
             return Err("The disk report is incomplete".to_string());
         }
-        fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
-        fs::write(destination.join("results.json"), &encoded).map_err(|error| error.to_string())?;
+        create_dir_all(&destination).map_err(|error| error.to_string())?;
+        write(destination.join("results.json"), &encoded).map_err(|error| error.to_string())?;
         let mut components = BTreeSet::new();
         let mut total_bytes = 0u64;
         for event in &mut events {
@@ -875,9 +876,9 @@ fn read_disk_output(
             if bytes.len() as u64 != expected {
                 return Err(format!("Incomplete profile for {component}"));
             }
-            fs::write(destination.join(&file_name), &bytes)
+            write(destination.join(&file_name), &bytes)
                 .map_err(|error| format!("Cannot save {file_name}: {error}"))?;
-            event.payload["file"] = serde_json::json!(format!("{files_directory}/{file_name}"));
+            event.payload["file"] = json!(format!("{files_directory}/{file_name}"));
         }
         print_status!("Disk output: {}", destination.display());
         return Ok(events);
@@ -966,10 +967,10 @@ fn report_panic(cpus: usize, details: &str) {
     let annotation = details.lines().take(8).collect::<Vec<_>>().join(" | ");
     annotate_error(&format!("Kernel panic ({cpus} vCPUs)"), &annotation);
 
-    let Some(summary_path) = std::env::var_os("GITHUB_STEP_SUMMARY") else {
+    let Some(summary_path) = var_os("GITHUB_STEP_SUMMARY") else {
         return;
     };
-    match fs::OpenOptions::new()
+    match OpenOptions::new()
         .create(true)
         .append(true)
         .open(&summary_path)
@@ -988,7 +989,7 @@ fn report_panic(cpus: usize, details: &str) {
 }
 
 fn annotate_error(title: &str, message: &str) {
-    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+    if var("GITHUB_ACTIONS").as_deref() != Ok("true") {
         return;
     }
     if !reserve_action_annotation() {
@@ -1005,12 +1006,12 @@ fn annotate_error(title: &str, message: &str) {
 }
 
 fn reserve_action_annotation() -> bool {
-    let counter_path = std::env::var_os("RUNNER_TEMP")
+    let counter_path = var_os("RUNNER_TEMP")
         .map(PathBuf::from)
         .map(|dir| dir.join("rustos-bench-annotation-count"));
     let persisted = counter_path
         .as_deref()
-        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|path| read_to_string(path).ok())
         .and_then(|count| count.trim().parse::<usize>().ok())
         .unwrap_or(0);
     ACTION_ANNOTATIONS.fetch_max(persisted, Ordering::Relaxed);
@@ -1024,7 +1025,7 @@ fn reserve_action_annotation() -> bool {
     };
 
     if let Some(path) = counter_path {
-        if let Err(err) = fs::write(&path, (previous + 1).to_string()) {
+        if let Err(err) = write(&path, (previous + 1).to_string()) {
             eprintln!(
                 "warning: failed to persist annotation count {}: {err}",
                 path.display()
@@ -1052,7 +1053,7 @@ fn parse_event(line: &str, protocol_prefix: &str) -> Result<Option<ProtocolEvent
         .filter(|kind| !kind.is_empty())
         .ok_or_else(|| "benchmark event missing kind".to_string())?
         .to_string();
-    let payload = serde_json::from_str(
+    let payload = from_str(
         fields
             .next()
             .ok_or_else(|| "benchmark event missing JSON payload".to_string())?,
@@ -1121,13 +1122,13 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
     let base_path = resolve(root, &options.base);
     let head_path = resolve(root, &options.head);
     let output_path = resolve(root, &options.output);
-    let base: BenchReport = serde_json::from_slice(
-        &fs::read(&base_path)
+    let base: BenchReport = from_slice(
+        &read(&base_path)
             .map_err(|err| format!("failed to read {}: {err}", base_path.display()))?,
     )
     .map_err(|err| format!("failed to parse {}: {err}", base_path.display()))?;
-    let head: BenchReport = serde_json::from_slice(
-        &fs::read(&head_path)
+    let head: BenchReport = from_slice(
+        &read(&head_path)
             .map_err(|err| format!("failed to read {}: {err}", head_path.display()))?,
     )
     .map_err(|err| format!("failed to parse {}: {err}", head_path.display()))?;
@@ -1276,10 +1277,10 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
     }
 
     if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)
+        create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
     }
-    fs::write(&output_path, markdown)
+    write(&output_path, markdown)
         .map_err(|err| format!("failed to write {}: {err}", output_path.display()))?;
     print_status!("benchmark comparison: {}", output_path.display());
     if options.annotations {
@@ -1303,7 +1304,7 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
     }
 }
 
-fn compare_metric_keys(left: &MetricKey, right: &MetricKey) -> CmpOrdering {
+fn compare_metric_keys(left: &MetricKey, right: &MetricKey) -> cmp::Ordering {
     left.cpus
         .cmp(&right.cpus)
         .then_with(|| left.suite.cmp(&right.suite))
@@ -1311,7 +1312,7 @@ fn compare_metric_keys(left: &MetricKey, right: &MetricKey) -> CmpOrdering {
         .then_with(|| natural_cmp(&left.metric, &right.metric))
 }
 
-fn natural_cmp(left: &str, right: &str) -> CmpOrdering {
+fn natural_cmp(left: &str, right: &str) -> cmp::Ordering {
     let mut left = left.as_bytes();
     let mut right = right.as_bytes();
     while !left.is_empty() && !right.is_empty() {
@@ -1330,7 +1331,7 @@ fn natural_cmp(left: &str, right: &str) -> CmpOrdering {
                 value.saturating_mul(10) + u64::from(byte - b'0')
             });
             match left_number.cmp(&right_number) {
-                CmpOrdering::Equal => {
+                cmp::Ordering::Equal => {
                     left = &left[left_len..];
                     right = &right[right_len..];
                 }
@@ -1338,7 +1339,7 @@ fn natural_cmp(left: &str, right: &str) -> CmpOrdering {
             }
         } else {
             match left[0].cmp(&right[0]) {
-                CmpOrdering::Equal => {
+                cmp::Ordering::Equal => {
                     left = &left[1..];
                     right = &right[1..];
                 }
@@ -1530,18 +1531,27 @@ fn median(values: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod image_tests {
+    use crate::profile;
+    use crate::config::load_platform;
+    use serde_json::{json, to_vec};
+    use std::fs;
+    use std::env::temp_dir;
+    use std::fs::{create_dir_all, remove_dir_all};
+    use std::io::{Error, ErrorKind, Result};
+    use std::process::id;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use super::*;
 
     #[test]
     fn console_write_errors_do_not_abort_benchmarks() {
-        struct FailingOutput(std::io::ErrorKind);
+        struct FailingOutput(ErrorKind);
         impl Write for FailingOutput {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::from(self.0))
+            fn write(&mut self, _: &[u8]) -> Result<usize> {
+                Err(Error::from(self.0))
             }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn flush(&mut self) -> Result<()> { Ok(()) }
         }
-        for kind in [std::io::ErrorKind::BrokenPipe, std::io::ErrorKind::WouldBlock] {
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::WouldBlock] {
             best_effort_output(&mut FailingOutput(kind), format_args!("benchmark sample {}", 4));
         }
         let mut output = Vec::new();
@@ -1569,20 +1579,20 @@ mod image_tests {
     }
 
     #[test]
-    fn pgo_defaults_to_five_training_boots_and_preserves_overrides() {
+    fn pgo_defaults_to_one_training_boot_and_preserves_overrides() {
         let normal = BenchOptions::parse(Vec::new(), false).unwrap();
         assert_eq!(normal.cpus, [1, 2, 4]);
         assert_eq!(normal.max_repetitions, None);
         let pgo = BenchOptions::parse(["--pgo"].map(str::to_string), false).unwrap();
         assert_eq!(pgo.cpus, [4]);
-        assert_eq!(pgo.max_repetitions, Some(5));
+        assert_eq!(pgo.max_repetitions, Some(1));
         for args in [
             vec!["--pgo", "--cpus", "1,4"],
             vec!["--cpus", "1,4", "--pgo"],
         ] {
             let options = BenchOptions::parse(args.into_iter().map(str::to_string), false).unwrap();
             assert_eq!(options.cpus, [1, 4]);
-            assert_eq!(options.max_repetitions, Some(5));
+            assert_eq!(options.max_repetitions, Some(1));
         }
         let options = BenchOptions::parse(
             ["--max-repetitions", "2", "--pgo"].map(str::to_string), false
@@ -1602,29 +1612,29 @@ mod image_tests {
     #[test]
     fn existing_image_uses_platform_and_profile_without_building() {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-        let root = std::env::temp_dir().join(format!("rustos-bench-test-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = temp_dir().join(format!("rustos-bench-test-{}-{}", id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         for platform in ["aarch64-uefi", "x86_64-uefi"] {
-            let plan = config::load_platform(repository, platform).unwrap();
+            let plan = load_platform(repository, platform).unwrap();
             for release in [false, true] {
                 // A missing build must fail without creating any build output.
                 assert!(existing_image(&root, &plan, release).is_err());
-                let directory = root.join("target/rustos").join(platform).join(crate::profile(release));
+                let directory = root.join("target/rustos").join(platform).join(profile(release));
                 assert!(!directory.exists());
-                fs::create_dir_all(&directory).unwrap();
+                create_dir_all(&directory).unwrap();
                 for name in ["kernel.exe", "boot.img", "kernel.def", "kernel.lib", "stub"] {
                     fs::write(directory.join(name), b"existing artifact").unwrap();
                 }
-                let manifest = serde_json::json!({
-                    "schema": 2, "platform": platform, "profile": crate::profile(release),
+                let manifest = json!({
+                    "schema": 2, "platform": platform, "profile": profile(release),
                     "kernel": {"image": "kernel.exe", "debug": null},
                     "sdk": {"definition_file": "kernel.def", "import_library": "kernel.lib"},
                     "stub": "stub", "boot_image": "boot.img", "boot_packages": [], "debug_search_paths": []
                 });
-                fs::write(directory.join("artifacts.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+                fs::write(directory.join("artifacts.json"), to_vec(&manifest).unwrap()).unwrap();
                 assert_eq!(existing_image(&root, &plan, release).unwrap(), directory.join("boot.img"));
             }
         }
-        fs::remove_dir_all(root).unwrap();
+        remove_dir_all(root).unwrap();
     }
 }

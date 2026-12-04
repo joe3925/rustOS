@@ -1,16 +1,11 @@
 use alloc::vec::Vec;
-use crate::sync_platform::IrqSafeMutex;
-use x86_64::PhysAddr;
-
-use crate::machine::MachineInterruptInfo;
-
-use super::local::LAPIC_BASE_VA;
 use crate::arch::x86::cpu::{get_cpu_info, platform_cpu_id};
-
-use super::io::Ioapic;
-use super::local::{Lapic, LocalApic};
-
+use crate::machine::{MachineInterruptInfo, machine_info};
+use spin::Once;
 use self::ApicErrors::{AlreadyInit, BadInterruptModel, NoACPI, NoCPUID, NotAvailable};
+use super::io::Ioapic;
+use super::local::{LAPIC, Lapic, LocalApic};
+use x86_64::PhysAddr;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ApicErrors {
@@ -32,11 +27,11 @@ impl ApicErrors {
     }
 }
 
-pub(crate) static APIC: IrqSafeMutex<Option<ApicImpl>> = IrqSafeMutex::new(None);
+pub(crate) static APIC: Once<ApicImpl> = Once::new();
 
 pub(crate) struct ApicImpl {
     pub(crate) apic_info: MachineInterruptInfo,
-    pub(crate) lapic: Lapic,
+    pub(crate) lapic: &'static Lapic,
     pub(crate) ioapics: Vec<Ioapic>,
 }
 
@@ -49,12 +44,10 @@ impl ApicImpl {
             return Err(NotAvailable);
         }
 
-        let model = crate::machine::machine_info()
+        let model = machine_info()
             .interrupt_info()
             .ok_or(NoACPI)?
             .clone();
-        let lapic = Lapic::new(PhysAddr::new(model.local_interrupt_controller_address))
-            .map_err(|_| BadInterruptModel)?;
         let mut ioapics = Vec::with_capacity(model.interrupt_controllers.len());
         for info in &model.interrupt_controllers {
             ioapics.push(
@@ -68,6 +61,14 @@ impl ApicImpl {
         if ioapics.is_empty() {
             return Err(BadInterruptModel);
         }
+        let lapic = LAPIC
+            .try_call_once(|| -> Result<Lapic, ()> {
+                let lapic = Lapic::new(PhysAddr::new(model.local_interrupt_controller_address))?;
+                unsafe { lapic.init(platform_cpu_id()) };
+                lapic.init_timer();
+                Ok(lapic)
+            })
+            .map_err(|_| BadInterruptModel)?;
 
         Ok(Self {
             apic_info: model,
@@ -80,7 +81,7 @@ impl ApicImpl {
         let Some(ioapic) = self.ioapics.iter().find(|ioapic| ioapic.owns(source)) else {
             return false;
         };
-        ioapic.unmask_irq_any_cpu(source, vector, destination);
+        ioapic.unmask_irq(source, vector, destination);
         true
     }
 
@@ -90,27 +91,12 @@ impl ApicImpl {
         }
     }
     pub(crate) fn init_apic_full() -> Result<(), ApicErrors> {
-        use core::sync::atomic::Ordering;
-        use x86_64::instructions::interrupts;
 
-        interrupts::disable();
-
-        if APIC.lock().is_some() {
-            interrupts::enable();
+        if APIC.get().is_some() {
             return Err(ApicErrors::AlreadyInit);
         }
+        APIC.try_call_once(ApicImpl::new)?;
 
-        let apic = ApicImpl::new()?;
-
-        unsafe {
-            let logical_id = platform_cpu_id();
-            apic.lapic.init(logical_id);
-            apic.lapic.init_timer();
-            LAPIC_BASE_VA.store(apic.lapic.base_addr.as_u64(), Ordering::Release);
-            APIC.lock().replace(apic);
-        }
-
-        interrupts::enable();
         Ok(())
     }
 }

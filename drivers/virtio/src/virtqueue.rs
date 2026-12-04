@@ -1,11 +1,16 @@
-use crate::dma_region::ContiguousDmaRegion;
-use crate::pci;
 use alloc::sync::Arc;
 use core::hint::{cold_path, likely, unlikely};
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicU16, Ordering, fence};
+use crate::completion::MAX_COMPLETION_SLOTS;
+use crate::dma_region::ContiguousDmaRegion;
+use crate::pci::{
+    COMMON_QUEUE_DESC, COMMON_QUEUE_DEVICE, COMMON_QUEUE_DRIVER, COMMON_QUEUE_ENABLE,
+    COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, common_read_u16,
+    common_write_u16, common_write_u64,
+};
 use kernel_api::device::DeviceObject;
-use kernel_api::error::error_with_message;
-use kernel_api::error::{DriverErrorKind, KernelError};
+use kernel_api::error::{DriverErrorKind, KernelError, error_with_message};
 use kernel_api::memory::{PhysAddr, VirtAddr};
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
@@ -58,17 +63,17 @@ impl Virtqueue {
         common_cfg: VirtAddr,
         device: &Arc<DeviceObject>,
     ) -> Result<Self, KernelError> {
-        unsafe { pci::common_write_u16(common_cfg, pci::COMMON_QUEUE_SELECT, queue_idx) };
+        unsafe { common_write_u16(common_cfg, COMMON_QUEUE_SELECT, queue_idx) };
 
-        let max_size = unsafe { pci::common_read_u16(common_cfg, pci::COMMON_QUEUE_SIZE) };
+        let max_size = unsafe { common_read_u16(common_cfg, COMMON_QUEUE_SIZE) };
         if max_size == 0 {
             return Err(error_with_message(
                 DriverErrorKind::DeviceError,
                 format_args!("cfg size from pcie is 0"),
             ));
         }
-        let size = max_size.min(crate::completion::MAX_COMPLETION_SLOTS as u16);
-        unsafe { pci::common_write_u16(common_cfg, pci::COMMON_QUEUE_SIZE, size) };
+        let size = max_size.min(MAX_COMPLETION_SLOTS as u16);
+        unsafe { common_write_u16(common_cfg, COMMON_QUEUE_SIZE, size) };
 
         let desc_bytes = align_up(size as u64 * 16, 4096);
         let desc = ContiguousDmaRegion::new(device, desc_bytes as usize, 1)?;
@@ -109,12 +114,12 @@ impl Virtqueue {
         })?;
 
         let queue_notify_off =
-            unsafe { pci::common_read_u16(common_cfg, pci::COMMON_QUEUE_NOTIFY_OFF) };
+            unsafe { common_read_u16(common_cfg, COMMON_QUEUE_NOTIFY_OFF) };
 
         unsafe {
-            pci::common_write_u64(common_cfg, pci::COMMON_QUEUE_DESC, desc_dma);
-            pci::common_write_u64(common_cfg, pci::COMMON_QUEUE_DRIVER, avail_dma);
-            pci::common_write_u64(common_cfg, pci::COMMON_QUEUE_DEVICE, used_dma);
+            common_write_u64(common_cfg, COMMON_QUEUE_DESC, desc_dma);
+            common_write_u64(common_cfg, COMMON_QUEUE_DRIVER, avail_dma);
+            common_write_u64(common_cfg, COMMON_QUEUE_DEVICE, used_dma);
         }
 
         Ok(Self {
@@ -166,8 +171,8 @@ impl Virtqueue {
     /// Enable the queue after all configuration (including MSI-X vector) is set.
     pub(crate) unsafe fn enable(&self, common_cfg: VirtAddr) {
         unsafe {
-            pci::common_write_u16(common_cfg, pci::COMMON_QUEUE_SELECT, self.idx);
-            pci::common_write_u16(common_cfg, pci::COMMON_QUEUE_ENABLE, 1);
+            common_write_u16(common_cfg, COMMON_QUEUE_SELECT, self.idx);
+            common_write_u16(common_cfg, COMMON_QUEUE_ENABLE, 1);
         }
     }
     /// Allocate a single descriptor from the free list. Returns descriptor index.
@@ -200,15 +205,15 @@ impl Virtqueue {
         }
 
         let avail_base = self.avail_va().as_u64() as *mut u16;
-        let avail_idx_ptr = unsafe { avail_base.add(1) } as *const core::sync::atomic::AtomicU16;
-        let avail_idx = unsafe { (*avail_idx_ptr).load(core::sync::atomic::Ordering::Acquire) };
+        let avail_idx_ptr = unsafe { avail_base.add(1) } as *const AtomicU16;
+        let avail_idx = unsafe { (*avail_idx_ptr).load(Ordering::Acquire) };
         let ring_entry = avail_base.wrapping_add(2 + (avail_idx % self.size) as usize);
         unsafe {
-            core::ptr::write_volatile(ring_entry, head);
-            let avail_idx_ptr_mut = avail_base.add(1) as *mut core::sync::atomic::AtomicU16;
+            write_volatile(ring_entry, head);
+            let avail_idx_ptr_mut = avail_base.add(1) as *mut AtomicU16;
             (*avail_idx_ptr_mut).store(
                 avail_idx.wrapping_add(1),
-                core::sync::atomic::Ordering::Release,
+                Ordering::Release,
             );
         }
     }
@@ -259,15 +264,15 @@ impl Virtqueue {
         }
 
         let avail_base = self.avail_va().as_u64() as *mut u16;
-        let avail_idx_ptr = unsafe { avail_base.add(1) } as *const core::sync::atomic::AtomicU16;
-        let avail_idx = unsafe { (*avail_idx_ptr).load(core::sync::atomic::Ordering::Acquire) };
+        let avail_idx_ptr = unsafe { avail_base.add(1) } as *const AtomicU16;
+        let avail_idx = unsafe { (*avail_idx_ptr).load(Ordering::Acquire) };
         let ring_entry = avail_base.wrapping_add(2 + (avail_idx % self.size) as usize);
         unsafe {
-            core::ptr::write_volatile(ring_entry, head);
-            let avail_idx_ptr_mut = avail_base.add(1) as *mut core::sync::atomic::AtomicU16;
+            write_volatile(ring_entry, head);
+            let avail_idx_ptr_mut = avail_base.add(1) as *mut AtomicU16;
             (*avail_idx_ptr_mut).store(
                 avail_idx.wrapping_add(1),
-                core::sync::atomic::Ordering::Release,
+                Ordering::Release,
             );
         }
 
@@ -278,16 +283,16 @@ impl Virtqueue {
     pub(crate) unsafe fn notify(&self, notify_base: VirtAddr, notify_off_multiplier: u32) {
         let offset = self.queue_notify_off as u64 * notify_off_multiplier as u64;
         let addr = (notify_base.as_u64() + offset) as *mut u16;
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        unsafe { core::ptr::write_volatile(addr, self.idx) };
+        fence(Ordering::SeqCst);
+        unsafe { write_volatile(addr, self.idx) };
     }
 
     /// Pop one completed entry from the used ring.
     /// Called exclusively by the drain task under the queue write lock.
     pub fn pop_used(&mut self) -> Option<(u16, u32)> {
         let used_base = self.used_va().as_u64() as *const u16;
-        let used_idx_ptr = unsafe { used_base.add(1) } as *const core::sync::atomic::AtomicU16;
-        let used_idx = unsafe { (*used_idx_ptr).load(core::sync::atomic::Ordering::Acquire) };
+        let used_idx_ptr = unsafe { used_base.add(1) } as *const AtomicU16;
+        let used_idx = unsafe { (*used_idx_ptr).load(Ordering::Acquire) };
 
         let last = self.last_used_idx.load(Ordering::Acquire);
         if unlikely(last == used_idx) {
@@ -296,7 +301,7 @@ impl Virtqueue {
 
         let elem_offset = 4 + (last % self.size) as usize * 8;
         let elem_ptr = (self.used_va().as_u64() + elem_offset as u64) as *const VirtqUsedElem;
-        let elem = unsafe { core::ptr::read_volatile(elem_ptr) };
+        let elem = unsafe { read_volatile(elem_ptr) };
         self.last_used_idx
             .store(last.wrapping_add(1), Ordering::Release);
 

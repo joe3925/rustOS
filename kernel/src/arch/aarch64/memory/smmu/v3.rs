@@ -1,10 +1,10 @@
 use aarch64_vmsa::address::Level;
 use aarch64_vmsa::attrs::{
-    AllocationHints, CachePolicy, Cacheability, DataRights, DeviceMemoryType, DirtyBitManagement,
-    DirtyControl, ExecuteRights, LiveVmsaConfig, MemoryAttributes, MemoryTransience,
-    SemanticLeafAttrs, SemanticTableAttrs, SemanticVmsa64Stage2LeafControls, Shareability,
-    SoftwareMetadata, Stage1PermissionSettings, Stage2MemoryAttributes, Stage2MemoryMode,
-    Stage2PermissionSettings, Stage2Permissions,
+    AllocationHints, CachePolicy, Cacheability, D128Stage1AliasKind, DataRights, DeviceMemoryType,
+    DirtyBitManagement, DirtyControl, ExecuteRights, LiveVmsaConfig, MemoryAttributes,
+    MemoryTransience, SemanticLeafAttrs, SemanticTableAttrs, SemanticVmsa64Stage2LeafControls,
+    Shareability, SoftwareMetadata, Stage1PermissionSettings, Stage2MemoryAttributes,
+    Stage2MemoryMode, Stage2PermissionSettings, Stage2Permissions,
 };
 use aarch64_vmsa::config::regime::smmu_v3::NonSecureIpaStage2;
 use aarch64_vmsa::mapper::{Mapper, Offline};
@@ -12,19 +12,18 @@ use aarch64_vmsa::table::{RootTable, RootTableGeometry, TableFrameProvider, Tabl
 use aarch64_vmsa::translation::{WalkInputAddr, WalkOutputAddr};
 use acpi::AcpiTable;
 use acpi::sdt::{SdtHeader, Signature};
+use alloc::vec;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use core::hint::spin_loop;
+use core::mem::size_of;
+use core::ptr::{read_volatile, write_volatile};
+use core::slice::from_raw_parts;
 use core::sync::atomic::{Ordering, fence};
-use device_tree::{DeviceTree, Node};
-use kernel_types::arch::PhysAddr;
-use kernel_types::dma::{
-    DMA_IOMMU_VENDOR_ARM_SMMU, DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity,
-};
-use kernel_types::irq::{HardwareInterruptId, IrqBorrowedHandle, IrqFrame, IrqHandle};
-use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
-use spin::Mutex;
-
+use crate::println;
+use crate::arch::aarch64::cpu::clean_to_poc;
+use crate::idt::interrupt_impl::bind_wired_interrupt;
 use crate::machine::MachineInfo;
 use crate::memory::device_mmu::{
     DeviceMmuAttachment, DeviceMmuBackend, DeviceMmuBackendInfo, DeviceMmuCapabilities,
@@ -32,7 +31,15 @@ use crate::memory::device_mmu::{
     DeviceMmuDomainInfo, DeviceMmuError, DeviceMmuMapPermissions, DeviceMmuResult, DeviceMmuSystem,
 };
 use crate::memory::paging::mmio::map_physical_pages;
-
+use device_tree::{DeviceTree, Node};
+use kernel_types::arch::PhysAddr;
+use kernel_types::dma::{
+    DMA_IOMMU_VENDOR_ARM_SMMU, DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity,
+};
+use kernel_types::fdt::FdtHeader;
+use kernel_types::irq::{HardwareInterruptId, IrqBorrowedHandle, IrqFrame, IrqHandle, IrqHandler};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use spin::Mutex;
 use super::tables::{Format, Granule, MIN_TABLE_ARENA_SIZE, TableArena, TableMemory};
 
 const PAGE_SIZE: u64 = 4096;
@@ -257,7 +264,7 @@ enum StreamTableFormat {
     TwoLevel,
 }
 
-pub(crate) struct SmmuV3 {
+pub struct SmmuV3 {
     register_mapping: KernelMapping,
     registers: usize,
     sid_bits: u8,
@@ -292,7 +299,7 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
     if let Some(tables) = machine.firmware().acpi_tables() {
         if let Some(iort) = tables.find_table::<IortTable>() {
             let bytes = unsafe {
-                core::slice::from_raw_parts(
+                from_raw_parts(
                     iort.virtual_start.as_ptr().cast::<u8>(),
                     iort.region_length,
                 )
@@ -332,7 +339,7 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
                             .try_into()
                             .unwrap(),
                     );
-                    let mut mappings = alloc::vec![None; MAX_ID_MAPPINGS].into_boxed_slice();
+                    let mut mappings = vec![None; MAX_ID_MAPPINGS].into_boxed_slice();
                     let mut mapping_index = 0;
                     let mut source_offset = u32::from_le_bytes(
                         bytes[IORT_NODE_OFFSET_OFFSET..IORT_NODE_OFFSET_OFFSET + 4]
@@ -453,12 +460,12 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
     };
     let header = unsafe { &*header_ptr };
     let length = header.total_size() as usize;
-    if header.magic() != kernel_types::fdt::FdtHeader::MAGIC
-        || length < core::mem::size_of::<kernel_types::fdt::FdtHeader>()
+    if header.magic() != FdtHeader::MAGIC
+        || length < size_of::<FdtHeader>()
     {
         return Err(DeviceMmuDiscoveryError::MalformedFirmware);
     }
-    let blob = unsafe { core::slice::from_raw_parts(header_ptr.cast::<u8>(), length) };
+    let blob = unsafe { from_raw_parts(header_ptr.cast::<u8>(), length) };
     let tree = DeviceTree::load(blob).map_err(|_| DeviceMmuDiscoveryError::MalformedFirmware)?;
     let Some(mut description) = find_smmuv3(&tree.root, 2, 2) else {
         return Ok(None);
@@ -530,7 +537,7 @@ fn find_smmuv3(
                 .and_then(|value| value.try_into().ok().map(u32::from_be_bytes))
                 .unwrap_or(0),
             interrupts: fdt_smmu_interrupts(node),
-            mappings: alloc::vec![None; MAX_ID_MAPPINGS].into_boxed_slice(),
+            mappings: vec![None; MAX_ID_MAPPINGS].into_boxed_slice(),
         });
     }
     node.children
@@ -599,9 +606,9 @@ impl SmmuV3 {
         )
         .map_err(|_| DeviceMmuError::HardwareError)?;
         let registers = register_mapping.address().as_u64() as usize;
-        let idr0 = unsafe { core::ptr::read_volatile((registers + IDR0) as *const u32) };
-        let idr1 = unsafe { core::ptr::read_volatile((registers + IDR1) as *const u32) };
-        let idr5 = unsafe { core::ptr::read_volatile((registers + IDR5) as *const u32) };
+        let idr0 = unsafe { read_volatile((registers + IDR0) as *const u32) };
+        let idr1 = unsafe { read_volatile((registers + IDR1) as *const u32) };
+        let idr5 = unsafe { read_volatile((registers + IDR5) as *const u32) };
         if idr0 & IDR0_S2P == 0
             || idr0 & IDR0_TTF_MASK != IDR0_TTF_AARCH64
             || idr5 & IDR5_GRAN4K == 0
@@ -695,7 +702,7 @@ impl SmmuV3 {
                 next_domain: 1,
                 next_vmid: 1,
                 domains: BTreeMap::new(),
-                attached: alloc::vec![None; MAX_ATTACHED_STREAMS].into_boxed_slice(),
+                attached: vec![None; MAX_ATTACHED_STREAMS].into_boxed_slice(),
             }),
         };
         smmu.initialize_hardware()?;
@@ -765,9 +772,9 @@ impl SmmuV3 {
             if interrupt == 0 || interrupts[..index].contains(&interrupt) {
                 continue;
             }
-            let handle = crate::idt::interrupt_impl::bind_wired_interrupt(
+            let handle = bind_wired_interrupt(
                 HardwareInterruptId(interrupt),
-                smmu_v3_interrupt,
+                &IrqHandler::Hard(smmu_v3_interrupt).descriptor(),
                 self as *const Self as usize,
             );
             if !handle.is_null() {
@@ -791,20 +798,20 @@ impl SmmuV3 {
     }
 
     fn read32(&self, offset: usize) -> u32 {
-        unsafe { core::ptr::read_volatile((self.registers + offset) as *const u32) }
+        unsafe { read_volatile((self.registers + offset) as *const u32) }
     }
 
     fn write32(&self, offset: usize, value: u32) {
-        unsafe { core::ptr::write_volatile((self.registers + offset) as *mut u32, value) }
+        unsafe { write_volatile((self.registers + offset) as *mut u32, value) }
     }
 
     fn write64(&self, offset: usize, value: u64) {
-        unsafe { core::ptr::write_volatile((self.registers + offset) as *mut u64, value) }
+        unsafe { write_volatile((self.registers + offset) as *mut u64, value) }
     }
     fn publish(&self, address: u64, bytes: u64) {
         fence(Ordering::Release);
         if !self.coherent {
-            crate::arch::aarch64::cpu::clean_to_poc(address, bytes as usize);
+            clean_to_poc(address, bytes as usize);
         }
     }
 
@@ -813,7 +820,7 @@ impl SmmuV3 {
             if self.read32(offset) & mask == value {
                 return Ok(());
             }
-            core::hint::spin_loop();
+            spin_loop();
         }
         Err(DeviceMmuError::HardwareError)
     }
@@ -829,7 +836,7 @@ impl SmmuV3 {
                 return Err(DeviceMmuError::HardwareError);
             }
             polls += 1;
-            core::hint::spin_loop();
+            spin_loop();
             consumer = self.read32(CMDQ_CONS) & producer_wrap_mask;
         }
         let index = *producer & (self.command_queue_entries - 1);
@@ -839,8 +846,8 @@ impl SmmuV3 {
             .virtual_address(self.command_queue_phys)
             + index as u64 * CMDQ_BYTES;
         unsafe {
-            core::ptr::write_volatile(address as *mut u64, word0);
-            core::ptr::write_volatile((address + 8) as *mut u64, word1);
+            write_volatile(address as *mut u64, word0);
+            write_volatile((address + 8) as *mut u64, word1);
         }
         self.publish(address, CMDQ_BYTES);
         *producer = next;
@@ -851,7 +858,7 @@ impl SmmuV3 {
                 return Err(DeviceMmuError::HardwareError);
             }
             polls += 1;
-            core::hint::spin_loop();
+            spin_loop();
         }
         Ok(())
     }
@@ -888,16 +895,16 @@ impl SmmuV3 {
             let address = self.stream_table.0.virtual_address(self.event_queue_phys)
                 + index as u64 * EVTQ_BYTES;
             if !self.coherent {
-                crate::arch::aarch64::cpu::clean_to_poc(address, EVTQ_BYTES as usize);
+                clean_to_poc(address, EVTQ_BYTES as usize);
             }
             fence(Ordering::Acquire);
-            let word0 = unsafe { core::ptr::read_volatile(address as *const u64) };
-            let word1 = unsafe { core::ptr::read_volatile((address + 8) as *const u64) };
-            let word2 = unsafe { core::ptr::read_volatile((address + 16) as *const u64) };
-            let word3 = unsafe { core::ptr::read_volatile((address + 24) as *const u64) };
+            let word0 = unsafe { read_volatile(address as *const u64) };
+            let word1 = unsafe { read_volatile((address + 8) as *const u64) };
+            let word2 = unsafe { read_volatile((address + 16) as *const u64) };
+            let word3 = unsafe { read_volatile((address + 24) as *const u64) };
             let event_id = word0 & EVTQ_0_ID_MASK;
             let sid = (word0 & EVTQ_0_SID_MASK) >> EVTQ_0_SID_SHIFT;
-            crate::println!(
+            println!(
                 "SMMUv3 event {event_id:#x} stream {sid:#x} words [{word0:#018x}, {word1:#018x}, {word2:#018x}, {word3:#018x}]"
             );
             *event_consumer = event_consumer.wrapping_add(1) & event_pointer_mask;
@@ -918,11 +925,11 @@ impl SmmuV3 {
             let address =
                 self.stream_table.0.virtual_address(pri_queue_phys) + index as u64 * PRIQ_BYTES;
             if !self.coherent {
-                crate::arch::aarch64::cpu::clean_to_poc(address, PRIQ_BYTES as usize);
+                clean_to_poc(address, PRIQ_BYTES as usize);
             }
             fence(Ordering::Acquire);
-            let word0 = unsafe { core::ptr::read_volatile(address as *const u64) };
-            let word1 = unsafe { core::ptr::read_volatile((address + 8) as *const u64) };
+            let word0 = unsafe { read_volatile(address as *const u64) };
+            let word1 = unsafe { read_volatile((address + 8) as *const u64) };
             if word1 & PRIQ_1_LAST != 0 {
                 self.issue_command(
                     CMDQ_0_OP_PRI_RESP | ((word0 & PRIQ_0_SID_MASK) << CMDQ_0_SID_SHIFT),
@@ -950,7 +957,7 @@ impl SmmuV3 {
                 let l2_index = sid as u64 & ((1u64 << STRTAB_SPLIT) - 1);
                 let l1 = self.stream_table.0.virtual_address(self.stream_table_phys)
                     + l1_index * STRTAB_L1_DESC_BYTES;
-                let mut descriptor = unsafe { core::ptr::read_volatile(l1 as *const u64) };
+                let mut descriptor = unsafe { read_volatile(l1 as *const u64) };
                 if descriptor & STRTAB_L1_DESC_L2PTR_MASK == 0 {
                     if !allocate {
                         return Ok(None);
@@ -958,7 +965,7 @@ impl SmmuV3 {
                     let l2_bytes = (1u64 << STRTAB_SPLIT) * STE_BYTES;
                     let l2 = self.stream_table.0.allocate(l2_bytes, l2_bytes)?;
                     descriptor = l2 & STRTAB_L1_DESC_L2PTR_MASK | STRTAB_L1_DESC_SPAN;
-                    unsafe { core::ptr::write_volatile(l1 as *mut u64, descriptor) };
+                    unsafe { write_volatile(l1 as *mut u64, descriptor) };
                     self.publish(l1, STRTAB_L1_DESC_BYTES);
                     self.invalidate_stream_table()?;
                 }
@@ -978,7 +985,7 @@ impl SmmuV3 {
         let l1_index = sid as u64 >> STRTAB_SPLIT;
         let l1 = self.stream_table.0.virtual_address(self.stream_table_phys)
             + l1_index * STRTAB_L1_DESC_BYTES;
-        let descriptor = unsafe { core::ptr::read_volatile(l1 as *const u64) };
+        let descriptor = unsafe { read_volatile(l1 as *const u64) };
         let l2 = descriptor & STRTAB_L1_DESC_L2PTR_MASK;
         if l2 == 0 {
             return Ok(());
@@ -986,13 +993,13 @@ impl SmmuV3 {
         let l2_virtual = self.stream_table.0.virtual_address(l2);
         for index in 0..1u64 << STRTAB_SPLIT {
             let word0 = unsafe {
-                core::ptr::read_volatile((l2_virtual + index * STE_BYTES + STE_0) as *const u64)
+                read_volatile((l2_virtual + index * STE_BYTES + STE_0) as *const u64)
             };
             if word0 & STE_0_V != 0 {
                 return Ok(());
             }
         }
-        unsafe { core::ptr::write_volatile(l1 as *mut u64, 0) };
+        unsafe { write_volatile(l1 as *mut u64, 0) };
         self.publish(l1, STRTAB_L1_DESC_BYTES);
         self.invalidate_stream_table()?;
         let l2_bytes = (1u64 << STRTAB_SPLIT) * STE_BYTES;
@@ -1060,15 +1067,15 @@ impl SmmuV3 {
         let config = config_mapping.address().as_u64();
         let mut offset = PCI_EXTENDED_CAPABILITIES_OFFSET;
         while offset < PCI_EXTENDED_CAPABILITIES_END {
-            let header = unsafe { core::ptr::read_volatile((config + offset) as *const u32) };
+            let header = unsafe { read_volatile((config + offset) as *const u32) };
             if header == 0 || header == u32::MAX {
                 break;
             }
             if header & PCI_EXTENDED_CAPABILITY_ID_MASK == PCI_EXTENDED_CAPABILITY_ATS {
                 let control = config + offset + PCI_ATS_CAPABILITY_CONTROL_OFFSET;
-                let value = unsafe { core::ptr::read_volatile(control as *const u32) };
+                let value = unsafe { read_volatile(control as *const u32) };
                 unsafe {
-                    core::ptr::write_volatile(control as *mut u32, value | PCI_ATS_CONTROL_ENABLE)
+                    write_volatile(control as *mut u32, value | PCI_ATS_CONTROL_ENABLE)
                 };
                 self.ats_mappings.lock().insert(control, config_mapping);
                 return Ok(control);
@@ -1137,7 +1144,7 @@ impl SmmuV3 {
             stage1_permissions: Stage1PermissionSettings::direct(),
             stage2_permissions: Stage2PermissionSettings::direct(),
             stage2_memory_mode: Stage2MemoryMode::FwbDisabled,
-            d128_stage1_alias: aarch64_vmsa::attrs::D128Stage1AliasKind::NonGlobal,
+            d128_stage1_alias: D128Stage1AliasKind::NonGlobal,
             shareability: Shareability::InnerShareable,
             output_pas: (),
         };
@@ -1174,9 +1181,9 @@ impl SmmuV3 {
 
     fn disable_ats(&self, control: u64) {
         if control != 0 {
-            let value = unsafe { core::ptr::read_volatile(control as *const u32) };
+            let value = unsafe { read_volatile(control as *const u32) };
             unsafe {
-                core::ptr::write_volatile(control as *mut u32, value & !PCI_ATS_CONTROL_ENABLE)
+                write_volatile(control as *mut u32, value & !PCI_ATS_CONTROL_ENABLE)
             };
             self.ats_mappings.lock().remove(&control);
         }
@@ -1284,7 +1291,7 @@ impl DeviceMmuBackend for SmmuV3 {
                 self.disable_ats(attached.ats_control);
             }
             if let Ok(Some(ste)) = self.stream_entry(attached.sid, false) {
-                unsafe { core::ptr::write_volatile((ste + STE_0) as *mut u64, 0) };
+                unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
                 self.publish(ste, STE_BYTES);
                 let _ = self.invalidate_stream(attached.sid);
                 let _ = self.reclaim_stream_block(attached.sid);
@@ -1352,7 +1359,7 @@ impl DeviceMmuBackend for SmmuV3 {
                 _ => 6,
             }) << VTCR_PS_SHIFT);
         unsafe {
-            core::ptr::write_volatile(
+            write_volatile(
                 (ste + STE_1) as *mut u64,
                 STE_1_SHCFG_INCOMING
                     | if ats_control != 0 {
@@ -1361,19 +1368,19 @@ impl DeviceMmuBackend for SmmuV3 {
                         0
                     },
             );
-            core::ptr::write_volatile(
+            write_volatile(
                 (ste + STE_2) as *mut u64,
                 raw.vmid as u64 & STE_2_VMID_MASK
                     | (vtcr << STE_2_VTCR_SHIFT)
                     | STE_2_S2AA64
                     | STE_2_S2PTW,
             );
-            core::ptr::write_volatile((ste + STE_3) as *mut u64, raw.root & STE_3_S2TTB_MASK);
-            core::ptr::write_volatile((ste + STE_0) as *mut u64, STE_0_V | STE_0_CFG_S2_TRANS);
+            write_volatile((ste + STE_3) as *mut u64, raw.root & STE_3_S2TTB_MASK);
+            write_volatile((ste + STE_0) as *mut u64, STE_0_V | STE_0_CFG_S2_TRANS);
         }
         self.publish(ste, STE_BYTES);
         if let Err(error) = self.invalidate_stream(sid) {
-            unsafe { core::ptr::write_volatile((ste + STE_0) as *mut u64, 0) };
+            unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
             self.publish(ste, STE_BYTES);
             self.disable_ats(ats_control);
             let mut state = self.state.lock();
@@ -1417,7 +1424,7 @@ impl DeviceMmuBackend for SmmuV3 {
         let Ok(Some(ste)) = self.stream_entry(attachment.attachment_id as u32, false) else {
             return;
         };
-        unsafe { core::ptr::write_volatile((ste + STE_0) as *mut u64, 0) };
+        unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
         self.publish(ste, STE_BYTES);
         let _ = self.invalidate_stream(attachment.attachment_id as u32);
         let _ = self.reclaim_stream_block(attachment.attachment_id as u32);

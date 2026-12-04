@@ -1,18 +1,20 @@
 use alloc::vec::Vec;
+use core::cmp::{max, min};
+use core::hint::spin_loop;
+use core::mem::size_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
-
 use kernel_abi::{MemoryRegion, MemoryRegionKind};
 use kernel_types::state_map::AtomicStateMap;
-
 use super::layout::{align_up, base_page_size, low_physical_reserve_bytes};
 
 const EARLY_BOOT_BITMAP_STORAGE_BYTES: usize = 128 * 1024;
 const EARLY_BOOT_FRAME_BITMAP_WORDS: usize =
-    EARLY_BOOT_BITMAP_STORAGE_BYTES / core::mem::size_of::<BitmapWord>();
+    EARLY_BOOT_BITMAP_STORAGE_BYTES / size_of::<BitmapWord>();
 type BitmapWord = u64;
 
 const WORD_BITS: usize = BitmapWord::BITS as usize;
 const WORD_MAX: BitmapWord = BitmapWord::MAX;
+const FRAME_INDEX_ATTEMPTS: usize = 2;
 const CONTIGUOUS_ALLOC_RETRIES: usize = 4;
 const ZERO_WORD_FAST_MIN_FRAMES: usize = 16;
 
@@ -94,6 +96,11 @@ pub struct RuntimeFrameBitmap {
     hierarchy: HierarchyLayout,
     dirty_free: HierarchicalFrameIndex,
     zeroed_free: HierarchicalFrameIndex,
+}
+
+pub(super) struct FrameClaim {
+    pub(super) frame: usize,
+    pub(super) was_zeroed: bool,
 }
 
 pub struct RuntimeFrameBitmapBuilder {
@@ -430,32 +437,17 @@ impl HierarchicalFrameIndex {
 }
 
 impl RuntimeFrameBitmap {
-    fn claim_from(&self, index: &HierarchicalFrameIndex) -> Option<usize> {
+    fn claim_from(&self, index: &HierarchicalFrameIndex) -> Option<FrameClaim> {
         let frame = index.find_candidate(&self.hierarchy)?;
         let word_index = frame / WORD_BITS;
         let mask = BitmapWord::from(1u8) << (frame & (WORD_BITS - 1));
-        let mut old = self.words.load_word(word_index, Ordering::Acquire);
+        try_claim_word_mask(&self.words, word_index, mask).then(|| self.finish_frame_claim(frame))
+    }
 
-        loop {
-            if old & mask != 0 {
-                return None;
-            }
-
-            match self.words.compare_exchange_weak_word(
-                word_index,
-                old,
-                old | mask,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.dirty_free.remove(&self.hierarchy, frame);
-                    self.zeroed_free.remove(&self.hierarchy, frame);
-                    return Some(frame);
-                }
-                Err(actual) => old = actual,
-            }
-        }
+    fn finish_frame_claim(&self, frame: usize) -> FrameClaim {
+        self.dirty_free.remove(&self.hierarchy, frame);
+        let was_zeroed = self.zeroed_free.remove(&self.hierarchy, frame);
+        FrameClaim { frame, was_zeroed }
     }
 
     fn finish_contiguous_claim(&self, start: usize, count: usize) -> usize {
@@ -532,16 +524,55 @@ impl RuntimeFrameBitmap {
 
     /// Allocates one physical frame using only atomic bitmap operations.
     pub fn alloc_frame(&self) -> Option<usize> {
-        self.claim_from(&self.dirty_free)
-            .or_else(|| self.claim_from(&self.zeroed_free))
+        self.claim_frame(false).map(|claim| claim.frame)
     }
 
-    pub fn alloc_zeroed_frame(&self) -> Option<usize> {
-        self.claim_from(&self.zeroed_free)
+    pub(super) fn claim_frame(&self, prefer_zeroed: bool) -> Option<FrameClaim> {
+        let (first, second) = if prefer_zeroed {
+            (&self.zeroed_free, &self.dirty_free)
+        } else {
+            (&self.dirty_free, &self.zeroed_free)
+        };
+        for _ in 0..FRAME_INDEX_ATTEMPTS {
+            if let Some(claim) = self.claim_from(first).or_else(|| self.claim_from(second)) {
+                return Some(claim);
+            }
+        }
+
+        let word_count = self.words.word_len();
+        if word_count == 0 {
+            return None;
+        }
+        let start = self.next_word.fetch_add(1, Ordering::Relaxed) % word_count;
+        for word_index in (start..word_count).chain(0..start) {
+            let mut old = self.words.load_word(word_index, Ordering::Relaxed);
+            while old != WORD_MAX {
+                let bit = old.trailing_ones() as usize;
+                let frame = word_index * WORD_BITS + bit;
+                if frame >= self.frames {
+                    break;
+                }
+                let mask = BitmapWord::from(1u8) << bit;
+                match self.words.compare_exchange_weak_word(
+                    word_index,
+                    old,
+                    old | mask,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        self.next_word.store(word_index + 1, Ordering::Relaxed);
+                        return Some(self.finish_frame_claim(frame));
+                    }
+                    Err(actual) => old = actual,
+                }
+            }
+        }
+        None
     }
 
     pub fn alloc_dirty_frame(&self) -> Option<usize> {
-        self.claim_from(&self.dirty_free)
+        self.claim_from(&self.dirty_free).map(|claim| claim.frame)
     }
 
     pub unsafe fn publish_zeroed_frame(&self, frame: usize) {
@@ -659,7 +690,6 @@ impl RuntimeFrameBitmap {
     }
 
     /// Allocates a physically contiguous range whose first frame satisfies `align_frames`.
-    /// wait free if count = 1
     pub fn alloc_contiguous_frames_aligned(
         &self,
         count: usize,
@@ -804,7 +834,7 @@ impl RuntimeFrameBitmap {
                 if run_len >= needed_words {
                     let run_frame_start = run_start * WORD_BITS;
                     let run_frame_end =
-                        core::cmp::min((run_start + run_len) * WORD_BITS, self.frames);
+                        min((run_start + run_len) * WORD_BITS, self.frames);
                     let Some(mut candidate) = align_frame_index(run_frame_start, align_frames)
                     else {
                         return None;
@@ -845,7 +875,7 @@ impl RuntimeFrameBitmap {
     }
 
     fn alloc_contiguous_general(&self, count: usize) -> Option<usize> {
-        let max_start = self.frames - count;
+        let max_start = self.frames.checked_sub(count)?;
         let mut start = 0usize;
 
         while start <= max_start {
@@ -1037,7 +1067,7 @@ impl RuntimeFrameBitmap {
                     run_len = len;
                 }
 
-                let min_candidate = core::cmp::max(run_start, start);
+                let min_candidate = max(run_start, start);
                 if let Some(candidate) = align_frame_index(min_candidate, align_frames) {
                     if let Some(candidate_end) = candidate.checked_add(count) {
                         if candidate_end <= run_start + run_len && candidate_end <= self.frames {
@@ -1093,7 +1123,7 @@ pub fn physical_coverage_for_ram(
 
     let map_top = align_up(map_top, frame_size).ok_or(BitmapResizeError::RamTooLarge)?;
 
-    Ok(core::cmp::max(requested, map_top))
+    Ok(max(requested, map_top))
 }
 
 /// Computes frame and word counts for a physical coverage size.
@@ -1147,11 +1177,11 @@ pub fn build_memory_bitmap(
         let end_frame = region.end / frame_size;
 
         let start_frame = usize::try_from(start_frame)
-            .map(|v| core::cmp::min(v, frames))
+            .map(|v| min(v, frames))
             .map_err(|_| BitmapResizeError::RamTooLarge)?;
 
         let end_frame = usize::try_from(end_frame)
-            .map(|v| core::cmp::min(v, frames))
+            .map(|v| min(v, frames))
             .map_err(|_| BitmapResizeError::RamTooLarge)?;
 
         if end_frame > start_frame {
@@ -1161,7 +1191,7 @@ pub fn build_memory_bitmap(
 
     let low_frames = low_reserved_frames();
     if low_frames != 0 {
-        set_range(bitmap.as_mut_slice(), 0, core::cmp::min(low_frames, frames));
+        set_range(bitmap.as_mut_slice(), 0, min(low_frames, frames));
     }
 
     mark_unused_tail_bits_allocated(bitmap.as_mut_slice(), frames);
@@ -1174,7 +1204,7 @@ pub fn usable_region_bytes_below(region: &MemoryRegion, max_phys: u64) -> u64 {
         return 0;
     }
 
-    let end = core::cmp::min(region.end, max_phys);
+    let end = min(region.end, max_phys);
     end.saturating_sub(region.start)
 }
 
@@ -1194,7 +1224,7 @@ pub fn preserve_set_bits_limited(dst: &mut [BitmapWord], src: &[BitmapWord], fra
     }
 
     let full_words = frames / WORD_BITS;
-    let common_full_words = core::cmp::min(full_words, core::cmp::min(dst.len(), src.len()));
+    let common_full_words = min(full_words, min(dst.len(), src.len()));
 
     for idx in 0..common_full_words {
         dst[idx] |= src[idx];
@@ -1224,11 +1254,11 @@ pub fn preserve_reclaimed_free_bits_limited(
     }
 
     let full_words = frames / WORD_BITS;
-    let common_full_words = core::cmp::min(
+    let common_full_words = min(
         full_words,
-        core::cmp::min(
+        min(
             dst_memory.len(),
-            core::cmp::min(old_memory.len(), old_reclaimed.len()),
+            min(old_memory.len(), old_reclaimed.len()),
         ),
     );
 
@@ -1260,7 +1290,7 @@ pub fn count_set_bits_up_to(bitmap: &[BitmapWord], frames: usize) -> usize {
         return 0;
     }
 
-    let full_words = core::cmp::min(frames / WORD_BITS, bitmap.len());
+    let full_words = min(frames / WORD_BITS, bitmap.len());
     let mut count = 0usize;
 
     for word in &bitmap[..full_words] {
@@ -1310,7 +1340,7 @@ pub fn set_range(bitmap: &mut [BitmapWord], start: usize, len: usize) {
         return;
     }
 
-    let end = core::cmp::min(end, total_bits);
+    let end = min(end, total_bits);
     if start >= end {
         return;
     }
@@ -1349,7 +1379,7 @@ pub fn clear_range(bitmap: &mut [BitmapWord], start: usize, len: usize) {
         return;
     }
 
-    let end = core::cmp::min(end, total_bits);
+    let end = min(end, total_bits);
     if start >= end {
         return;
     }
@@ -1388,9 +1418,9 @@ pub fn set_range_count_new(
         return 0;
     }
 
-    let end = core::cmp::min(end, frame_capacity);
+    let end = min(end, frame_capacity);
     let total_bits = bitmap.len().saturating_mul(WORD_BITS);
-    let end = core::cmp::min(end, total_bits);
+    let end = min(end, total_bits);
 
     if start >= end {
         return 0;
@@ -1629,7 +1659,7 @@ fn subword_run_starts(mut free: BitmapWord, len: usize) -> BitmapWord {
     let mut covered = 1usize;
 
     while covered < len {
-        let shift = core::cmp::min(covered, len - covered);
+        let shift = min(covered, len - covered);
         free &= free >> shift;
         covered += shift;
     }
@@ -1698,7 +1728,7 @@ fn backoff(attempt: usize) {
     let mut i = 0usize;
 
     while i < spins {
-        core::hint::spin_loop();
+        spin_loop();
         i += 1;
     }
 }

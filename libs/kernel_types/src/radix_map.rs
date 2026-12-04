@@ -1,5 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::hint::spin_loop;
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const RADIX_BITS: u32 = 3;
@@ -74,7 +76,7 @@ pub fn required_storage(
     }
     let total_words = terminal_words + internal_entries;
     let total_bytes = total_words
-        .checked_mul(core::mem::size_of::<AtomicU64>())
+        .checked_mul(size_of::<AtomicU64>())
         .ok_or(RadixMapError::LengthOverflow)?;
     Ok(RadixMapStorageRequirements {
         levels,
@@ -299,7 +301,7 @@ impl RadixMap {
                         return Err(RadixMapError::Conflict);
                     }
                     for _ in 0..CAS_RETRY_PAUSES {
-                        core::hint::spin_loop();
+                        spin_loop();
                     }
                     // A failed CAS snapshot can become stale during backoff.
                     // Reload after pausing, including the zero-pause control.

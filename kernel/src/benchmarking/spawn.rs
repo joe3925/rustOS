@@ -1,29 +1,26 @@
-use alloc::{boxed::Box, string::ToString, sync::Arc, vec::Vec};
-use core::{
-    hint::black_box,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use alloc::format;
+use alloc::boxed::Box;
+use alloc::string::ToString;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::hint::black_box;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::platform::ordered_cycle_counter;
+use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::structs::stopwatch::Stopwatch;
 use kernel_executor::runtime::runtime::{
     JoinStorage, TaskOutcome, spawn, spawn_blocking, spawn_blocking_many, spawn_detached,
     spawn_join_owned,
 };
-use kernel_types::{
-    async_ffi::{AbiFuture, FutureExt},
-    benchmark::{
-        BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
-    },
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::benchmark::{
+    BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
 };
-
-use crate::{
-    platform,
-    scheduling::runtime::runtime::KernelExecutorPlatform,
-    structs::stopwatch::Stopwatch,
-};
-
 use super::{
-    bench_case_end, bench_case_fail, bench_case_start, bench_measure,
-    bench_measure_with_tolerance, task_batch::yield_once,
+    bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_measure_with_tolerance,
 };
+use super::boot_state::current_repetition;
+use super::task_batch::yield_once;
 
 const TASKS: usize = 256;
 const TRIALS: usize = 15;
@@ -42,7 +39,7 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
             "spawn_blocking_many",
         ];
         let cases = if LATENCY { &mut cases[..1] } else { &mut cases[1..] };
-        let repetition = super::boot_state::current_repetition().await;
+        let repetition = current_repetition().await;
         let case_count = cases.len();
         cases.rotate_left(repetition.saturating_sub(1) as usize % case_count);
 
@@ -54,8 +51,8 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
             let mut timer_ns = 0;
             for _ in 0..TASKS {
                 timer_ns += if LATENCY {
-                    let started = platform::ordered_cycle_counter();
-                    let finished = platform::ordered_cycle_counter();
+                    let started = ordered_cycle_counter();
+                    let finished = ordered_cycle_counter();
                     black_box(Stopwatch::from_cycles(finished - started).as_nanos() as u64)
                 } else {
                     let timer = Stopwatch::start();
@@ -79,8 +76,8 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                         let mut samples = Vec::with_capacity(TASKS);
                         for _ in 0..TASKS {
                             let storage = storage.as_mut();
-                            let future = async { platform::ordered_cycle_counter() };
-                            let started = platform::ordered_cycle_counter();
+                            let future = async { ordered_cycle_counter() };
+                            let started = ordered_cycle_counter();
                             let outcome =
                                 spawn::<KernelExecutorPlatform, _, _>(storage, future).await;
                             let TaskOutcome::Completed(running) = outcome else {
@@ -211,7 +208,7 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                 if completed != TASKS || elapsed == 0 {
                     bench_case_fail(
                         handle,
-                        alloc::format!("{case}: completed {completed}/{TASKS} tasks in {elapsed} ns"),
+                        format!("{case}: completed {completed}/{TASKS} tasks in {elapsed} ns"),
                     );
                     bench_case_end(handle);
                     return BenchSuiteStatus::Failed;

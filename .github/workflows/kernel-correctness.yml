@@ -10,18 +10,16 @@ permissions:
 jobs:
   correctness:
     name: Correctness (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x86_64
-            runner: [self-hosted, linux, x64, rustos-bench]
             platform: x86_64-uefi
-            launch: qemu-x86_64-q35-ci
+            launch: qemu-x86_64-q35-tcg-ci
           - arch: aarch64
-            runner: ubuntu-24.04
             platform: aarch64-uefi
             launch: qemu-aarch64-virt-tcg
 
@@ -33,29 +31,23 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Enable KVM access
+      - name: Install and verify x86 emulation
         if: matrix.arch == 'x86_64'
         shell: bash
         run: |
-          sudo chmod 666 /dev/kvm
-          ls -l /dev/kvm
-
-      - name: Verify correctness host
-        if: matrix.arch == 'x86_64'
-        shell: bash
-        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf ipxe-qemu gdisk dosfstools
+          rustup target add x86_64-unknown-none x86_64-unknown-uefi
           qemu-system-x86_64 --version
-          if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-            echo "::error::The runner account must have read and write access to /dev/kvm."
-            exit 1
-          fi
-          printf 'quit\n' | timeout 15s qemu-system-x86_64 \
-            -machine q35,kernel-irqchip=on \
-            -accel kvm \
-            -cpu host \
+          test -f /usr/share/OVMF/OVMF_CODE_4M.fd
+          printf 'quit\n' | timeout 30s qemu-system-x86_64 \
+            -machine q35 \
+            -accel tcg \
+            -cpu qemu64,+apic,+acpi \
             -smp 4 \
             -m 128M \
             -device amd-iommu,intremap=off \
+            -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
             -display none -serial none -monitor stdio -S
           sgdisk --version
           dpkg-query --show --showformat='dosfstools ${Version}\n' dosfstools

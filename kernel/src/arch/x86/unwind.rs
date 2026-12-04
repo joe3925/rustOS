@@ -1,6 +1,5 @@
-use kernel_types::arch::VirtAddr;
-use kernel_types::memory::Module;
-
+use core::arch::asm;
+use core::mem::offset_of;
 use crate::arch::unwind::{
     PeUnwindModule, STATUS_BAD_STACK_READ, STATUS_BAD_UNWIND_INFO, STATUS_LEAF_FALLBACK,
     STATUS_NO_UNWIND_INFO, STATUS_PE_UNWIND, STATUS_UNKNOWN_FRAME, STATUS_UNSUPPORTED_OPCODE,
@@ -8,7 +7,8 @@ use crate::arch::unwind::{
 };
 use crate::platform::UnwindPlatform;
 use crate::profiling::backtrace::{StackBounds, UnwindStart, UnwindStep};
-
+use kernel_types::arch::VirtAddr;
+use kernel_types::memory::Module;
 use super::platform::X86Platform;
 use super::scheduling::state::State;
 
@@ -60,7 +60,7 @@ impl UnwindPlatform for X86Platform {
 
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
-            core::arch::asm!(
+            asm!(
                 "lea rax, [rip + 2f]",
                 "mov [rcx + {rip}], rax",
                 "mov [rcx + {rsp}], rsp",
@@ -74,16 +74,16 @@ impl UnwindPlatform for X86Platform {
                 "mov [rcx + {r15}], r15",
                 "2:",
                 in("rcx") context_ptr,
-                rip = const core::mem::offset_of!(UnwindContext, rip),
-                rsp = const core::mem::offset_of!(UnwindContext, rsp),
-                rbx = const core::mem::offset_of!(UnwindContext, rbx),
-                rbp = const core::mem::offset_of!(UnwindContext, rbp),
-                rsi = const core::mem::offset_of!(UnwindContext, rsi),
-                rdi = const core::mem::offset_of!(UnwindContext, rdi),
-                r12 = const core::mem::offset_of!(UnwindContext, r12),
-                r13 = const core::mem::offset_of!(UnwindContext, r13),
-                r14 = const core::mem::offset_of!(UnwindContext, r14),
-                r15 = const core::mem::offset_of!(UnwindContext, r15),
+                rip = const offset_of!(UnwindContext, rip),
+                rsp = const offset_of!(UnwindContext, rsp),
+                rbx = const offset_of!(UnwindContext, rbx),
+                rbp = const offset_of!(UnwindContext, rbp),
+                rsi = const offset_of!(UnwindContext, rsi),
+                rdi = const offset_of!(UnwindContext, rdi),
+                r12 = const offset_of!(UnwindContext, r12),
+                r13 = const offset_of!(UnwindContext, r13),
+                r14 = const offset_of!(UnwindContext, r14),
+                r15 = const offset_of!(UnwindContext, r15),
                 lateout("rax") _,
                 options(nostack, preserves_flags),
             );

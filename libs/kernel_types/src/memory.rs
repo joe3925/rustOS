@@ -1,9 +1,10 @@
-use alloc::{string::String, sync::Arc, vec::Vec};
-use core::mem::ManuallyDrop;
-
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::{ManuallyDrop, forget};
+use core::ptr::{addr_of, drop_in_place, read};
 use crate::arch::VirtAddr;
 use crate::fs::Path;
-
 use crate::sparse_range_radix::{SparseRangeRadix, SparseRangeRadixError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +66,7 @@ impl RangeManager {
     pub fn alloc(self: &Arc<Self>, base: u64, size: u64) -> Result<VirtAddr, RangeAllocationError> {
         let reservation = self.reserve(base, size)?;
         let address = reservation.start();
-        core::mem::forget(reservation);
+        forget(reservation);
         Ok(address)
     }
 
@@ -76,7 +77,7 @@ impl RangeManager {
     pub fn alloc_auto_aligned(self: &Arc<Self>, size: u64, alignment: u64) -> Option<VirtAddr> {
         let reservation = self.reserve_auto_aligned(size, alignment).ok()?;
         let address = reservation.start();
-        core::mem::forget(reservation);
+        forget(reservation);
         Some(address)
     }
 
@@ -315,8 +316,8 @@ impl KernelMapping {
     pub fn into_reservation(self) -> RangeReservation {
         let this = ManuallyDrop::new(self);
         unsafe {
-            core::ptr::drop_in_place(core::ptr::addr_of!(this.mapped).cast_mut());
-            core::ptr::read(core::ptr::addr_of!(this.reservation))
+            drop_in_place(addr_of!(this.mapped).cast_mut());
+            read(addr_of!(this.reservation))
         }
     }
 }

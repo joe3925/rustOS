@@ -1,11 +1,12 @@
-use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, SlabCacheEntry};
-use alloc::{boxed::Box, vec::Vec};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::ptr;
+use core::marker::PhantomData;
+use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::AtomicPtr;
-
-use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, SlabCacheEntry, with_executor_local};
 use crate::sync::spin_loop;
+use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub const DEFAULT_SLAB_SHARDS: usize = 8;
 pub(crate) const SLAB_GENERATION_BITS: u32 = 29;
@@ -87,7 +88,7 @@ impl<T> SlabShard<T> {
         let max_chunks = max_chunks.min(MAX_LOCAL_SLOTS / slots_per_chunk).max(1);
         let mut chunks = Vec::with_capacity(max_chunks);
         for _ in 0..max_chunks {
-            chunks.push(AtomicPtr::new(ptr::null_mut()));
+            chunks.push(AtomicPtr::new(null_mut()));
         }
         let shard = Self {
             slots_per_chunk,
@@ -107,7 +108,7 @@ impl<T> SlabShard<T> {
         }
         let raw = Box::into_raw(Box::new(SlabChunk::new(self.slots_per_chunk, &self.init)));
         match self.chunks[published].compare_exchange(
-            ptr::null_mut(),
+            null_mut(),
             raw,
             Ordering::AcqRel,
             Ordering::Acquire,
@@ -237,7 +238,7 @@ impl<T> SlabShard<T> {
                                     local_index: (chunk_index * self.slots_per_chunk + local) as u32,
                                     generation: slot.state.load(Ordering::Relaxed) >> 1,
                                 },
-                                slot: ptr::from_ref(slot).cast(),
+                                slot: from_ref(slot).cast(),
                             };
                             count += 1;
                         }
@@ -321,7 +322,7 @@ impl<T> Drop for SlabShard<T> {
 }
 
 pub struct GrowableSlab<T, E: ExecutorPlatform> {
-    _platform: core::marker::PhantomData<fn() -> E>,
+    _platform: PhantomData<fn() -> E>,
     shards: Box<[SlabShard<T>]>,
     shard_hint: AtomicUsize,
 }
@@ -343,7 +344,7 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
             shards.push(SlabShard::new(slots_per_chunk, max_chunks_per_shard, init));
         }
         Self {
-            _platform: core::marker::PhantomData,
+            _platform: PhantomData,
             shards: shards.into_boxed_slice(),
             shard_hint: AtomicUsize::new(0),
         }
@@ -353,7 +354,7 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
         let start = if E::in_interrupt_context() {
             self.shard_hint.fetch_add(1, Ordering::Relaxed) % self.shards.len()
         } else {
-            crate::platform::with_executor_local::<E, _>(|tls| {
+            with_executor_local::<E, _>(|tls| {
                 let hint = tls.allocation_cursor.get();
                 tls.allocation_cursor.set(hint.wrapping_add(1));
                 hint % self.shards.len()
@@ -438,7 +439,7 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
         if E::in_interrupt_context() {
             return unsafe { self.release(handle) };
         }
-        crate::platform::with_executor_local::<E, _>(|tls| {
+        with_executor_local::<E, _>(|tls| {
             if tls.batch.get().is_null() {
                 return unsafe { self.release(handle) };
             }
@@ -475,7 +476,7 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
             let index = cache.len;
             cache.entries[index] = SlabCacheEntry {
                 handle,
-                slot: ptr::from_ref(slot).cast(),
+                slot: from_ref(slot).cast(),
             };
             cache.len = index + 1;
             true
@@ -489,7 +490,7 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
                 continue;
             }
             let handle = entries[index].handle;
-            entries[index].slot = ptr::null();
+            entries[index].slot = null();
             let shard = &slab.shards[handle.shard as usize];
             let local = handle.local_index as usize;
             let chunk_index = local / shard.slots_per_chunk;
@@ -504,7 +505,7 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
                         && (candidate_local % shard.slots_per_chunk) / 64 == word
                     {
                         mask |= 1u64 << (candidate_local % shard.slots_per_chunk % 64);
-                        other.slot = ptr::null();
+                        other.slot = null();
                     }
                 }
             }
@@ -589,8 +590,11 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
 
 #[cfg(all(test, not(any(loom, feature = "loom"))))]
 mod tests {
-    use super::GrowableSlab;
     use alloc::vec::Vec;
+    use crate::test_support::TestExecutorPlatform;
+    use std::thread;
+    use std::sync::{Arc, Mutex};
+    use super::GrowableSlab;
 
     fn zero() -> usize {
         0
@@ -598,7 +602,7 @@ mod tests {
 
     #[test]
     fn grows_preserves_addresses_reuses_and_rejects_stale_handles() {
-        let slab = GrowableSlab::<_, crate::test_support::TestExecutorPlatform>::new(1, 2, 4, zero);
+        let slab = GrowableSlab::<_, TestExecutorPlatform>::new(1, 2, 4, zero);
         let first = slab.reserve().unwrap();
         let first_ptr = slab.get(first).unwrap() as *const usize;
         let second = slab.reserve().unwrap();
@@ -624,11 +628,11 @@ mod tests {
 
     #[test]
     fn concurrent_growth_publishes_initialized_slots() {
-        let slab = std::sync::Arc::new(
-            GrowableSlab::<_, crate::test_support::TestExecutorPlatform>::new(2, 2, 32, zero),
+        let slab = Arc::new(
+            GrowableSlab::<_, TestExecutorPlatform>::new(2, 2, 32, zero),
         );
-        let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        std::thread::scope(|scope| {
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        thread::scope(|scope| {
             for _ in 0..8 {
                 let slab = slab.clone();
                 let handles = handles.clone();

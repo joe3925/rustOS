@@ -1,15 +1,21 @@
+use alloc::format;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use kernel_api::println;
 use kernel_api::device::DeviceObject;
+use kernel_api::error::KernelError;
 use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfigAddress};
 use kernel_api::memory::{KernelMapping, PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pci::{pci_read_config_u32, pci_write_config_u32};
 use kernel_api::pnp::{QueryResources, ResourceSet};
+use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::status::PageMapError;
-
-use kernel_api::pnp::pnp;
-
 use spin::Once;
+#[cfg(not(target_arch = "aarch64"))]
+use core::ptr::{read_volatile, write_volatile};
+#[cfg(target_arch = "aarch64")]
+use core::arch::asm;
 
 pub type McfgSegment = EcamSegment;
 
@@ -137,7 +143,7 @@ unsafe fn cfg_read32(base: VirtAddr, off: u16) -> u32 {
         let value: u32;
 
         unsafe {
-            core::arch::asm!(
+            asm!(
                 "ldr {value:w}, [{address}]",
                 value = lateout(reg) value,
                 address = in(reg) address,
@@ -150,7 +156,7 @@ unsafe fn cfg_read32(base: VirtAddr, off: u16) -> u32 {
 
     #[cfg(not(target_arch = "aarch64"))]
     {
-        unsafe { core::ptr::read_volatile(address as *const u32) }
+        unsafe { read_volatile(address as *const u32) }
     }
 }
 
@@ -161,7 +167,7 @@ unsafe fn cfg_write32(base: VirtAddr, off: u16, value: u32) {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe {
-            core::arch::asm!(
+            asm!(
                 "str {value:w}, [{address}]",
                 value = in(reg) value,
                 address = in(reg) address,
@@ -173,7 +179,7 @@ unsafe fn cfg_write32(base: VirtAddr, off: u16, value: u32) {
     #[cfg(not(target_arch = "aarch64"))]
     {
         unsafe {
-            core::ptr::write_volatile(address as *mut u32, value);
+            write_volatile(address as *mut u32, value);
         }
     }
 }
@@ -402,63 +408,63 @@ pub(crate) unsafe fn scan_ecam_bus_mapped(
 pub fn hwids_for(
     p: &PciPdoExt,
 ) -> (
-    alloc::vec::Vec<alloc::string::String>,
-    alloc::vec::Vec<alloc::string::String>,
-    alloc::string::String,
+    Vec<String>,
+    Vec<String>,
+    String,
 ) {
     let ven = p.vendor_id as u32;
     let dev = p.device_id as u32;
     let rev = p.revision as u32;
     let ss = ((p.ss_id as u32) << 16) | (p.ss_vid as u32);
-    let cc_full = alloc::format!("{:02X}{:02X}{:02X}", p.class, p.subclass, p.prog_if);
-    let cc_nopi = alloc::format!("{:02X}{:02X}00", p.class, p.subclass);
+    let cc_full = format!("{:02X}{:02X}{:02X}", p.class, p.subclass, p.prog_if);
+    let cc_nopi = format!("{:02X}{:02X}00", p.class, p.subclass);
 
-    let mut hardware = alloc::vec::Vec::new();
-    hardware.push(alloc::format!(
+    let mut hardware = Vec::new();
+    hardware.push(format!(
         "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:08X}&REV_{:02X}",
         ven,
         dev,
         ss,
         rev
     ));
-    hardware.push(alloc::format!(
+    hardware.push(format!(
         "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:08X}",
         ven,
         dev,
         ss
     ));
-    hardware.push(alloc::format!(
+    hardware.push(format!(
         "PCI\\VEN_{:04X}&DEV_{:04X}&REV_{:02X}",
         ven,
         dev,
         rev
     ));
-    hardware.push(alloc::format!("PCI\\VEN_{:04X}&DEV_{:04X}", ven, dev));
+    hardware.push(format!("PCI\\VEN_{:04X}&DEV_{:04X}", ven, dev));
 
-    let mut compatible = alloc::vec::Vec::new();
-    compatible.push(alloc::format!(
+    let mut compatible = Vec::new();
+    compatible.push(format!(
         "PCI\\VEN_{:04X}&DEV_{:04X}&CC_{}",
         ven,
         dev,
         cc_full
     ));
-    compatible.push(alloc::format!(
+    compatible.push(format!(
         "PCI\\VEN_{:04X}&DEV_{:04X}&CC_{}",
         ven,
         dev,
         cc_nopi
     ));
-    compatible.push(alloc::format!("PCI\\CC_{}", cc_full));
-    compatible.push(alloc::format!("PCI\\CC_{}", cc_nopi));
+    compatible.push(format!("PCI\\CC_{}", cc_full));
+    compatible.push(format!("PCI\\CC_{}", cc_nopi));
 
-    let class_tag = alloc::format!("CC_{}", &cc_nopi);
+    let class_tag = format!("CC_{}", &cc_nopi);
 
     (hardware, compatible, class_tag)
 }
 
 #[inline]
-pub fn instance_path_for(p: &PciPdoExt) -> alloc::string::String {
-    alloc::format!(
+pub fn instance_path_for(p: &PciPdoExt) -> String {
+    format!(
         "PCI\\SEG_{:04X}&BUS_{:02X}&DEV_{:02X}&FUNC_{:02X}",
         p.seg,
         p.bus,
@@ -468,8 +474,8 @@ pub fn instance_path_for(p: &PciPdoExt) -> alloc::string::String {
 }
 
 #[inline]
-pub fn name_for(p: &PciPdoExt) -> alloc::string::String {
-    alloc::format!("PCI_{}_{}_{}", p.bus, p.dev, p.func)
+pub fn name_for(p: &PciPdoExt) -> String {
+    format!("PCI_{}_{}_{}", p.bus, p.dev, p.func)
 }
 
 pub fn parse_ecam_segments_from_blob(blob: &[u8]) -> Vec<McfgSegment> {
@@ -534,11 +540,11 @@ pub fn parse_prt_from_blob(blob: &[u8]) -> Vec<PrtEntry> {
 
 pub async fn load_segments_from_parent(
     device: &Arc<DeviceObject>,
-) -> Result<Vec<McfgSegment>, kernel_api::error::KernelError> {
+) -> Result<Vec<McfgSegment>, KernelError> {
     let mut handle = QueryResources {
         resources: ResourceSet::default(),
     };
-    pnp::send_next_lower(device.clone(), &mut handle)
+    send_next_lower(device.clone(), &mut handle)
         .await
         .map_err(|error| error.with_context("querying parent PCI resources"))?;
 
@@ -549,7 +555,7 @@ pub async fn load_segments_from_parent(
 
     let segs: Vec<McfgSegment> = parse_ecam_segments_from_blob(&blob);
     if segs.is_empty() {
-        kernel_api::println!("[PCI] no ECAM block found in parent resources");
+        println!("[PCI] no ECAM block found in parent resources");
     }
     Ok(segs)
 }

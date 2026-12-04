@@ -1,12 +1,17 @@
 #![no_std]
 #![allow(non_upper_case_globals)]
+#[cfg(feature = "driver-pgo")]
+use alloc::vec::Vec;
+#[cfg(feature = "driver-pgo")]
+use minicov::{capture_coverage, coverage_enabled};
+
 pub extern crate alloc;
 
 #[cfg(feature = "driver-pgo")]
 #[unsafe(no_mangle)]
 #[allow(improper_ctypes_definitions)]
-pub unsafe extern "C" fn RustosPgoCapture(profile: &mut alloc::vec::Vec<u8>) -> bool {
-    minicov::coverage_enabled() && unsafe { minicov::capture_coverage(profile).is_ok() }
+pub unsafe extern "C" fn RustosPgoCapture(profile: &mut Vec<u8>) -> bool {
+    coverage_enabled() && unsafe { capture_coverage(profile).is_ok() }
 }
 
 pub use kernel_executor::async_ffi;

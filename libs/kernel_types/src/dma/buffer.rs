@@ -1,10 +1,13 @@
-use super::backing::{BackingMemory, LeaseHandle};
+use core::any::type_name;
+use fmt::{Debug, Formatter};
+use ptr::{copy_nonoverlapping, read};
+use super::*;
+use super::backing::{BackingMemory, LeaseChunkRange, LeaseHandle};
 use super::construction::{
     checked_slice, checked_slice_mut, describe_virtual_buffer_to_frames,
     validate_dma_mapping_layout,
 };
 use super::descriptors::DmaDropContext;
-use super::*;
 
 pub struct IoBuffer<'backing, 'data, Access: IoBufferAccess> {
     source: IoBufferSource<'backing, 'data>,
@@ -262,7 +265,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                     let left = LeaseHandle {
                         index: lease.index,
                         generation: lease.generation,
-                        range: super::backing::LeaseChunkRange {
+                        range: LeaseChunkRange {
                             first: lease.range.first,
                             count: right.range.first - lease.range.first,
                         },
@@ -296,7 +299,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                 ))
             }
             IoBufferSource::Virt(_) => {
-                let source = unsafe { ptr::read(&this.source) };
+                let source = unsafe { read(&this.source) };
                 let IoBufferSource::Virt(virt) = source else {
                     unreachable!()
                 };
@@ -481,7 +484,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             let take = min(region.len() - skip, dst.len() - copied);
             if let Some(addr) = region.virtual_address() {
                 unsafe {
-                    ptr::copy_nonoverlapping(
+                    copy_nonoverlapping(
                         (addr + skip) as *const u8,
                         dst.as_mut_ptr().add(copied),
                         take,
@@ -557,7 +560,7 @@ impl<'backing, 'data, Access: WritableIoBufferAccess> IoBuffer<'backing, 'data, 
             let take = min(region.len() - skip, src.len() - copied);
             if let Some(addr) = region.virtual_address() {
                 unsafe {
-                    ptr::copy_nonoverlapping(
+                    copy_nonoverlapping(
                         src.as_ptr().add(copied),
                         (addr + skip) as *mut u8,
                         take,
@@ -795,8 +798,8 @@ impl<'backing, 'data, Access: IoBufferAccess> Drop for IoBuffer<'backing, 'data,
     }
 }
 
-impl<'backing, 'data, Access: IoBufferAccess> fmt::Debug for IoBuffer<'backing, 'data, Access> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<'backing, 'data, Access: IoBufferAccess> Debug for IoBuffer<'backing, 'data, Access> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let (source, phys_described) = match &self.source {
             IoBufferSource::Backing { .. } => ("Backing", true),
             IoBufferSource::Factory { .. } => ("Factory", true),
@@ -804,7 +807,7 @@ impl<'backing, 'data, Access: IoBufferAccess> fmt::Debug for IoBuffer<'backing, 
         };
         f.debug_struct("IoBuffer")
             .field("source", &source)
-            .field("access", &core::any::type_name::<Access>())
+            .field("access", &type_name::<Access>())
             .field("offset", &self.offset())
             .field("len", &self.len())
             .field("phys_described", &phys_described)
@@ -820,7 +823,7 @@ fn copy_from_io_buffer_frames(
     len: usize,
 ) -> bool {
     visit_frame_chunks(frames, buffer_offset, len, |address, done, count| unsafe {
-        ptr::copy_nonoverlapping(address as *const u8, dst.add(done), count);
+        copy_nonoverlapping(address as *const u8, dst.add(done), count);
     })
 }
 
@@ -831,7 +834,7 @@ fn copy_to_io_buffer_frames(
     len: usize,
 ) -> bool {
     visit_frame_chunks(frames, buffer_offset, len, |address, done, count| unsafe {
-        ptr::copy_nonoverlapping(src.add(done), address as *mut u8, count);
+        copy_nonoverlapping(src.add(done), address as *mut u8, count);
     })
 }
 

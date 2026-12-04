@@ -1,13 +1,15 @@
 use aarch64_cpu::asm::barrier::{ISH, ISHST, SY, dsb, isb};
 use aarch64_cpu::registers::{Readable, TCR_EL1, TTBR0_EL1, TTBR1_EL1, Writeable};
+use core::arch::asm;
+use core::mem::size_of;
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::platform::{AddressSpacePlatform, PageTableFrameAllocator};
+use crate::util::boot_info;
 use kernel_types::arch::AddressSpaceRoot;
 use kernel_types::memory::PhysicalMappingCache;
 use kernel_types::status::PageMapError;
 use spin::Once;
-
-use crate::platform::{AddressSpacePlatform, PageTableFrameAllocator};
-use crate::util::boot_info;
-
+use super::super::cpu::startup_tcr;
 use super::super::platform::Aarch64Platform;
 
 static KERNEL_ROOT: Once<AddressSpaceRoot> = Once::new();
@@ -18,7 +20,7 @@ impl AddressSpacePlatform for Aarch64Platform {
         assert!(boot_info().arch_info.output_addr_bits <= 48);
         let root = unsafe { AddressSpaceRoot::from_raw(boot_info().arch_info.root_table) };
         assert_eq!(root_from_ttbr(TTBR1_EL1.get()), root);
-        let tcr = super::super::cpu::startup_tcr(TCR_EL1.get());
+        let tcr = startup_tcr(TCR_EL1.get());
         let tcr_changed = TCR_EL1.get() != tcr;
         if tcr_changed {
             TCR_EL1.set(tcr);
@@ -58,7 +60,7 @@ impl AddressSpacePlatform for Aarch64Platform {
         }
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
-            core::arch::asm!("tlbi vmalle1is", options(nostack, preserves_flags));
+            asm!("tlbi vmalle1is", options(nostack, preserves_flags));
         }
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe {
@@ -80,7 +82,7 @@ impl AddressSpacePlatform for Aarch64Platform {
             return Err(PageMapError::TranslationFailed());
         }
 
-        let root_virt = match crate::memory::paging::mmio::map_physical_pages(
+        let root_virt = match map_physical_pages(
             root_phys,
             table_size,
             PhysicalMappingCache::Cached,
@@ -98,7 +100,7 @@ impl AddressSpacePlatform for Aarch64Platform {
                 .write_bytes(0, table_size as usize);
         }
 
-        let entries = table_size as usize / core::mem::size_of::<u64>();
+        let entries = table_size as usize / size_of::<u64>();
         let kernel_table_address = boot_info()
             .arch_info
             .physical_memory_offset

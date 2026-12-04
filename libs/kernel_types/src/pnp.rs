@@ -1,10 +1,15 @@
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use crate::{
+    EvtPnpInitComplete, EvtPnpQueryDeviceRelations, EvtPnpQueryId, EvtPnpQueryResources,
+    EvtPnpRegisterDmaBacking, EvtPnpRemoveDevice, EvtPnpStartDevice, EvtPnpStopDevice,
+    EvtPnpSurpriseRemoval,
+};
 use crate::device::DevNode;
 use crate::dma::IoBufferBacking;
 use crate::error::{DriverErrorKind, KernelError};
 use crate::io::{HandlerSlot, IoHandler, IoTarget};
-use alloc::string::String;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -187,63 +192,63 @@ define_pnp_ops! {
     start_device {
         op: PnpStartDeviceOp,
         slot: StartDeviceSlot,
-        handler: crate::EvtPnpStartDevice,
+        handler: EvtPnpStartDevice,
         variant: StartDevice,
         default: UnhandledBehavior::Complete
     },
     init_complete {
         op: PnpInitCompleteOp,
         slot: InitCompleteSlot,
-        handler: crate::EvtPnpInitComplete,
+        handler: EvtPnpInitComplete,
         variant: InitComplete,
         default: UnhandledBehavior::Complete
     },
     query_device_relations {
         op: PnpQueryDeviceRelationsOp,
         slot: QueryDeviceRelationsSlot,
-        handler: crate::EvtPnpQueryDeviceRelations,
+        handler: EvtPnpQueryDeviceRelations,
         variant: QueryDeviceRelations,
         default: UnhandledBehavior::Complete
     },
     query_id {
         op: PnpQueryIdOp,
         slot: QueryIdSlot,
-        handler: crate::EvtPnpQueryId,
+        handler: EvtPnpQueryId,
         variant: QueryId,
         default: UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     },
     register_dma_backing {
         op: PnpRegisterDmaBackingOp,
         slot: RegisterDmaBackingSlot,
-        handler: crate::EvtPnpRegisterDmaBacking,
+        handler: EvtPnpRegisterDmaBacking,
         variant: RegisterDmaBacking,
         default: UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     },
     query_resources {
         op: PnpQueryResourcesOp,
         slot: QueryResourcesSlot,
-        handler: crate::EvtPnpQueryResources,
+        handler: EvtPnpQueryResources,
         variant: QueryResources,
         default: UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     },
     surprise_removal {
         op: PnpSurpriseRemovalOp,
         slot: SurpriseRemovalSlot,
-        handler: crate::EvtPnpSurpriseRemoval,
+        handler: EvtPnpSurpriseRemoval,
         variant: SurpriseRemoval,
         default: UnhandledBehavior::Complete
     },
     remove_device {
         op: PnpRemoveDeviceOp,
         slot: RemoveDeviceSlot,
-        handler: crate::EvtPnpRemoveDevice,
+        handler: EvtPnpRemoveDevice,
         variant: RemoveDevice,
         default: UnhandledBehavior::Complete
     },
     stop_device {
         op: PnpStopDeviceOp,
         slot: StopDeviceSlot,
-        handler: crate::EvtPnpStopDevice,
+        handler: EvtPnpStopDevice,
         variant: StopDevice,
         default: UnhandledBehavior::Complete
     }
