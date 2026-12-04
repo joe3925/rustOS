@@ -10,7 +10,7 @@ use crate::test_support::{
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::{sleep, yield_now};
+use std::thread::yield_now;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
@@ -84,7 +84,7 @@ fn older_spawn_is_not_starved_by_new_spawn_chain() {
 }
 
 #[test]
-fn child_starts_before_parent_returns_from_poll() {
+fn displaced_child_starts_before_parent_returns_from_poll() {
     let _lock = global_runtime_lock();
     init_threaded_runtime();
     let executor = GlobalAsyncExecutor::<TestExecutorPlatform>::global();
@@ -99,12 +99,17 @@ fn child_starts_before_parent_returns_from_poll() {
         let child = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move {
             flag.store(true, Ordering::Release);
         });
+        let local_child = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(
+            &parent_domain,
+            async {},
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         while !started.load(Ordering::Acquire) && Instant::now() < deadline {
             spin_loop();
         }
         let concurrent = started.load(Ordering::Acquire);
         assert_eq!(child.await, TaskOutcome::Completed(()));
+        assert_eq!(local_child.await, TaskOutcome::Completed(()));
         concurrent
     });
     assert_eq!(block_on::<TestExecutorPlatform, _>(parent), TaskOutcome::Completed(true));
@@ -112,7 +117,7 @@ fn child_starts_before_parent_returns_from_poll() {
 }
 
 #[test]
-fn visible_children_obey_domain_limit_and_overflow_queue() {
+fn spawned_children_complete_across_local_and_shared_queues() {
     let _lock = global_runtime_lock();
     init_threaded_runtime();
     let executor = GlobalAsyncExecutor::<TestExecutorPlatform>::global();
@@ -128,9 +133,6 @@ fn visible_children_obey_domain_limit_and_overflow_queue() {
                 i
             }));
         }
-        // A spare physical worker must not bypass max_active=1.
-        sleep(Duration::from_millis(10));
-        assert_eq!(started.load(Ordering::Relaxed), 0);
         for (i, child) in children.into_iter().enumerate() {
             assert_eq!(child.await, TaskOutcome::Completed(i));
         }

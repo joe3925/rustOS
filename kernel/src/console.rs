@@ -461,9 +461,20 @@ macro_rules! println {
 }
 
 macro_rules! panic_println {
+    (serial_only, $($arg:tt)*) => {{
+        unsafe {
+            $crate::console::_panic_print(
+                core::format_args!("{}\n", core::format_args!($($arg)*)),
+                false,
+            )
+        }
+    }};
     ($($arg:tt)*) => {{
         unsafe {
-            $crate::console::_panic_print(core::format_args!("{}\n", core::format_args!($($arg)*)))
+            $crate::console::_panic_print(
+                core::format_args!("{}\n", core::format_args!($($arg)*)),
+                true,
+            )
         }
     }};
 }
@@ -504,9 +515,9 @@ pub(crate) fn _print_atomic(message: &str) {
     write_output(message.as_bytes(), OutputKind::Console);
 }
 
-pub(crate) unsafe fn _panic_print(args: Arguments) {
+pub(crate) unsafe fn _panic_print(args: Arguments, framebuffer: bool) {
     let mut unavailable = None;
-    let console = if CONSOLE_READY.load(Ordering::Acquire) {
+    let console = if framebuffer && CONSOLE_READY.load(Ordering::Acquire) {
         unsafe { &mut *CONSOLE.as_mut_ptr() }
     } else {
         &mut unavailable

@@ -10,6 +10,7 @@ use core::mem::size_of;
 use core::panic::PanicInfo;
 use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
 use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println, registry};
 use crate::arch::debug_transport::RX_CONTEXT_READY;
 use crate::benchmarking::BenchWindow;
@@ -124,7 +125,6 @@ pub unsafe fn init() {
         // since scheduler core registration requires contiguous CPU IDs.
         scheduler().init_core(current_cpu_id());
         PANIC_CPUS_EXPECTED.store(cpu_count.saturating_sub(1), Ordering::Relaxed);
-        PANIC_RUNTIME_READY.store(true, Ordering::Release);
         start_secondary_cpus()
             .unwrap_or_else(|error| panic!("secondary CPU startup failed: {:?}", error));
     }
@@ -135,6 +135,7 @@ pub unsafe fn init() {
     RX_CONTEXT_READY.store(true, Ordering::Release);
 
     init_periodic_timer();
+    PANIC_RUNTIME_READY.store(true, Ordering::Release);
     scheduler().add_task(Task::new_kernel_mode(
         kernel_main,
         0,
@@ -282,8 +283,8 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
             if PANIC_ACTIVE.swap(true, Ordering::AcqRel) {
                 halt_loop();
             }
-            panic_println!("\n=== EARLY KERNEL PANIC [{}] ===", mod_name);
-            panic_println!("{}", info);
+            panic_println!(serial_only, "\n=== EARLY KERNEL PANIC [{}] ===", mod_name);
+            panic_println!(serial_only, "{}", info);
             halt_loop();
         }
 
@@ -315,11 +316,18 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
 
         let panic_in_interrupt = current_is_in_interrupt();
         let panic_scheduler_cpu = current_cpu_id();
+        let stop_wait = Stopwatch::start();
         broadcast_panic_stop();
         while PANIC_CPUS_STOPPED.iter()
             .map(|word| word.load(Ordering::Acquire).count_ones() as usize)
             .sum::<usize>() != PANIC_CPUS_EXPECTED.load(Ordering::Relaxed)
         {
+            if stop_wait.elapsed() >= Duration::from_secs(1) {
+                panic_println!(serial_only, "\n=== KERNEL PANIC [{}] ===", mod_name);
+                panic_println!(serial_only, "Timed out waiting for CPUs to stop");
+                panic_println!(serial_only, "{}", info);
+                halt_loop();
+            }
             spin_loop();
         }
         KERNEL_INITIALIZED.store(false, Ordering::SeqCst);
