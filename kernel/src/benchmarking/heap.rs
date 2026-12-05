@@ -68,7 +68,7 @@ extern "C" fn worker_entry(context: usize) {
     worker.result.send(samples).unwrap();
 }
 
-pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         let workers = processor_count();
         let hz = cycle_counter_frequency_hz();

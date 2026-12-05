@@ -41,21 +41,28 @@ impl AddressSpacePlatform for X86Platform {
     fn create_user_root<A: PageTableFrameAllocator>(
         allocator: &mut A,
     ) -> Result<AddressSpaceRoot, PageMapError> {
-        let root_phys = allocator
-            .allocate_page_table_frame()
-            .ok_or(PageMapError::NoMemory())?;
-
-        let root_virt = map_physical_pages(
-            root_phys,
-            size_of::<PageTable>() as u64,
-            PhysicalMappingCache::Cached,
-        )?;
-
         let info = &boot_info().arch_info;
         let kernel_pml4_address = info
             .physical_memory_offset
             .checked_add(Self::kernel_root().as_u64())
             .ok_or(PageMapError::TranslationFailed())?;
+
+        let root_phys = allocator
+            .allocate_page_table_frame()
+            .ok_or(PageMapError::NoMemory())?;
+
+        let root_virt = match map_physical_pages(
+            root_phys,
+            size_of::<PageTable>() as u64,
+            PhysicalMappingCache::Cached,
+        ) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                allocator.free_page_table_frame(root_phys);
+                return Err(error);
+            }
+        };
+
         let kernel_pml4 = unsafe { &*(kernel_pml4_address as *const PageTable) };
         let new_table: &mut PageTable = unsafe { &mut *(root_virt.address().as_mut_ptr()) };
         new_table.zero();

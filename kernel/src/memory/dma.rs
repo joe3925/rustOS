@@ -137,23 +137,22 @@ pub fn map_buffer(
     }
 
     let PreparedDmaMapping { records, layout } = prepared;
-    let Some(cookie) = m.alloc_cookie() else {
-        rollback_mappings(&m.device_mmu, &active.domain, &records);
-        return Err(DmaMapError::RemappingUnavailable);
+    let inserted = m.state.lock().insert_pending_unmap(PendingUnmap {
+        device_key: key,
+        domain: active.domain.clone(),
+        records,
+    });
+    let cookie = match inserted {
+        Ok(cookie) => cookie,
+        Err(pending) => {
+            rollback_mappings(&m.device_mmu, &pending.domain, &pending.records);
+            return Err(DmaMapError::RemappingUnavailable);
+        }
     };
-
-    m.insert_pending_unmap(
-        cookie,
-        PendingUnmap {
-            device_key: key,
-            domain: active.domain.clone(),
-            records,
-        },
-    );
 
     Ok(DmaMappedBuffer {
         layout,
-        mapped_by: active.pdo.clone(),
+        mapped_by: active.pdo,
         unmap: unmap_trampoline,
         cookie: cookie as usize,
     })
@@ -169,28 +168,33 @@ fn prepare_dma_mapping(
     let device_page_size =
         usize::try_from(device_page_size_u64).map_err(|_| DmaMapError::InvalidSize)?;
 
-    if device_page_size == 0 || !device_page_size_u64.is_power_of_two() {
-        return Err(DmaMapError::InvalidSize);
-    }
-
     if device_page_size > u32::MAX as usize {
         return Err(DmaMapError::InvalidSize);
     }
 
-    validate_dma_buffer(buffer, device_page_size)?;
-
+    let iommu_page_count = validate_dma_buffer(buffer, device_page_size)?;
     let buffer_len = buffer.len();
-
-    let Some(iommu_page_count) = covered_iommu_page_count_for_buffer(buffer, device_page_size)
-    else {
-        return Err(DmaMapError::InvalidSize);
-    };
 
     let Some(map_size) = (iommu_page_count as u64).checked_mul(device_page_size_u64) else {
         return Err(DmaMapError::InvalidSize);
     };
 
     let mut records = PendingMappingRecords::new();
+
+    let map_iova = |records: &mut PendingMappingRecords| {
+        let iova_base = domain.alloc_iova(map_size).ok_or(DmaMapError::RemappingUnavailable)?;
+        if let Err(error) = records.push_range(iova_base, iommu_page_count, device_page_size, false) {
+            domain.free_iova(iova_base, map_size);
+            return Err(error);
+        }
+        if let Err(error) =
+            map_buffer_frames_to_iova(device_mmu, domain, iova_base, buffer, device_page_size)
+        {
+            rollback_mappings(device_mmu, domain, records);
+            return Err(error);
+        }
+        Ok(iova_base)
+    };
 
     let layout = match strategy {
         DmaMappingStrategy::SingleContiguous => {
@@ -202,18 +206,7 @@ fn prepare_dma_mapping(
                 return Err(DmaMapError::RemappingUnavailable);
             }
 
-            let Some(iova_base) = domain.alloc_iova(map_size) else {
-                return Err(DmaMapError::RemappingUnavailable);
-            };
-
-            records.push_range(iova_base, iommu_page_count, device_page_size, false)?;
-
-            if let Err(err) =
-                map_buffer_frames_to_iova(device_mmu, domain, iova_base, buffer, device_page_size)
-            {
-                rollback_mappings(device_mmu, domain, &records);
-                return Err(err);
-            }
+            let iova_base = map_iova(&mut records)?;
 
             let Some(page_offset) = first_dma_page_offset(buffer, device_page_size) else {
                 rollback_mappings(device_mmu, domain, &records);
@@ -226,18 +219,7 @@ fn prepare_dma_mapping(
             }
         }
         DmaMappingStrategy::ScatterGather => {
-            let Some(iova_base) = domain.alloc_iova(map_size) else {
-                return Err(DmaMapError::RemappingUnavailable);
-            };
-
-            records.push_range(iova_base, iommu_page_count, device_page_size, false)?;
-
-            if let Err(err) =
-                map_buffer_frames_to_iova(device_mmu, domain, iova_base, buffer, device_page_size)
-            {
-                rollback_mappings(device_mmu, domain, &records);
-                return Err(err);
-            }
+            let iova_base = map_iova(&mut records)?;
 
             IoBufferDmaMappingLayout::ScatterGather {
                 iova_base,
@@ -270,18 +252,7 @@ fn prepare_dma_mapping(
 
             let chunk_count = buffer_len / chunk_size;
 
-            let Some(iova_base) = domain.alloc_iova(map_size) else {
-                return Err(DmaMapError::RemappingUnavailable);
-            };
-
-            records.push_range(iova_base, iommu_page_count, device_page_size, false)?;
-
-            if let Err(err) =
-                map_buffer_frames_to_iova(device_mmu, domain, iova_base, buffer, device_page_size)
-            {
-                rollback_mappings(device_mmu, domain, &records);
-                return Err(err);
-            }
+            let iova_base = map_iova(&mut records)?;
 
             let Some(page_offset) = first_dma_page_offset(buffer, device_page_size) else {
                 rollback_mappings(device_mmu, domain, &records);
@@ -322,32 +293,43 @@ fn prepare_dma_mapping(
 extern "C" fn unmap_trampoline(_device: &Arc<DeviceObject>, cookie: usize) {
     let m = manager();
 
-    let Some(pending) = m.remove_pending_unmap(cookie as u64) else {
-        return;
+    let (pending, _guard) = {
+        let mut state = m.state.lock();
+        let Some(pending) = state.remove_pending_unmap(cookie as u64) else {
+            return;
+        };
+        let registration = state.devices.get(&pending.device_key)
+            .cloned()
+            .expect("DMA cleanup lost device registration");
+        {
+            let mut runtime = registration.runtime.lock();
+            runtime.in_flight_operations = runtime.in_flight_operations.checked_add(1)
+                .expect("DMA operation count overflow");
+        }
+        (pending, InFlightDmaGuard { registration })
     };
 
-    for rec in pending.records.as_slice() {
-        let _ = m.device_mmu.unmap_record(&pending.domain, *rec);
-    }
+    rollback_mappings(&m.device_mmu, &pending.domain, &pending.records);
 }
 
 fn map_device_mmu_error(err: DeviceMmuError) -> DmaMapError {
     match err {
-        DeviceMmuError::NoBackingFrame => DmaMapError::RemappingUnavailable,
-        DeviceMmuError::IovaSpaceExhausted => DmaMapError::RemappingUnavailable,
+        DeviceMmuError::NoBackingFrame | DeviceMmuError::IovaSpaceExhausted => {
+            DmaMapError::RemappingUnavailable
+        }
         DeviceMmuError::InvalidRange => DmaMapError::InvalidSize,
-        DeviceMmuError::NotMapped => DmaMapError::NoIommu,
-        DeviceMmuError::HardwareError => DmaMapError::NoIommu,
-        DeviceMmuError::Unsupported => DmaMapError::NoIommu,
-        DeviceMmuError::InvalidDevice => DmaMapError::NoIommu,
-        DeviceMmuError::InvalidDomain => DmaMapError::NoIommu,
+        DeviceMmuError::NotMapped
+        | DeviceMmuError::HardwareError
+        | DeviceMmuError::Unsupported
+        | DeviceMmuError::InvalidDevice
+        | DeviceMmuError::InvalidDomain => DmaMapError::NoIommu,
     }
 }
 
 fn validate_dma_buffer(
     buffer: &DmaBufferView<'_>,
     device_page_size: usize,
-) -> Result<(), DmaMapError> {
+) -> Result<usize, DmaMapError> {
     if buffer.is_empty() {
         return Err(DmaMapError::InvalidSize);
     }
@@ -380,11 +362,7 @@ fn validate_dma_buffer(
         return Err(DmaMapError::InvalidSize);
     }
 
-    if covered_iommu_page_count_for_buffer(buffer, device_page_size).is_none() {
-        return Err(DmaMapError::InvalidSize);
-    }
-
-    Ok(())
+    covered_iommu_page_count_for_buffer(buffer, device_page_size).ok_or(DmaMapError::InvalidSize)
 }
 fn for_each_buffer_extent<F>(buffer: &DmaBufferView<'_>, mut f: F) -> Result<(), DmaMapError>
 where
@@ -750,7 +728,7 @@ impl DmaManager {
             key,
             Arc::new(RegisteredDmaDevice {
                 pdo: Arc::downgrade(pdo),
-                identity: RegisteredDmaIdentity::Pci(identity),
+                identity: DeviceMmuDeviceIdentity::Pci(identity),
                 runtime: Mutex::new(RegisteredDmaRuntime::new()),
             }),
         );
@@ -773,7 +751,7 @@ impl DmaManager {
             key,
             Arc::new(RegisteredDmaDevice {
                 pdo: Arc::downgrade(pdo),
-                identity: RegisteredDmaIdentity::Platform(identity),
+                identity: DeviceMmuDeviceIdentity::Platform(identity),
                 runtime: Mutex::new(RegisteredDmaRuntime::new()),
             }),
         );
@@ -848,7 +826,7 @@ impl DmaManager {
             {
                 let mut runtime = entry.runtime.lock();
 
-                if runtime.unregistering || runtime.in_flight_maps != 0 {
+                if runtime.unregistering || runtime.in_flight_operations != 0 {
                     return Err(DriverErrorKind::InvalidParameter);
                 }
 
@@ -904,7 +882,7 @@ impl DmaManager {
             return Ok(domain.clone());
         }
 
-        let identity = registration.identity.device_mmu_identity();
+        let identity = registration.identity;
         let domain = self.device_mmu.create_domain(identity)?;
 
         let attachment = match self.device_mmu.attach_device(&domain, identity) {
@@ -947,10 +925,6 @@ impl DmaManager {
         let mut runtime = registration.runtime.lock();
         let domain = self.ensure_domain(&registration, &mut runtime)?;
         let page_size = domain.device_page_size();
-
-        if page_size == 0 || !page_size.is_power_of_two() {
-            return Err(DeviceMmuError::InvalidDomain);
-        }
 
         let phys_page = physical_address & !(page_size - 1);
         let page_offset = physical_address - phys_page;
@@ -1015,8 +989,8 @@ impl DmaManager {
                 .ensure_domain(&registration, &mut runtime)
                 .map_err(map_device_mmu_error)?;
 
-            runtime.in_flight_maps = runtime
-                .in_flight_maps
+            runtime.in_flight_operations = runtime
+                .in_flight_operations
                 .checked_add(1)
                 .ok_or(DmaMapError::InvalidSize)?;
 
@@ -1026,28 +1000,16 @@ impl DmaManager {
         Ok(ActiveDmaMapping {
             pdo,
             domain,
-            _guard: InFlightMapGuard { registration },
+            _guard: InFlightDmaGuard { registration },
         })
     }
 
-    fn alloc_cookie(&self) -> Option<u64> {
-        let mut state = self.state.lock();
-        state.alloc_cookie()
-    }
 
-    fn insert_pending_unmap(&self, cookie: u64, pending: PendingUnmap) {
-        self.state.lock().insert_pending_unmap(cookie, pending);
-    }
-
-    fn remove_pending_unmap(&self, cookie: u64) -> Option<PendingUnmap> {
-        self.state.lock().remove_pending_unmap(cookie)
-    }
 }
 
 struct DmaManagerState {
     devices: BTreeMap<usize, Arc<RegisteredDmaDevice>>,
     pending_unmaps: [Option<PendingUnmap>; MAX_PENDING_UNMAPS],
-    reserved_cookies: [bool; MAX_PENDING_UNMAPS],
 }
 
 const MAX_PENDING_UNMAPS: usize = 256;
@@ -1057,44 +1019,28 @@ impl DmaManagerState {
         Self {
             devices: BTreeMap::new(),
             pending_unmaps: from_fn(|_| None),
-            reserved_cookies: [false; MAX_PENDING_UNMAPS],
         }
     }
 
-    fn alloc_cookie(&mut self) -> Option<u64> {
-        let index = self
-            .reserved_cookies
-            .iter()
-            .position(|reserved| !*reserved)?;
-        self.reserved_cookies[index] = true;
-        Some(index as u64 + 1)
-    }
-
-    fn insert_pending_unmap(&mut self, cookie: u64, pending: PendingUnmap) {
-        let Some(index) = cookie.checked_sub(1).and_then(|v| usize::try_from(v).ok()) else {
-            return;
+    fn insert_pending_unmap(&mut self, pending: PendingUnmap) -> Result<u64, PendingUnmap> {
+        let Some(index) = self.pending_unmaps.iter().position(Option::is_none) else {
+            return Err(pending);
         };
-
-        if self.reserved_cookies.get(index).copied() == Some(true)
-            && let Some(slot) = self.pending_unmaps.get_mut(index)
-        {
-            *slot = Some(pending);
-        }
+        self.pending_unmaps[index] = Some(pending);
+        Ok(index as u64 + 1)
     }
 
     fn remove_pending_unmap(&mut self, cookie: u64) -> Option<PendingUnmap> {
         let index = cookie
             .checked_sub(1)
             .and_then(|v| usize::try_from(v).ok())?;
-        let pending = self.pending_unmaps.get_mut(index)?.take();
-        self.reserved_cookies[index] = false;
-        pending
+        self.pending_unmaps.get_mut(index)?.take()
     }
 }
 
 struct RegisteredDmaDevice {
     pdo: Weak<DeviceObject>,
-    identity: RegisteredDmaIdentity,
+    identity: DeviceMmuDeviceIdentity,
     runtime: Mutex<RegisteredDmaRuntime>,
 }
 
@@ -1111,7 +1057,7 @@ struct RegisteredDmaRuntime {
     attachment: Option<DeviceMmuAttachment>,
     persistent_mmio: [Option<PersistentMmioMapping>; MAX_PERSISTENT_MMIO_MAPPINGS],
     unregistering: bool,
-    in_flight_maps: usize,
+    in_flight_operations: usize,
 }
 
 impl RegisteredDmaRuntime {
@@ -1121,22 +1067,7 @@ impl RegisteredDmaRuntime {
             attachment: None,
             persistent_mmio: [None; MAX_PERSISTENT_MMIO_MAPPINGS],
             unregistering: false,
-            in_flight_maps: 0,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum RegisteredDmaIdentity {
-    Pci(DmaPciDeviceIdentity),
-    Platform(DeviceMmuPlatformDeviceIdentity),
-}
-
-impl RegisteredDmaIdentity {
-    fn device_mmu_identity(self) -> DeviceMmuDeviceIdentity {
-        match self {
-            Self::Pci(identity) => DeviceMmuDeviceIdentity::Pci(identity),
-            Self::Platform(identity) => DeviceMmuDeviceIdentity::Platform(identity),
+            in_flight_operations: 0,
         }
     }
 }
@@ -1144,17 +1075,17 @@ impl RegisteredDmaIdentity {
 struct ActiveDmaMapping {
     pdo: Arc<DeviceObject>,
     domain: Arc<DeviceMmuDomain>,
-    _guard: InFlightMapGuard,
+    _guard: InFlightDmaGuard,
 }
 
-struct InFlightMapGuard {
+struct InFlightDmaGuard {
     registration: Arc<RegisteredDmaDevice>,
 }
 
-impl Drop for InFlightMapGuard {
+impl Drop for InFlightDmaGuard {
     fn drop(&mut self) {
         let mut runtime = self.registration.runtime.lock();
-        runtime.in_flight_maps = runtime.in_flight_maps.saturating_sub(1);
+        runtime.in_flight_operations = runtime.in_flight_operations.saturating_sub(1);
     }
 }
 

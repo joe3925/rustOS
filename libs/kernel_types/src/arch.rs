@@ -13,6 +13,12 @@ pub mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::Platform;
 
+#[cfg(all(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    any(test, feature = "hosted-tests")
+))]
+pub struct Platform;
+
 pub trait PlatformInfo {
     const NAME: &'static str;
     fn cycle_counter() -> u64;
@@ -128,7 +134,7 @@ impl PageFlags {
         Self(0)
     }
 
-    pub const fn from_bits_truncate(bits: u64) -> Self {
+    pub const fn from_bits_retain(bits: u64) -> Self {
         Self(bits)
     }
 
@@ -177,7 +183,10 @@ impl Not for PageFlags {
     }
 }
 
-#[cfg(all(not(target_arch = "x86_64"), any(test, feature = "hosted-tests")))]
+#[cfg(all(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    any(test, feature = "hosted-tests")
+))]
 impl PlatformInfo for Platform {
     const NAME: &'static str = "generic";
 
@@ -186,7 +195,6 @@ impl PlatformInfo for Platform {
     }
 }
 
-#[cfg(all(not(target_arch = "x86_64"), any(test, feature = "hosted-tests")))]
 impl PagingPlatform for Platform {
     fn translate_addr(addr: VirtAddr) -> Option<TranslatedBlock> {
         resolve_virtual_range_frame(addr).map(|(block_size, phys_addr)| TranslatedBlock {
@@ -196,12 +204,12 @@ impl PagingPlatform for Platform {
     }
 }
 
-#[cfg(all(not(target_arch = "x86_64"), any(test, feature = "hosted-tests")))]
+#[cfg(any(test, feature = "hosted-tests"))]
 fn resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
     Some((4096, PhysAddr::new(addr.as_u64())))
 }
 
-#[cfg(all(not(target_arch = "x86_64"), not(any(test, feature = "hosted-tests"))))]
+#[cfg(not(any(test, feature = "hosted-tests")))]
 fn resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
     unsafe extern "C" {
         #[link_name = "resolve_virtual_range_frame"]

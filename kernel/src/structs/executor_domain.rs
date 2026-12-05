@@ -3,7 +3,7 @@ use core::fmt::{Debug, Formatter, Result};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use kernel_executor::global_async::{
-    DestroyExecutorDomainError, ExecutorDomain, ExecutorDomainId, ExecutorDomainInfo,
+    ExecutorDomain, ExecutorDomainId, ExecutorDomainInfo,
     GlobalAsyncExecutor,
 };
 use spin::Mutex;
@@ -88,10 +88,7 @@ impl Debug for UserExecutorDomain {
 impl Drop for UserExecutorDomain {
     fn drop(&mut self) {
         if !self.draining.load(Ordering::Acquire) {
-            match GlobalAsyncExecutor::<KernelExecutorPlatform>::global().destroy_executor_domain(self.domain.id()) {
-                Ok(_) | Err(DestroyExecutorDomainError::StaleDomain) => {}
-                Err(_) => {}
-            }
+            let _ = GlobalAsyncExecutor::<KernelExecutorPlatform>::global().destroy_executor_domain(self.domain.id());
         }
     }
 }

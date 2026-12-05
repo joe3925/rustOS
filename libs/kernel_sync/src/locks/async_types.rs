@@ -105,17 +105,8 @@ impl<'a, T> Future for AsyncMutexLockFuture<'a, T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = unsafe { self.get_unchecked_mut() };
-        let mut waiter = unsafe { Pin::new_unchecked(&mut this.waiter) };
-        if let Some(guard) = this.m.try_lock() {
-            waiter.as_mut().remove();
-            return Poll::Ready(guard);
-        }
-        waiter.as_mut().register(cx.waker());
-        if let Some(guard) = this.m.try_lock() {
-            waiter.as_mut().remove();
-            return Poll::Ready(guard);
-        }
-        Poll::Pending
+        let waiter = unsafe { Pin::new_unchecked(&mut this.waiter) };
+        waiter.poll_until(cx, || this.m.try_lock())
     }
 }
 
@@ -337,17 +328,8 @@ impl<'a, T> Future for AsyncRwLockReadFuture<'a, T> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = unsafe { self.get_unchecked_mut() };
-        let mut waiter = unsafe { Pin::new_unchecked(&mut this.waiter) };
-        if let Some(guard) = this.l.try_read() {
-            waiter.as_mut().remove();
-            return Poll::Ready(guard);
-        }
-        waiter.as_mut().register(cx.waker());
-        if let Some(guard) = this.l.try_read() {
-            waiter.as_mut().remove();
-            return Poll::Ready(guard);
-        }
-        Poll::Pending
+        let waiter = unsafe { Pin::new_unchecked(&mut this.waiter) };
+        waiter.poll_until(cx, || this.l.try_read())
     }
 }
 

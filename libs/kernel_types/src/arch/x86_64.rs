@@ -1,14 +1,12 @@
 use core::arch::asm;
 use crate::arch::{
-    AddressSpaceRoot, PageFlags, PagingPlatform, PhysAddr, PlatformInfo, TranslatedBlock, VirtAddr,
+    PageFlags, PhysAddr, PlatformInfo, VirtAddr,
 };
 use crate::port::PortAccess;
 use crate::status::{PageMapError, PageMapFailure};
 use x86_64::instructions::port::Port;
 use x86_64::structures::paging::{PageTableFlags, Size1GiB, Size2MiB, Size4KiB, page};
 use x86_64::structures::paging::mapper::MapToError;
-#[cfg(any(test, feature = "hosted-tests"))]
-use x86_64::structures::paging::PageSize;
 
 pub struct Platform;
 
@@ -30,33 +28,6 @@ impl PlatformInfo for Platform {
         }
         ((hi as u64) << 32) | (lo as u64)
     }
-}
-
-impl PagingPlatform for Platform {
-    fn translate_addr(addr: VirtAddr) -> Option<TranslatedBlock> {
-        sys_resolve_virtual_range_frame(addr).map(|(block_size, phys_addr)| TranslatedBlock {
-            phys_addr,
-            block_size,
-        })
-    }
-}
-
-#[cfg(any(test, feature = "hosted-tests"))]
-fn sys_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
-    Some((Size4KiB::SIZE, PhysAddr::new(addr.as_u64())))
-}
-
-#[cfg(not(any(test, feature = "hosted-tests")))]
-fn sys_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
-    unsafe extern "C" {
-        fn resolve_virtual_range_frame(
-            root: AddressSpaceRoot,
-            addr: VirtAddr,
-        ) -> Option<(u64, PhysAddr)>;
-        fn kernel_address_space_root() -> AddressSpaceRoot;
-    }
-
-    unsafe { resolve_virtual_range_frame(kernel_address_space_root(), addr) }
 }
 
 impl PortAccess for Platform {
@@ -129,7 +100,7 @@ impl From<PhysAddr> for x86_64::PhysAddr {
 
 impl From<PageTableFlags> for PageFlags {
     fn from(value: PageTableFlags) -> Self {
-        Self::from_bits_truncate(value.bits())
+        Self::from_bits_retain(value.bits())
     }
 }
 

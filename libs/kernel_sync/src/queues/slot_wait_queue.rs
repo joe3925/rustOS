@@ -1,12 +1,8 @@
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic;
 use crate::platform::contract::Platform;
 use crate::sync::RwLock;
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-static NEXT_BOUNDED_WAIT_QUEUE_ID: atomic::AtomicU64 =
-    atomic::AtomicU64::new(1);
 
 const SLOT_EMPTY: usize = 0;
 const SLOT_RESERVED: usize = 1;
@@ -15,20 +11,15 @@ const SLOT_WAKING: usize = 3;
 const SLOT_CLEARING: usize = 4;
 const SLOT_CANCELING: usize = 5;
 
-fn alloc_wait_queue_id() -> u64 {
-    NEXT_BOUNDED_WAIT_QUEUE_ID.fetch_add(1, atomic::Ordering::Relaxed)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoundedWaitQueueError {
+pub enum SlotWaitQueueError {
     NoCurrentTask,
     AlreadyQueued,
-    Full,
     AllocationFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BoundedWaitQueueEnqueue {
+pub enum SlotWaitQueueEnqueue {
     Queued,
     Woken,
 }
@@ -85,7 +76,7 @@ impl<P: Platform> WaitSlot<P> {
 unsafe impl<P: Platform> Send for WaitSlot<P> {}
 unsafe impl<P: Platform> Sync for WaitSlot<P> {}
 
-pub struct BoundedWaitQueue<P: Platform> {
+pub struct SlotWaitQueue<P: Platform> {
     id: u64,
     slots: RwLock<Vec<WaitSlot<P>>>,
     initial_capacity: usize,
@@ -95,9 +86,9 @@ pub struct BoundedWaitQueue<P: Platform> {
     len: AtomicUsize,
 }
 
-impl<P: Platform> BoundedWaitQueue<P> {
-    pub fn new(max_waiters: usize) -> Self {
-        Self::new_chunked(max_waiters, max_waiters)
+impl<P: Platform> SlotWaitQueue<P> {
+    pub fn new(initial_waiters: usize) -> Self {
+        Self::new_chunked(initial_waiters, initial_waiters)
     }
 
     pub fn new_chunked(initial_waiters: usize, slots_per_chunk: usize) -> Self {
@@ -109,7 +100,7 @@ impl<P: Platform> BoundedWaitQueue<P> {
         }
 
         Self {
-            id: alloc_wait_queue_id(),
+            id: P::allocate_wait_queue_id(),
             slots: RwLock::new(slots),
             initial_capacity: initial_waiters,
             slots_per_chunk,
@@ -138,11 +129,11 @@ impl<P: Platform> BoundedWaitQueue<P> {
     }
 
     #[cfg_attr(irq_check, irq::forbidden)]
-    pub fn try_grow(&self) -> Result<usize, BoundedWaitQueueError> {
+    pub fn try_grow(&self) -> Result<usize, SlotWaitQueueError> {
         let mut slots = self.slots.write();
         slots
             .try_reserve(self.slots_per_chunk)
-            .map_err(|_| BoundedWaitQueueError::AllocationFailed)?;
+            .map_err(|_| SlotWaitQueueError::AllocationFailed)?;
         for _ in 0..self.slots_per_chunk {
             slots.push(WaitSlot::new());
         }
@@ -191,10 +182,10 @@ impl<P: Platform> BoundedWaitQueue<P> {
         }
     }
 
-    pub fn enqueue_current(&self) -> Result<BoundedWaitQueueEnqueue, BoundedWaitQueueError> {
+    pub fn enqueue_current(&self) -> Result<SlotWaitQueueEnqueue, SlotWaitQueueError> {
         let current = match P::current_task() {
             Some(task) => task,
-            None => return Err(BoundedWaitQueueError::NoCurrentTask),
+            None => return Err(SlotWaitQueueError::NoCurrentTask),
         };
 
         self.enqueue(&current)
@@ -204,73 +195,89 @@ impl<P: Platform> BoundedWaitQueue<P> {
     pub fn enqueue(
         &self,
         task: &P::Task,
-    ) -> Result<BoundedWaitQueueEnqueue, BoundedWaitQueueError> {
-        if !P::mark_waiting(task, self.id) {
-            return Err(BoundedWaitQueueError::AlreadyQueued);
-        }
+    ) -> Result<SlotWaitQueueEnqueue, SlotWaitQueueError> {
+        loop {
+            if !P::mark_waiting(task, self.id) {
+                return Err(SlotWaitQueueError::AlreadyQueued);
+            }
 
-        let slots = self.slots.read();
-        let cap = slots.len();
-        let start = self.enqueue_hint.fetch_add(1, Ordering::Relaxed);
+            let slots = self.slots.read();
+            let cap = slots.len();
+            let start = self.enqueue_hint.fetch_add(1, Ordering::Relaxed);
 
-        for offset in 0..cap {
-            let idx = start.wrapping_add(offset) % cap;
-            let slot = &slots[idx];
+            for offset in 0..cap {
+                let idx = start.wrapping_add(offset) % cap;
+                let slot = &slots[idx];
 
-            if slot
-                .state
-                .compare_exchange(
-                    SLOT_EMPTY,
+                if slot
+                    .state
+                    .compare_exchange(
+                        SLOT_EMPTY,
+                        SLOT_RESERVED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+
+                self.len.fetch_add(1, Ordering::Release);
+
+                if slot.state.load(Ordering::Acquire) == SLOT_CANCELING {
+                    slot.state.store(SLOT_EMPTY, Ordering::Release);
+                    self.len.fetch_sub(1, Ordering::Release);
+                    let _ = P::clear_waiting(task, self.id);
+                    return Ok(SlotWaitQueueEnqueue::Woken);
+                }
+
+                unsafe {
+                    slot.write_task(task.clone());
+                }
+
+                match slot.state.compare_exchange(
                     SLOT_RESERVED,
+                    SLOT_WAITING,
                     Ordering::AcqRel,
                     Ordering::Acquire,
-                )
-                .is_err()
-            {
-                continue;
-            }
-
-            self.len.fetch_add(1, Ordering::Release);
-
-            if slot.state.load(Ordering::Acquire) == SLOT_CANCELING {
-                slot.state.store(SLOT_EMPTY, Ordering::Release);
-                self.len.fetch_sub(1, Ordering::Release);
-                let _ = P::clear_waiting(task, self.id);
-                return Ok(BoundedWaitQueueEnqueue::Woken);
-            }
-
-            unsafe {
-                slot.write_task(task.clone());
-            }
-
-            match slot.state.compare_exchange(
-                SLOT_RESERVED,
-                SLOT_WAITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(BoundedWaitQueueEnqueue::Queued),
-                Err(SLOT_CANCELING) => {
-                    let _ = unsafe { slot.take_task() };
-                    slot.state.store(SLOT_EMPTY, Ordering::Release);
-                    self.len.fetch_sub(1, Ordering::Release);
-                    let _ = P::clear_waiting(task, self.id);
-                    return Ok(BoundedWaitQueueEnqueue::Woken);
-                }
-                Err(_) => {
-                    let _ = unsafe { slot.take_task() };
-                    slot.state.store(SLOT_EMPTY, Ordering::Release);
-                    self.len.fetch_sub(1, Ordering::Release);
-                    let _ = P::clear_waiting(task, self.id);
-                    panic!("bounded wait queue slot corrupted during enqueue");
+                ) {
+                    Ok(_) => return Ok(SlotWaitQueueEnqueue::Queued),
+                    Err(state) => {
+                        let _ = unsafe { slot.take_task() };
+                        slot.state.store(SLOT_EMPTY, Ordering::Release);
+                        self.len.fetch_sub(1, Ordering::Release);
+                        let _ = P::clear_waiting(task, self.id);
+                        if state == SLOT_CANCELING {
+                            return Ok(SlotWaitQueueEnqueue::Woken);
+                        }
+                        panic!("slot wait queue slot corrupted during enqueue");
+                    }
                 }
             }
+
+            let _ = P::clear_waiting(task, self.id);
+            drop(slots);
+            self.try_grow()?;
         }
+    }
 
-        let _ = P::clear_waiting(task, self.id);
-        drop(slots);
-        self.try_grow()?;
-        self.enqueue(task)
+    fn claim_for_wake(&self, slot: &WaitSlot<P>) -> WakeResult<P> {
+        if slot.state.compare_exchange(
+            SLOT_WAITING, SLOT_WAKING, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok() {
+            let task = unsafe { slot.take_task() };
+            slot.state.store(SLOT_EMPTY, Ordering::Release);
+            self.len.fetch_sub(1, Ordering::Release);
+            if let Some(task) = task {
+                let _ = P::clear_waiting(&task, self.id);
+                return WakeResult::Task(task);
+            }
+        } else if slot.state.compare_exchange(
+            SLOT_RESERVED, SLOT_CANCELING, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok() {
+            return WakeResult::CanceledReserved;
+        }
+        WakeResult::None
     }
 
     #[cfg_attr(irq_check, irq::forbidden)]
@@ -278,47 +285,13 @@ impl<P: Platform> BoundedWaitQueue<P> {
         let slots = self.slots.read();
         let cap = slots.len();
         let start = self.dequeue_hint.fetch_add(1, Ordering::Relaxed);
-
         for offset in 0..cap {
-            let idx = start.wrapping_add(offset) % cap;
-            let slot = &slots[idx];
-
-            if slot
-                .state
-                .compare_exchange(
-                    SLOT_WAITING,
-                    SLOT_WAKING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                let task = unsafe { slot.take_task() };
-                slot.state.store(SLOT_EMPTY, Ordering::Release);
-                self.len.fetch_sub(1, Ordering::Release);
-
-                let Some(task) = task else {
-                    return WakeResult::None;
-                };
-
-                let _ = P::clear_waiting(&task, self.id);
-                return WakeResult::Task(task);
-            }
-
-            if slot
-                .state
-                .compare_exchange(
-                    SLOT_RESERVED,
-                    SLOT_CANCELING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                return WakeResult::CanceledReserved;
+            let slot = &slots[start.wrapping_add(offset) % cap];
+            match self.claim_for_wake(slot) {
+                WakeResult::None => {}
+                result => return result,
             }
         }
-
         WakeResult::None
     }
 
@@ -349,49 +322,18 @@ impl<P: Platform> BoundedWaitQueue<P> {
         let slots = self.slots.read();
         let cap = slots.len();
         let start = self.dequeue_hint.fetch_add(cap, Ordering::Relaxed);
-        let mut count = 0usize;
-
+        let mut count = 0;
         for offset in 0..cap {
-            let idx = start.wrapping_add(offset) % cap;
-            let slot = &slots[idx];
-
-            if slot
-                .state
-                .compare_exchange(
-                    SLOT_WAITING,
-                    SLOT_WAKING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                let task = unsafe { slot.take_task() };
-                slot.state.store(SLOT_EMPTY, Ordering::Release);
-                self.len.fetch_sub(1, Ordering::Release);
-
-                if let Some(task) = task {
-                    let _ = P::clear_waiting(&task, self.id);
+            let slot = &slots[start.wrapping_add(offset) % cap];
+            match self.claim_for_wake(slot) {
+                WakeResult::Task(task) => {
                     P::unpark(&task);
                     count += 1;
                 }
-
-                continue;
-            }
-
-            if slot
-                .state
-                .compare_exchange(
-                    SLOT_RESERVED,
-                    SLOT_CANCELING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                count += 1;
+                WakeResult::CanceledReserved => count += 1,
+                WakeResult::None => {}
             }
         }
-
         drop(slots);
         self.reclaim_if_underused();
         count
@@ -468,5 +410,5 @@ impl<P: Platform> BoundedWaitQueue<P> {
     }
 }
 
-unsafe impl<P: Platform> Send for BoundedWaitQueue<P> {}
-unsafe impl<P: Platform> Sync for BoundedWaitQueue<P> {}
+unsafe impl<P: Platform> Send for SlotWaitQueue<P> {}
+unsafe impl<P: Platform> Sync for SlotWaitQueue<P> {}

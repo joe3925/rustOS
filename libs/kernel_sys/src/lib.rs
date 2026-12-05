@@ -1,268 +1,41 @@
 #![no_std]
 #![allow(improper_ctypes, improper_ctypes_definitions)]
-use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
+use acpi::{Handle, Handler, PciAddress, PhysicalMapping};
 use acpi::aml::AmlError;
 use alloc::collections::btree_map::BTreeMap;
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::fmt;
-use core::alloc::Layout;
-use core::fmt::{Debug, Formatter};
-use core::panic::PanicInfo;
+use core::fmt::{self, Debug, Formatter};
 use core::ptr::NonNull;
-use core::time::Duration;
-use kernel_types::{ClassEventCallback, DpcFn};
-use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
-use kernel_types::async_ffi::AbiFuture;
-use kernel_types::benchmark::{
-    BenchCoreId, BenchMetricDirection, BenchMetricUnit, BenchObjectId, BenchRunHandle, BenchSpanId,
-    BenchSuiteDescriptor, BenchTag, BenchWindowConfig, BenchWindowHandle,
-};
-use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
-use kernel_types::dma::{
-    DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
-    DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBufferBacking,
-};
-use kernel_types::error::{DriverErrorKind, ErrorBacktrace, KernelError};
-use kernel_types::fdt::FdtHeader;
-use kernel_types::fs::{File, OpenFlags, Path};
-use kernel_types::io::IoTarget;
-use kernel_types::irq::{
-    DropHook, HardwareInterruptId, IrqHandle, IrqHandlerDescriptor, IrqMeta, IrqWaitResult,
-    MsiBinding, MsiBindingRequest, PlatformCpuId,
-};
+use kernel_types::arch::PhysAddr;
+use kernel_types::benchmark::{BenchObjectId, BenchSpanId, BenchTag};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
-use kernel_types::object_manager::OmError;
-use kernel_types::pci::PciConfigAddress;
-use kernel_types::pnp::{DeviceIds, DeviceRelationType};
-use kernel_types::runtime::{BlockOnContext, TaskCancellationGuard};
-use kernel_types::status::{Data, PageMapError, TaskError};
 use spin::Mutex;
 
 extern crate alloc;
 
-#[link(name = "kernel")]
-unsafe extern "C" {
-    // Memory / Core
-    pub fn kernel_alloc(layout: Layout) -> *mut u8;
-    pub fn kernel_free(ptr: *mut u8, layout: Layout);
-    #[cfg_attr(irq_check, irq::forbidden)]
-    pub fn print(s: &str);
-    pub fn panic_common(mod_name: &'static str, info: &PanicInfo) -> !;
-    pub fn random_number() -> u64;
-    pub fn wait_duration(time: Duration);
-    pub fn get_rsdp() -> u64;
-    pub fn get_device_tree_blob() -> Option<*const FdtHeader>;
-    pub unsafe fn get_current_cpu_id() -> usize;
-    pub unsafe fn get_current_platform_cpu_id() -> usize;
-    pub fn kernel_cycle_counter_frequency_hz() -> u64;
-    pub fn kernel_capture_error_backtrace(output: &mut ErrorBacktrace);
-    pub fn kernel_resolve_error_context_module(instruction_pointer: usize) -> Option<String>;
-    // Tasking
-    pub fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: String) -> u64;
-    pub fn kill_kernel_task_by_id(id: u64) -> Result<(), TaskError>;
-    pub fn pnp_queue_dpc(func: DpcFn, arg: usize);
-    pub fn try_steal_blocking_one() -> bool;
-    pub unsafe fn park_self_and_yield();
-    pub unsafe fn wake_task(id: u64);
-
-    // IRQ
-    pub fn kernel_interrupt_bind_wired(
-        source: HardwareInterruptId,
-        handler: &IrqHandlerDescriptor,
-        ctx: usize,
-    ) -> IrqHandle;
-    pub fn kernel_interrupt_bind_msi(
-        request: &MsiBindingRequest,
-        handler: &IrqHandlerDescriptor,
-        ctx: usize,
-        out: &mut MsiBinding,
-    ) -> bool;
-    pub fn irq_handle_create(drop_hook: DropHook) -> IrqHandle;
-
-    pub fn irq_handle_unregister(h: &IrqHandle);
-    pub fn irq_handle_is_closed(h: &IrqHandle) -> bool;
-
-    pub fn irq_handle_set_user_ctx(h: &IrqHandle, v: usize);
-    pub fn irq_handle_get_user_ctx(h: &IrqHandle) -> usize;
-
-    pub fn irq_handle_wait_abi(h: &IrqHandle, meta: IrqMeta) -> AbiFuture<IrqWaitResult>;
-
-    // PCI platform config access
-    pub fn kernel_pci_read_config_u32(address: PciConfigAddress, out: &mut u32) -> bool;
-    pub fn kernel_pci_write_config_u32(address: PciConfigAddress, value: u32) -> bool;
-
-    // DMA / IOMMU
-    pub fn kernel_dma_base_page_size() -> u64;
-    pub fn kernel_dma_register_pci_pdo(
-        pdo: &Arc<DeviceObject>,
-        identity: DmaPciDeviceIdentity,
-    ) -> Result<(), DriverErrorKind>;
-    pub fn kernel_dma_register_platform_pdo(
-        pdo: &Arc<DeviceObject>,
-        identity: DeviceMmuPlatformDeviceIdentity,
-    ) -> Result<(), DriverErrorKind>;
-    pub fn kernel_dma_open_device_handle(
-        device: &Arc<DeviceObject>,
-    ) -> Result<DmaDeviceHandle, DriverErrorKind>;
-    pub fn kernel_dma_query_device_state(device: &Arc<DeviceObject>) -> Option<DmaDeviceState>;
-    pub fn kernel_dma_map_buffer<'regions, 'frames>(
-        device: &Arc<DeviceObject>,
-        buffer: &DmaBufferView<'regions>,
-        strategy: DmaMappingStrategy,
-    ) -> Result<DmaMappedBuffer, DmaMapError>;
-    pub fn kernel_dma_map_persistent_contiguous_backing(
-        device: &Arc<DeviceObject>,
-        backing: &IoBufferBacking<'_>,
-    ) -> Result<(), DmaMapError>;
-    // Paging / VMM
-    pub fn allocate_auto_kernel_mapping(
-        size: u64,
-        flags: PageFlags,
-    ) -> Result<KernelMapping, PageMapError>;
-    pub fn allocate_auto_contiguous_kernel_mapping(
-        size: u64,
-        flags: PageFlags,
-    ) -> Result<KernelMapping, PageMapError>;
-    pub fn map_physical_pages(
-        phys: PhysAddr,
-        size: u64,
-        cache: PhysicalMappingCache,
-    ) -> Result<KernelMapping, PageMapError>;
-    pub fn resolve_virtual_range_frame(
-        root: AddressSpaceRoot,
-        addr: VirtAddr,
-    ) -> Option<(u64, PhysAddr)>;
-    pub fn kernel_address_space_root() -> AddressSpaceRoot;
-    // Registry (async FFI)
-    pub fn reg_get_value(key_path: &str, name: &str) -> AbiFuture<Option<Data>>;
-    pub fn reg_set_value(
-        key_path: &str,
-        name: &str,
-        data: Data,
-    ) -> AbiFuture<Result<(), KernelError>>;
-    pub fn reg_create_key(path: &str) -> AbiFuture<Result<(), KernelError>>;
-    pub fn reg_delete_key(path: &str) -> AbiFuture<Result<bool, KernelError>>;
-    pub fn reg_delete_value(key_path: &str, name: &str) -> AbiFuture<Result<bool, KernelError>>;
-    pub fn reg_list_keys(base_path: &str) -> AbiFuture<Result<Vec<String>, KernelError>>;
-    pub fn reg_list_values(base_path: &str) -> AbiFuture<Result<Vec<String>, KernelError>>;
-    pub fn switch_to_vfs_async() -> AbiFuture<Result<(), KernelError>>;
-
-    // File System (async FFI)
-    pub fn file_open(path: &Path, flags: &[OpenFlags]) -> AbiFuture<Result<File, KernelError>>;
-    pub fn fs_list_dir(path: &Path) -> AbiFuture<Result<Vec<String>, KernelError>>;
-    pub fn fs_remove_dir(path: &Path) -> AbiFuture<Result<(), KernelError>>;
-    pub fn fs_make_dir(path: &Path) -> AbiFuture<Result<(), KernelError>>;
-    pub fn vfs_notify_label_published(
-        label_ptr: *const u8,
-        label_len: usize,
-        symlink_ptr: *const u8,
-        symlink_len: usize,
-    );
-    pub fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: usize);
-
-    // PnP / Device Management
-
-    pub fn pnp_create_pdo(
-        parent_devnode: &Arc<DevNode>,
-        name: String,
-        instance_path: String,
-        ids: DeviceIds,
-        class: Option<String>,
-    ) -> (Arc<DevNode>, Arc<DeviceObject>);
-
-    pub fn pnp_create_child_devnode_and_pdo_with_init(
-        parent: &Arc<DevNode>,
-        name: String,
-        instance_path: String,
-        ids: DeviceIds,
-        class: Option<String>,
-        init: DeviceInit,
-    ) -> (Arc<DevNode>, Arc<DeviceObject>);
-
-    pub fn pnp_bind_and_start(dn: &Arc<DevNode>) -> AbiFuture<Result<(), KernelError>>;
-    pub fn pnp_get_device_target(instance_path: &str) -> Option<IoTarget>;
-    pub fn pnp_set_preferred_function_driver(
-        instance_path: &str,
-        driver_name: &str,
-    ) -> AbiFuture<Result<(), KernelError>>;
-
-    pub fn pnp_create_symlink(link_path: String, target_path: String) -> Result<(), OmError>;
-    pub fn pnp_replace_symlink(link_path: String, target_path: String) -> Result<(), OmError>;
-    pub fn pnp_create_device_symlink_top(
-        instance_path: String,
-        link_path: String,
-    ) -> Result<(), OmError>;
-    pub fn pnp_remove_symlink(link_path: String) -> Result<(), DriverErrorKind>;
-
-    pub fn pnp_create_control_device_with_init(name: String, init: DeviceInit)
-    -> Arc<DeviceObject>;
-
-    pub fn pnp_create_control_device_and_link(
-        name: String,
-        init: DeviceInit,
-        link_path: String,
-    ) -> Arc<DeviceObject>;
-
-    pub fn pnp_add_class_listener(
-        class: String,
-        callback: ClassEventCallback,
-        dev_obj: &Arc<DeviceObject>,
-    );
-
-    pub fn pnp_invalidate_device_relations(
-        device: &Arc<DeviceObject>,
-        relation: DeviceRelationType,
-    ) -> AbiFuture<Result<(), KernelError>>;
-
-    pub fn get_acpi_tables() -> Arc<AcpiTables<KernelAcpiHandler>>;
-    pub fn kernel_platform_cpu_ids() -> Vec<PlatformCpuId>;
-
-    // Bench (drivers)
-    pub fn bench_kernel_window_create(cfg: BenchWindowConfig) -> BenchWindowHandle;
-    pub fn bench_kernel_window_destroy(handle: BenchWindowHandle) -> bool;
-    pub fn bench_kernel_window_start(handle: BenchWindowHandle) -> bool;
-    pub fn bench_kernel_window_stop(handle: BenchWindowHandle) -> bool;
-    pub fn bench_kernel_window_persist(handle: BenchWindowHandle) -> AbiFuture<bool>;
-    pub fn bench_kernel_suite_register(descriptor: BenchSuiteDescriptor) -> bool;
-    pub fn bench_kernel_case_start(handle: BenchRunHandle, case: String) -> bool;
-    pub fn bench_kernel_case_end(handle: BenchRunHandle) -> bool;
-    pub fn bench_kernel_case_fail(handle: BenchRunHandle, reason: String) -> bool;
-    pub fn bench_kernel_measure(
-        handle: BenchRunHandle,
-        metric: String,
-        value: f64,
-        unit: BenchMetricUnit,
-        direction: BenchMetricDirection,
-        tolerance_percent: f64,
-    ) -> bool;
-
-    pub fn bench_kernel_submit_rip_sample(
-        core: BenchCoreId,
-        rip: u64,
-        stack_ptr: *const u64,
-        stack_len: usize,
-    );
-    pub fn bench_kernel_span_begin(tag: BenchTag, object_id: BenchObjectId) -> BenchSpanGuard;
-    pub fn bench_kernel_span_end(span_id: BenchSpanId, tag: BenchTag, object_id: BenchObjectId);
-
-    // Async Runtime (global)
-    pub fn kernel_spawn_joinable_abi(fut: AbiFuture<()>) -> AbiFuture<bool>;
-    pub fn kernel_spawn_detached_abi(fut: AbiFuture<()>);
-    pub fn kernel_block_on_context() -> BlockOnContext;
-    pub fn kernel_task_cancellation_guard() -> TaskCancellationGuard;
-    pub fn kernel_spawn_blocking_raw(trampoline: extern "C" fn(usize, bool), ctx: usize);
-
-    // Routing FFI (sync - for kernel_routing crate)
-    pub fn routing_resolve_path_to_device(path: &str) -> Option<IoTarget>;
-
+macro_rules! declare_imports {
+    ($( $(#[$attr:meta])* fn $name:ident $(<$($lt:lifetime),*>)? (
+        $($arg:ident: $ty:ty),* $(,)?
+    ) -> $result:ty; )*) => {
+        #[link(name = "kernel")]
+        unsafe extern "C" {
+            $( $(#[$attr])* pub fn $name $(<$($lt),*>)? ($($arg: $ty),*) -> $result; )*
+        }
+    };
 }
+
+kernel_abi::kernel_exports!(declare_imports);
 
 #[repr(C)]
 #[derive(Clone)]
 pub struct KernelAcpiHandler {
     mappings: Arc<Mutex<BTreeMap<usize, KernelMapping>>>,
+}
+
+impl Default for KernelAcpiHandler {
+    fn default() -> Self {
+        Self { mappings: Arc::new(Mutex::new(BTreeMap::new())) }
+    }
 }
 
 impl Debug for KernelAcpiHandler {

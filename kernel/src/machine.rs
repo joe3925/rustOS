@@ -3,7 +3,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::drivers::ACPI::{ACPIImpl, AcpiFirmware};
 use crate::memory::device_mmu::DeviceMmuSystem;
-use crate::platform::{discover_cpu_topology, discover_interrupt_info_from_acpi};
+use crate::platform::discover_machine;
+use device_tree::DeviceTree;
 use crate::util::boot_info;
 use kernel_types::fdt::FdtHeader;
 use kernel_types::irq::PlatformCpuId;
@@ -24,11 +25,8 @@ pub struct MachineInfo {
 impl MachineInfo {
     pub(crate) fn discover() -> Self {
         let firmware = FirmwareResources::discover();
-        let cpu_topology = discover_cpu_topology(&firmware)
+        let (cpu_topology, interrupt_info) = discover_machine(&firmware)
             .unwrap_or_else(|error| panic!("CPU topology discovery failed: {:?}", error));
-        let interrupt_info = firmware
-            .acpi_tables()
-            .and_then(|tables| discover_interrupt_info_from_acpi(tables.as_ref()));
 
         Self {
             firmware,
@@ -53,6 +51,7 @@ impl MachineInfo {
 pub struct FirmwareResources {
     acpi: Option<Arc<AcpiTables<ACPIImpl>>>,
     fdt: Option<*const FdtHeader>,
+    device_tree: Once<Result<Option<DeviceTree>, CpuTopologyError>>,
 }
 
 unsafe impl Send for FirmwareResources {}
@@ -61,16 +60,36 @@ unsafe impl Sync for FirmwareResources {}
 impl FirmwareResources {
     fn discover() -> Self {
         let acpi = AcpiFirmware::from_boot_info().map(|firmware| firmware.into_tables());
-        let fdt = boot_info()
-            .fdt_header
-            .into_option()
-            .map(|ptr| ptr.cast::<FdtHeader>() as *const FdtHeader);
+        let fdt = boot_info().fdt_header.into_option();
 
-        Self { acpi, fdt }
+        Self { acpi, fdt, device_tree: Once::new() }
     }
 
     pub fn acpi_tables(&self) -> Option<Arc<AcpiTables<ACPIImpl>>> {
         self.acpi.clone()
+    }
+
+    pub fn device_tree(&self) -> Result<Option<&DeviceTree>, CpuTopologyError> {
+        match self.device_tree.call_once(|| {
+            let Some(header_ptr) = self.fdt else {
+                return Ok(None);
+            };
+            let header = unsafe { &*header_ptr };
+            if header.magic() != FdtHeader::MAGIC {
+                return Err(CpuTopologyError { reason: "FDT has an invalid magic value" });
+            }
+            let length = header.total_size() as usize;
+            if length < core::mem::size_of::<FdtHeader>() {
+                return Err(CpuTopologyError { reason: "FDT is shorter than its header" });
+            }
+            let blob = unsafe { core::slice::from_raw_parts(header_ptr.cast::<u8>(), length) };
+            DeviceTree::load(blob).map(Some).map_err(|_| CpuTopologyError {
+                reason: "FDT parsing failed",
+            })
+        }) {
+            Ok(tree) => Ok(tree.as_ref()),
+            Err(error) => Err(*error),
+        }
     }
 
     pub fn fdt_header(&self) -> Option<*const FdtHeader> {

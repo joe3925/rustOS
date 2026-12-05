@@ -6,7 +6,7 @@ use core::pin::Pin;
 use core::ptr::{from_mut, null_mut, with_exposed_provenance_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
 use core::sync::atomic::Ordering::SeqCst;
-use core::task::Waker;
+use core::task::{Context, Poll, Waker};
 use portable_atomic::AtomicU128;
 
 const COUNT_MASK: u64 = (1 << 48) - 1;
@@ -675,6 +675,24 @@ pub struct WaitRegistration<'a> {
 }
 
 impl WaitRegistration<'_> {
+    pub fn poll_until<T>(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut ready: impl FnMut() -> Option<T>,
+    ) -> Poll<T> {
+        if let Some(value) = ready() {
+            self.as_mut().remove();
+            return Poll::Ready(value);
+        }
+        self.as_mut().register(cx.waker());
+        if let Some(value) = ready() {
+            self.as_mut().remove();
+            Poll::Ready(value)
+        } else {
+            Poll::Pending
+        }
+    }
+
     pub fn register(self: Pin<&mut Self>, waker: &Waker) {
         unsafe {
             let this = self.get_unchecked_mut();

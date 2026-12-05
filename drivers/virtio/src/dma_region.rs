@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ptr::{NonNull, write_bytes};
+use core::ptr::write_bytes;
 use core::slice::from_raw_parts_mut;
 use kernel_api::device::DeviceObject;
 use kernel_api::dma::{dma_base_page_size, map_buffer};
@@ -18,8 +18,15 @@ struct DmaChunk {
     byte_offset: usize,
     byte_len: usize,
     dma_addr: u64,
-    backing: Option<NonNull<IoBufferBacking<'static>>>,
+    backing: Option<Box<IoBufferBacking<'static>>>,
     buffer: Option<IoBuffer<'static, 'static, Bidirectional>>,
+}
+
+impl Drop for DmaChunk {
+    fn drop(&mut self) {
+        drop(self.buffer.take());
+        drop(self.backing.take());
+    }
 }
 
 pub struct ContiguousDmaRegion {
@@ -118,7 +125,6 @@ impl ContiguousDmaRegion {
                 byte_len -= byte_len % chunk_multiple;
 
                 if byte_len == 0 {
-                    region.destroy();
 
                     return Err(error_with_message(
                         DriverErrorKind::InvalidParameter,
@@ -138,7 +144,6 @@ impl ContiguousDmaRegion {
             ) {
                 Ok(backing) => backing,
                 Err(error) => {
-                    region.destroy();
 
                     return Err(error_with_message(
                         DriverErrorKind::InsufficientResources,
@@ -149,17 +154,13 @@ impl ContiguousDmaRegion {
                 }
             };
 
-            let backing_ptr = NonNull::from(Box::leak(Box::new(backing)));
-            let backing_ref = unsafe { backing_ptr.as_ref() };
+            let backing = Box::new(backing);
+            let backing_ref = unsafe { &*(&*backing as *const IoBufferBacking<'static>) };
 
             let buffer = match backing_ref.create_bidirectional(0, byte_len) {
                 Ok(buffer) => buffer,
                 Err(error) => {
-                    unsafe {
-                        drop(Box::from_raw(backing_ptr.as_ptr()));
-                    }
 
-                    region.destroy();
 
                     return Err(error_with_message(
                         DriverErrorKind::InsufficientResources,
@@ -176,11 +177,6 @@ impl ContiguousDmaRegion {
                 Err((buffer, error)) => {
                     drop(buffer);
 
-                    unsafe {
-                        drop(Box::from_raw(backing_ptr.as_ptr()));
-                    }
-
-                    region.destroy();
 
                     return Err(error_with_message(
                         DriverErrorKind::InsufficientResources,
@@ -196,11 +192,6 @@ impl ContiguousDmaRegion {
             let Some(segment) = segments.next() else {
                 drop(mapped);
 
-                unsafe {
-                    drop(Box::from_raw(backing_ptr.as_ptr()));
-                }
-
-                region.destroy();
 
                 return Err(error_with_message(
                     DriverErrorKind::Unsuccessful,
@@ -213,11 +204,6 @@ impl ContiguousDmaRegion {
             if segments.next().is_some() {
                 drop(mapped);
 
-                unsafe {
-                    drop(Box::from_raw(backing_ptr.as_ptr()));
-                }
-
-                region.destroy();
 
                 return Err(error_with_message(
                     DriverErrorKind::Unsuccessful,
@@ -232,11 +218,6 @@ impl ContiguousDmaRegion {
 
                 drop(mapped);
 
-                unsafe {
-                    drop(Box::from_raw(backing_ptr.as_ptr()));
-                }
-
-                region.destroy();
 
                 return Err(error_with_message(
                     DriverErrorKind::Unsuccessful,
@@ -250,7 +231,7 @@ impl ContiguousDmaRegion {
                 byte_offset,
                 byte_len,
                 dma_addr: segment.dma_addr,
-                backing: Some(backing_ptr),
+                backing: Some(backing),
                 buffer: Some(mapped),
             });
 
@@ -287,16 +268,6 @@ impl ContiguousDmaRegion {
     }
 
     pub fn destroy(&mut self) {
-        for chunk in &mut self.chunks {
-            drop(chunk.buffer.take());
-
-            if let Some(backing) = chunk.backing.take() {
-                unsafe {
-                    drop(Box::from_raw(backing.as_ptr()));
-                }
-            }
-        }
-
         self.chunks.clear();
 
         if self.alloc_bytes == 0 {

@@ -45,7 +45,6 @@ pub struct DevTreeExt {
 pub struct DtPdoExt {
     tree: Arc<DeviceTree>,
     path: String,
-    ids: DeviceIds,
     resources: Vec<ResourceDescriptor>,
 }
 
@@ -182,7 +181,7 @@ fn create_dt_child(
     }
 
     let ids = ids_for_node(node);
-    let resources = resources_for_node(parent_node, node);
+    let resources = resources_for_node(tree, parent_node, node, &path);
 
     let mut pnp = PnpOps::new();
     pnp.query_id.set(dt_pdo_query_id);
@@ -194,7 +193,6 @@ fn create_dt_child(
     init.set_dev_ext_from(DtPdoExt {
         tree: tree.clone(),
         path,
-        ids: ids.clone(),
         resources,
     });
 
@@ -214,21 +212,7 @@ pub async fn dt_pdo_query_id<'req, 'data, 'b>(
     _op: PnpOp,
     req: &'b mut QueryId,
 ) -> Result<DriverStep, KernelError> {
-    let Ok(ext) = dev.try_devext::<DtPdoExt>() else {
-        return Err(error(DriverErrorKind::NoSuchDevice));
-    };
-    match req.id_type {
-        QueryIdType::DeviceId => {
-            if let Some(id) = ext.ids.hardware.first() {
-                req.ids.push(id.clone());
-            }
-        }
-        QueryIdType::HardwareIds => req.ids.extend(ext.ids.hardware.iter().cloned()),
-        QueryIdType::CompatibleIds => req.ids.extend(ext.ids.compatible.iter().cloned()),
-        QueryIdType::InstanceId => req.ids.push(ext.path.clone()),
-    }
-
-    Ok(DriverStep::Complete)
+    kernel_api::pnp::query_stored_device_id(dev, req)
 }
 
 #[request_handler]
@@ -301,7 +285,7 @@ fn ids_for_node(node: &Node) -> DeviceIds {
     } else if !node.children.is_empty() {
         hardware.push("FDT\\BUS".to_string());
     } else {
-        hardware.push(format!("FDT\\{}", sanitize_id(&node_base_name(&node.name))));
+        hardware.push(format!("FDT\\{}", sanitize_id(node_base_name(&node.name))));
     }
 
     if !node.children.is_empty() && !compatible.iter().any(|id| id == "FDT\\BUS") {
@@ -331,8 +315,8 @@ fn of_id(compatible: &str) -> String {
     format!("OF\\{}", sanitize_id(compatible))
 }
 
-fn node_base_name(name: &str) -> String {
-    name.split('@').next().unwrap_or(name).to_string()
+fn node_base_name(name: &str) -> &str {
+    name.split('@').next().unwrap_or(name)
 }
 
 fn sanitize_id(s: &str) -> String {
@@ -378,10 +362,10 @@ fn sanitize_instance_component(s: &str) -> String {
     out
 }
 
-fn resources_for_node(parent: &Node, node: &Node) -> Vec<ResourceDescriptor> {
+fn resources_for_node(tree: &DeviceTree, parent: &Node, node: &Node, path: &str) -> Vec<ResourceDescriptor> {
     let mut entries = Vec::<ResourceDescriptor>::new();
     append_reg_entries(&mut entries, parent, node);
-    append_interrupt_entries(&mut entries, node);
+    append_interrupt_entries(&mut entries, tree, node, path);
     entries
 }
 
@@ -390,14 +374,15 @@ fn append_reg_entries(entries: &mut Vec<ResourceDescriptor>, parent: &Node, node
         return;
     };
 
-    let address_cells = prop_u32(parent, "#address-cells").unwrap_or(2).min(2) as usize;
-    let size_cells = prop_u32(parent, "#size-cells").unwrap_or(1).min(2) as usize;
+    let address_cells = prop_u32(parent, "#address-cells").unwrap_or(2) as usize;
+    let size_cells = prop_u32(parent, "#size-cells").unwrap_or(1) as usize;
     let entry_cells = address_cells + size_cells;
-    if entry_cells == 0 {
+    if entry_cells == 0 || address_cells > 2 || size_cells > 2 {
         return;
     }
 
     let entry_bytes = entry_cells * 4;
+    if raw.len() % entry_bytes != 0 { return; }
     let mut offset = 0usize;
     let mut index = 0u32;
     while offset + entry_bytes <= raw.len() {
@@ -407,29 +392,50 @@ fn append_reg_entries(entries: &mut Vec<ResourceDescriptor>, parent: &Node, node
         let Some(length) = read_cells(raw, offset + address_cells * 4, size_cells) else {
             return;
         };
+        if start.checked_add(length).is_none() { return; }
         entries.push(ResourceDescriptor::memory(index, start, length));
         offset += entry_bytes;
         index += 1;
     }
 }
 
-fn append_interrupt_entries(entries: &mut Vec<ResourceDescriptor>, node: &Node) {
-    let Some(raw) = node.prop_raw("interrupts") else {
-        return;
-    };
+fn find_phandle(node: &Node, handle: u32) -> Option<&Node> {
+    if prop_u32(node, "phandle").or_else(|| prop_u32(node, "linux,phandle")) == Some(handle) {
+        return Some(node);
+    }
+    node.children.iter().find_map(|child| find_phandle(child, handle))
+}
 
-    let mut offset = 0usize;
-    let mut index = 0u32;
-    while offset + 4 <= raw.len() {
-        let irq = u32::from_be_bytes([
-            raw[offset],
-            raw[offset + 1],
-            raw[offset + 2],
-            raw[offset + 3],
-        ]);
-        entries.push(ResourceDescriptor::interrupt(index, irq as u64));
-        offset += 4;
-        index += 1;
+fn append_interrupt_entries(entries: &mut Vec<ResourceDescriptor>, tree: &DeviceTree, node: &Node, path: &str) {
+    let Some(raw) = node.prop_raw("interrupts") else { return; };
+    let mut parent_path = path;
+    let mut interrupt_parent = prop_u32(node, "interrupt-parent");
+    while interrupt_parent.is_none() {
+        parent_path = match parent_path.rsplit_once('/') {
+            Some(("", _)) if parent_path != "/" => "/",
+            Some((parent, _)) => parent,
+            None => return,
+        };
+        interrupt_parent = tree.find(parent_path).and_then(|parent| prop_u32(parent, "interrupt-parent"));
+        if parent_path == "/" { break; }
+    }
+    let Some(controller) = interrupt_parent.and_then(|handle| find_phandle(&tree.root, handle)) else { return; };
+    let is_gic = controller.prop_raw("compatible").is_some_and(|raw| {
+        raw.split(|byte| *byte == 0).any(|name| matches!(name,
+            b"arm,gic-v3" | b"arm,cortex-a15-gic" | b"arm,cortex-a9-gic" | b"arm,gic-400"))
+    });
+    if !is_gic || prop_u32(controller, "#interrupt-cells") != Some(3) || raw.len() % 12 != 0 {
+        return;
+    }
+    for (index, specifier) in raw.chunks_exact(12).enumerate() {
+        let kind = u32::from_be_bytes(specifier[0..4].try_into().unwrap());
+        let number = u32::from_be_bytes(specifier[4..8].try_into().unwrap());
+        let irq = match kind {
+            0 if number < 988 => number + 32,
+            1 if number < 16 => number + 16,
+            _ => return,
+        };
+        entries.push(ResourceDescriptor::interrupt(index as u32, u64::from(irq)));
     }
 }
 
@@ -441,7 +447,7 @@ fn read_cells(raw: &[u8], offset: usize, cells: usize) -> Option<u64> {
     if cells == 0 {
         return Some(0);
     }
-    if cells > 2 || offset + cells * 4 > raw.len() {
+    if cells > 2 || offset.checked_add(cells * 4).is_none_or(|end| end > raw.len()) {
         return None;
     }
 

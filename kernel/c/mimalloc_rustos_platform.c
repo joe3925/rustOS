@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -5,7 +6,6 @@
 #include "mimalloc.h"
 #include "mimalloc/prim.h"
 
-#define RUSTOS_ENOMEM 12
 #define RUSTOS_PAGE_SIZE ((size_t)4096)
 
 extern void* rustos_mi_os_alloc(size_t size, size_t alignment);
@@ -65,7 +65,7 @@ int _mi_prim_alloc(
   }
 
   if (addr == NULL) {
-    return RUSTOS_ENOMEM;
+    return ENOMEM;
   }
 
   const size_t alignment = rustos_max_size(try_alignment, RUSTOS_PAGE_SIZE);
@@ -73,7 +73,7 @@ int _mi_prim_alloc(
 
   *addr = p;
 
-  return p == NULL ? RUSTOS_ENOMEM : 0;
+  return p == NULL ? ENOMEM : 0;
 }
 
 int _mi_prim_free(void* addr, size_t size) {
@@ -83,7 +83,7 @@ int _mi_prim_free(void* addr, size_t size) {
 
 int _mi_prim_commit(void* addr, size_t size, bool* is_zero) {
   if (!rustos_mi_is_precommitted(addr, size) && !rustos_mi_os_commit(addr, size)) {
-    return RUSTOS_ENOMEM;
+    return ENOMEM;
   }
 
   if (is_zero != NULL) {
@@ -96,7 +96,7 @@ int _mi_prim_commit(void* addr, size_t size, bool* is_zero) {
 int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit) {
   const bool precommitted = rustos_mi_is_precommitted(addr, size);
   if (!precommitted && !rustos_mi_os_decommit(addr, size)) {
-    return RUSTOS_ENOMEM;
+    return ENOMEM;
   }
 
   if (needs_recommit != NULL) {
@@ -146,7 +146,7 @@ int _mi_prim_alloc_huge_os_pages(
 
   rustos_mi_out_stderr("MIMALLOC ALLOC_HUGE FAILED: reason=Not supported in rustOS platform\n");
 
-  return RUSTOS_ENOMEM;
+  return ENOMEM;
 }
 
 size_t _mi_prim_numa_node(void) {

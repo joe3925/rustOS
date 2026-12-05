@@ -282,26 +282,7 @@ impl HierarchicalFrameIndex {
             return true;
         }
 
-        let mut child_index = leaf_word_index;
-
-        for level_index in 1..layout.levels.len() {
-            let level = layout.levels[level_index];
-            let word_index = child_index / WORD_BITS;
-            let mask = BitmapWord::from(1u8) << (child_index & (WORD_BITS - 1));
-            let word = level.word_offset + word_index;
-            let old = self.storage.fetch_and_word(word, !mask, Ordering::AcqRel);
-
-            if self.level_word(layout, level_index - 1, child_index, Ordering::Acquire) != 0 {
-                self.storage.fetch_or_word(word, mask, Ordering::Release);
-                break;
-            }
-
-            if old & !mask != 0 {
-                break;
-            }
-
-            child_index = word_index;
-        }
+        self.prune_empty_word(layout, leaf_word_index);
 
         true
     }
@@ -485,17 +466,7 @@ impl RuntimeFrameBitmap {
 
     /// Copies a mutable boot/build bitmap into the live atomic frame bitmap.
     pub fn from_frame_bitmap(bitmap: &FrameBitmap) -> Result<Self, BitmapResizeError> {
-        let mut storage = Vec::new();
-
-        storage
-            .try_reserve_exact(bitmap.word_len())
-            .map_err(|_| BitmapResizeError::AllocationFailed)?;
-
-        for word in bitmap.as_slice() {
-            storage.push(*word);
-        }
-
-        Self::from_words(storage, bitmap.frame_capacity())
+        Self::prepare(bitmap.frame_capacity())?.build(bitmap.as_slice())
     }
 
     /// Returns the number of physical frames represented by this allocator.
@@ -1700,7 +1671,7 @@ fn low_bits_mask(bits: usize) -> BitmapWord {
     }
 }
 
-fn div_ceil_u64(value: u64, divisor: u64) -> Option<u64> {
+pub(super) fn div_ceil_u64(value: u64, divisor: u64) -> Option<u64> {
     if divisor == 0 {
         return None;
     }
@@ -1710,7 +1681,7 @@ fn div_ceil_u64(value: u64, divisor: u64) -> Option<u64> {
     value.checked_add(add).map(|v| v / divisor)
 }
 
-fn align_frame_index(index: usize, align: usize) -> Option<usize> {
+pub(super) fn align_frame_index(index: usize, align: usize) -> Option<usize> {
     if align <= 1 {
         return Some(index);
     }

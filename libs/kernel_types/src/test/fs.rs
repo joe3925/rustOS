@@ -1,7 +1,7 @@
 use alloc::vec;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use crate::fs::{Components64, FileAttribute, OpenFlags, OpenFlagsMask, Path, Span};
+use crate::fs::{FileAttribute, OpenFlags, OpenFlagsMask, Path, Span};
 
 #[test]
 fn file_attributes_convert_from_raw_directory_values() {
@@ -44,13 +44,13 @@ fn open_flags_masks_are_const_friendly_and_composable() {
 fn path_from_string_normalizes_separators_and_tracks_components() {
     let path = Path::from_string("C:\\alpha//beta\\gamma\\");
 
-    assert_eq!(path.symlink, Some('C'));
+    assert_eq!(path.symlink(), Some('C'));
     assert_eq!(path.as_str(), "C:/alpha/beta/gamma");
     assert_eq!(path.to_string(), String::from("C:/alpha/beta/gamma"));
     assert_eq!(path.file_name(), Some("gamma"));
-    assert_eq!(path.components.len(), 3);
+    assert_eq!(path.components().len(), 3);
 
-    let spans: Vec<Span> = path.components.into_iter().collect();
+    let spans: Vec<Span> = path.components().iter().copied().collect();
     assert_eq!(
         spans,
         vec![
@@ -95,11 +95,11 @@ fn path_normalize_removes_dot_segments_without_losing_prefix() {
 
 #[test]
 fn components_iterator_reports_exact_remaining_length() {
-    let mut components = Components64::new();
+    let mut components = Vec::<Span>::new();
     assert!(components.is_empty());
 
     let path = Path::from_string("one/two/three");
-    components = path.components;
+    components = path.components().to_vec();
 
     let mut iter = components.into_iter();
     assert_eq!(iter.len(), 3);

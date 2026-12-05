@@ -28,6 +28,28 @@ pub enum ObjectTag {
     ExecutorDomain,
 }
 
+impl TryFrom<u32> for ObjectTag {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Ok(match value {
+            0 => Self::Directory,
+            1 => Self::Symlink,
+            2 => Self::Generic,
+            3 => Self::Program,
+            4 => Self::Thread,
+            5 => Self::Queue,
+            6 => Self::CompletionQueue,
+            7 => Self::File,
+            8 => Self::Module,
+            9 => Self::Device,
+            10 => Self::IoBufferBacking,
+            11 => Self::ExecutorDomain,
+            _ => return Err(()),
+        })
+    }
+}
+
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectInformationClass {

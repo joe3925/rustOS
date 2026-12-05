@@ -20,7 +20,7 @@ use kernel_types::benchmark::{
 use super::{TRIALS, clock_cost, distribution, entry, retire, thread};
 use super::super::boot_state::current_repetition;
 
-pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         clock_cost(handle);
         let hz = cycle_counter_frequency_hz();

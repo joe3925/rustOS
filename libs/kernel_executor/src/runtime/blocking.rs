@@ -76,13 +76,9 @@ impl<R> SharedTaskHeader<R> {
 
     fn register_waker(&self, waker: &Waker) {
         let mut guard = self.waker.lock();
-        let replace = match guard.as_ref() {
-            Some(current) => !current.will_wake(waker),
-            None => true,
-        };
-
-        if replace {
-            *guard = Some(waker.clone());
+        match guard.as_mut() {
+            Some(current) => current.clone_from(waker),
+            None => *guard = Some(waker.clone()),
         }
     }
 
@@ -451,57 +447,13 @@ mod tests {
 
 #[cfg(all(test, any(loom, feature = "loom")))]
 mod loom_tests {
-    use core::mem::ManuallyDrop;
-    use core::task::{RawWaker, RawWakerVTable, Waker};
+    use core::task::Waker;
+    use crate::test_support::ModelWakeCounter;
     use crate::sync::{Arc, exhaustive_model};
     use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use loom::thread::spawn;
     use std::sync;
     use super::*;
-
-    struct ModelWakeCounter {
-        wakes: AtomicUsize,
-    }
-
-    unsafe fn clone_model_waker(ptr: *const ()) -> RawWaker {
-        let arc =
-            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-        let cloned = sync::Arc::clone(&arc);
-        RawWaker::new(
-            sync::Arc::into_raw(cloned).cast::<()>(),
-            &MODEL_WAKER_VTABLE,
-        )
-    }
-
-    unsafe fn wake_model_waker(ptr: *const ()) {
-        let arc = unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) };
-        arc.wakes.fetch_add(1, Ordering::AcqRel);
-    }
-
-    unsafe fn wake_model_waker_by_ref(ptr: *const ()) {
-        let arc =
-            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-        arc.wakes.fetch_add(1, Ordering::AcqRel);
-    }
-
-    unsafe fn drop_model_waker(ptr: *const ()) {
-        drop(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-    }
-
-    static MODEL_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
-        clone_model_waker,
-        wake_model_waker,
-        wake_model_waker_by_ref,
-        drop_model_waker,
-    );
-
-    fn model_waker(counter: sync::Arc<ModelWakeCounter>) -> Waker {
-        let raw = RawWaker::new(
-            sync::Arc::into_raw(counter).cast::<()>(),
-            &MODEL_WAKER_VTABLE,
-        );
-        unsafe { Waker::from_raw(raw) }
-    }
 
     // Models two execution paths racing to run the same blocking task. The
     // PENDING -> RUNNING guard must allow exactly one path to store a result.
@@ -547,7 +499,7 @@ mod loom_tests {
                 wakes: AtomicUsize::new(0),
             });
             let returned_pending = Arc::new(AtomicBool::new(false));
-            let waker = model_waker(counter.clone());
+            let waker = Waker::from(counter.clone());
 
             let waiter_header = header.clone();
             let waiter_pending = returned_pending.clone();

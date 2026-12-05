@@ -1,15 +1,14 @@
 use artifacts::{
     ArtifactManifest, BootArtifact, DriverPackageArtifact, KernelArtifact, KernelSdkArtifact,
-    PublishedKernel, StubArtifact,
+    PublishedKernel, StubArtifact, find_pdb,
 };
 use bench::BenchCommand;
 use config::{
-    BootPackageSource, BuildPlan, HostPlan, LaunchPlan, load_host, load_launch, load_platform,
+    BuildPlan, HostPlan, LaunchPlan, load_host, load_launch, load_platform,
 };
-use driver::{cargo_artifact, cargo_package_identity, cargo_target_dir, checkout_git, resolve_all};
-use dunce::canonicalize;
+use driver::{cargo_artifact, cargo_manifest, cargo_package_identity, resolve_all};
 use pgo::{configure, execute};
-use rustos_boot_image::{ImageRequest, create_uefi_image};
+use rustos_boot_image::{ImageRequest, create_uefi_image, path_with_rust_linkers};
 use serde::Serialize;
 use serde_json::{Value, from_str, json, to_vec_pretty};
 use std::{env, fs};
@@ -81,38 +80,20 @@ fn try_main() -> Result<(), String> {
                 .map_err(|error| format!("failed to create {}: {error}", output.display()))?;
             write(output.join("results.json"), b"{\"schema\":\"rustos.irq-check.v1\",\"complete\":false,\"results\":[]}")
                 .map_err(|error| format!("failed to initialize IRQ results: {error}"))?;
-            let mut kernel = kernel_command(
+            let checker = probe_irq_check()?;
+            let (mut kernel, _) = kernel_command(
                 &root, &plan, options.release, options.offline, &options.kernel_features, "check",
             )?;
-            configure_irq_check(&mut kernel, &root, &plan, "kernel")?;
+            configure_irq_check(&mut kernel, &root, &plan, "kernel", &checker)?;
             let mut checks = vec![("kernel".to_string(), plan.kernel.target.clone(), kernel)];
             let sdk = create_kernel_sdk(&root, &plan, options.release)?;
             for source in &plan.drivers.boot_packages {
-                let manifest = match source {
-                    BootPackageSource::LocalCargo { manifest } => manifest.clone(),
-                    BootPackageSource::GitCargo { repository, revision, manifest } => {
-                        let checkout = checkout_git(&root, repository, revision, options.offline)?;
-                        let checkout = canonicalize(&checkout)
-                            .map_err(|error| format!("failed to resolve driver checkout: {error}"))?;
-                        let manifest = canonicalize(checkout.join(manifest))
-                            .map_err(|error| format!("failed to resolve driver manifest: {error}"))?;
-                        if !manifest.starts_with(&checkout) || !manifest.is_file() {
-                            return Err(format!("git driver manifest escapes its checkout: {}", manifest.display()));
-                        }
-                        manifest
-                    }
-                    BootPackageSource::LocalFiles { .. } => continue,
-                };
-                let (package_id, package_name) = cargo_package_identity(&manifest)?;
-                let mut command = cargo(&root);
-                command.arg("check")
-                    .arg("--manifest-path").arg(&manifest)
-                    .args(["-p", &package_id, "--target"]).arg(&plan.drivers.target)
-                    .arg("--lib").args(build_std_args())
-                    .env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
-                if options.release { command.arg("--release"); }
-                if options.offline { command.arg("--offline"); }
-                configure_irq_check(&mut command, &root, &plan, "drivers")?;
+                let Some(manifest) = cargo_manifest(&root, source, options.offline)? else { continue };
+                let (package_id, package_name) = cargo_package_identity(&manifest, options.offline)?;
+                let mut command = driver::cargo_command(&root, &plan, &manifest, &package_id, &sdk,
+                    "check", options.release, options.offline);
+                command.arg("--lib");
+                configure_irq_check(&mut command, &root, &plan, "drivers", &checker)?;
                 checks.push((package_name, plan.drivers.target.clone(), command));
             }
             let mut results = Vec::new();
@@ -219,62 +200,21 @@ fn try_main() -> Result<(), String> {
 
             match options.component.as_str() {
                 "kernel" => {
-                    let (package_id, package_name) =
-                        cargo_package_identity(&plan.kernel.manifest)?;
-                    if package_name != plan.kernel.package {
-                        return Err(format!(
-                            "kernel manifest contains package `{package_name}`, expected `{}`",
-                            plan.kernel.package
-                        ));
-                    }
-                    let mut command = cargo(&root);
-                    command
-                        .args(&options.args)
-                        .args(["--manifest-path"])
-                        .arg(&plan.kernel.manifest)
-                        .args(["-p", &package_id, "--target"])
-                        .arg(&plan.kernel.target)
-                        .args(["--bin", &plan.kernel.binary])
-                        .args(build_std_args())
-                        .env(
-                            "CARGO_TARGET_DIR",
-                            root.join("target/cargo")
-                                .join(&plan.id)
-                                .join("kernel"),
-                        );
-                    if plan.kernel.no_default_features {
-                        command.arg("--no-default-features");
-                    }
-                    if !plan.kernel.features.is_empty() {
-                        command
-                            .arg("--features")
-                            .arg(plan.kernel.features.join(","));
-                    }
+                    let (mut command, _) = kernel_command(&root, &plan, release, offline, &[], &options.args[0])?;
+                    command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
                     run(command, "running Cargo for kernel")
                 }
                 "drivers" => {
                     let sdk = create_kernel_sdk(&root, &plan, release)?;
                     let mut found = false;
                     for source in &plan.drivers.boot_packages {
-                        let BootPackageSource::LocalCargo { manifest } = source else {
-                            continue;
-                        };
+                        let Some(manifest) = cargo_manifest(&root, source, offline)? else { continue };
                         found = true;
-                        let (package_id, _) = cargo_package_identity(manifest)?;
-                        let mut command = cargo(&root);
-                        command
-                            .args(&options.args)
-                            .args(["--manifest-path"])
-                            .arg(manifest)
-                            .args(["-p", &package_id, "--target"])
-                            .arg(&plan.drivers.target)
-                            .arg("--lib")
-                            .args(build_std_args())
-                            .env(
-                                "CARGO_TARGET_DIR",
-                                cargo_target_dir(&root, &plan.id, manifest),
-                            )
-                            .env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
+                        let (package_id, _) = cargo_package_identity(&manifest, offline)?;
+                        let mut command = driver::cargo_command(&root, &plan, &manifest, &package_id, &sdk,
+                            &options.args[0], release, offline);
+                        command.arg("--lib");
+                        command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
                         run(
                             command,
                             &format!("running Cargo for {}", manifest.display()),
@@ -283,39 +223,23 @@ fn try_main() -> Result<(), String> {
                     if found {
                         Ok(())
                     } else {
-                        Err("platform has no local Cargo drivers".to_string())
+                        Err("platform has no Cargo drivers".to_string())
                     }
                 }
                 "stub" => {
-                    build_platform(&root, &plan, release, offline, &[])?;
-                    let (package_id, package_name) =
-                        cargo_package_identity(&plan.stub.manifest)?;
-                    if package_name != plan.stub.package {
-                        return Err(format!(
-                            "stub manifest contains package `{package_name}`, expected `{}`",
-                            plan.stub.package
-                        ));
+                    let observations = std::sync::Mutex::new(Vec::new());
+                    let (kernel, _, _, package_manifest) = prepare_stub_inputs(
+                        &root, &plan, release, offline, &[], &observations,
+                    )?;
+                    let (mut command, _) = stub_command(
+                        &root, &plan, release, offline, &options.args[0], &kernel.pe, &package_manifest,
+                    )?;
+                    command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
+                    let result = run(command, "running Cargo for kernel stub");
+                    if let Err(error) = ide::refresh(&root, offline, &observations.into_inner().unwrap_or_default()) {
+                        eprintln!("warning: cannot update rust-analyzer project: {error}");
                     }
-                    let output = artifact_root(&root, &plan, release);
-                    let mut command = cargo(&root);
-                    command
-                        .args(&options.args)
-                        .args(["--manifest-path"])
-                        .arg(&plan.stub.manifest)
-                        .args(["-p", &package_id, "--target", &plan.stub.target])
-                        .args(["--bin", &plan.stub.binary])
-                        .args(build_std_args())
-                        .env(
-                            "CARGO_TARGET_DIR",
-                            root.join("target/cargo").join(&plan.id).join("stub"),
-                        )
-                        .env(stub_rustflags_env(&plan.stub.target), &plan.stub.rustflags)
-                        .env("KERNEL_PE_PATH", output.join("kernel/kernel.exe"))
-                        .env(
-                            "RUSTOS_BOOT_PACKAGES_MANIFEST",
-                            output.join("generated/boot-packages.toml"),
-                        );
-                    run(command, "running Cargo for kernel stub")
+                    result
                 }
                 other => Err(format!(
                     "unknown cargo component `{other}`; expected kernel, drivers, or stub"
@@ -398,7 +322,6 @@ impl Cli {
                             pgo_profile = Some(PathBuf::from(args.next().ok_or_else(||
                                 "--pgo-profile requires a directory".to_string())?));
                         }
-                        "--drivers" => {}
                         "--offline" => offline = true,
                         "--platform" => {
                             platform = Some(args.next().ok_or_else(|| {
@@ -600,7 +523,7 @@ fn run_qemu(
     let qemu = find_qemu(launch, host)?;
     let firmware = find_firmware(launch, host, &qemu)?;
     let system_disk = system_disk(root)?;
-    let args = qemu_args_inner(
+    let args = qemu_args(
         root,
         launch,
         &firmware,
@@ -608,6 +531,8 @@ fn run_qemu(
         &system_disk,
         &options,
         file_serial.as_deref(),
+        None,
+        None,
     )?;
 
     assert_exists(&boot_image, "boot image")?;
@@ -644,6 +569,34 @@ fn run_qemu(
     }
 }
 
+fn prepare_stub_inputs(
+    root: &Path,
+    plan: &BuildPlan,
+    release: bool,
+    offline: bool,
+    kernel_features: &[String],
+    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
+) -> Result<(KernelArtifact, KernelSdkArtifact, Vec<DriverPackageArtifact>, PathBuf), String> {
+    let output = artifact_root(root, plan, release);
+    create_dir_all(&output).map_err(|error| error.to_string())?;
+    println!("==> building kernel");
+    let kernel_artifact = build_kernel(root, plan, release, offline, kernel_features, ide_output)?;
+
+    println!("==> generating kernel SDK");
+    let sdk = create_kernel_sdk(root, plan, release)?;
+
+    println!("==> building drivers");
+    let mut drivers = resolve_all(root, plan, &sdk, release, offline, ide_output)?;
+
+    println!("==> publishing drivers");
+    publish_drivers(&output, &mut drivers)?;
+
+    println!("==> writing boot package manifest");
+    let package_manifest = write_boot_package_manifest(&output, &drivers)?;
+
+    Ok((kernel_artifact, sdk, drivers, package_manifest))
+}
+
 fn build_platform(
     root: &Path,
     plan: &BuildPlan,
@@ -652,32 +605,17 @@ fn build_platform(
     kernel_features: &[String],
 ) -> Result<BootArtifact, String> {
     let ide_output = std::sync::Mutex::new(Vec::new());
-    if let Err(error) = ide::refresh(root, offline, &[]) {
-        eprintln!("warning: cannot update rust-analyzer project: {error}");
-    }
     let result = (|| {
         let output = artifact_root(root, plan, release);
         create_dir_all(&output)
             .map_err(|err| format!("failed to create {}: {err}", output.display()))?;
 
-        println!("==> building kernel");
-        let kernel_artifact = build_kernel(root, plan, release, offline, kernel_features, &ide_output)?;
-
-        println!("==> generating kernel SDK");
-        let sdk = create_kernel_sdk(root, plan, release)?;
-
-        println!("==> building drivers");
-        let mut drivers = resolve_all(root, plan, &sdk, release, offline, &ide_output)?;
-
-        println!("==> publishing drivers");
-        publish_drivers(&output, &mut drivers)?;
+        let (kernel_artifact, sdk, drivers, package_manifest) =
+            prepare_stub_inputs(root, plan, release, offline, kernel_features, &ide_output)?;
         let debug_search_paths = vec![output.join("drivers")];
 
-        println!("==> writing boot package manifest");
-        let package_manifest = write_boot_package_manifest(&output, &drivers)?;
-
         println!("==> building bootloader-visible kernel stub");
-        let stub = build_stub(root, plan, release, &kernel_artifact, &package_manifest, &ide_output)?;
+        let stub = build_stub(root, plan, release, offline, &kernel_artifact, &package_manifest, &ide_output)?;
 
         println!("==> creating UEFI boot image");
         let image_path = output.join("image").join(&plan.bootloader.output);
@@ -731,8 +669,8 @@ fn kernel_command(
     offline: bool,
     extra_features: &[String],
     action: &str,
-) -> Result<Command, String> {
-    let (package_id, package_name) = cargo_package_identity(&plan.kernel.manifest)?;
+) -> Result<(Command, String), String> {
+    let (package_id, package_name) = cargo_package_identity(&plan.kernel.manifest, offline)?;
     if package_name != plan.kernel.package {
         return Err(format!(
             "kernel manifest contains package `{package_name}`, expected `{}`",
@@ -760,7 +698,7 @@ fn kernel_command(
     }
     let mut features = plan.kernel.features.clone();
     if !extra_features.iter().any(|feature| feature == "kernel-correctness")
-        && configure(&mut kernel, root, plan, release, "kernel", &plan.kernel.target)?
+        && configure(&mut kernel, "kernel", &plan.kernel.target)?
     {
         features.push("kernel-pgo".to_string());
         kernel.env("RUSTOS_BENCH_AUTORUN", if extra_features.iter().any(|feature| feature == "kernel-bench") { "1" } else { "0" });
@@ -779,7 +717,7 @@ fn kernel_command(
     if offline {
         kernel.arg("--offline");
     }
-    Ok(kernel)
+    Ok((kernel, package_id))
 }
 
 fn build_kernel(
@@ -790,9 +728,8 @@ fn build_kernel(
     extra_features: &[String],
     ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<KernelArtifact, String> {
-    let mut kernel = kernel_command(root, plan, release, offline, extra_features, "build")?;
+    let (mut kernel, package_id) = kernel_command(root, plan, release, offline, extra_features, "build")?;
     kernel.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
-    let (package_id, _) = cargo_package_identity(&plan.kernel.manifest)?;
     let kernel_pe = cargo_artifact(
         kernel,
         &package_id,
@@ -819,15 +756,16 @@ fn build_kernel(
     })
 }
 
-fn build_stub(
+fn stub_command(
     root: &Path,
     plan: &BuildPlan,
     release: bool,
-    kernel: &KernelArtifact,
+    offline: bool,
+    action: &str,
+    kernel: &Path,
     boot_packages: &Path,
-    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
-) -> Result<StubArtifact, String> {
-    let (package_id, package_name) = cargo_package_identity(&plan.stub.manifest)?;
+) -> Result<(Command, String), String> {
+    let (package_id, package_name) = cargo_package_identity(&plan.stub.manifest, offline)?;
     if package_name != plan.stub.package {
         return Err(format!(
             "stub manifest contains package `{package_name}`, expected `{}`",
@@ -835,28 +773,37 @@ fn build_stub(
         ));
     }
     let mut stub = cargo(root);
-    stub.arg("build")
+    stub.arg(action)
         .args(["--manifest-path"])
         .arg(&plan.stub.manifest)
         .args(["-p", &package_id, "--target", &plan.stub.target])
         .args(build_std_args())
-        .args([
-            "--message-format",
-            "json-render-diagnostics",
-            "--color",
-            "always",
-        ])
         .env(
             "CARGO_TARGET_DIR",
             root.join("target/cargo").join(&plan.id).join("stub"),
         )
         .env(stub_rustflags_env(&plan.stub.target), &plan.stub.rustflags)
-        .env("KERNEL_PE_PATH", &kernel.pe)
+        .env("KERNEL_PE_PATH", kernel)
         .env("RUSTOS_BOOT_PACKAGES_MANIFEST", boot_packages);
 
     if release {
         stub.arg("--release");
     }
+    if offline { stub.arg("--offline"); }
+    Ok((stub, package_id))
+}
+
+fn build_stub(
+    root: &Path,
+    plan: &BuildPlan,
+    release: bool,
+    offline: bool,
+    kernel: &KernelArtifact,
+    boot_packages: &Path,
+    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
+) -> Result<StubArtifact, String> {
+    let (mut stub, package_id) = stub_command(root, plan, release, offline, "build", &kernel.pe, boot_packages)?;
+    stub.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
     let executable = cargo_artifact(
         stub,
         &package_id,
@@ -874,6 +821,14 @@ fn build_stub(
     })
 }
 
+macro_rules! export_names {
+    ($( $(#[$attr:meta])* fn $name:ident $(<$($lt:lifetime),*>)? ($($arg:ident: $ty:ty),* $(,)?) -> $result:ty; )*) => {
+        const EXPORT_NAMES: &[&str] = &[$(stringify!($name)),*];
+    };
+}
+
+kernel_abi::kernel_exports!(export_names);
+
 fn create_kernel_sdk(
     root: &Path,
     plan: &BuildPlan,
@@ -881,92 +836,46 @@ fn create_kernel_sdk(
 ) -> Result<KernelSdkArtifact, String> {
     let target_dir = artifact_root(root, plan, release).join("sdk");
     let kernel_lib = target_dir.join("kernel.lib");
-    let exports_path = root.join("kernel").join("src").join("exports.rs");
-    let sdk_generator_path = root.join("tooling/xtask/src/main.rs");
-
-    if kernel_lib.is_file()
-        && !is_source_newer(&exports_path, &kernel_lib)?
-        && !is_source_newer(&sdk_generator_path, &kernel_lib)?
-    {
-        return Ok(KernelSdkArtifact {
-            definition_file: target_dir.join("kernel.def"),
-            import_library: kernel_lib,
-        });
-    }
-
-    create_dir_all(&target_dir).map_err(|err| {
-        format!(
-            "failed to create target directory {}: {err}",
-            target_dir.display()
-        )
-    })?;
-
     let def_path = target_dir.join("kernel.def");
-    generate_kernel_def(root, &def_path)?;
+    let cache_path = target_dir.join("inputs.json");
+    let mut definition = String::from("LIBRARY kernel\nEXPORTS\n");
+    for name in EXPORT_NAMES {
+        definition.push_str("    ");
+        definition.push_str(name);
+        definition.push('\n');
+    }
     let lld_link = find_tool_in_augmented_path("lld-link").ok_or_else(|| {
         "could not find lld-link for kernel import library generation".to_string()
     })?;
+    let linker_metadata = fs::metadata(&lld_link).map_err(|error| error.to_string())?;
+    let linker_modified = linker_metadata.modified().map_err(|error| error.to_string())?
+        .duration_since(std::time::UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos().to_string();
+    let inputs = to_vec_pretty(&json!({
+        "definition": definition,
+        "machine": plan.kernel.import_library_machine,
+        "target": plan.kernel.target,
+        "linker": lld_link,
+        "linker_length": linker_metadata.len(),
+        "linker_modified": linker_modified,
+    })).map_err(|error| error.to_string())?;
+    if kernel_lib.is_file() && fs::read(&def_path).is_ok_and(|bytes| bytes == definition.as_bytes())
+        && fs::read(&cache_path).is_ok_and(|bytes| bytes == inputs)
+    {
+        return Ok(KernelSdkArtifact { definition_file: def_path, import_library: kernel_lib });
+    }
+    create_dir_all(&target_dir).map_err(|error| error.to_string())?;
+    if cache_path.exists() { remove_file(&cache_path).map_err(|error| error.to_string())?; }
+    write(&def_path, definition).map_err(|error| error.to_string())?;
     let mut command = Command::new(lld_link);
-    command
-        .arg("/lib")
-        .arg("/NOLOGO")
+    command.arg("/lib").arg("/NOLOGO")
         .arg(format!("/DEF:{}", def_path.display()))
         .arg(format!("/MACHINE:{}", plan.kernel.import_library_machine))
         .arg(format!("/OUT:{}", kernel_lib.display()))
         .current_dir(root);
-
-    if let Some(path) = path_with_rust_linkers() {
-        command.env("PATH", path);
-    }
-
+    if let Some(path) = path_with_rust_linkers() { command.env("PATH", path); }
     run(command, "generating kernel import library")?;
-    Ok(KernelSdkArtifact {
-        definition_file: def_path,
-        import_library: kernel_lib,
-    })
-}
-
-fn is_source_newer(source: &Path, artifact: &Path) -> Result<bool, String> {
-    let source_modified = fs::metadata(source)
-        .map_err(|err| format!("failed to stat {}: {err}", source.display()))?
-        .modified()
-        .map_err(|err| format!("failed to read mtime for {}: {err}", source.display()))?;
-    let artifact_modified = fs::metadata(artifact)
-        .map_err(|err| format!("failed to stat {}: {err}", artifact.display()))?
-        .modified()
-        .map_err(|err| format!("failed to read mtime for {}: {err}", artifact.display()))?;
-
-    Ok(source_modified > artifact_modified)
-}
-
-fn generate_kernel_def(root: &Path, def_path: &Path) -> Result<(), String> {
-    let exports_path = root.join("kernel").join("src").join("exports.rs");
-    let contents = read_to_string(&exports_path)
-        .map_err(|err| format!("failed to read {}: {err}", exports_path.display()))?;
-    let export_macro = contents
-        .find("export!")
-        .ok_or_else(|| "missing `export!` macro".to_string())?;
-    let start = contents[export_macro..]
-        .find('{')
-        .map(|offset| export_macro + offset)
-        .ok_or_else(|| "missing opening `{` in export! macro".to_string())?;
-    let end = contents
-        .rfind('}')
-        .ok_or_else(|| "missing closing `}` in export! macro".to_string())?;
-    let export_body = &contents[start + 1..end];
-    let mut lines = vec!["LIBRARY kernel".to_string(), "EXPORTS".to_string()];
-
-    for line in export_body.lines() {
-        let trimmed = line.trim().trim_end_matches(',');
-
-        if !trimmed.is_empty() {
-            let name = trimmed.split_once("::").map_or(trimmed, |(name, _)| name).trim();
-            lines.push(format!("    {name}"));
-        }
-    }
-
-    write(def_path, lines.join("\n"))
-        .map_err(|err| format!("failed to write {}: {err}", def_path.display()))
+    write(cache_path, inputs).map_err(|error| error.to_string())?;
+    Ok(KernelSdkArtifact { definition_file: def_path, import_library: kernel_lib })
 }
 
 #[derive(Serialize)]
@@ -1038,32 +947,35 @@ fn publish_artifact_manifest(
     boot: &BootArtifact,
     debug_search_paths: &[PathBuf],
 ) -> Result<(), String> {
-    let relative = |path: &Path| path.strip_prefix(output).unwrap_or(path).to_path_buf();
+    let relative = |path: &Path| -> Result<PathBuf, String> {
+        path.strip_prefix(output).map(Path::to_path_buf)
+            .map_err(|_| format!("artifact path is outside {}: {}", output.display(), path.display()))
+    };
     let manifest = ArtifactManifest {
         schema: 2,
         platform: plan.id.clone(),
         profile: profile(release).to_string(),
         kernel: PublishedKernel {
-            image: relative(&kernel.pe),
-            debug: kernel.debug_info.as_deref().map(relative),
+            image: relative(&kernel.pe)?,
+            debug: kernel.debug_info.as_deref().map(relative).transpose()?,
         },
         sdk: KernelSdkArtifact {
-            definition_file: relative(&sdk.definition_file),
-            import_library: relative(&sdk.import_library),
+            definition_file: relative(&sdk.definition_file)?,
+            import_library: relative(&sdk.import_library)?,
         },
-        stub: relative(&stub.executable),
-        boot_image: relative(&boot.image),
+        stub: relative(&stub.executable)?,
+        boot_image: relative(&boot.image)?,
         boot_packages: drivers
             .iter()
             .cloned()
             .map(|mut package| {
-                package.configuration = relative(&package.configuration);
-                package.binary = relative(&package.binary);
-                package.debug_info = package.debug_info.as_deref().map(relative);
-                package
+                package.configuration = relative(&package.configuration)?;
+                package.binary = relative(&package.binary)?;
+                package.debug_info = package.debug_info.as_deref().map(relative).transpose()?;
+                Ok(package)
             })
-            .collect(),
-        debug_search_paths: debug_search_paths.to_vec(),
+            .collect::<Result<Vec<_>, String>>()?,
+        debug_search_paths: debug_search_paths.iter().map(|path| relative(path)).collect::<Result<Vec<_>, _>>()?,
     };
     let encoded = serde_json::to_string_pretty(&manifest)
         .map_err(|err| format!("failed to encode artifact manifest: {err}"))?;
@@ -1106,14 +1018,9 @@ fn cargo(dir: &Path) -> Command {
     command
 }
 
-fn configure_irq_check(
-    command: &mut Command,
-    root: &Path,
-    plan: &BuildPlan,
-    component: &str,
-) -> Result<(), String> {
+fn probe_irq_check() -> Result<OsString, String> {
     let executable = var_os("IRQ_CHECK").unwrap_or_else(|| "irq-check".into());
-    let instructions = "Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev 42737910be3ff1ed0293bc95b9af1a8bcbe5ee7f --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.";
+    let instructions = format!("Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev {} --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.", include_str!("../../../.github/irq-check-revision").trim());
     let output = Command::new(&executable)
         .arg("--version")
         .output()
@@ -1164,6 +1071,16 @@ fn configure_irq_check(
             );
         }
     }
+    Ok(executable)
+}
+
+fn configure_irq_check(
+    command: &mut Command,
+    root: &Path,
+    plan: &BuildPlan,
+    component: &str,
+    executable: &OsStr,
+) -> Result<(), String> {
     let mut checked = Command::new(&executable);
     checked
         .arg("--cargo")
@@ -1197,9 +1114,6 @@ fn configure_irq_check(
     Ok(())
 }
 
-fn path_with_rust_linkers() -> Option<OsString> {
-    rustos_boot_image::path_with_rust_linkers()
-}
 
 fn build_std_args() -> [&'static str; 4] {
     [
@@ -1240,13 +1154,6 @@ fn copy_artifact(source: &Path, destination: &Path, what: &str) -> Result<(), St
     Ok(())
 }
 
-fn find_pdb(binary: &Path) -> Option<PathBuf> {
-    let filename = binary.with_extension("pdb").file_name()?.to_owned();
-    let parent = binary.parent()?;
-    [parent.join(&filename), parent.join("deps").join(filename)]
-        .into_iter()
-        .find(|path| path.is_file())
-}
 
 struct ResolvedArtifacts {
     kernel: PathBuf,
@@ -1348,43 +1255,44 @@ fn load_artifact_manifest(
         ));
     }
 
-    let resolve = |artifact: &Path| {
-        if artifact.is_absolute() {
-            artifact.to_path_buf()
-        } else {
-            output.join(artifact)
+    let resolve = |artifact: &Path| -> Result<PathBuf, String> {
+        if artifact.as_os_str().is_empty() || artifact.components().any(|part| {
+            matches!(part, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))
+        }) {
+            return Err(format!("artifact path must remain relative to its manifest: {}", artifact.display()));
         }
+        Ok(output.join(artifact))
     };
-    let kernel = resolve(&manifest.kernel.image);
-    let kernel_debug = manifest.kernel.debug.as_ref().map(|debug| resolve(debug));
-    let boot_image = resolve(&manifest.boot_image);
+    let kernel = resolve(&manifest.kernel.image)?;
+    let kernel_debug = manifest.kernel.debug.as_ref().map(|debug| resolve(debug)).transpose()?;
+    let boot_image = resolve(&manifest.boot_image)?;
     let debug_search_paths: Vec<PathBuf> = manifest
         .debug_search_paths
         .iter()
         .map(|path| resolve(path))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut required = vec![
         ("kernel image", kernel.clone()),
         ("boot image", boot_image.clone()),
         (
             "kernel definition file",
-            resolve(&manifest.sdk.definition_file),
+            resolve(&manifest.sdk.definition_file)?,
         ),
         (
             "kernel import library",
-            resolve(&manifest.sdk.import_library),
+            resolve(&manifest.sdk.import_library)?,
         ),
-        ("kernel stub", resolve(&manifest.stub)),
+        ("kernel stub", resolve(&manifest.stub)?),
     ];
     if let Some(debug) = &kernel_debug {
         required.push(("kernel debug information", debug.clone()));
     }
     for package in &manifest.boot_packages {
-        required.push(("driver configuration", resolve(&package.configuration)));
-        required.push(("driver binary", resolve(&package.binary)));
+        required.push(("driver configuration", resolve(&package.configuration)?));
+        required.push(("driver binary", resolve(&package.binary)?));
         if let Some(debug_info) = &package.debug_info {
-            required.push(("driver debug information", resolve(debug_info)));
+            required.push(("driver debug information", resolve(debug_info)?));
         }
     }
     for directory in &debug_search_paths {
@@ -1496,14 +1404,6 @@ fn qemu_prefixes(qemu: &Path) -> Vec<PathBuf> {
         }
     }
 
-    if qemu
-        .components()
-        .any(|component| component.as_os_str() == OsStr::new("Cellar"))
-    {
-        if let Some(version_dir) = qemu.parent().and_then(|bin_dir| bin_dir.parent()) {
-            prefixes.push(version_dir.to_path_buf());
-        }
-    }
 
     prefixes
 }
@@ -1566,30 +1466,17 @@ fn qemu_args(
     boot_image: &Path,
     system_disk: &SystemDisk,
     options: &QemuOptions,
-) -> Result<Vec<OsString>, String> {
-    qemu_args_inner(
-        root,
-        launch,
-        firmware,
-        boot_image,
-        system_disk,
-        options,
-        None,
-    )
-}
-
-fn qemu_args_inner(
-    root: &Path,
-    launch: &LaunchPlan,
-    firmware: &Path,
-    boot_image: &Path,
-    system_disk: &SystemDisk,
-    options: &QemuOptions,
     file_serial: Option<&Path>,
+    cpus_override: Option<usize>,
+    serial_override: Option<&str>,
 ) -> Result<Vec<OsString>, String> {
     let memory = var("RUSTOS_QEMU_MEMORY").unwrap_or_else(|_| launch.defaults.memory.clone());
-    let cpus = var("RUSTOS_QEMU_SMP").unwrap_or_else(|_| launch.defaults.cpus.clone());
-    let serial = qemu_serial_config(root, options, file_serial)?;
+    let cpus = cpus_override.map(|cpus| cpus.to_string())
+        .unwrap_or_else(|| var("RUSTOS_QEMU_SMP").unwrap_or_else(|_| launch.defaults.cpus.clone()));
+    let serial = match serial_override {
+        Some(primary) => QemuSerialConfig { primary: primary.to_string(), prefix_args: Vec::new() },
+        None => qemu_serial_config(root, options, file_serial)?,
+    };
     let values = [
         ("memory", memory),
         ("cpus", cpus),

@@ -150,7 +150,7 @@ impl TaskSlot {
         self.domain_id.store(0, Ordering::Release);
     }
 
-    pub unsafe fn init_joinable<F, T, const OWNED: bool>(
+    pub(crate) unsafe fn init_joinable<F, T>(
         &self,
         domain_id: ExecutorDomainId,
         allocation: FutureAllocation,
@@ -162,7 +162,7 @@ impl TaskSlot {
         unsafe {
             self.result_ptr
                 .store(result_ptr as usize, Ordering::Release);
-            self.init_internal::<F, T, OWNED>(domain_id, allocation, poll_joinable::<F, T, OWNED>);
+            self.init_internal::<F, T, true>(domain_id, allocation, poll_joinable::<F, T>);
         }
     }
 
@@ -320,44 +320,6 @@ impl TaskSlot {
         self.control.load(Ordering::Acquire) & CONTROL_ABORT_REQUESTED != 0
     }
 
-    pub fn set_join_waker(&self, waker: &Waker) {
-        if self.state.load(Ordering::Acquire) == STATE_COMPLETED {
-            return;
-        }
-
-        loop {
-            let s = self.waker_state.load(Ordering::Acquire);
-            if s == WAKER_TAKEN {
-                return;
-            }
-            if s == WAKER_UPDATING {
-                spin_loop();
-                continue;
-            }
-            if self
-                .waker_state
-                .compare_exchange(s, WAKER_UPDATING, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                continue;
-            }
-
-            unsafe {
-                if s == WAKER_SET {
-                    drop_in_place((*self.join_waker.get()).as_mut_ptr());
-                }
-                (*self.join_waker.get()).write(waker.clone());
-            }
-
-            self.waker_state.store(WAKER_SET, Ordering::Release);
-            break;
-        }
-
-        if self.state.load(Ordering::Acquire) == STATE_COMPLETED {
-            self.wake_join_handle();
-        }
-    }
-
     pub fn update_join_waker(&self, waker: &Waker) {
         if self.state.load(Ordering::Acquire) == STATE_COMPLETED {
             return;
@@ -469,7 +431,7 @@ impl TaskSlot {
 
 }
 
-unsafe fn poll_joinable<F, T, const OWNED: bool>(slot: &TaskSlot, cx: &mut Context<'_>) -> bool
+unsafe fn poll_joinable<F, T>(slot: &TaskSlot, cx: &mut Context<'_>) -> bool
 where
     F: Future<Output = T>,
     T: Send + 'static,
@@ -484,14 +446,7 @@ where
         match poll_res {
             Poll::Ready(result) => {
                 drop_in_place(future);
-                if OWNED {
-                    write_drop_fn(&slot.drop_fn, None);
-                } else {
-                    let allocation = (&mut *slot.future.get())
-                        .take()
-                        .expect("task future allocation missing on completion");
-                    allocation.release();
-                }
+                write_drop_fn(&slot.drop_fn, None);
                 loop {
                     let ptr = slot.result_ptr.load(Ordering::Acquire);
                     if ptr == RESULT_ABANDONED {

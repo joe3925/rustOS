@@ -1,4 +1,4 @@
-use crate::memory::device_mmu::{DeviceMmuError, MappingRecord};
+use crate::memory::device_mmu::DeviceMmuError;
 pub type IommuError = DeviceMmuError;
 
 pub const X86_IOVA_START: u64 = 0x1_0000_0000;
@@ -45,17 +45,4 @@ impl IommuDomain {
         iova >= self.iova_start && end <= self.iova_end
     }
 
-    #[inline]
-    pub fn mapping_record(
-        &self,
-        iova_base: u64,
-        page_count: u32,
-        is_identity: bool,
-    ) -> MappingRecord {
-        MappingRecord {
-            iova_base,
-            page_count,
-            is_identity,
-        }
-    }
 }

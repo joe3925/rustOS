@@ -18,7 +18,7 @@ use kernel_types::request::Read;
 extern crate std;
 
 #[unsafe(export_name = "resolve_virtual_range_frame")]
-extern "C" fn hosted_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
+extern "C" fn hosted_resolve_virtual_range_frame(_root: kernel_types::arch::AddressSpaceRoot, addr: VirtAddr) -> Option<(u64, PhysAddr)> {
     Some((4096, PhysAddr::new(addr.as_u64())))
 }
 
@@ -51,7 +51,7 @@ fn device_with_ops(ops: DeviceOps) -> Arc<DeviceObject> {
 extern "C" fn read_handler<'a, 'io>(
     _dev: &'a Arc<DeviceObject>,
     request: &'a mut Read<'io>,
-) -> AbiFuture<Result<DriverStep, KernelError>> {
+) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
     async move {
         if let Some(buffer) = request.buffer.as_mut() {
             let out = buffer.try_as_mut_slice().unwrap();
@@ -65,7 +65,7 @@ extern "C" fn read_handler<'a, 'io>(
 extern "C" fn continue_handler<'a, 'io>(
     _dev: &'a Arc<DeviceObject>,
     _request: &'a mut Read<'io>,
-) -> AbiFuture<Result<DriverStep, KernelError>> {
+) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
     async { Ok(DriverStep::Continue) }.into_abi()
 }
 
@@ -74,7 +74,7 @@ impl DeviceRead for TestRead {
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
         request: &'a mut Read<'io>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>> {
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         read_handler(dev, request)
     }
 }
@@ -84,7 +84,7 @@ impl DeviceRead for ContinueRead {
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
         request: &'a mut Read<'io>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>> {
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         continue_handler(dev, request)
     }
 }

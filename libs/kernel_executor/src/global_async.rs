@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 use core::mem::{replace, take};
 use core::ptr::{eq, from_ref, null};
 use core::sync::atomic;
-use crate::domain::{BATCH_EMPTY, BATCH_OWNED, Injection};
+use crate::domain::{BATCH_EMPTY, BATCH_OWNED, DEFAULT_GLOBAL_INTERVAL, GLOBAL_POLL_BUDGET_NS, Injection};
 use crate::platform::{
     ExecutorBatchGuard, ExecutorPlatform, ExecutorThreadLocal, Job, SlabCache, with_executor_local,
 };
@@ -14,7 +14,7 @@ use crate::runtime::blocking::BlockingEntry;
 use crate::runtime::runtime::{drain_retired_block_on_states, has_retired_block_on_states};
 use crate::runtime::slab::ptr::{decode_slab_task_ptr, poll_slab_task};
 use crate::runtime::slab::slot::TaskSlot;
-use crate::runtime::slab::task_slab::{TaskTable, get_task_table, init_task_table_with};
+use crate::runtime::slab::task_slab::{TaskTable, get_task_table, init_task_table};
 use crate::steal_queue::StealQueue;
 use crate::sync::{Arc, Mutex};
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
@@ -30,6 +30,7 @@ pub use crate::domain::{
 pub(crate) struct CacheAligned(pub(crate) AtomicUsize);
 
 const MAX_SHARDS: usize = 32;
+const MAX_LOCAL_RUNS: u8 = 3;
 
 #[repr(align(64))]
 pub(crate) struct WorkerShared {
@@ -111,9 +112,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     pub fn init(&self, shards: usize, initial_task_capacity: usize) {
         let shards = shards.clamp(1, MAX_SHARDS);
 
-        init_task_table_with::<E, _>(|config| {
-            config.capacity(initial_task_capacity)
-        });
+        init_task_table::<E>(crate::runtime::slab::config::SlabConfig::new(initial_task_capacity));
 
         self.runtime.call_once(|| ExecutorRuntime::<E>::new(shards));
 
@@ -163,31 +162,31 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     }
 
     #[inline(always)]
-    pub(crate) fn enqueue_task<const SPAWN: bool, const SHARED_SPAWN: bool, const YIELD: bool>(
+    pub(crate) fn enqueue_task<const SPAWN: bool, const PREFER_SHARED_QUEUE: bool, const YIELD: bool>(
         &self,
         domain: &ExecutorDomain<E>,
         tls: &ExecutorThreadLocal<E>,
         task_id: usize,
         slot: &'static TaskSlot,
     ) {
-        let mut task = from_ref(slot) as usize;
+        let mut queued_slot = from_ref(slot) as usize;
         let local = if task_id != 0 && (SPAWN || !E::in_interrupt_context())
             && eq(tls.active_domain.get(), domain)
             && let Some(owned) = unsafe { tls.batch.get().as_ref() }
         {
             let batch = unsafe { &mut *owned.batch.get() };
-            if !YIELD && batch.local_runs < 3
-                && (!SPAWN || !SHARED_SPAWN || domain.batches.len() == 1
-                    || batch.global_interval >= 61)
+            if !YIELD && batch.local_runs < MAX_LOCAL_RUNS
+                && (!SPAWN || !PREFER_SHARED_QUEUE || domain.batches.len() == 1
+                    || batch.global_interval >= DEFAULT_GLOBAL_INTERVAL)
             {
-                let displaced = replace(&mut batch.local_task, task);
+                let displaced = replace(&mut batch.local_task, queued_slot);
                 if displaced == 0 {
                     return;
                 }
-                task = displaced;
+                queued_slot = displaced;
             }
             unsafe {
-                owned.spawned.push_or_overflow(task, |tasks| self.inject_tasks(domain, tasks));
+                owned.spawned.push_or_overflow(queued_slot, |tasks| self.inject_tasks(domain, tasks));
             }
             Some(self.worker_count() > 1)
         } else {
@@ -199,7 +198,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             }
             return;
         }
-        self.inject_task(domain, task);
+        self.inject_task(domain, queued_slot);
         self.try_schedule::<false>();
     }
 
@@ -220,6 +219,21 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             let domain = self.runtime().domains.borrow_executor_domain(domain_id)?;
             Some(f(&domain, tls))
         })
+    }
+
+    pub(crate) fn with_active_executor_domain<R>(
+        &self,
+        domain_id: ExecutorDomainId,
+        f: impl FnOnce(&ExecutorDomain<E>, &ExecutorThreadLocal<E>) -> R,
+    ) -> Result<R, crate::runtime::runtime::SpawnToPortError> {
+        use crate::runtime::runtime::SpawnToPortError;
+        self.with_executor_domain(domain_id, |domain, local| {
+            if domain.state() != ExecutorDomainState::Active {
+                return Err(SpawnToPortError::DomainClosing);
+            }
+            Ok(f(domain, local))
+        })
+        .ok_or(SpawnToPortError::InvalidDomain)?
     }
 
     pub(crate) fn release_local_batch<const CHECK_IRQ: bool>(&self, notify: bool) {
@@ -598,7 +612,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 let batch = unsafe { &mut *owned.batch.get() };
                 batch.local_runs = 0;
                 batch.tick = batch.tick.wrapping_add(1);
-                if batch.tick % 61 == 0 {
+                if batch.tick % DEFAULT_GLOBAL_INTERVAL == 0 {
                     batch.finish_poll_sample::<E>();
                     batch.start_poll_sample::<E>();
                 }
@@ -613,10 +627,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 })
             } else {
                 let injected = if batch.tick % batch.global_interval == 0 {
-                    #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-                    let next = ((200_000.0 / batch.poll_time_ns) as u32).clamp(2, 127);
-                    #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
-                    let next = ((200_000 / batch.poll_time_ns.max(1)) as u32).clamp(2, 127);
+                    let next = ((GLOBAL_POLL_BUDGET_NS / batch.poll_time_ns.max(1)) as u32).clamp(2, 127);
                     if u32::abs_diff(batch.global_interval, next) > 2 {
                         batch.global_interval = next;
                     }
@@ -706,7 +717,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 if domain.state() != ExecutorDomainState::Active
                     || self.runtime().domains.has_competition(domain.id())
                 {
-                    let poll_time_ns = unsafe { (*owned.batch.get()).poll_time_ns as u64 };
+                    let poll_time_ns = unsafe { (*owned.batch.get()).poll_time_ns };
                     domain.poll_time_ns.store(poll_time_ns.max(1), Ordering::Relaxed);
                     break;
                 }
@@ -715,7 +726,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         let batch = unsafe { &mut *owned.batch.get() };
         batch.finish_poll_sample::<E>();
         if budget != usize::MAX {
-            domain.poll_time_ns.store((batch.poll_time_ns as u64).max(1), Ordering::Relaxed);
+            domain.poll_time_ns.store(batch.poll_time_ns.max(1), Ordering::Relaxed);
         }
         (ran, batch.elapsed_ns)
     }

@@ -8,16 +8,16 @@ use crate::scheduling::scheduler::{ipi_handler, yield_interrupt};
 use kernel_types::irq::{IrqHandler, set_irq_context_query};
 use spin::Once;
 use super::controller::{
-    InterruptController, SCHEDULER_SGI, TASK_YIELD_SGI, TLB_SHOOTDOWN_SGI, VIRTUAL_TIMER_PPI,
+    SCHEDULER_SGI, TASK_YIELD_SGI, TLB_SHOOTDOWN_SGI, VIRTUAL_TIMER_PPI,
 };
 use super::discovery::discover_gicv3;
 use super::entry::aarch64_exception_vectors;
 use super::gicv3::GicV3;
 use super::super::timer::timer_interrupt;
 
-static INTERRUPT_CONTROLLER: Once<InterruptController> = Once::new();
+static INTERRUPT_CONTROLLER: Once<GicV3> = Once::new();
 
-pub(crate) fn controller() -> &'static InterruptController {
+pub(crate) fn controller() -> &'static GicV3 {
     INTERRUPT_CONTROLLER.get().expect("GIC is not initialized")
 }
 
@@ -27,7 +27,7 @@ pub(crate) fn init_boot_interrupts() {
     let description = discover_gicv3().expect("firmware does not describe a supported GICv3");
     let gic = GicV3::new(description);
     gic.init_distributor();
-    INTERRUPT_CONTROLLER.call_once(|| InterruptController::GicV3(gic));
+    INTERRUPT_CONTROLLER.call_once(|| gic);
     set_irq_context_query(irq_context_query);
 }
 

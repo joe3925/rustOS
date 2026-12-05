@@ -51,7 +51,6 @@ pub enum PageMapFailure {
 #[repr(u32)]
 pub enum TaskError {
     NotFound(u64),
-    BadName,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]

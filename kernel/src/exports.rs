@@ -10,109 +10,18 @@ use crate::util::random_number;
 use crate::vec;
 use alloc::string::String;
 use alloc::vec::Vec;
-use kernel_executor::runtime::runtime::try_steal_blocking_one;
+#[allow(non_upper_case_globals)]
+const try_steal_blocking_one: extern "C" fn() -> bool =
+    kernel_executor::runtime::runtime::try_steal_blocking_one::<KernelExecutorPlatform>;
 
-export! {
-    print,
-    wait_duration,
-    kernel_cycle_counter_frequency_hz,
-    create_kernel_task,
-    kill_kernel_task_by_id,
-    park_self_and_yield,
-    wake_task,
-    switch_to_vfs_async,
-    vfs_notify_label_published,
-    vfs_notify_label_unpublished,
-    panic_common,
-    try_steal_blocking_one::<KernelExecutorPlatform>,
-    get_rsdp,
-    get_acpi_tables,
-    get_device_tree_blob,
-    allocate_auto_kernel_mapping,
-    allocate_auto_contiguous_kernel_mapping,
-    map_physical_pages,
-    kernel_mapping_drop,
-    resolve_virtual_range_frame,
-    kernel_address_space_root,
-    get_current_cpu_id,
-    get_current_platform_cpu_id,
 
-    kernel_alloc,
-    kernel_free,
-
-    kernel_capture_error_backtrace,
-    kernel_resolve_error_context_module,
-
-    kernel_dma_base_page_size,
-    kernel_dma_register_pci_pdo,
-    kernel_dma_register_platform_pdo,
-    kernel_dma_open_device_handle,
-    kernel_dma_query_device_state,
-    kernel_dma_map_buffer,
-    kernel_dma_map_persistent_contiguous_backing,
-
-    kernel_interrupt_bind_wired,
-    kernel_interrupt_bind_msi,
-    irq_handle_create,
-    irq_handle_unregister,
-    irq_handle_is_closed,
-    irq_handle_set_user_ctx,
-    irq_handle_get_user_ctx,
-    irq_handle_wait_abi,
-
-    file_open,
-    fs_list_dir,
-    fs_remove_dir,
-    fs_make_dir,
-
-    pnp_create_pdo,
-    pnp_bind_and_start,
-    pnp_get_device_target,
-    pnp_set_preferred_function_driver,
-    pnp_queue_dpc,
-    pnp_create_child_devnode_and_pdo_with_init,
-    pnp_create_symlink,
-    pnp_replace_symlink,
-    pnp_create_device_symlink_top,
-    pnp_remove_symlink,
-    pnp_add_class_listener,
-    pnp_create_control_device_with_init,
-    pnp_create_control_device_and_link,
-    pnp_invalidate_device_relations,
-
-    random_number,
-
-    reg_get_value,
-    reg_set_value,
-    reg_create_key,
-    reg_delete_key,
-    reg_delete_value,
-    reg_list_keys,
-    reg_list_values,
-
-    kernel_spawn_joinable_abi,
-    kernel_spawn_detached_abi,
-    kernel_block_on_context,
-    kernel_task_cancellation_guard,
-    kernel_spawn_blocking_raw,
-
-    bench_kernel_span_end,
-    bench_kernel_span_begin,
-    bench_kernel_submit_rip_sample,
-    bench_kernel_window_persist,
-    bench_kernel_window_stop,
-    bench_kernel_window_start,
-    bench_kernel_window_destroy,
-    bench_kernel_window_create,
-    bench_kernel_suite_register,
-    bench_kernel_case_start,
-    bench_kernel_case_end,
-    bench_kernel_case_fail,
-    bench_kernel_measure,
-
-    kernel_platform_cpu_ids,
-    kernel_pci_read_config_u32,
-    kernel_pci_write_config_u32,
-
-    routing_resolve_path_to_device,
+macro_rules! define_exports {
+    ($( $(#[$attr:meta])* fn $name:ident $(<$($lt:lifetime),*>)? (
+        $($arg:ident: $ty:ty),* $(,)?
+    ) -> $result:ty; )*) => {
+        $( const _: $(for<$($lt),*>)? unsafe extern "C" fn($($ty),*) -> $result = $name; )*
+        export! { $($name),* }
+    };
 }
+
+kernel_abi::kernel_exports!(define_exports);

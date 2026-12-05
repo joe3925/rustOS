@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct KernelArtifact {
@@ -64,4 +64,12 @@ pub struct ArtifactManifest {
 pub struct PublishedKernel {
     pub image: PathBuf,
     pub debug: Option<PathBuf>,
+}
+
+pub(crate) fn find_pdb(binary: &Path) -> Option<PathBuf> {
+    let filename = binary.with_extension("pdb").file_name()?.to_owned();
+    let parent = binary.parent()?;
+    [parent.join(&filename), parent.join("deps").join(filename)]
+        .into_iter()
+        .find(|path| path.is_file())
 }

@@ -1,4 +1,3 @@
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::arch::global_asm;
 use core::hint::spin_loop;
@@ -20,7 +19,7 @@ use super::drivers::timer_driver::set_num_cores;
 use super::gdt::PER_CPU_GDT;
 use super::idt::table::load_idt;
 use super::interrupts::apic::controller::ApicImpl;
-use super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC, LocalApic};
+use super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC};
 use super::syscalls::syscall::syscall_init;
 use super::timer::{
     APIC_START_PERIOD, apic_calibrate_ticks_per_ns_via_wait, apic_program_period_ns,
@@ -63,17 +62,9 @@ const TRAMPOLINE_STEP: u64 = 0x1000;
 const TRAMPOLINE_EXPECTED_LEN: usize = 0xE4;
 const FOUR_GIB: u64 = 0x1_0000_0000;
 const PAGE_SIZE: u64 = 0x1000;
-const AP_STACK_SIZE: usize = (2 * 1024 * 1024) - 0x1000;
 
 const PAGEMAP_OFF: usize = 0x08;
-const GDTR_LIMIT_OFF: usize = 0x10;
-const GDTR_BASE_OFF: usize = 0x12;
-const TEMP_STACK_OFF: usize = 0x1A;
-const START_STACK_OFF: usize = 0x1E;
-const START_ADDR_OFF: usize = 0x26;
-const LONGMODE_GDTR_LIMIT_OFF: usize = 0x2E;
-const LONGMODE_GDTR_BASE_OFF: usize = 0x30;
-const TRAMPOLINE_DATA_END: usize = LONGMODE_GDTR_BASE_OFF + size_of::<u64>();
+const TRAMPOLINE_DATA_END: usize = 0x38;
 global_asm!(include_str!("ap_startup.s"));
 
 fn virt_to_phys(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
@@ -94,7 +85,7 @@ pub fn trampoline_blob() -> &'static [u8] {
     unsafe { from_raw_parts(start, len) }
 }
 #[repr(C, packed)]
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct PassedInfo {
     pub pagemap: u64,
     pub gdtr_limit: u16,
@@ -106,69 +97,17 @@ pub struct PassedInfo {
     pub longmode_gdtr_base: u64,
 }
 
-#[derive(Debug, Copy, Clone)]
-struct TrampolinePatch {
-    pagemap: u64,
-    gdtr_limit: u16,
-    gdtr_base: u64,
-    temp_stack: u32,
-    start_stack: u64,
-    start_address: u64,
-    longmode_gdtr_limit: u16,
-    longmode_gdtr_base: u64,
-}
-
-fn verify_trampoline_static_layout(code: &[u8]) {
-    assert_eq!(
-        code.len(),
-        TRAMPOLINE_EXPECTED_LEN,
-        "AP trampoline blob size changed"
-    );
-    assert_eq!(PAGEMAP_OFF, 0x08);
-    assert_eq!(GDTR_LIMIT_OFF, 0x10);
-    assert_eq!(GDTR_BASE_OFF, 0x12);
-    assert_eq!(TEMP_STACK_OFF, 0x1A);
-    assert_eq!(START_STACK_OFF, 0x1E);
-    assert_eq!(START_ADDR_OFF, 0x26);
-    assert_eq!(LONGMODE_GDTR_LIMIT_OFF, 0x2E);
-    assert_eq!(LONGMODE_GDTR_BASE_OFF, 0x30);
-    assert_eq!(
-        TRAMPOLINE_DATA_END - PAGEMAP_OFF,
-        size_of::<PassedInfo>()
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, pagemap),
-        PAGEMAP_OFF
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, gdtr_limit),
-        GDTR_LIMIT_OFF
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, gdtr_base),
-        GDTR_BASE_OFF
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, temp_stack),
-        TEMP_STACK_OFF
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, start_stack),
-        START_STACK_OFF
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, start_address),
-        START_ADDR_OFF
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, longmode_gdtr_limit),
-        LONGMODE_GDTR_LIMIT_OFF
-    );
-    assert_eq!(
-        PAGEMAP_OFF + offset_of!(PassedInfo, longmode_gdtr_base),
-        LONGMODE_GDTR_BASE_OFF
-    );
-}
+const _: () = {
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, pagemap) == 0x08);
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, gdtr_limit) == 0x10);
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, gdtr_base) == 0x12);
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, temp_stack) == 0x1A);
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, start_stack) == 0x1E);
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, start_address) == 0x26);
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, longmode_gdtr_limit) == 0x2E);
+    assert!(PAGEMAP_OFF + offset_of!(PassedInfo, longmode_gdtr_base) == 0x30);
+    assert!(PAGEMAP_OFF + size_of::<PassedInfo>() == TRAMPOLINE_DATA_END);
+};
 
 fn verify_trampoline_installed(code: &[u8]) {
     verify_trampoline_bytes(code, 0, code.len());
@@ -210,24 +149,13 @@ fn verify_kernel_image_mapped() {
     }
 }
 
-fn verify_patched_trampoline(code: &[u8], patch: TrampolinePatch) {
+fn verify_patched_trampoline(code: &[u8], patch: PassedInfo) {
     verify_trampoline_bytes(code, 0, PAGEMAP_OFF);
     verify_trampoline_bytes(code, TRAMPOLINE_DATA_END, code.len());
-
-    assert_eq!(read_trampoline_u64(PAGEMAP_OFF), patch.pagemap);
-    assert_eq!(read_trampoline_u16(GDTR_LIMIT_OFF), patch.gdtr_limit);
-    assert_eq!(read_trampoline_u64(GDTR_BASE_OFF), patch.gdtr_base);
-    assert_eq!(read_trampoline_u32(TEMP_STACK_OFF), patch.temp_stack);
-    assert_eq!(read_trampoline_u64(START_STACK_OFF), patch.start_stack);
-    assert_eq!(read_trampoline_u64(START_ADDR_OFF), patch.start_address);
-    assert_eq!(
-        read_trampoline_u16(LONGMODE_GDTR_LIMIT_OFF),
-        patch.longmode_gdtr_limit
-    );
-    assert_eq!(
-        read_trampoline_u64(LONGMODE_GDTR_BASE_OFF),
-        patch.longmode_gdtr_base
-    );
+    let installed = unsafe {
+        read_unaligned((TRAMPOLINE_BASE as *const u8).add(PAGEMAP_OFF).cast::<PassedInfo>())
+    };
+    assert_eq!(installed, patch);
 }
 
 fn verify_trampoline_bytes(code: &[u8], start: usize, end: usize) {
@@ -242,18 +170,6 @@ fn verify_trampoline_bytes(code: &[u8], start: usize, end: usize) {
         );
         idx += 1;
     }
-}
-
-fn read_trampoline_u16(offset: usize) -> u16 {
-    unsafe { read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u16) }
-}
-
-fn read_trampoline_u32(offset: usize) -> u32 {
-    unsafe { read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u32) }
-}
-
-fn read_trampoline_u64(offset: usize) -> u64 {
-    unsafe { read_unaligned((TRAMPOLINE_BASE as *const u8).add(offset) as *const u64) }
 }
 
 impl ApicImpl {
@@ -277,7 +193,7 @@ impl ApicImpl {
         AP_BOOTED.store(0, Ordering::SeqCst);
 
         let code = trampoline_blob();
-        verify_trampoline_static_layout(code);
+        assert_eq!(code.len(), TRAMPOLINE_EXPECTED_LEN, "AP trampoline blob size changed");
         assert!(code.len() <= TRAMPOLINE_STEP as usize);
 
         const GDT_PHYS: u64 = 0x6000;
@@ -345,10 +261,8 @@ impl ApicImpl {
                     "AP real-mode temporary stack does not fit in 16-bit SP"
                 );
 
-                let stack_top = Box::leak(Box::new(
-                    allocate_kernel_stack(StackSize::Medium).expect("AP stack"),
-                ))
-                .top()
+                let stack_top = allocate_kernel_stack(StackSize::Medium).expect("AP stack")
+                .into_permanent()
                 .as_u64();
                 assert!(stack_top != 0, "AP stack top is null");
                 assert!(
@@ -362,7 +276,7 @@ impl ApicImpl {
                     "AP entry address is not mapped in the AP page table"
                 );
 
-                let patch = TrampolinePatch {
+                let patch = PassedInfo {
                     pagemap,
                     gdtr_limit: gdtr.limit,
                     gdtr_base: gdtr.base.as_u64(),
@@ -373,20 +287,7 @@ impl ApicImpl {
                     longmode_gdtr_base: longmode_gdt.base.as_u64(),
                 };
 
-                write_unaligned(info.add(PAGEMAP_OFF) as *mut u64, patch.pagemap);
-                write_unaligned(info.add(GDTR_LIMIT_OFF) as *mut u16, patch.gdtr_limit);
-                write_unaligned(info.add(GDTR_BASE_OFF) as *mut u64, patch.gdtr_base);
-                write_unaligned(info.add(TEMP_STACK_OFF) as *mut u32, patch.temp_stack);
-                write_unaligned(info.add(START_STACK_OFF) as *mut u64, patch.start_stack);
-                write_unaligned(info.add(START_ADDR_OFF) as *mut u64, patch.start_address);
-                write_unaligned(
-                    info.add(LONGMODE_GDTR_LIMIT_OFF) as *mut u16,
-                    patch.longmode_gdtr_limit,
-                );
-                write_unaligned(
-                    info.add(LONGMODE_GDTR_BASE_OFF) as *mut u64,
-                    patch.longmode_gdtr_base,
-                );
+                write_unaligned(info.add(PAGEMAP_OFF).cast::<PassedInfo>(), patch);
 
                 verify_patched_trampoline(code, patch);
             }

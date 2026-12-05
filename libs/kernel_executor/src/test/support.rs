@@ -1,3 +1,9 @@
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
+use std::sync::Condvar;
+use std::task::Wake;
 use crate::global_async;
 use crate::global_async::{ExecutorDomain, ExecutorDomainConfig};
 use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, Job};
@@ -16,6 +22,8 @@ extern crate std;
 mod worker_platform;
 
 const EXECUTOR_MAX_SHARDS: usize = 32;
+pub(crate) const LARGE_FUTURE_THRESHOLD: usize = 480;
+pub(crate) const BASELINE_FUTURE_ALIGN: usize = 8;
 
 pub(crate) static RUNTIME_POOL: OnceLock<RuntimePool<StdWorkerPlatform>> = OnceLock::new();
 static DEFAULT_DOMAIN: OnceLock<Arc<ExecutorDomain<TestExecutorPlatform>>> = OnceLock::new();
@@ -152,4 +160,117 @@ where
 pub(crate) fn global_runtime_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().expect("kernel_executor test runtime lock")
+}
+
+pub(crate) fn poll_once<F: Future + Unpin>(future: &mut F, waker: &Waker) -> Poll<F::Output> {
+    let mut cx = Context::from_waker(waker);
+    Pin::new(future).poll(&mut cx)
+}
+
+pub(crate) struct WakeSignal {
+    wakes: AtomicUsize,
+    lock: Mutex<()>,
+    condvar: Condvar,
+}
+
+impl WakeSignal {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            wakes: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            condvar: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn waker(self: &Arc<Self>) -> Waker {
+        Waker::from(self.clone())
+    }
+
+    pub(crate) fn wake_count(&self) -> usize {
+        self.wakes.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wait_for_wakes(&self, expected: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.lock.lock().expect("wake signal lock");
+
+        while self.wake_count() < expected {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_guard, result) = self
+                .condvar
+                .wait_timeout(guard, remaining)
+                .expect("wake signal condvar");
+            guard = next_guard;
+
+            if result.timed_out() && self.wake_count() < expected {
+                return false;
+            }
+        }
+
+        true
+    }
+
+    fn record_wake(&self) {
+        let _guard = self.lock.lock().expect("wake signal lock");
+        self.wakes.fetch_add(1, Ordering::AcqRel);
+        self.condvar.notify_all();
+    }
+}
+
+impl Wake for WakeSignal {
+    fn wake(self: Arc<Self>) {
+        self.record_wake();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.record_wake();
+    }
+}
+
+pub(crate) struct DropMarker {
+    pub(crate) drops: Arc<AtomicUsize>,
+}
+
+impl Drop for DropMarker {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+
+struct CountingWake(Arc<AtomicUsize>);
+
+impl Wake for CountingWake {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn counting_waker(count: Arc<AtomicUsize>) -> Waker {
+    Waker::from(Arc::new(CountingWake(count)))
+}
+
+#[cfg(any(loom, feature = "loom"))]
+pub(crate) struct ModelWakeCounter {
+    pub(crate) wakes: crate::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(loom, feature = "loom"))]
+impl Wake for ModelWakeCounter {
+    fn wake(self: Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.wakes.fetch_add(1, Ordering::AcqRel);
+    }
 }

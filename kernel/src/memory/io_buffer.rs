@@ -1,7 +1,6 @@
 use alloc::sync::Arc;
 use core::fmt;
 use core::fmt::{Debug, Formatter};
-use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, transmute};
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use crate::memory::paging::address_space::kernel_address_space_root;
@@ -45,7 +44,7 @@ pub struct KernelIoMapping {
 impl KernelIoMapping {
     /// This will map the Physical Memory Range to a contiguous virtual region from the kernels dynamic range.
     /// The mappings will be writable.
-    fn map_pages(mut physical_memory: PhysicalMemoryIter) -> Result<Self, PageMapError> {
+    fn map_pages(mut physical_memory: PhysicalMemoryIter<'_>) -> Result<Self, PageMapError> {
         let mapped_len = physical_memory.len();
         if mapped_len == 0 {
             return Err(PageMapError::NoMemory());
@@ -56,71 +55,43 @@ impl KernelIoMapping {
         let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::GLOBAL;
         let mut mapped = 0u64;
 
-        for extent in &mut physical_memory {
-            let extent_len = extent.len();
-
-            let Some(next_mapped) = mapped.checked_add(extent_len) else {
-                if mapped != 0 {
-                    unsafe {
-                        unmap_kernel_range_keep_frames_unchecked(
-                            base, mapped,
-                        );
-                    }
+        let result = (|| {
+            for extent in &mut physical_memory {
+                let extent_len = extent.len();
+                let next_mapped = mapped.checked_add(extent_len).ok_or(PageMapError::NoMemory())?;
+                if next_mapped > mapped_len {
+                    return Err(PageMapError::TranslationFailed());
                 }
-
-                return Err(PageMapError::NoMemory());
-            };
-
-            if next_mapped > mapped_len {
-                if mapped != 0 {
-                    unsafe {
-                        unmap_kernel_range_keep_frames_unchecked(
-                            base, mapped,
-                        );
-                    }
+                unsafe {
+                    map_contiguous_physical_range(
+                        kernel_address_space_root(),
+                        base + mapped,
+                        PhysAddr::new(extent.physical_address()),
+                        extent_len,
+                        flags,
+                        Some(PhysicalMappingCache::Cached),
+                    )?;
                 }
-
+                mapped = next_mapped;
+            }
+            if mapped != mapped_len {
                 return Err(PageMapError::TranslationFailed());
             }
-
-            if let Err(error) = unsafe {
-                map_contiguous_physical_range(
-                    kernel_address_space_root(),
-                    base + mapped,
-                    PhysAddr::new(extent.physical_address()),
-                    extent_len,
-                    flags,
-                    Some(PhysicalMappingCache::Cached),
-                )
-            } {
-                if mapped != 0 {
-                    unsafe {
-                        unmap_kernel_range_keep_frames_unchecked(
-                            base, mapped,
-                        );
-                    }
-                }
-
-                return Err(error);
-            }
-
-            mapped = next_mapped;
-        }
-
-        if mapped != mapped_len {
+            Ok(())
+        })();
+        if let Err(error) = result {
             if mapped != 0 {
-                unsafe {
-                    unmap_kernel_range_keep_frames_unchecked(
-                        base, mapped,
-                    );
-                }
+                unsafe { unmap_kernel_range_keep_frames_unchecked(base, mapped) };
             }
-
-            return Err(PageMapError::TranslationFailed());
+            return Err(error);
         }
 
-        let mapping = reservation.into_borrowed_mapping(0, mapped_len)
-            .map_err(|_| PageMapError::TranslationFailed())?;
+        let mapping = unsafe { reservation.into_borrowed_mapping(0, mapped_len) }
+            .map_err(|reservation| {
+                unsafe { unmap_kernel_range_keep_frames_unchecked(base, mapped_len) };
+                drop(reservation);
+                PageMapError::TranslationFailed()
+            })?;
         Ok(Self { mapping })
     }
 }
@@ -211,7 +182,7 @@ impl MappedIoBufferBacking {
         offset: usize,
         len: usize,
     ) -> Result<OwnedIoBuffer<ToDevice>, IoBufferError> {
-        OwnedIoBuffer::new(self, offset, len, false)
+        OwnedIoBuffer::new(self, offset, len, IoBufferBacking::create_phys_to_device)
     }
 
     pub fn create_from_device(
@@ -222,7 +193,7 @@ impl MappedIoBufferBacking {
         if self.access != UserBufferAccess::ReadWrite {
             return Err(IoBufferError::InvalidBackingKind);
         }
-        OwnedIoBuffer::new(self, offset, len, true)
+        OwnedIoBuffer::new(self, offset, len, IoBufferBacking::create_phys_from_device)
     }
 
     pub fn len(&self) -> usize {
@@ -243,7 +214,6 @@ impl Drop for MappedIoBufferBacking {
 pub struct OwnedIoBuffer<Access: IoBufferAccess> {
     buffer: Option<IoBuffer<'static, 'static, Access>>,
     backing: Arc<MappedIoBufferBacking>,
-    _access: PhantomData<Access>,
 }
 
 impl<Access: IoBufferAccess> OwnedIoBuffer<Access> {
@@ -251,31 +221,18 @@ impl<Access: IoBufferAccess> OwnedIoBuffer<Access> {
         backing: Arc<MappedIoBufferBacking>,
         offset: usize,
         len: usize,
-        writable: bool,
+        create: impl FnOnce(
+            &'static IoBufferBacking<'static>,
+            usize,
+            usize,
+        ) -> Result<IoBuffer<'static, 'static, Access>, IoBufferError>,
     ) -> Result<Self, IoBufferError> {
         let reference: &'static IoBufferBacking<'static> =
             unsafe { &*(&*backing.backing as *const IoBufferBacking<'static>) };
-        let buffer = if writable {
-            // Access is fixed by the public typed constructors above.
-            let typed = reference.create_phys_from_device(offset, len)?;
-            unsafe {
-                transmute::<
-                    IoBuffer<'_, '_, FromDevice>,
-                    IoBuffer<'static, 'static, Access>,
-                >(typed)
-            }
-        } else {
-            let typed = reference.create_phys_to_device(offset, len)?;
-            unsafe {
-                transmute::<IoBuffer<'_, '_, ToDevice>, IoBuffer<'static, 'static, Access>>(
-                    typed,
-                )
-            }
-        };
+        let buffer = create(reference, offset, len)?;
         Ok(Self {
             buffer: Some(buffer),
             backing,
-            _access: PhantomData,
         })
     }
 

@@ -410,6 +410,7 @@ where
 pub struct TaskSchedBinding {
     domain: DomainId,
     class_state: NonNull<()>,
+    state_type: core::any::TypeId,
     allocation: NonNull<ReclaimNode>,
 }
 
@@ -443,6 +444,7 @@ impl TaskSchedBinding {
         Self {
             domain,
             class_state,
+            state_type: core::any::TypeId::of::<T>(),
             allocation,
         }
     }
@@ -453,8 +455,9 @@ impl TaskSchedBinding {
     }
 
     #[inline(always)]
-    pub fn class_state(&self) -> NonNull<()> {
-        self.class_state
+    pub(crate) fn class_state<T: 'static>(&self) -> &T {
+        assert_eq!(self.state_type, core::any::TypeId::of::<T>());
+        unsafe { self.class_state.cast::<T>().as_ref() }
     }
 }
 

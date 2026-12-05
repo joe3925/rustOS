@@ -4,7 +4,7 @@ use crate::machine::{MachineInterruptInfo, machine_info};
 use spin::Once;
 use self::ApicErrors::{AlreadyInit, BadInterruptModel, NoACPI, NoCPUID, NotAvailable};
 use super::io::Ioapic;
-use super::local::{LAPIC, Lapic, LocalApic};
+use super::local::{LAPIC, Lapic};
 use x86_64::PhysAddr;
 
 #[derive(Debug, Clone, Copy)]

@@ -25,6 +25,10 @@ pub use kernel_types::status::PageMapError;
 
 pub type PageTableFlags = PageFlags;
 
+pub fn base_page_size() -> u64 {
+    unsafe { kernel_sys::kernel_base_page_size() }
+}
+
 pub fn map_physical_pages(
     phys: PhysAddr,
     size: u64,
@@ -58,13 +62,6 @@ pub fn virt_to_phys(to_phys: VirtAddr) -> Option<(u64, PhysAddr)> {
 
 pub fn virt_to_phys_in(root: AddressSpaceRoot, to_phys: VirtAddr) -> Option<(u64, PhysAddr)> {
     unsafe { kernel_sys::resolve_virtual_range_frame(root, to_phys) }
-}
-
-pub fn resolve_virtual_range_frame(
-    root: AddressSpaceRoot,
-    addr: VirtAddr,
-) -> Option<(u64, PhysAddr)> {
-    unsafe { kernel_sys::resolve_virtual_range_frame(root, addr) }
 }
 
 pub fn kernel_address_space_root() -> AddressSpaceRoot {

@@ -1,8 +1,7 @@
 use acpi::platform::ProcessorState;
-use acpi::{AcpiTables, platform::InterruptModel};
+use acpi::platform::InterruptModel;
 use alloc::vec::Vec;
 
-use crate::drivers::ACPI::ACPIImpl;
 use crate::machine::{
     CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInterruptControllerInfo,
     MachineInterruptInfo, MachineProcessorInfo,
@@ -12,16 +11,15 @@ use crate::platform::MachinePlatform;
 use super::platform::X86Platform;
 
 impl MachinePlatform for X86Platform {
-    fn discover_cpu_topology(
+    fn discover_machine(
         firmware: &FirmwareResources,
-    ) -> Result<MachineCpuTopology, CpuTopologyError> {
+    ) -> Result<(MachineCpuTopology, Option<MachineInterruptInfo>), CpuTopologyError> {
         let tables = firmware.acpi_tables().ok_or(CpuTopologyError {
             reason: "ACPI tables are unavailable",
         })?;
         let (interrupt_model, processor_info) = InterruptModel::new(&tables).map_err(|_| CpuTopologyError {
             reason: "ACPI processor information is invalid",
         })?;
-        let _ = interrupt_model;
         let processor_info = processor_info.ok_or(CpuTopologyError {
             reason: "ACPI processor information is unavailable",
         })?;
@@ -44,34 +42,19 @@ impl MachinePlatform for X86Platform {
                 is_boot_processor: false,
             });
         }
-        Ok(MachineCpuTopology {
-            processors,
-            psci_conduit: None,
-        })
-    }
-
-    fn discover_interrupt_info_from_acpi(
-        tables: &AcpiTables<ACPIImpl>,
-    ) -> Option<MachineInterruptInfo> {
-        let (interrupt_model, _) = InterruptModel::new(tables).ok()?;
-        let apic = match interrupt_model {
-            InterruptModel::Apic(apic) => apic,
-            _ => return None,
+        let interrupt_info = match interrupt_model {
+            InterruptModel::Apic(apic) => Some(MachineInterruptInfo {
+                local_interrupt_controller_address: apic.local_apic_address,
+                interrupt_controllers: apic.io_apics.iter().map(|io_apic| {
+                    MachineInterruptControllerInfo {
+                        id: io_apic.id,
+                        address: io_apic.address as u64,
+                        global_system_interrupt_base: io_apic.global_system_interrupt_base,
+                    }
+                }).collect(),
+            }),
+            _ => None,
         };
-
-        let interrupt_controllers = apic
-            .io_apics
-            .iter()
-            .map(|io_apic| MachineInterruptControllerInfo {
-                id: io_apic.id,
-                address: io_apic.address as u64,
-                global_system_interrupt_base: io_apic.global_system_interrupt_base,
-            })
-            .collect();
-
-        Some(MachineInterruptInfo {
-            local_interrupt_controller_address: apic.local_apic_address,
-            interrupt_controllers,
-        })
+        Ok((MachineCpuTopology { processors, psci_conduit: None }, interrupt_info))
     }
 }

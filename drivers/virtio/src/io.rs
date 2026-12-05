@@ -5,7 +5,7 @@ use core::hint::{cold_path, unlikely};
 use core::task::Poll;
 use crate::{check_blk_status, drain_queue_completions, map_request_buffer, wait_completion_hybrid};
 use crate::blk::{
-    BLK_MAX_DATA_SEGMENTS_PER_REQUEST, SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
+    BLK_MAX_DATA_SEGMENTS_PER_REQUEST, SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_FLUSH,
 };
 use crate::dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
 use crate::outstanding::{
@@ -18,7 +18,7 @@ use kernel_api::device::DeviceObject;
 use kernel_api::error::{
     DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
-use kernel_api::kernel_types::dma::{IoBufferAccess, IoBufferDmaSegment};
+use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, IoBufferDmaSegment, ToDevice};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceFlush, DeviceRead, DeviceWrite};
 use kernel_api::pnp::DriverStep;
 use kernel_api::request::{DeviceControl, Flush, Read, Write};
@@ -32,7 +32,7 @@ impl DeviceRead for VirtioPdoIo {
         pdo: &Arc<DeviceObject>,
         req: &'b mut Read<'data>,
     ) -> Result<DriverStep, KernelError> {
-        virtio_pdo_read_impl(pdo, req).await
+        transfer_block_ops::<FromDevice>(pdo, req.iter_mut().map(|read| (read.offset, read.len, &mut read.buffer))).await
     }
 }
 
@@ -42,7 +42,7 @@ impl DeviceWrite for VirtioPdoIo {
         pdo: &Arc<DeviceObject>,
         req: &'b mut Write<'data>,
     ) -> Result<DriverStep, KernelError> {
-        virtio_pdo_write_impl(pdo, req).await
+        transfer_block_ops::<ToDevice>(pdo, req.iter_mut().map(|write| (write.offset, write.len, &mut write.buffer))).await
     }
 }
 
@@ -328,17 +328,36 @@ async fn wait_submitted_batch(
     }
 }
 
+trait BlockDirection: IoBufferAccess + Sized + 'static {
+    const REQUEST_TYPE: u32;
+    const IS_WRITE: bool;
+    const NAME: &'static str;
+    fn pool(queue: &QueueState) -> &PendingOpPool<Self>;
+}
+
+impl BlockDirection for FromDevice {
+    const REQUEST_TYPE: u32 = VIRTIO_BLK_T_IN;
+    const IS_WRITE: bool = false;
+    const NAME: &'static str = "read";
+    fn pool(queue: &QueueState) -> &PendingOpPool<Self> { &queue.read_ops }
+}
+
+impl BlockDirection for ToDevice {
+    const REQUEST_TYPE: u32 = VIRTIO_BLK_T_OUT;
+    const IS_WRITE: bool = true;
+    const NAME: &'static str = "write";
+    fn pool(queue: &QueueState) -> &PendingOpPool<Self> { &queue.write_ops }
+}
+
 async fn submit_block_ops_to_queue<D>(
     inner: &DevExtInner,
     qs: &QueueState,
-    req_type: u32,
     ops: &PendingOpBatch<'_, '_, D>,
-    is_write: bool,
-    operation: &str,
 ) -> Result<(), KernelError>
 where
-    D: IoBufferAccess + 'static,
+    D: BlockDirection,
 {
+    let operation = D::NAME;
     if ops.is_empty() {
         return Ok(());
     }
@@ -441,7 +460,7 @@ where
 
                 match qs
                     .arena
-                    .submit_request(&mut vq, req_type, cursor.sector, segments, is_write)
+                    .submit_request(&mut vq, D::REQUEST_TYPE, cursor.sector, segments, D::IS_WRITE)
                 {
                     Ok(head) => {
                         qs.completion_slots.attach(head, &completion);
@@ -520,259 +539,94 @@ fn validate_common_block_io(offset: u64, len: usize) -> Result<(), DriverErrorKi
     Ok(())
 }
 
-#[inline(always)]
-pub(crate) async fn virtio_pdo_read_impl<'req, 'data, 'b>(
+async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
     pdo: &Arc<DeviceObject>,
-    req: &'b mut Read<'data>,
+    transfers: impl Iterator<Item = (u64, usize, &'request mut Option<IoBuffer<'data, 'data, D>>)> + Send,
 ) -> Result<DriverStep, KernelError> {
-    let (parent, inner) = match get_parent_inner(pdo) {
-        Ok(v) => v,
-        Err(status) => {
-            cold_path();
-            return Err(error(status)).with_context(|| "locating the virtio block device for read");
+    let operation = D::NAME;
+    let (parent, inner) = get_parent_inner(pdo).map_err(error)
+        .with_context(|| format!("locating the virtio block device for {operation}"))?;
+    let qs = inner.get_queue(inner.select_queue());
+    let pool = D::pool(qs);
+    let mut pending = PendingOpBatch::new(pool);
+
+    for (offset, len, buffer) in transfers {
+        if pending.is_full() {
+            let result = submit_block_ops_to_queue(&inner, qs, &pending).await;
+            pending.clear();
+            result.with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
         }
-    };
-
-    let queue_idx = inner.select_queue();
-    let qs = inner.get_queue(queue_idx);
-
-    let mut pending = PendingOpBatch::new(&qs.read_ops);
-
-    {
-        let request = &mut *req;
-
-        for read in request.iter_mut() {
-            if pending.is_full() {
-                let result =
-                    submit_block_ops_to_queue(&inner, qs, VIRTIO_BLK_T_IN, &pending, false, "read")
-                        .await;
+        if len == 0 { continue; }
+        validate_common_block_io(offset, len).map_err(error)
+            .with_context(|| format!("validating virtio-blk {operation} at offset {offset} with length {len}"))?;
+        if buffer.as_ref().is_none_or(|buffer| buffer.len() < len) {
+            return Err(error(DriverErrorKind::InvalidParameter).with_context(format!(
+                "virtio-blk {operation} at offset {offset} requested {len} bytes without a sufficiently large buffer"
+            )));
+        }
+        let mut lease = match pool.alloc() {
+            Some(lease) => lease,
+            None if !pending.is_empty() => {
+                let result = submit_block_ops_to_queue(&inner, qs, &pending).await;
                 pending.clear();
-                result.with_context(|| "processing a virtio-blk read request chain")?;
-            }
-
-            let offset = read.offset;
-            let len = read.len;
-
-            if unlikely(len == 0) {
-                continue;
-            }
-
-            match validate_common_block_io(offset, len) {
-                Ok(()) => {}
-                Err(error_kind) => {
-                    return Err(error(error_kind).with_context(format!(
-                        "validating virtio-blk read at offset {offset} with length {len}: offset and length must be 512-byte aligned"
-                    )));
+                result.with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
+                match pool.alloc() {
+                    Some(lease) => lease,
+                    None => wait_for_pending_op_slot(qs, pool).await,
                 }
             }
-
-            match read.buffer.as_ref() {
-                Some(buffer) if buffer.len() >= len => {}
-                Some(_) | None => {
-                    cold_path();
-                    return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        format!(
-                            "virtio-blk read at offset {offset} requested {len} bytes without a sufficiently large buffer"
-                        ),
-                    ));
-                }
-            }
-
-            let mut lease = match qs.read_ops.alloc() {
-                Some(lease) => lease,
-                None if !pending.is_empty() => {
-                    let result = submit_block_ops_to_queue(
-                        &inner,
-                        qs,
-                        VIRTIO_BLK_T_IN,
-                        &pending,
-                        false,
-                        "read",
-                    )
-                    .await;
-                    pending.clear();
-                    result.with_context(|| "processing a virtio-blk read request chain")?;
-
-                    match qs.read_ops.alloc() {
-                        Some(lease) => lease,
-                        None => wait_for_pending_op_slot(qs, &qs.read_ops).await,
-                    }
-                }
-                None => wait_for_pending_op_slot(qs, &qs.read_ops).await,
-            };
-
-            let buffer = match read.buffer.take() {
-                Some(buffer) => buffer,
-                None => {
-                    cold_path();
-                    return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        format!(
-                            "virtio-blk read buffer disappeared at offset {offset} with length {len}"
-                        ),
-                    ));
-                }
-            };
-
-            let mapped_buffer = match map_request_buffer(&parent, buffer) {
-                Ok(buffer) => buffer,
-                Err(error_kind) => {
-                    cold_path();
-                    return Err(error(error_kind).with_context(format!(
-                        "DMA-mapping virtio-blk read at offset {offset} with length {len}"
-                    )));
-                }
-            };
-
-            lease.write(PendingBlockOp {
-                sector: offset >> 9,
-                len,
-                mapped_buffer,
-            });
-
-            pending.push(lease);
-        }
+            None => wait_for_pending_op_slot(qs, pool).await,
+        };
+        let buffer = buffer.take().ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
+        let mapped_buffer = map_request_buffer(&parent, buffer).map_err(error)
+            .with_context(|| format!("DMA-mapping virtio-blk {operation} at offset {offset} with length {len}"))?;
+        lease.write(PendingBlockOp { sector: offset >> 9, len, mapped_buffer });
+        pending.push(lease);
     }
-
     if !pending.is_empty() {
-        submit_block_ops_to_queue(&inner, qs, VIRTIO_BLK_T_IN, &pending, false, "read")
-            .await
-            .with_context(|| "processing a virtio-blk read request chain")?;
+        submit_block_ops_to_queue(&inner, qs, &pending).await
+            .with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
     }
-
     Ok(DriverStep::Complete)
 }
+
 #[inline(always)]
-pub(crate) async fn virtio_pdo_write_impl<'req, 'data, 'b>(
+pub(crate) async fn virtio_pdo_flush_impl(
     pdo: &Arc<DeviceObject>,
-    req: &'b mut Write<'data>,
+    _req: &mut Flush,
 ) -> Result<DriverStep, KernelError> {
-    let (parent, inner) = match get_parent_inner(pdo) {
-        Ok(v) => v,
-        Err(status) => {
-            cold_path();
-            return Err(error(status))
-                .with_context(|| "locating the virtio block device for write");
+    let (_parent, inner) = get_parent_inner(pdo).map_err(error)?;
+    if !inner.flush_supported {
+        return Err(error(DriverErrorKind::NotImplemented));
+    }
+    let qs = inner.get_queue(inner.select_queue());
+    let cancellation = task_cancellation_guard();
+    let completion = loop {
+        if cancellation.is_cancelled() {
+            return Err(error(DriverErrorKind::DeviceError));
         }
-    };
-
-    let queue_idx = inner.select_queue();
-    let qs = inner.get_queue(queue_idx);
-
-    let mut pending = PendingOpBatch::new(&qs.write_ops);
-
-    {
-        let request = &mut *req;
-
-        for write in request.iter_mut() {
-            if pending.is_full() {
-                let result = submit_block_ops_to_queue(
-                    &inner,
-                    qs,
-                    VIRTIO_BLK_T_OUT,
-                    &pending,
-                    true,
-                    "write",
-                )
-                .await;
-                pending.clear();
-                result.with_context(|| "processing a virtio-blk write request chain")?;
-            }
-
-            let offset = write.offset;
-            let len = write.len;
-
-            if unlikely(len == 0) {
-                continue;
-            }
-
-            match validate_common_block_io(offset, len) {
-                Ok(()) => {}
-                Err(error_kind) => {
-                    return Err(error(error_kind).with_context(format!(
-                        "validating virtio-blk write at offset {offset} with length {len}: offset and length must be 512-byte aligned"
-                    )));
-                }
-            }
-
-            match write.buffer.as_ref() {
-                Some(buffer) if buffer.len() >= len => {}
-                Some(_) | None => {
-                    cold_path();
-                    return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        format!(
-                            "virtio-blk write at offset {offset} requested {len} bytes without a sufficiently large buffer"
-                        ),
-                    ));
-                }
-            }
-
-            let mut lease = match qs.write_ops.alloc() {
-                Some(lease) => lease,
-                None if !pending.is_empty() => {
-                    let result = submit_block_ops_to_queue(
-                        &inner,
-                        qs,
-                        VIRTIO_BLK_T_OUT,
-                        &pending,
-                        true,
-                        "write",
-                    )
-                    .await;
-                    pending.clear();
-                    result.with_context(|| "processing a virtio-blk write request chain")?;
-
-                    match qs.write_ops.alloc() {
-                        Some(lease) => lease,
-                        None => wait_for_pending_op_slot(qs, &qs.write_ops).await,
+        {
+            let mut vq = qs.queue.write();
+            if let Some(completion) = qs.completion_slots.alloc() {
+                match qs.arena.submit_request(&mut vq, VIRTIO_BLK_T_FLUSH, 0, core::iter::empty(), true) {
+                    Ok(head) => {
+                        qs.completion_slots.attach(head, &completion);
+                        notify_queue(&inner, &vq);
+                        break completion;
+                    }
+                    Err(SubmitRequestError::QueueFull) => {}
+                    Err(SubmitRequestError::TooManyDataSegments) => {
+                        return Err(error(DriverErrorKind::DeviceError));
                     }
                 }
-                None => wait_for_pending_op_slot(qs, &qs.write_ops).await,
-            };
-
-            let buffer = match write.buffer.take() {
-                Some(buffer) => buffer,
-                None => {
-                    cold_path();
-                    return Err(error(DriverErrorKind::InvalidParameter).with_context(
-                        format!(
-                            "virtio-blk write buffer disappeared at offset {offset} with length {len}"
-                        ),
-                    ));
-                }
-            };
-
-            let mapped_buffer = match map_request_buffer(&parent, buffer) {
-                Ok(buffer) => buffer,
-                Err(error_kind) => {
-                    cold_path();
-                    return Err(error(error_kind).with_context(format!(
-                        "DMA-mapping virtio-blk write at offset {offset} with length {len}"
-                    )));
-                }
-            };
-
-            lease.write(PendingBlockOp {
-                sector: offset >> 9,
-                len,
-                mapped_buffer,
-            });
-
-            pending.push(lease);
+            }
         }
-    }
-
-    if !pending.is_empty() {
-        submit_block_ops_to_queue(&inner, qs, VIRTIO_BLK_T_OUT, &pending, true, "write")
-            .await
-            .with_context(|| "processing a virtio-blk write request chain")?;
-    }
-
-    Ok(DriverStep::Complete)
-}
-#[inline(always)]
-pub(crate) async fn virtio_pdo_flush_impl<'req, 'b>(
-    _pdo: &Arc<DeviceObject>,
-    req: &'b mut Flush,
-) -> Result<DriverStep, KernelError> {
+        if drain_queue_completions(qs) == 0 {
+            yield_once().await;
+        }
+    };
+    let status = wait_completion_hybrid(qs, completion, 0).await
+        .map_err(|_| error(DriverErrorKind::DeviceError))?;
+    check_blk_status("flush", status)?;
     Ok(DriverStep::Complete)
 }

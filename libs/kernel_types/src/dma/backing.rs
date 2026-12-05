@@ -11,7 +11,7 @@ const LEASE_RESERVED: u8 = 3;
 const ACCESS_TO_DEVICE: u8 = 1;
 const ACCESS_FROM_DEVICE: u8 = 2;
 const ACCESS_BIDIRECTIONAL: u8 = 3;
-const NO_DMA_RECORD: usize = usize::MAX;
+pub(super) const NO_DMA_RECORD: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LeaseChunkRange {
@@ -112,7 +112,7 @@ impl IoBufferBackingScratch {
         if self.dma_records.len() < config.dma_record_capacity {
             if self.dma_records.capacity() < config.dma_record_capacity {
                 self.dma_records
-                    .try_reserve_exact(config.dma_record_capacity - self.dma_records.capacity())
+                    .try_reserve_exact(config.dma_record_capacity - self.dma_records.len())
                     .map_err(|_| IoBufferError::AllocationFailed)?;
             }
 
@@ -286,9 +286,7 @@ impl<'data> IoBufferBacking<'data> {
         self.validate_range(mapped_start, mapped_len)?;
         validate_dma_mapping_layout(&layout)?;
 
-        let capacity = self.dma_records.len();
-        let start = self.dma_alloc_cursor.fetch_add(1, Ordering::Relaxed);
-        let mut payload = DmaRecordPayload {
+        let payload = DmaRecordPayload {
             mapped_start,
             mapped_len,
             access,
@@ -299,18 +297,9 @@ impl<'data> IoBufferBacking<'data> {
                 cookie,
             },
         };
-        for offset in 0..capacity {
-            let index = start.wrapping_add(offset) % capacity;
-            match self.dma_records[index].try_initialize(true, payload) {
-                Ok(()) => {
-                    self.persistent_dma_count.fetch_add(1, Ordering::Release);
-                    return Ok(());
-                }
-                Err(returned) => payload = returned,
-            }
-        }
-
-        Err(IoBufferError::DmaRecordCapacityExceeded { capacity })
+        self.insert_dma_record(payload, true)?;
+        self.persistent_dma_count.fetch_add(1, Ordering::Release);
+        Ok(())
     }
     pub fn from_scratch(
         desc: IoBufferBackingDesc<'data>,
@@ -356,10 +345,15 @@ impl<'data> IoBufferBacking<'data> {
         })
     }
 
-    pub fn into_scratch(self) -> IoBufferBackingScratch {
-        debug_assert_eq!(self.active_lease_count(), 0);
-
-        debug_assert!({ !self.dma_records.iter().any(DmaRecord::is_active) });
+    pub fn into_scratch(mut self) -> Result<IoBufferBackingScratch, Self> {
+        let (groups, remainder) = self.leases.as_chunks_mut::<8>();
+        let occupied = groups.iter_mut().any(|slots| {
+            slots.iter_mut().fold(LEASE_FREE, |state, slot| state | *slot.state.get_mut())
+                != LEASE_FREE
+        }) || remainder.iter_mut().any(|slot| *slot.state.get_mut() != LEASE_FREE);
+        if occupied || self.dma_records.iter().any(DmaRecord::is_active) {
+            return Err(self);
+        }
 
         let this = ManuallyDrop::new(self);
 
@@ -373,38 +367,18 @@ impl<'data> IoBufferBacking<'data> {
             extents.clear();
             frames.clear();
 
-            let mut leases = leases;
-            let (groups, remainder) = leases.as_chunks_mut::<8>();
-            for slots in groups {
-                let state = slots
-                    .iter_mut()
-                    .fold(LEASE_FREE, |state, slot| state | *slot.state.get_mut());
-                if state != LEASE_FREE {
-                    for slot in slots {
-                        if *slot.state.get_mut() != LEASE_FREE {
-                            *slot = LeaseSlot::free();
-                        }
-                    }
-                }
-            }
-            for slot in remainder {
-                if *slot.state.get_mut() != LEASE_FREE {
-                    *slot = LeaseSlot::free();
-                }
-            }
-
             let mut dma_records = dma_records.into_vec();
             for record in dma_records.iter_mut() {
                 debug_assert!(!record.is_active());
                 *record = DmaRecord::empty();
             }
-            IoBufferBackingScratch {
+            Ok(IoBufferBackingScratch {
                 extents,
                 frames,
                 leases,
                 dma_records,
                 overlap: Some(overlap),
-            }
+            })
         }
     }
 
@@ -535,14 +509,7 @@ impl<'data> IoBufferBacking<'data> {
         let handle = self.create_lease(offset, len, ACCESS_BIDIRECTIONAL)?;
         Ok(IoBuffer::new(self, handle, offset, len))
     }
-    fn create_lease(
-        &self,
-        start: usize,
-        len: usize,
-        access: u8,
-    ) -> Result<LeaseHandle, IoBufferError> {
-        let range = self.lease_chunk_range(start, len)?;
-
+    fn reserve_lease_slot(&self) -> Result<(usize, u32, &LeaseSlot), IoBufferError> {
         let capacity = self.leases.len();
         if capacity == 0 {
             return Err(IoBufferError::LeaseCapacityExceeded { capacity });
@@ -562,8 +529,18 @@ impl<'data> IoBufferBacking<'data> {
                 index = 0;
             }
         }
-        let (index, generation, slot) =
-            reserved.ok_or(IoBufferError::LeaseCapacityExceeded { capacity })?;
+        reserved.ok_or(IoBufferError::LeaseCapacityExceeded { capacity })
+    }
+
+    fn create_lease(
+        &self,
+        start: usize,
+        len: usize,
+        access: u8,
+    ) -> Result<LeaseHandle, IoBufferError> {
+        let range = self.lease_chunk_range(start, len)?;
+
+        let (index, generation, slot) = self.reserve_lease_slot()?;
 
         if let Err(error) = self.overlap.try_claim_chunks(range.first, range.count) {
             slot.cancel_reservation();
@@ -601,7 +578,7 @@ impl<'data> IoBufferBacking<'data> {
             .ok_or(IoBufferError::LengthOverflow)?;
 
         for (index, record) in self.dma_records.iter().enumerate() {
-            if !record.try_retain_persistent()? {
+            if !record.try_retain(true)? {
                 continue;
             }
             let payload = unsafe { record.payload() };
@@ -632,43 +609,13 @@ impl<'data> IoBufferBacking<'data> {
         len: usize,
         access: u8,
     ) -> Result<Option<(usize, usize, IoBufferDmaMappingLayout)>, IoBufferError> {
-        if self.persistent_dma_count.load(Ordering::Acquire) == 0 {
+        let Some(index) = self.try_retain_persistent_dma_record_for_range(start, len, access)? else {
             return Ok(None);
-        }
-        let end = start
-            .checked_add(len)
-            .ok_or(IoBufferError::LengthOverflow)?;
-
-        for record in self.dma_records.iter() {
-            if !record.try_retain_persistent()? {
-                continue;
-            }
-            let payload = unsafe { record.payload() };
-
-            let Some(mapped_end) = payload.mapped_start.checked_add(payload.mapped_len) else {
-                if let Some(ctx) = record.release() {
-                    ctx.run();
-                }
-                return Err(IoBufferError::LengthOverflow);
-            };
-
-            let result = if start >= payload.mapped_start
-                && end <= mapped_end
-                && dma_access_allows(payload.access, access)
-            {
-                Some((payload.mapped_start, payload.mapped_len, payload.layout))
-            } else {
-                None
-            };
-            if let Some(ctx) = record.release() {
-                ctx.run();
-            }
-            if result.is_some() {
-                return Ok(result);
-            }
-        }
-
-        Ok(None)
+        };
+        let payload = unsafe { self.dma_records[index].payload() };
+        let snapshot = (payload.mapped_start, payload.mapped_len, payload.layout);
+        self.release_dma_record(index);
+        Ok(Some(snapshot))
     }
     pub(super) fn dma_record_snapshot_for_lease(
         &self,
@@ -710,27 +657,7 @@ impl<'data> IoBufferBacking<'data> {
                 .ok_or(IoBufferError::LengthOverflow)?,
             count: handle.range.count - left_count,
         };
-        let capacity = self.leases.len();
-        if capacity == 0 {
-            return Err(IoBufferError::LeaseCapacityExceeded { capacity });
-        }
-        let start_index = self.lease_alloc_hint.load(Ordering::Relaxed);
-        debug_assert!(start_index < capacity);
-        let mut reserved = None;
-        let mut index = start_index;
-        for _ in 0..capacity {
-            let slot = &self.leases[index];
-            if let Some(generation) = slot.try_reserve() {
-                reserved = Some((index, generation, slot));
-                break;
-            }
-            index += 1;
-            if index == capacity {
-                index = 0;
-            }
-        }
-        let (index, generation, slot) =
-            reserved.ok_or(IoBufferError::LeaseCapacityExceeded { capacity })?;
+        let (index, generation, slot) = self.reserve_lease_slot()?;
         if let Err(error) = unsafe {
             self.overlap.split_claim(
                 handle.range.first,
@@ -805,20 +732,6 @@ impl<'data> IoBufferBacking<'data> {
         Ok(())
     }
 
-    pub(super) fn clear_lease_dma_record(&self, handle: LeaseHandle) -> Result<(), IoBufferError> {
-        let slot = self
-            .leases
-            .get(handle.index)
-            .ok_or(IoBufferError::InvalidLease)?;
-        validate_snapshot(slot, handle, self.overlap_granularity, self.byte_len)?;
-
-        let old = slot.dma_record.swap(NO_DMA_RECORD, Ordering::AcqRel);
-        if old != NO_DMA_RECORD {
-            self.release_dma_record(old);
-        }
-        Ok(())
-    }
-
     pub(super) fn allocate_dma_record(
         &self,
         mapped_start: usize,
@@ -830,9 +743,7 @@ impl<'data> IoBufferBacking<'data> {
     ) -> Result<usize, IoBufferError> {
         validate_dma_mapping_layout(&layout)?;
 
-        let capacity = self.dma_records.len();
-        let start = self.dma_alloc_cursor.fetch_add(1, Ordering::Relaxed);
-        let mut payload = DmaRecordPayload {
+        let payload = DmaRecordPayload {
             mapped_start,
             mapped_len,
             access: ACCESS_BIDIRECTIONAL,
@@ -843,14 +754,23 @@ impl<'data> IoBufferBacking<'data> {
                 cookie,
             },
         };
+        self.insert_dma_record(payload, false)
+    }
+
+    fn insert_dma_record(
+        &self,
+        mut payload: DmaRecordPayload,
+        persistent: bool,
+    ) -> Result<usize, IoBufferError> {
+        let capacity = self.dma_records.len();
+        let start = self.dma_alloc_cursor.fetch_add(1, Ordering::Relaxed);
         for offset in 0..capacity {
             let index = start.wrapping_add(offset) % capacity;
-            match self.dma_records[index].try_initialize(false, payload) {
+            match self.dma_records[index].try_initialize(persistent, payload) {
                 Ok(()) => return Ok(index),
                 Err(returned) => payload = returned,
             }
         }
-
         Err(IoBufferError::DmaRecordCapacityExceeded { capacity })
     }
 
@@ -859,7 +779,7 @@ impl<'data> IoBufferBacking<'data> {
             .dma_records
             .get(index)
             .ok_or(IoBufferError::InvalidLease)?;
-        if !record.try_retain()? {
+        if !record.try_retain(false)? {
             return Err(IoBufferError::InvalidLease);
         }
         Ok(())
@@ -882,7 +802,7 @@ impl<'data> IoBufferBacking<'data> {
             .dma_records
             .get(index)
             .ok_or(IoBufferError::InvalidLease)?;
-        if !record.try_retain()? {
+        if !record.try_retain(false)? {
             return Err(IoBufferError::InvalidLease);
         }
         let payload = unsafe { record.payload() };

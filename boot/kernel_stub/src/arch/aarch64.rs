@@ -30,13 +30,11 @@ use crate::platform::{
     KernelImagePermissions, KernelImagePlatform, Platform,
 };
 use goblin::pe::header::COFF_MACHINE_ARM64;
-use goblin::pe::tls::ImageTlsDirectory;
 use kernel_abi::{
     BootInfo, FdtHeader, FrameBuffer, FrameBufferInfo, KernelSection, KernelSections,
-    MemoryRegionKind, Optional, PixelFormat, RUSTOS_BOOT_INFO_MAGIC,
+    MemoryRegionKind, Optional, PixelFormat,
 };
-use kernel_abi::arch::{Aarch64BootArchInfo, Aarch64PeTlsDirectory, KERNEL_PE_BASE};
-use super::validate_tls_fields;
+use kernel_abi::arch::{Aarch64BootArchInfo, KERNEL_PE_BASE};
 
 pub struct Aarch64Platform;
 
@@ -61,7 +59,7 @@ pub enum ImageMapper {
 }
 
 pub struct FrameAllocator {
-    source: BootFrameSource<Aarch64Platform>,
+    source: BootFrameSource,
     frame_size: u64,
 }
 
@@ -72,7 +70,7 @@ impl FrameAllocator {
 }
 
 pub struct TableFrameSource<G: TranslationGranule> {
-    source: BootFrameSource<Aarch64Platform>,
+    source: BootFrameSource,
     physical_memory_offset: u64,
     physical_memory_len: u64,
     granule: PhantomData<G>,
@@ -228,7 +226,6 @@ impl Platform for Aarch64Platform {
 impl KernelImagePlatform for Aarch64Platform {
     type ImageMapper = ImageMapper;
     type FrameAllocator = FrameAllocator;
-    type TlsDirectory = Aarch64PeTlsDirectory;
 
     fn base_page_size() -> u64 {
         PAGE_SIZE.load(Ordering::Relaxed)
@@ -272,32 +269,6 @@ impl KernelImagePlatform for Aarch64Platform {
         }
     }
 
-    fn tls_directory_from_pe(directory: ImageTlsDirectory) -> Self::TlsDirectory {
-        Aarch64PeTlsDirectory {
-            start_address_of_raw_data: directory.start_address_of_raw_data,
-            end_address_of_raw_data: directory.end_address_of_raw_data,
-            address_of_index: directory.address_of_index,
-            address_of_callbacks: directory.address_of_callbacks,
-            size_of_zero_fill: directory.size_of_zero_fill,
-            characteristics: directory.characteristics,
-        }
-    }
-
-    fn validate_tls_directory(
-        image_base: u64,
-        image_size: u64,
-        directory: &Self::TlsDirectory,
-    ) -> Result<(), &'static str> {
-        validate_tls(image_base, image_size, directory)
-    }
-
-    fn prepare_tls_directory(directory: &Self::TlsDirectory) -> Result<(), &'static str> {
-        if directory.address_of_index != 0 {
-            unsafe { (directory.address_of_index as *mut u32).write(0) }
-        }
-        Ok(())
-    }
-
     unsafe fn enter_kernel(entry: u64, boot_info: *const BootInfo<Self::BootArchInfo>) -> ! {
         let kernel_stack_top = KERNEL_STACK_TOP.load(Ordering::Relaxed);
         unsafe {
@@ -337,15 +308,15 @@ impl BootloaderPlatform for Aarch64Platform {
         }
     }
 
-    fn init_frame_allocator(bootloader_info: &Self::BootloaderInfo) -> Self::FrameAllocator {
+    fn init_frame_allocator(bootloader_info: &Self::BootloaderInfo) -> Result<Self::FrameAllocator, &'static str> {
         PAGE_SIZE.store(
             bootloader_info.translation.granule_kind.size(),
             Ordering::Relaxed,
         );
-        FrameAllocator {
-            source: BootFrameSource::new(bootloader_info, 0),
+        Ok(FrameAllocator {
+            source: BootFrameSource::new::<Aarch64Platform>(bootloader_info, 0)?,
             frame_size: bootloader_info.translation.granule_kind.size(),
-        }
+        })
     }
 
     fn for_each_memory_region(
@@ -372,7 +343,7 @@ impl BootloaderPlatform for Aarch64Platform {
 
     fn finalize_boot_info(
         bootloader_info: &mut Self::BootloaderInfo,
-        parts: BootInfoParts<Self::TlsDirectory>,
+        parts: BootInfoParts,
     ) -> Result<BootInfo<Self::BootArchInfo>, &'static str> {
         let translation = bootloader_info.translation;
         let arch_info = Aarch64BootArchInfo {
@@ -388,12 +359,9 @@ impl BootloaderPlatform for Aarch64Platform {
             ttbr1_el1: translation.ttbr1_el1,
             pe_tls_directory: parts.tls_directory,
         };
-        Ok(BootInfo {
-            magic: RUSTOS_BOOT_INFO_MAGIC,
-            flags: 0,
+        Ok(parts.into_boot_info(BootInfo {
             rsdp_addr: optional_address(bootloader_info.rsdp_addr),
             arch_info,
-            memory_regions: parts.memory_regions,
             framebuffer: match &bootloader_info.framebuffer {
                 bootloader_api::Optional::Some(framebuffer) => {
                     let info = framebuffer.info();
@@ -418,23 +386,13 @@ impl BootloaderPlatform for Aarch64Platform {
             } else {
                 Optional::Some(bootloader_info.fdt_addr as *const FdtHeader)
             },
-            kernel_imports: parts.kernel_imports,
-            kernel_exports: parts.kernel_exports,
             ramdisk_addr: Optional::None,
             ramdisk_len: 0,
-            kernel_addr: 0,
-            kernel_len: parts.loaded_kernel.image_size,
-            kernel_image_offset: 0,
-            kernel_image_base: parts.loaded_kernel.image_base,
-            kernel_image_size: parts.loaded_kernel.image_size,
-            kernel_entry: parts.loaded_kernel.entry,
-            kernel_text: parts.kernel_text,
-            kernel_sections: parts.kernel_sections,
-            boot_packages: parts.boot_packages,
             stub_base: bootloader_info.stub_virt_base,
             stub_size: bootloader_info.stub_virt_size,
-            stub_sections: translate_stub_sections(&bootloader_info.stub_sections).unwrap(),
-        })
+            stub_sections: translate_stub_sections(&bootloader_info.stub_sections)?,
+            ..BootInfo::empty()
+        }))
     }
 }
 fn translate_stub_sections(
@@ -482,7 +440,7 @@ where
         physical_memory_len: translation.physical_memory_len,
     };
     let provider = TableFrameSource::<G> {
-        source: BootFrameSource::new(boot_info, 0),
+        source: BootFrameSource::new::<Aarch64Platform>(boot_info, 0)?,
         physical_memory_offset: translation.physical_memory_offset,
         physical_memory_len: translation.physical_memory_len,
         granule: PhantomData,
@@ -668,19 +626,4 @@ fn pixel_format(format: bootloader_api::PixelFormat) -> PixelFormat {
             blue_position: blue.trailing_zeros() as u8,
         },
     }
-}
-
-fn validate_tls(
-    base: u64,
-    size: u64,
-    directory: &Aarch64PeTlsDirectory,
-) -> Result<(), &'static str> {
-    validate_tls_fields(
-        base,
-        size,
-        directory.start_address_of_raw_data,
-        directory.end_address_of_raw_data,
-        directory.address_of_index,
-        directory.address_of_callbacks,
-    )
 }

@@ -27,21 +27,11 @@ use super::super::cpu::{current_cpu_id, current_is_in_interrupt};
 
 pub static TIMER: AtomicUsize = AtomicUsize::new(0);
 
-#[repr(align(64))]
-pub struct Al64<T>(pub T);
-
 pub static NUM_CORES: AtomicUsize = AtomicUsize::new(1);
-pub static ROT_TICKET: Al64<AtomicUsize> = Al64(AtomicUsize::new(0));
 
 pub static TIMER_TIME_SCHED: PerCpuVec<AtomicUsize> = PerCpuVec::new();
 pub static PER_CORE_SWITCHES: PerCpuVec<AtomicUsize> = PerCpuVec::new();
 
-#[derive(Copy, Clone)]
-pub struct TimerDebug {
-    pub cpu: usize,
-    pub claimed: bool,
-    pub did_sched: bool,
-}
 #[cfg_attr(irq_check, irq::context)]
 pub(crate) extern "C" fn timer_interrupt(
     _: u32,
@@ -140,7 +130,6 @@ pub(crate) unsafe extern "C" fn sample_timer_interrupt(state: *mut State) {
 pub fn set_num_cores(n: usize) {
     let n = n.max(1);
     NUM_CORES.store(n, Ordering::Relaxed);
-    ROT_TICKET.0.store(0, Ordering::Relaxed);
 
     unsafe {
         TIMER_TIME_SCHED.init(n, || AtomicUsize::new(0));

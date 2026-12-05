@@ -164,6 +164,12 @@ pub trait ExecutorPlatform: Sized + Send + Sync + 'static {
     #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
     fn scheduler_time_ns() -> u64;
 
+    #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
+    fn scheduler_time_ns() -> u64 {
+        static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+
     fn global_executor() -> &'static GlobalAsyncExecutor<Self>;
     fn default_domain() -> &'static ExecutorDomain<Self>;
     fn cancellation_domain() -> &'static ExecutorDomain<Self>;

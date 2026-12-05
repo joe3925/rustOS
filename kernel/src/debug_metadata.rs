@@ -35,6 +35,7 @@ struct SnapshotSection {
 
 struct SnapshotModule {
     id: u32,
+    sent: bool,
     name: String,
     path: Option<String>,
     preferred_image_base: u64,
@@ -48,28 +49,13 @@ static MODULE_EMIT_LOCK: Mutex<()> = Mutex::new(());
 static NEXT_MODULE_ID: AtomicU32 = AtomicU32::new(1);
 static HOST_HELLO_RECEIVED: AtomicBool = AtomicBool::new(false);
 
-type MetaSinkFn = fn(&[u8]);
+type MetaSinkFn = fn(&[u8]) -> bool;
 
 static META_SINK: Mutex<Option<MetaSinkFn>> = Mutex::new(None);
 
 #[inline(always)]
-pub fn debug_metadata_dev_build() -> bool {
-    cfg!(debug_assertions)
-}
-
-#[inline(always)]
-pub fn debug_metadata_should_wait_for_host() -> bool {
-    debug_metadata_dev_build()
-}
-
-#[inline(always)]
 pub fn debug_metadata_host_ready() -> bool {
     HOST_HELLO_RECEIVED.load(Ordering::Acquire)
-}
-
-#[inline(always)]
-fn debug_metadata_live_emit_allowed() -> bool {
-    debug_metadata_host_ready()
 }
 
 pub fn register_sink(sink: MetaSinkFn) {
@@ -81,20 +67,20 @@ pub fn host_hello_received() {
         return;
     }
 
-    sink_write(b"RUSTOS_META_HELLO_ACK version=1\n");
+    let _ = sink_write(b"RUSTOS_META_HELLO_ACK version=1\n");
 
     replay_snapshot();
 }
 
-fn sink_write(bytes: &[u8]) {
-    if !debug_metadata_live_emit_allowed() {
-        return;
+fn sink_write(bytes: &[u8]) -> core::fmt::Result {
+    if !debug_metadata_host_ready() {
+        return Err(core::fmt::Error);
     }
-
     let sink = *META_SINK.lock();
-
-    if let Some(sink) = sink {
-        sink(bytes);
+    if sink.is_some_and(|sink| sink(bytes)) {
+        Ok(())
+    } else {
+        Err(core::fmt::Error)
     }
 }
 
@@ -106,85 +92,42 @@ fn poll_sink() {
     }
 }
 
-fn write_quoted(buf: &mut impl Write, value: &str) {
-    debug_assert!(
-        !value.contains('"') && !value.contains('\\'),
-        "debug_metadata: name/path requires escaping: {value:?}"
-    );
-
-    let _ = Write::write_fmt(buf, format_args!("\"{}\"", value));
+fn write_quoted(buf: &mut impl Write, value: &str) -> core::fmt::Result {
+    if value.bytes().any(|byte| matches!(byte, b'"' | b'\\' | b'\n' | b'\r')) {
+        return Err(core::fmt::Error);
+    }
+    write!(buf, "\"{}\"", value)
 }
 
 fn emit_module<'a>(
     id: u32,
     module: &DebugLoadedModule<'_>,
     sections: impl IntoIterator<Item = DebugLoadedSection<'a>>,
-) {
-    if !debug_metadata_live_emit_allowed() {
-        return;
+) -> core::fmt::Result {
+    if !debug_metadata_host_ready() {
+        return Err(core::fmt::Error);
     }
-
     let _emit_guard = MODULE_EMIT_LOCK.lock();
-
     {
         let mut buf = ArrayFmt::<512>::new();
-
-        let _ = Write::write_fmt(
-            &mut buf,
-            format_args!("RUSTOS_MODULE_BEGIN id={} name=", id),
-        );
-
-        write_quoted(&mut buf, module.name);
-
-        let _ = Write::write_str(&mut buf, " path=");
-
-        match module.path {
-            Some(path) => write_quoted(&mut buf, path),
-            None => {
-                let _ = Write::write_str(&mut buf, "\"\"");
-            }
-        }
-
-        let _ = Write::write_fmt(
-            &mut buf,
-            format_args!(
-                " preferred={:#018x} loaded={:#018x}\n",
-                module.preferred_image_base, module.loaded_image_base
-            ),
-        );
-
-        sink_write(buf.as_bytes());
+        write!(&mut buf, "RUSTOS_MODULE_BEGIN id={} name=", id)?;
+        write_quoted(&mut buf, module.name)?;
+        buf.write_str(" path=")?;
+        write_quoted(&mut buf, module.path.unwrap_or(""))?;
+        write!(&mut buf, " preferred={:#018x} loaded={:#018x}\n",
+            module.preferred_image_base, module.loaded_image_base)?;
+        sink_write(buf.as_bytes())?;
     }
-
     for section in sections {
         let mut buf = ArrayFmt::<256>::new();
-
-        let _ = Write::write_fmt(
-            &mut buf,
-            format_args!("RUSTOS_MODULE_SECTION id={} name=", id),
-        );
-
-        write_quoted(&mut buf, section.name);
-
-        let _ = Write::write_fmt(
-            &mut buf,
-            format_args!(
-                " addr={:#018x} size={:#018x}\n",
-                section.runtime_addr, section.size
-            ),
-        );
-
-        sink_write(buf.as_bytes());
+        write!(&mut buf, "RUSTOS_MODULE_SECTION id={} name=", id)?;
+        write_quoted(&mut buf, section.name)?;
+        write!(&mut buf, " addr={:#018x} size={:#018x}\n", section.runtime_addr, section.size)?;
+        sink_write(buf.as_bytes())?;
     }
-
-    {
-        let mut buf = ArrayFmt::<64>::new();
-
-        let _ =
-            Write::write_fmt(&mut buf, format_args!("RUSTOS_MODULE_END id={}\n", id));
-
-        sink_write(buf.as_bytes());
-    }
+    let mut buf = ArrayFmt::<64>::new();
+    write!(&mut buf, "RUSTOS_MODULE_END id={}\n", id)?;
+    sink_write(buf.as_bytes())
 }
 
 pub fn module_loaded(module: &DebugLoadedModule<'_>) {
@@ -196,6 +139,7 @@ pub fn module_loaded(module: &DebugLoadedModule<'_>) {
         if snapshot.len() < MAX_SNAPSHOT_MODULES {
             snapshot.push(SnapshotModule {
                 id,
+                sent: false,
                 name: String::from(module.name),
                 path: module.path.map(String::from),
                 preferred_image_base: module.preferred_image_base,
@@ -213,27 +157,38 @@ pub fn module_loaded(module: &DebugLoadedModule<'_>) {
         }
     }
 
-    let host_was_ready = debug_metadata_host_ready();
-
     poll_sink();
-
-    if host_was_ready {
-        emit_module(id, module, module.sections.iter().copied());
+    if !debug_metadata_host_ready() {
+        return;
     }
-
-    if debug_metadata_host_ready() {
+    let sent = {
+        let mut snapshot = SNAPSHOT.lock();
+        if let Some(saved) = snapshot.iter_mut().find(|saved| saved.id == id) {
+            if !saved.sent {
+                saved.sent = emit_module(id, module, module.sections.iter().copied()).is_ok();
+            }
+            saved.sent
+        } else {
+            drop(snapshot);
+            emit_module(id, module, module.sections.iter().copied()).is_ok()
+        }
+    };
+    if sent {
         sync_debug_module_load(id);
     }
 }
 
 pub fn replay_snapshot() {
-    if !debug_metadata_live_emit_allowed() {
+    if !debug_metadata_host_ready() {
         return;
     }
 
-    let snapshot = SNAPSHOT.lock();
+    let mut snapshot = SNAPSHOT.lock();
 
-    for module in snapshot.iter() {
+    for module in snapshot.iter_mut() {
+        if module.sent {
+            continue;
+        }
         let sections = module
             .sections
             .iter()
@@ -243,7 +198,7 @@ pub fn replay_snapshot() {
                 size: section.size,
             });
 
-        emit_module(
+        module.sent = emit_module(
             module.id,
             &DebugLoadedModule {
                 name: module.name.as_str(),
@@ -253,7 +208,7 @@ pub fn replay_snapshot() {
                 sections: &[],
             },
             sections,
-        );
+        ).is_ok();
     }
 }
 
@@ -280,13 +235,10 @@ mod arrayfmt {
 
     impl<const N: usize> Write for ArrayFmt<N> {
         fn write_str(&mut self, s: &str) -> Result {
-            let remaining = N.saturating_sub(self.len);
-            let to_copy = s.len().min(remaining);
-
-            self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-
-            self.len += to_copy;
-
+            let end = self.len.checked_add(s.len()).ok_or(core::fmt::Error)?;
+            let output = self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+            output.copy_from_slice(s.as_bytes());
+            self.len = end;
             Ok(())
         }
     }

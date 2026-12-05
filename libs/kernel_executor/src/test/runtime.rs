@@ -1,59 +1,31 @@
 use alloc::vec;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem;
 use core::future::Future;
-use core::mem::{ManuallyDrop, align_of, size_of};
-use core::pin::{Pin, pin};
+use core::mem::{align_of, size_of};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use crate::spawn_join;
+use core::task::{Context, Poll, Waker};
 use crate::async_ffi::{AbiFuture, FutureExt};
 use crate::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
 use crate::runtime::runtime;
 use crate::runtime::runtime::{
-    JoinAll, JoinStorage, TaskOutcome, block_on, spawn_detached, spawn_detached_in_executor_domain,
-    spawn_join_owned, spawn_join_owned_in_executor_domain,
+    JoinAll, TaskOutcome, block_on, spawn_detached, spawn_detached_in_executor_domain,
+    spawn, spawn_in_executor_domain,
 };
-use crate::runtime::slab::constants::{INLINE_FUTURE_ALIGN, JOINABLE_STORAGE_SIZE};
 use crate::test_support::{
-    TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, stress_task_count, wait_until,
+    BASELINE_FUTURE_ALIGN, LARGE_FUTURE_THRESHOLD, DropMarker, WakeSignal, counting_waker, poll_once, TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, stress_task_count, wait_until,
 };
 use std::thread;
-use std::sync::{Condvar, Mutex};
-use std::task::Wake;
-use std::time::{Duration, Instant};
-
-fn counting_waker(count: Arc<AtomicUsize>) -> Waker {
-    unsafe fn clone(ptr: *const ()) -> RawWaker {
-        let arc = ManuallyDrop::new(unsafe { Arc::from_raw(ptr as *const AtomicUsize) });
-        let cloned = Arc::clone(&arc);
-        RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
-    }
-    unsafe fn wake(ptr: *const ()) {
-        let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
-        arc.fetch_add(1, Ordering::AcqRel);
-    }
-    unsafe fn wake_by_ref(ptr: *const ()) {
-        let arc = ManuallyDrop::new(unsafe { Arc::from_raw(ptr as *const AtomicUsize) });
-        arc.fetch_add(1, Ordering::AcqRel);
-    }
-    unsafe fn drop(ptr: *const ()) {
-        unsafe { mem::drop(Arc::from_raw(ptr as *const AtomicUsize)) };
-    }
-
-    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop);
-    unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(count) as *const (), &VTABLE)) }
-}
+use std::sync::Mutex;
+use std::time::Duration;
 
 #[test]
-fn caller_storage_and_spawn_join_macro_return_results() {
+fn owned_spawn_returns_results() {
     let _guard = global_runtime_lock();
     init_threaded_runtime();
 
-    let mut storage = pin!(JoinStorage::<usize>::new());
     let explicit = runtime::spawn::<TestExecutorPlatform, _, _>(
-        storage.as_mut(),
         async { 41usize },
     );
     assert_eq!(
@@ -62,78 +34,9 @@ fn caller_storage_and_spawn_join_macro_return_results() {
     );
 
     assert_eq!(
-        block_on::<TestExecutorPlatform, _>(spawn_join!(TestExecutorPlatform; async { 42usize })),
+        block_on::<TestExecutorPlatform, _>(spawn::<TestExecutorPlatform, _, _>(async { 42usize })),
         TaskOutcome::Completed(42)
     );
-}
-
-fn poll_once<F: Future + Unpin>(future: &mut F, waker: &Waker) -> Poll<F::Output> {
-    let mut cx = Context::from_waker(waker);
-    Pin::new(future).poll(&mut cx)
-}
-
-struct WakeSignal {
-    wakes: AtomicUsize,
-    lock: Mutex<()>,
-    condvar: Condvar,
-}
-
-impl WakeSignal {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            wakes: AtomicUsize::new(0),
-            lock: Mutex::new(()),
-            condvar: Condvar::new(),
-        })
-    }
-
-    fn waker(self: &Arc<Self>) -> Waker {
-        Waker::from(self.clone())
-    }
-
-    fn wake_count(&self) -> usize {
-        self.wakes.load(Ordering::Acquire)
-    }
-
-    fn wait_for_wakes(&self, expected: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.lock.lock().expect("wake signal lock");
-
-        while self.wake_count() < expected {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-
-            let remaining = deadline.saturating_duration_since(now);
-            let (next_guard, result) = self
-                .condvar
-                .wait_timeout(guard, remaining)
-                .expect("wake signal condvar");
-            guard = next_guard;
-
-            if result.timed_out() && self.wake_count() < expected {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    fn record_wake(&self) {
-        self.wakes.fetch_add(1, Ordering::AcqRel);
-        self.condvar.notify_all();
-    }
-}
-
-impl Wake for WakeSignal {
-    fn wake(self: Arc<Self>) {
-        self.record_wake();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.record_wake();
-    }
 }
 
 struct WakeOnce {
@@ -204,7 +107,7 @@ impl Future for ExternalWakeFuture {
 }
 
 struct LargeJoinFuture {
-    _padding: [u8; JOINABLE_STORAGE_SIZE + 1],
+    _padding: [u8; LARGE_FUTURE_THRESHOLD + 1],
     value: usize,
 }
 
@@ -244,7 +147,7 @@ impl Future for LargeDetachedFuture {
 }
 
 struct LargeCountingJoinFuture {
-    _padding: [u8; JOINABLE_STORAGE_SIZE + 1],
+    _padding: [u8; LARGE_FUTURE_THRESHOLD + 1],
     counter: Arc<AtomicUsize>,
     value: usize,
 }
@@ -259,16 +162,6 @@ impl Future for LargeCountingJoinFuture {
 }
 
 struct LargeResult([usize; 128]);
-
-struct DropMarker {
-    drops: Arc<AtomicUsize>,
-}
-
-impl Drop for DropMarker {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::AcqRel);
-    }
-}
 
 struct ControlledFuture<T> {
     ready: Arc<AtomicBool>,
@@ -319,7 +212,7 @@ impl<T> Future for ControlledFuture<T> {
 
 struct LargeControlledFuture<T> {
     inner: ControlledFuture<T>,
-    _padding: [u8; JOINABLE_STORAGE_SIZE + 1],
+    _padding: [u8; LARGE_FUTURE_THRESHOLD + 1],
 }
 
 impl<T> Unpin for LargeControlledFuture<T> {}
@@ -386,57 +279,56 @@ fn spawn_joinhandle_completes_small_and_large_heap_storage_paths() {
     let _guard = global_runtime_lock();
     init_threaded_runtime();
 
-    assert!(size_of::<LargeJoinFuture>() > JOINABLE_STORAGE_SIZE);
-    assert!(size_of::<LargeResult>() > JOINABLE_STORAGE_SIZE);
-    assert!(align_of::<OverAlignedJoinFuture>() > INLINE_FUTURE_ALIGN);
+    assert!(size_of::<LargeJoinFuture>() > LARGE_FUTURE_THRESHOLD);
+    assert!(size_of::<LargeResult>() > LARGE_FUTURE_THRESHOLD);
+    assert!(align_of::<OverAlignedJoinFuture>() > BASELINE_FUTURE_ALIGN);
 
     let result = block_on::<TestExecutorPlatform, _>(async {
-        let inline = spawn_join_owned::<TestExecutorPlatform, _, _>(async { 11usize });
-        let large_future = spawn_join_owned::<TestExecutorPlatform, _, _>(LargeJoinFuture {
-            _padding: [0; JOINABLE_STORAGE_SIZE + 1],
+        let small = spawn::<TestExecutorPlatform, _, _>(async { 11usize });
+        let large_future = spawn::<TestExecutorPlatform, _, _>(LargeJoinFuture {
+            _padding: [0; LARGE_FUTURE_THRESHOLD + 1],
             value: 22,
         });
-        let large_result = spawn_join_owned::<TestExecutorPlatform, _, _>(async {
+        let large_result = spawn::<TestExecutorPlatform, _, _>(async {
             LargeResult([33usize; 128])
         });
         let over_aligned =
-            spawn_join_owned::<TestExecutorPlatform, _, _>(OverAlignedJoinFuture {
+            spawn::<TestExecutorPlatform, _, _>(OverAlignedJoinFuture {
                 value: 44,
             });
 
         (
-            inline.await.expect("inline task cancelled"),
+            small.await.expect("small task cancelled"),
             large_future.await.expect("large future cancelled"),
             large_result.await.expect("large result cancelled"),
             over_aligned.await.expect("aligned task cancelled"),
         )
     });
 
-    let (inline, large_future, large_result, over_aligned) = result;
-    assert_eq!(inline, 11);
+    let (small, large_future, large_result, over_aligned) = result;
+    assert_eq!(small, 11);
     assert_eq!(large_future, 22);
     assert_eq!(large_result.0[0], 33);
     assert_eq!(large_result.0[127], 33);
     assert_eq!(over_aligned, 44);
 }
 
-// This test exists to make the JoinHandle wake contract explicit for slab-backed
-// tasks. After a handle returns Pending, the test waits for the registered waker
-// instead of relying on block_on or JoinAll to poll in a loop.
-#[test]
-fn slab_joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
+fn assert_pending_join_wakes<F>(wrap: impl FnOnce(ControlledFuture<usize>) -> F)
+where
+    F: Future<Output = usize> + Send + 'static,
+{
     let _guard = global_runtime_lock();
     init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn::<TestExecutorPlatform, _, _>(wrap(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed.clone(),
         77usize,
-    ));
+    )));
 
     let join_wake = WakeSignal::new();
     assert!(matches!(
@@ -456,7 +348,7 @@ fn slab_joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
 
     assert!(
         join_wake.wait_for_wakes(1, Duration::from_secs(10)),
-        "slab JoinHandle was not woken after its child completed"
+        "JoinHandle was not woken after its child completed"
     );
     assert_eq!(completed.load(Ordering::Acquire), 1);
     assert!(matches!(
@@ -465,69 +357,22 @@ fn slab_joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
     ));
 }
 
-#[test]
-fn joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
+fn assert_latest_join_waiter<F>(wrap: impl FnOnce(ControlledFuture<usize>) -> F)
+where
+    F: Future<Output = usize> + Send + 'static,
+{
     let _guard = global_runtime_lock();
     init_threaded_runtime();
 
     let ready = Arc::new(AtomicBool::new(false));
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
-    let future = LargeControlledFuture {
-        inner: ControlledFuture::new(
-            ready.clone(),
-            child_waker.clone(),
-            completed.clone(),
-            88usize,
-        ),
-        _padding: [0; JOINABLE_STORAGE_SIZE + 1],
-    };
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
-
-    let join_wake = WakeSignal::new();
-    assert!(matches!(
-        poll_once(&mut handle, &join_wake.waker()),
-        Poll::Pending
-    ));
-
-    wait_until(Duration::from_secs(10), || {
-        child_waker
-            .lock()
-            .expect("controlled future waker lock")
-            .is_some()
-    });
-
-    ready.store(true, Ordering::Release);
-    take_child_waker(&child_waker).wake();
-
-    assert!(
-        join_wake.wait_for_wakes(1, Duration::from_secs(10)),
-        "large-future JoinHandle was not woken after its child completed"
-    );
-    assert_eq!(completed.load(Ordering::Acquire), 1);
-    assert!(matches!(
-        poll_once(&mut handle, &join_wake.waker()),
-        Poll::Ready(TaskOutcome::Completed(88))
-    ));
-}
-
-// This test protects waker replacement on slab-backed JoinHandles. If a pending
-// handle is polled by a new task, completion must wake the newest waiter and not
-// a stale waker left over from an earlier poll.
-#[test]
-fn slab_joinhandle_completion_uses_latest_registered_waiter() {
-    let _guard = global_runtime_lock();
-    init_threaded_runtime();
-
-    let ready = Arc::new(AtomicBool::new(false));
-    let child_waker = Arc::new(Mutex::new(None));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn::<TestExecutorPlatform, _, _>(wrap(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed,
         99usize,
-    ));
+    )));
 
     let stale_waiter = WakeSignal::new();
     let latest_waiter = WakeSignal::new();
@@ -566,62 +411,10 @@ fn slab_joinhandle_completion_uses_latest_registered_waiter() {
     ));
 }
 
-#[test]
-fn joinhandle_completion_uses_latest_registered_waiter() {
-    let _guard = global_runtime_lock();
-    init_threaded_runtime();
-
-    let ready = Arc::new(AtomicBool::new(false));
-    let child_waker = Arc::new(Mutex::new(None));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let future = LargeControlledFuture {
-        inner: ControlledFuture::new(ready.clone(), child_waker.clone(), completed, 100usize),
-        _padding: [0; JOINABLE_STORAGE_SIZE + 1],
-    };
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
-
-    let stale_waiter = WakeSignal::new();
-    let latest_waiter = WakeSignal::new();
-
-    assert!(matches!(
-        poll_once(&mut handle, &stale_waiter.waker()),
-        Poll::Pending
-    ));
-    assert!(matches!(
-        poll_once(&mut handle, &latest_waiter.waker()),
-        Poll::Pending
-    ));
-
-    wait_until(Duration::from_secs(10), || {
-        child_waker
-            .lock()
-            .expect("controlled future waker lock")
-            .is_some()
-    });
-
-    ready.store(true, Ordering::Release);
-    take_child_waker(&child_waker).wake();
-
-    assert!(
-        latest_waiter.wait_for_wakes(1, Duration::from_secs(10)),
-        "latest large-future JoinHandle waiter was not woken"
-    );
-    assert_eq!(
-        stale_waiter.wake_count(),
-        0,
-        "stale large-future JoinHandle waiter was woken after replacement"
-    );
-    assert!(matches!(
-        poll_once(&mut handle, &latest_waiter.waker()),
-        Poll::Ready(TaskOutcome::Completed(100))
-    ));
-}
-
-// This test covers the slab-backed completed-but-unawaited cleanup path. A task
-// result stored in the slab must be dropped exactly once when its JoinHandle is
-// dropped without consuming the result.
-#[test]
-fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
+fn assert_completed_join_drops_result<F>(wrap: impl FnOnce(ControlledFuture<DropMarker>) -> F)
+where
+    F: Future<Output = DropMarker> + Send + 'static,
+{
     let _guard = global_runtime_lock();
     init_threaded_runtime();
 
@@ -629,14 +422,14 @@ fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn::<TestExecutorPlatform, _, _>(wrap(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed.clone(),
         DropMarker {
             drops: drops.clone(),
         },
-    ));
+    )));
 
     let join_wake = WakeSignal::new();
     assert!(matches!(
@@ -665,11 +458,10 @@ fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
     });
 }
 
-// This test covers the slab-backed pending-then-dropped cleanup path. Dropping
-// the JoinHandle must not cancel the task, and the later unconsumed result must
-// still be dropped exactly once when the slot is released.
-#[test]
-fn dropping_pending_slab_joinhandle_drops_result_after_task_finishes() {
+fn assert_pending_join_drops_result<F>(wrap: impl FnOnce(ControlledFuture<DropMarker>) -> F)
+where
+    F: Future<Output = DropMarker> + Send + 'static,
+{
     let _guard = global_runtime_lock();
     init_threaded_runtime();
 
@@ -677,14 +469,14 @@ fn dropping_pending_slab_joinhandle_drops_result_after_task_finishes() {
     let child_waker = Arc::new(Mutex::new(None));
     let completed = Arc::new(AtomicUsize::new(0));
     let drops = Arc::new(AtomicUsize::new(0));
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(ControlledFuture::new(
+    let mut handle = spawn::<TestExecutorPlatform, _, _>(wrap(ControlledFuture::new(
         ready.clone(),
         child_waker.clone(),
         completed.clone(),
         DropMarker {
             drops: drops.clone(),
         },
-    ));
+    )));
 
     let join_wake = WakeSignal::new();
     assert!(matches!(
@@ -707,95 +499,67 @@ fn dropping_pending_slab_joinhandle_drops_result_after_task_finishes() {
     });
 }
 
+// This test exists to make the JoinHandle wake contract explicit for slab-backed
+// tasks. After a handle returns Pending, the test waits for the registered waker
+// instead of relying on block_on or JoinAll to poll in a loop.
+#[test]
+fn slab_joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
+    assert_pending_join_wakes(|future| future);
+}
+
+#[test]
+fn joinhandle_pending_poll_wakes_registered_waiter_on_completion() {
+    assert_pending_join_wakes(|inner| LargeControlledFuture {
+        inner,
+        _padding: [0; LARGE_FUTURE_THRESHOLD + 1],
+    });
+}
+
+// This test protects waker replacement on slab-backed JoinHandles. If a pending
+// handle is polled by a new task, completion must wake the newest waiter and not
+// a stale waker left over from an earlier poll.
+#[test]
+fn slab_joinhandle_completion_uses_latest_registered_waiter() {
+    assert_latest_join_waiter(|future| future);
+}
+
+#[test]
+fn joinhandle_completion_uses_latest_registered_waiter() {
+    assert_latest_join_waiter(|inner| LargeControlledFuture {
+        inner,
+        _padding: [0; LARGE_FUTURE_THRESHOLD + 1],
+    });
+}
+
+// This test covers the slab-backed completed-but-unawaited cleanup path. A task
+// result stored in the slab must be dropped exactly once when its JoinHandle is
+// dropped without consuming the result.
+#[test]
+fn dropping_completed_slab_joinhandle_drops_unconsumed_result_once() {
+    assert_completed_join_drops_result(|future| future);
+}
+
+// This test covers the slab-backed pending-then-dropped cleanup path. Dropping
+// the JoinHandle must not cancel the task, and the later unconsumed result must
+// still be dropped exactly once when the slot is released.
+#[test]
+fn dropping_pending_slab_joinhandle_drops_result_after_task_finishes() {
+    assert_pending_join_drops_result(|future| future);
+}
+
 #[test]
 fn dropping_completed_joinhandle_drops_unconsumed_result_once() {
-    let _guard = global_runtime_lock();
-    init_threaded_runtime();
-
-    let ready = Arc::new(AtomicBool::new(false));
-    let child_waker = Arc::new(Mutex::new(None));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let drops = Arc::new(AtomicUsize::new(0));
-    let future = LargeControlledFuture {
-        inner: ControlledFuture::new(
-            ready.clone(),
-            child_waker.clone(),
-            completed.clone(),
-            DropMarker {
-                drops: drops.clone(),
-            },
-        ),
-        _padding: [0; JOINABLE_STORAGE_SIZE + 1],
-    };
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
-
-    let join_wake = WakeSignal::new();
-    assert!(matches!(
-        poll_once(&mut handle, &join_wake.waker()),
-        Poll::Pending
-    ));
-    wait_until(Duration::from_secs(10), || {
-        child_waker
-            .lock()
-            .expect("controlled future waker lock")
-            .is_some()
-    });
-
-    ready.store(true, Ordering::Release);
-    take_child_waker(&child_waker).wake();
-    assert!(
-        join_wake.wait_for_wakes(1, Duration::from_secs(10)),
-        "large-future JoinHandle did not wake after storing an unconsumed result"
-    );
-    assert_eq!(completed.load(Ordering::Acquire), 1);
-
-    drop(handle);
-
-    wait_until(Duration::from_secs(10), || {
-        drops.load(Ordering::Acquire) == 1
+    assert_completed_join_drops_result(|inner| LargeControlledFuture {
+        inner,
+        _padding: [0; LARGE_FUTURE_THRESHOLD + 1],
     });
 }
 
 #[test]
 fn dropping_pending_joinhandle_drops_result_after_task_finishes() {
-    let _guard = global_runtime_lock();
-    init_threaded_runtime();
-
-    let ready = Arc::new(AtomicBool::new(false));
-    let child_waker = Arc::new(Mutex::new(None));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let drops = Arc::new(AtomicUsize::new(0));
-    let future = LargeControlledFuture {
-        inner: ControlledFuture::new(
-            ready.clone(),
-            child_waker.clone(),
-            completed.clone(),
-            DropMarker {
-                drops: drops.clone(),
-            },
-        ),
-        _padding: [0; JOINABLE_STORAGE_SIZE + 1],
-    };
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(future);
-
-    let join_wake = WakeSignal::new();
-    assert!(matches!(
-        poll_once(&mut handle, &join_wake.waker()),
-        Poll::Pending
-    ));
-    wait_until(Duration::from_secs(10), || {
-        child_waker
-            .lock()
-            .expect("controlled future waker lock")
-            .is_some()
-    });
-
-    drop(handle);
-    ready.store(true, Ordering::Release);
-    take_child_waker(&child_waker).wake();
-
-    wait_until(Duration::from_secs(10), || {
-        completed.load(Ordering::Acquire) == 1 && drops.load(Ordering::Acquire) == 1
+    assert_pending_join_drops_result(|inner| LargeControlledFuture {
+        inner,
+        _padding: [0; LARGE_FUTURE_THRESHOLD + 1],
     });
 }
 
@@ -808,7 +572,7 @@ fn slab_joinhandle_panics_when_polled_after_completion() {
     let guard = global_runtime_lock();
     init_threaded_runtime();
 
-    let mut handle = spawn_join_owned::<TestExecutorPlatform, _, _>(async { 5usize });
+    let mut handle = spawn::<TestExecutorPlatform, _, _>(async { 5usize });
     assert_eq!(
         block_on::<TestExecutorPlatform, _>(async { (&mut handle).await }),
         TaskOutcome::Completed(5)
@@ -850,7 +614,7 @@ fn many_joinable_tasks_reschedule_across_core_count_shards() {
     let results = block_on::<TestExecutorPlatform, _>(async {
         let handles = (0..tasks)
             .map(|i| {
-                spawn_join_owned::<TestExecutorPlatform, _, _>(YieldMany {
+                spawn::<TestExecutorPlatform, _, _>(YieldMany {
                     remaining: i % 5,
                     value: i,
                 })
@@ -877,9 +641,9 @@ fn spawn_detached_runs_small_and_large_heap_futures() {
     assert!(size_of::<LargeDetachedFuture>() > 4096);
 
     let counter = Arc::new(AtomicUsize::new(0));
-    let inline_tasks = stress_task_count(128);
+    let small_tasks = stress_task_count(128);
 
-    for _ in 0..inline_tasks {
+    for _ in 0..small_tasks {
         let counter = counter.clone();
         spawn_detached::<TestExecutorPlatform, _>(async move {
             counter.fetch_add(1, Ordering::AcqRel);
@@ -892,7 +656,7 @@ fn spawn_detached_runs_small_and_large_heap_futures() {
     });
 
     wait_until(Duration::from_secs(10), || {
-        counter.load(Ordering::Acquire) == inline_tasks + 1
+        counter.load(Ordering::Acquire) == small_tasks + 1
     });
 }
 
@@ -904,13 +668,13 @@ fn dropping_joinhandles_does_not_cancel_queued_work() {
     let completed = Arc::new(AtomicUsize::new(0));
 
     let small_completed = completed.clone();
-    let small = spawn_join_owned::<TestExecutorPlatform, _, _>(async move {
+    let small = spawn::<TestExecutorPlatform, _, _>(async move {
         small_completed.fetch_add(1, Ordering::AcqRel);
         1usize
     });
 
-    let large = spawn_join_owned::<TestExecutorPlatform, _, _>(LargeCountingJoinFuture {
-        _padding: [0; JOINABLE_STORAGE_SIZE + 1],
+    let large = spawn::<TestExecutorPlatform, _, _>(LargeCountingJoinFuture {
+        _padding: [0; LARGE_FUTURE_THRESHOLD + 1],
         counter: completed.clone(),
         value: 2,
     });
@@ -932,7 +696,7 @@ fn externally_woken_future_is_rescheduled_by_executor_waker() {
 
     let ready = Arc::new(AtomicBool::new(false));
     let value = block_on::<TestExecutorPlatform, _>(async {
-        spawn_join_owned::<TestExecutorPlatform, _, _>(ExternalWakeFuture {
+        spawn::<TestExecutorPlatform, _, _>(ExternalWakeFuture {
             started: false,
             ready,
         })
@@ -952,7 +716,7 @@ fn abi_spawn_internal_runs_owned_abi_future() {
 
     let completed = Arc::new(AtomicUsize::new(0));
     let completed_for_future = completed.clone();
-    block_on::<TestExecutorPlatform, _>(spawn_join_owned::<
+    block_on::<TestExecutorPlatform, _>(spawn::<
         TestExecutorPlatform,
         _,
         _,
@@ -996,7 +760,7 @@ struct RootAbiProbe {
     parent_context: Arc<AtomicUsize>,
     child_context: Arc<AtomicUsize>,
     child_drops: Arc<AtomicUsize>,
-    child: Option<AbiFuture<()>>,
+    child: Option<AbiFuture<'static, ()>>,
 }
 
 impl Future for RootAbiProbe {
@@ -1029,7 +793,7 @@ fn abi_future_polls_inline_with_exact_parent_context() {
     let child_context = Arc::new(AtomicUsize::new(0));
     let child_drops = Arc::new(AtomicUsize::new(0));
 
-    block_on::<TestExecutorPlatform, _>(spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(
+    block_on::<TestExecutorPlatform, _>(spawn_in_executor_domain::<TestExecutorPlatform, _, _>(
         &domain,
         RootAbiProbe {
             parent_context: parent_context.clone(),
@@ -1061,7 +825,7 @@ fn spawn_in_executor_domain_completes_joinhandle() {
         .create_executor_domain(ExecutorDomainConfig::default());
 
     let value = block_on::<TestExecutorPlatform, _>(async {
-        spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(
+        spawn_in_executor_domain::<TestExecutorPlatform, _, _>(
             &domain,
             async { 1234usize },
         )

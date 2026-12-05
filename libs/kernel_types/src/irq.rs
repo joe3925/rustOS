@@ -794,6 +794,12 @@ impl Debug for DropHook {
     }
 }
 
+enum SignalPolicy {
+    EnsurePending,
+    Count(usize),
+    All,
+}
+
 impl IrqHandleInner {
     #[inline]
     pub fn is_closed(&self) -> bool {
@@ -826,105 +832,41 @@ impl IrqHandleInner {
 
     #[inline]
     pub fn ensure_signal_exactly_one(&self, meta: IrqMeta) {
-        if self.is_closed() {
-            return;
-        }
-
-        self.last_meta.store(meta, Ordering::Release);
-        self.signal_active.fetch_add(1, Ordering::AcqRel);
-        self.signal_phase.fetch_add(1, Ordering::AcqRel);
-
-        for slot in &self.waiters {
-            let Some(ticket) = slot.try_claim_for_signal() else {
-                continue;
-            };
-
-            if let Some(waker) =
-                unsafe { slot.complete_claimed(ticket, IrqWaitResult::ok_n(meta, 1)) }
-            {
-                #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-                unsafe {
-                    waker.wake_by_ref();
-                    drop(waker);
-                }
-            }
-
-            self.signal_phase.fetch_add(1, Ordering::AcqRel);
-            self.signal_active.fetch_sub(1, Ordering::AcqRel);
-            return;
-        }
-
-        let _ = self
-            .pending_signals
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                if pending == 0 { Some(1) } else { Some(pending) }
-            });
-
-        self.signal_phase.fetch_add(1, Ordering::AcqRel);
-        self.signal_active.fetch_sub(1, Ordering::AcqRel);
+        self.signal(meta, SignalPolicy::EnsurePending);
     }
 
     #[inline]
     pub fn signal_n(&self, meta: IrqMeta, n: usize) -> usize {
-        if n == 0 || self.is_closed() {
-            return 0;
-        }
-
-        self.last_meta.store(meta, Ordering::Release);
-        self.signal_active.fetch_add(1, Ordering::AcqRel);
-        self.signal_phase.fetch_add(1, Ordering::AcqRel);
-
-        let mut signaled = 0;
-
-        for slot in &self.waiters {
-            if signaled == n {
-                break;
-            }
-
-            let Some(ticket) = slot.try_claim_for_signal() else {
-                continue;
-            };
-
-            if let Some(waker) =
-                unsafe { slot.complete_claimed(ticket, IrqWaitResult::ok_n(meta, 1)) }
-            {
-                #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-                unsafe {
-                    waker.wake_by_ref();
-                    drop(waker);
-                }
-            }
-
-            signaled += 1;
-        }
-
-        if signaled < n {
-            self.pending_signals
-                .fetch_add(n - signaled, Ordering::AcqRel);
-        }
-
-        self.signal_phase.fetch_add(1, Ordering::AcqRel);
-        self.signal_active.fetch_sub(1, Ordering::AcqRel);
-        signaled
+        self.signal(meta, SignalPolicy::Count(n))
     }
 
     #[inline]
     pub fn signal_all(&self, meta: IrqMeta) -> usize {
-        if self.is_closed() {
+        self.signal(meta, SignalPolicy::All)
+    }
+
+    #[inline]
+    fn signal(&self, meta: IrqMeta, policy: SignalPolicy) -> usize {
+        let limit = match policy {
+            SignalPolicy::EnsurePending => 1,
+            SignalPolicy::Count(n) => n,
+            SignalPolicy::All => usize::MAX,
+        };
+        if limit == 0 || self.is_closed() {
             return 0;
         }
 
         self.last_meta.store(meta, Ordering::Release);
         self.signal_active.fetch_add(1, Ordering::AcqRel);
         self.signal_phase.fetch_add(1, Ordering::AcqRel);
-
         let mut signaled = 0;
-
         for slot in &self.waiters {
+            if signaled == limit {
+                break;
+            }
             let Some(ticket) = slot.try_claim_for_signal() else {
                 continue;
             };
-
             if let Some(waker) =
                 unsafe { slot.complete_claimed(ticket, IrqWaitResult::ok_n(meta, 1)) }
             {
@@ -934,14 +876,24 @@ impl IrqHandleInner {
                     drop(waker);
                 }
             }
-
             signaled += 1;
         }
-
-        if signaled == 0 {
-            self.pending_signals.fetch_add(1, Ordering::AcqRel);
+        match policy {
+            SignalPolicy::EnsurePending if signaled == 0 => {
+                let _ = self.pending_signals.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |pending| Some(pending.max(1)),
+                );
+            }
+            SignalPolicy::Count(n) if signaled < n => {
+                self.pending_signals.fetch_add(n - signaled, Ordering::AcqRel);
+            }
+            SignalPolicy::All if signaled == 0 => {
+                self.pending_signals.fetch_add(1, Ordering::AcqRel);
+            }
+            _ => {}
         }
-
         self.signal_phase.fetch_add(1, Ordering::AcqRel);
         self.signal_active.fetch_sub(1, Ordering::AcqRel);
         signaled

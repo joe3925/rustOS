@@ -17,7 +17,7 @@ use core::str::FromStr;
 use dev_ext::DevExt;
 use kernel_api::{println, request_handler};
 use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
-use kernel_api::error::KernelError;
+use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::pnp::{
     DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice, driver_set_evt_device_add,
@@ -87,7 +87,7 @@ pub async fn bus_driver_prepare_hardware<'req, 'data, 'b>(
     .await;
 
     let TaskOutcome::Completed(Ok(aml_ctx)) = parsed else {
-        return Ok(DriverStep::Continue);
+        return Err(error(DriverErrorKind::DeviceError));
     };
 
     let dev_ext: &DevExt = &device.try_devext().expect("Failed to get dev ext ACPI");
@@ -110,12 +110,10 @@ pub async fn enumerate_bus<'req, 'data, 'b>(
         .unwrap()
         .upgrade()
         .expect("ACPI PDO has no DevNode");
+    let ctx = dev_ext.ctx.get().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
     let devices_to_report: Vec<AmlName> = {
         let mut v = Vec::new();
-        let _ = dev_ext
-            .ctx
-            .get()
-            .unwrap()
+        let _ = ctx
             .write()
             .namespace.lock()
             .traverse(|name, level| {
@@ -136,7 +134,7 @@ pub async fn enumerate_bus<'req, 'data, 'b>(
     };
 
     for dev_name in devices_to_report {
-        create_pnp_bus_from_acpi(dev_ext.ctx.get().unwrap(), &parent_dev_node, dev_name);
+        create_pnp_bus_from_acpi(ctx, &parent_dev_node, dev_name);
     }
     create_synthetic_i8042_pdo(&parent_dev_node);
 

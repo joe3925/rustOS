@@ -461,7 +461,6 @@ fn try_unwind_epilog(
     let bytes = read_image_bytes(module, control_pc, 32)?;
     let mut tmp = *ctx;
     let mut idx = 0usize;
-    let mut consumed_any = false;
 
     loop {
         if idx >= bytes.len() {
@@ -471,14 +470,12 @@ fn try_unwind_epilog(
         if let Some((new_rsp, consumed)) = decode_add_rsp(bytes, idx, tmp.rsp) {
             tmp.rsp = new_rsp;
             idx += consumed;
-            consumed_any = true;
             continue;
         }
 
         if let Some((new_rsp, consumed)) = decode_lea_rsp(bytes, idx, &tmp) {
             tmp.rsp = new_rsp;
             idx += consumed;
-            consumed_any = true;
             continue;
         }
 
@@ -490,7 +487,6 @@ fn try_unwind_epilog(
             tmp.set_reg(reg, value);
             tmp.rsp = tmp.rsp.saturating_add(8);
             idx += consumed;
-            consumed_any = true;
             continue;
         }
 
@@ -523,7 +519,7 @@ fn try_unwind_epilog(
             return Some(0);
         }
 
-        return if consumed_any { None } else { None };
+        return None;
     }
 }
 
@@ -534,7 +530,7 @@ fn decode_add_rsp(bytes: &[u8], idx: usize, rsp: u64) -> Option<(u64, usize)> {
         && bytes[idx + 2] == 0xc4
     {
         let imm = bytes[idx + 3] as i8 as i64;
-        return add_signed_u64(rsp, imm).map(|value| (value, 4));
+        return rsp.checked_add_signed(imm).map(|value| (value, 4));
     }
 
     if idx + 6 < bytes.len()
@@ -549,7 +545,7 @@ fn decode_add_rsp(bytes: &[u8], idx: usize, rsp: u64) -> Option<(u64, usize)> {
             bytes[idx + 6],
         ]) as i64;
 
-        return add_signed_u64(rsp, imm).map(|value| (value, 7));
+        return rsp.checked_add_signed(imm).map(|value| (value, 7));
     }
 
     None
@@ -588,7 +584,7 @@ fn decode_lea_rsp(bytes: &[u8], idx: usize, ctx: &UnwindContext) -> Option<(u64,
             }
 
             let disp = bytes[idx + 3] as i8 as i64;
-            add_signed_u64(base, disp).map(|value| (value, 4))
+            base.checked_add_signed(disp).map(|value| (value, 4))
         }
         2 => {
             if idx + 6 >= bytes.len() {
@@ -602,7 +598,7 @@ fn decode_lea_rsp(bytes: &[u8], idx: usize, ctx: &UnwindContext) -> Option<(u64,
                 bytes[idx + 6],
             ]) as i64;
 
-            add_signed_u64(base, disp).map(|value| (value, 7))
+            base.checked_add_signed(disp).map(|value| (value, 7))
         }
         _ => None,
     }
@@ -651,14 +647,6 @@ fn unwind_machine_frame(
     ctx.rip_is_return_address = false;
 
     Some(())
-}
-
-fn add_signed_u64(value: u64, offset: i64) -> Option<u64> {
-    if offset >= 0 {
-        value.checked_add(offset as u64)
-    } else {
-        value.checked_sub(offset.unsigned_abs())
-    }
 }
 
 fn read_chained_runtime_function(

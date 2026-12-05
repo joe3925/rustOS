@@ -22,7 +22,7 @@ use kernel_api::kernel_types::pci::EcamSegment;
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::memory::{KernelMapping, PhysAddr, PhysicalMappingCache, map_physical_pages};
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, QueryId, QueryIdType, QueryResources, ResourceKind, ResourceSet,
+    DriverStep, PnpOp, PnpOps, QueryId, QueryResources, ResourceKind, ResourceSet,
     StartDevice, get_acpi_tables, pnp_create_child_devnode_and_pdo_with_init,
 };
 use spin::{Mutex, RwLock};
@@ -36,6 +36,29 @@ pub struct KernelAmlHandler {
 pub type AmlContext = Interpreter<KernelAmlHandler>;
 
 pub type McfgSeg = EcamSegment;
+
+#[inline]
+fn read_io_port<T: kernel_api::kernel_types::port::PortValue>(port: u16) -> T {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        kernel_api::kernel_types::port::Port::<T>::new(port).read()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    panic!("ACPI: I/O-port read is unsupported on this platform: port={port:#x}")
+}
+
+#[inline]
+fn write_io_port<T: kernel_api::kernel_types::port::PortValue>(port: u16, value: T) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        kernel_api::kernel_types::port::Port::<T>::new(port).write(value);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = value;
+        panic!("ACPI: I/O-port write is unsupported on this platform: port={port:#x}")
+    }
+}
 
 /// Volatile read/write helper that tolerates unaligned MMIO addresses.
 #[repr(C, packed)]
@@ -173,24 +196,30 @@ impl Handler for KernelAmlHandler {
     }
 
     #[inline]
-    fn read_io_u8(&self, _port: u16) -> u8 {
-        0
+    fn read_io_u8(&self, port: u16) -> u8 {
+        read_io_port(port)
     }
     #[inline]
-    fn read_io_u16(&self, _port: u16) -> u16 {
-        0
+    fn read_io_u16(&self, port: u16) -> u16 {
+        read_io_port(port)
     }
     #[inline]
-    fn read_io_u32(&self, _port: u16) -> u32 {
-        0
+    fn read_io_u32(&self, port: u16) -> u32 {
+        read_io_port(port)
     }
 
     #[inline]
-    fn write_io_u8(&self, _port: u16, _v: u8) {}
+    fn write_io_u8(&self, port: u16, value: u8) {
+        write_io_port(port, value);
+    }
     #[inline]
-    fn write_io_u16(&self, _port: u16, _v: u16) {}
+    fn write_io_u16(&self, port: u16, value: u16) {
+        write_io_port(port, value);
+    }
     #[inline]
-    fn write_io_u32(&self, _port: u16, _v: u32) {}
+    fn write_io_u32(&self, port: u16, value: u32) {
+        write_io_port(port, value);
+    }
 
     #[inline]
     fn read_pci_u32(&self, address: PciAddress, off: u16) -> u32 {
@@ -222,27 +251,34 @@ impl Handler for KernelAmlHandler {
 
     #[inline]
     fn write_pci_u16(&self, address: PciAddress, off: u16, val: u16) {
-        let mut d = self.read_pci_u32(address, off & !3);
-        let sh = (off & 2) * 8;
-        let mask = !(0xFFFFu32 << sh);
-        d = (d & mask) | ((val as u32) << sh);
-        self.write_pci_u32(address, off & !3, d);
+        if let Some(addr) = ecam_cfg_phys_addr(address.segment(), address.bus(), address.device(), address.function(), off) {
+            unsafe { mmio_write::<u16>(addr, val) };
+        }
     }
 
     #[inline]
     fn write_pci_u8(&self, address: PciAddress, off: u16, val: u8) {
-        let mut d = self.read_pci_u32(address, off & !3);
-        let sh = (off & 3) * 8;
-        let mask = !(0xFFu32 << sh);
-        d = (d & mask) | ((val as u32) << sh);
-        self.write_pci_u32(address, off & !3, d);
+        if let Some(addr) = ecam_cfg_phys_addr(address.segment(), address.bus(), address.device(), address.function(), off) {
+            unsafe { mmio_write::<u8>(addr, val) };
+        }
     }
 
-    fn nanos_since_boot(&self) -> u64 { 0 }
-    fn stall(&self, microseconds: u64) { for _ in 0..microseconds.saturating_mul(100) { spin_loop(); } }
-    fn sleep(&self, milliseconds: u64) { self.stall(milliseconds.saturating_mul(1000)); }
+    fn nanos_since_boot(&self) -> u64 {
+        let duration = kernel_api::kernel_types::runtime::Stopwatch::duration_from_cycles(
+            kernel_api::runtime::cycle_counter(), kernel_api::runtime::cycle_counter_frequency_hz(),
+        );
+        duration.as_nanos().min(u64::MAX as u128) as u64
+    }
+    fn stall(&self, microseconds: u64) {
+        let start = self.nanos_since_boot();
+        let wait = microseconds.saturating_mul(1000);
+        while self.nanos_since_boot().wrapping_sub(start) < wait { spin_loop(); }
+    }
+    fn sleep(&self, milliseconds: u64) {
+        kernel_api::util::wait_duration(core::time::Duration::from_millis(milliseconds));
+    }
     fn create_mutex(&self) -> Handle { Handle(0) }
-    fn acquire(&self, _: Handle, _: u16) -> Result<(), AmlError> { Ok(()) }
+    fn acquire(&self, _: Handle, _: u16) -> Result<(), AmlError> { Err(AmlError::LibUnimplemented) }
     fn release(&self, _: Handle) {}
 }
 
@@ -288,7 +324,7 @@ pub fn read_ids(ctx: &mut AmlContext, dev: &AmlName) -> (Option<String>, Vec<Str
             Object::Package(pk) => {
                 for it in pk.iter() {
                     match &**it {
-                        Object::String(s) => cids.push(format!("ACPI\\{}", s.clone())),
+                        Object::String(s) => cids.push(format!("ACPI\\{}", s)),
                         Object::Integer(i) => {
                             cids.push(format!("ACPI\\{}", pnp_id_from_u32(*i as u32)))
                         }
@@ -354,7 +390,7 @@ pub fn create_pnp_bus_from_acpi(
     let short_name = dev_name
         .as_string()
         .rsplit_once('.')
-        .map_or(dev_name.as_string(), |(_, n)| n.to_string());
+        .map_or_else(|| dev_name.as_string(), |(_, n)| n.to_string());
 
     let instance_path = if let Some(uid) = read_uid(&mut ctx, &dev_name) {
         alloc::format!("{}#{}", dev_name.as_string(), uid)
@@ -639,6 +675,22 @@ pub fn append_prt_list(out: &mut Vec<u8>, entries: &[PrtEntry]) {
     }
 }
 
+fn address_resource(typ: u8, body: &[u8]) -> Option<(u8, u8, u64, u64, u64)> {
+    let width = match typ { 0x08 => 2, 0x07 => 4, 0x0A => 8, _ => return None };
+    let fields = body.get(3..3 + width * 5)?;
+    let mut values = [0u64; 5];
+    for (value, bytes) in values.iter_mut().zip(fields.chunks_exact(width)) {
+        let mut padded = [0u8; 8];
+        padded[..width].copy_from_slice(bytes);
+        *value = u64::from_le_bytes(padded);
+    }
+    let [_, minimum, maximum, translation, length] = values;
+    let start = minimum.checked_add(translation)?;
+    let end = if length == 0 { maximum.checked_add(translation)? } else { start.checked_add(length - 1)? };
+    if end < start { return None; }
+    Some((body[0], body[1], start, end, length))
+}
+
 fn bus_range_from_crs(ctx: &mut AmlContext, dev: &AmlName) -> Option<(u8, u8)> {
     let crs = AmlName::from_str(&(dev.as_string() + "._CRS")).ok()?;
     let value = ctx.evaluate(crs, vec![]).ok()?;
@@ -662,30 +714,9 @@ fn bus_range_from_crs(ctx: &mut AmlContext, dev: &AmlName) -> Option<(u8, u8)> {
             let body = &bytes[3..3 + len];
             let typ = b0 & 0x7F;
 
-            if matches!(typ, 0x07 | 0x08 | 0x0A) && body.len() >= 6 + 2 * 5 {
-                let res_ty = body[0];
-                let mut off = 3;
-                let mut rd = |n: usize| {
-                    let mut t = [0u8; 8];
-                    t[..n].copy_from_slice(&body[off..off + n]);
-                    off += n;
-                    u64::from_le_bytes(t)
-                };
-                let _gran = rd(2);
-                let min = rd(2);
-                let max = rd(2);
-                let tra = rd(2);
-                let lenv = rd(2);
-                if res_ty == 2 {
-                    let sb = (min + tra) as u8;
-                    let eb = if lenv == 0 {
-                        max as u8
-                    } else {
-                        (min + tra + lenv - 1) as u8
-                    };
-                    lo = Some(sb);
-                    hi = Some(eb);
-                }
+            if let Some((2, _, start, end, _)) = address_resource(typ, body) {
+                lo = Some(u8::try_from(start).ok()?);
+                hi = Some(u8::try_from(end).ok()?);
             }
             bytes = &bytes[3 + len..];
         } else {
@@ -776,55 +807,14 @@ pub(crate) fn build_query_resources_blob(ctx: &mut AmlContext, dev: &AmlName) ->
                     }
                 }
                 0x07 | 0x08 | 0x0A => {
-                    let w = match typ {
-                        0x08 => 2,
-                        0x07 => 4,
-                        _ => 8,
-                    };
-                    if body.len() >= 6 + w * 5 {
-                        let res_type = body[0];
-                        let general = body[1];
-                        let mut off = 3;
-
-                        let mut read_u = |n: usize| {
-                            let mut tmp = [0u8; 8];
-                            tmp[..n].copy_from_slice(&body[off..off + n]);
-                            off += n;
-                            u64::from_le_bytes(tmp)
-                        };
-
-                        let _gran = read_u(w);
-                        let min = read_u(w);
-                        let max = read_u(w);
-                        let tra = read_u(w);
-                        let lenv = read_u(w);
-
-                        let start = min.wrapping_add(tra);
-                        let mut flags = 0u32;
-                        if (general & 0b10) != 0 {
-                            flags |= 1 << 1;
-                        }
-
+                    if let Some((res_type, general, start, end, length)) = address_resource(typ, body) {
+                        let flags = if general & 0b10 != 0 { 1 << 1 } else { 0 };
                         match res_type {
-                            0 => tlv(
-                                &mut out,
-                                ResourceKind::Memory,
-                                ser_mem_port(start, lenv, flags),
-                            ),
-                            1 => tlv(
-                                &mut out,
-                                ResourceKind::Port,
-                                ser_mem_port(start, lenv, flags),
-                            ),
+                            0 => tlv(&mut out, ResourceKind::Memory, ser_mem_port(start, length, flags)),
+                            1 => tlv(&mut out, ResourceKind::Port, ser_mem_port(start, length, flags)),
                             2 => {
-                                let sb = start as u8;
-                                let eb = if lenv == 0 {
-                                    max as u8
-                                } else {
-                                    (start + lenv - 1) as u8
-                                };
-                                bus_lo = Some(sb);
-                                bus_hi = Some(eb);
+                                bus_lo = Some(u8::try_from(start).ok()?);
+                                bus_hi = Some(u8::try_from(end).ok()?);
                             }
                             _ => {}
                         }
@@ -950,45 +940,7 @@ pub async fn acpi_pdo_query_id<'req, 'data, 'b>(
     _op: PnpOp,
     req: &'b mut QueryId,
 ) -> Result<DriverStep, KernelError> {
-    let pext: &AcpiPdoExt = &dev.try_devext().expect("Failed to get devext");
-
-    let ty = req.id_type;
-
-    let ctx_lock = &pext.ctx;
-    let mut guard = ctx_lock.write();
-    let (hid_opt, mut cids) = read_ids(&mut guard, &pext.acpi_path);
-    drop(guard);
-
-    match ty {
-        QueryIdType::HardwareIds => {
-            if let Some(h) = hid_opt {
-                req.ids.push(h);
-            }
-        }
-        QueryIdType::CompatibleIds => {
-            req.ids.append(&mut cids);
-        }
-        QueryIdType::DeviceId => {
-            if let Some(h) = hid_opt {
-                req.ids.push(h);
-            } else {
-                return Err(error(
-                    DriverErrorKind::NoSuchDevice,
-                ));
-            }
-        }
-        QueryIdType::InstanceId => {
-            if let Some(dn) = dev.dev_node.get().unwrap().upgrade() {
-                req.ids.push(dn.instance_path.clone());
-            } else {
-                return Err(error(
-                    DriverErrorKind::NoSuchDevice,
-                ));
-            }
-        }
-    }
-
-    Ok(DriverStep::Complete)
+    kernel_api::pnp::query_stored_device_id(dev, req)
 }
 
 #[request_handler]

@@ -1,98 +1,15 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::future::Future;
-use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::Poll;
 use crate::runtime::runtime::{
-    JoinAll, TaskOutcome, block_on, spawn_blocking, spawn_blocking_many, spawn_join_owned,
+    JoinAll, TaskOutcome, block_on, spawn_blocking, spawn_blocking_many, spawn,
 };
 use crate::test_support::{
-    TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, stress_task_count, wait_until,
+    DropMarker, WakeSignal, poll_once, TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, stress_task_count, wait_until,
 };
-use std::sync::{Condvar, Mutex};
-use std::task::Wake;
 use std::thread::yield_now;
-use std::time::{Duration, Instant};
-
-struct DropMarker {
-    drops: Arc<AtomicUsize>,
-}
-
-impl Drop for DropMarker {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::AcqRel);
-    }
-}
-
-struct WakeSignal {
-    wakes: AtomicUsize,
-    lock: Mutex<()>,
-    condvar: Condvar,
-}
-
-impl WakeSignal {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            wakes: AtomicUsize::new(0),
-            lock: Mutex::new(()),
-            condvar: Condvar::new(),
-        })
-    }
-
-    fn waker(self: &Arc<Self>) -> Waker {
-        Waker::from(self.clone())
-    }
-
-    fn wake_count(&self) -> usize {
-        self.wakes.load(Ordering::Acquire)
-    }
-
-    fn wait_for_wakes(&self, expected: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.lock.lock().expect("blocking wake signal lock");
-
-        while self.wake_count() < expected {
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-
-            let remaining = deadline.saturating_duration_since(now);
-            let (next_guard, result) = self
-                .condvar
-                .wait_timeout(guard, remaining)
-                .expect("blocking wake signal condvar");
-            guard = next_guard;
-
-            if result.timed_out() && self.wake_count() < expected {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    fn record_wake(&self) {
-        self.wakes.fetch_add(1, Ordering::AcqRel);
-        self.condvar.notify_all();
-    }
-}
-
-impl Wake for WakeSignal {
-    fn wake(self: Arc<Self>) {
-        self.record_wake();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.record_wake();
-    }
-}
-
-fn poll_once<F: Future + Unpin>(future: &mut F, waker: &Waker) -> Poll<F::Output> {
-    let mut cx = Context::from_waker(waker);
-    Pin::new(future).poll(&mut cx)
-}
+use std::time::Duration;
 
 // This test exists to cover the basic blocking API contract on the threaded
 // host platform: one closure is submitted to the blocking pool and its result is
@@ -254,7 +171,7 @@ fn runtime_tasks_can_await_blocking_work_under_load() {
     let results = block_on::<TestExecutorPlatform, _>(async {
         let handles = (0..count)
             .map(|i| {
-                spawn_join_owned::<TestExecutorPlatform, _, _>(async move {
+                spawn::<TestExecutorPlatform, _, _>(async move {
                     let blocking = spawn_blocking::<TestExecutorPlatform, _, _>(move || {
                         yield_now();
                         i + 1

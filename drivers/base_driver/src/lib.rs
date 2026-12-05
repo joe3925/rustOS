@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 use core::panic::PanicInfo;
 use kernel_api::{println, request_handler};
+use kernel_api::util::panic_common;
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::KernelError;
 use kernel_api::pnp::{DriverStep, PnpOp, PnpOps, StartDevice, driver_set_evt_device_add};
@@ -10,12 +11,12 @@ use kernel_api::pnp::{DriverStep, PnpOp, PnpOps, StartDevice, driver_set_evt_dev
 extern crate alloc;
 #[cfg(not(test))]
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {}
+fn panic(info: &PanicInfo) -> ! {
+    panic_common(env!("CARGO_PKG_NAME"), info)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    println!("BaseBusDriver: DriverEntry called.\n");
+    println!("BaseBusDriver: DriverEntry called.");
     driver_set_evt_device_add(driver, bus_driver_device_add);
     Ok(())
 }
@@ -25,7 +26,7 @@ pub extern "C" fn bus_driver_device_add(
     dev_init_ptr: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     let mut pnp_ops = PnpOps::new();
-    println!("BaseBusDriver: EvtDeviceAdd called.\n");
+    println!("BaseBusDriver: EvtDeviceAdd called.");
     pnp_ops.start_device.set(bus_driver_prepare_hardware);
     dev_init_ptr.pnp_ops = Some(pnp_ops);
     Ok(DriverStep::Complete)
@@ -37,6 +38,6 @@ pub async fn bus_driver_prepare_hardware<'req, 'data, 'b>(
     _op: PnpOp,
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
-    println!("BaseBusDriver: EvtDevicePrepareHardware called.\n");
+    println!("BaseBusDriver: EvtDevicePrepareHardware called.");
     Ok(DriverStep::Complete)
 }

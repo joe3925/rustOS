@@ -1,5 +1,5 @@
-use alloc::format;
-use alloc::collections::btree_map::BTreeMap;
+use alloc::{format, vec};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -44,14 +44,6 @@ fn obj_as_program(obj: &ObjectRef) -> Option<ProgramHandle> {
         _ => None,
     }
 }
-#[inline]
-fn obj_as_queue(obj: &ObjectRef) -> Option<QueueHandle> {
-    match &obj.payload {
-        ObjectPayload::Queue(q) => Some(q.clone()),
-        _ => None,
-    }
-}
-
 pub struct MessageQueue {
     pub(crate) queue: AsyncMpmcQueue<Message>,
 }
@@ -105,6 +97,21 @@ struct HandleSlot {
     generation: u32,
     entry: Option<HandleEntry>,
     retired: bool,
+}
+
+impl HandleSlot {
+    fn retire(&mut self) -> Option<ObjectRef> {
+        let object = self.entry.take().map(|entry| entry.object);
+        if let Some(object) = &object {
+            object.user_handle_closed();
+        }
+        if self.generation == u32::MAX {
+            self.retired = true;
+        } else if !self.retired {
+            self.generation += 1;
+        }
+        object
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -215,12 +222,9 @@ impl HandleTable {
             return None;
         }
 
-        let object = slot.entry.take()?.object;
-        object.user_handle_closed();
-        if slot.generation == u32::MAX {
-            slot.retired = true;
-        } else {
-            slot.generation += 1;
+        slot.entry.as_ref()?;
+        let object = slot.retire()?;
+        if !slot.retired {
             self.free.push(slot_index as u32);
         }
         Some(object)
@@ -253,11 +257,8 @@ impl HandleTable {
     pub fn drain(&mut self) {
         self.free.clear();
         for (index, slot) in self.slots.iter_mut().enumerate().skip(1) {
-            slot.entry.take();
-            if slot.generation == u32::MAX {
-                slot.retired = true;
-            } else if !slot.retired {
-                slot.generation += 1;
+            slot.retire();
+            if !slot.retired {
                 self.free.push(index as u32);
             }
         }
@@ -286,6 +287,75 @@ pub struct Message {
     pub wparam: usize,
     pub lparam: usize,
     pub timestamp: u64,
+}
+
+impl MessageId {
+    pub fn from_wire(kind: u32, value: u32) -> Option<Self> {
+        if kind != 9 && value != 0 {
+            return None;
+        }
+        Some(match kind {
+            1 => Self::KeyDown,
+            2 => Self::KeyUp,
+            3 => Self::MouseMove,
+            4 => Self::MouseClick,
+            5 => Self::WindowClose,
+            6 => Self::TimerExpired,
+            7 => Self::IoComplete,
+            8 => Self::ProcessExit,
+            9 => Self::User(value),
+            _ => return None,
+        })
+    }
+
+    pub fn to_wire(self) -> (u32, u32) {
+        match self {
+            Self::KeyDown => (1, 0),
+            Self::KeyUp => (2, 0),
+            Self::MouseMove => (3, 0),
+            Self::MouseClick => (4, 0),
+            Self::WindowClose => (5, 0),
+            Self::TimerExpired => (6, 0),
+            Self::IoComplete => (7, 0),
+            Self::ProcessExit => (8, 0),
+            Self::User(value) => (9, value),
+        }
+    }
+}
+
+#[repr(transparent)]
+pub struct UserMessage(pub [u8; 48]);
+
+impl UserMessage {
+    pub fn decode(&self) -> Option<Message> {
+        let id = MessageId::from_wire(
+            u32::from_le_bytes(self.0[0..4].try_into().ok()?),
+            u32::from_le_bytes(self.0[4..8].try_into().ok()?),
+        )?;
+        let sender = u64::from_le_bytes(self.0[8..16].try_into().ok()?);
+        let delivery = u64::from_le_bytes(self.0[16..24].try_into().ok()?);
+        Some(Message {
+            id,
+            sender: (sender != 0).then_some(sender),
+            delivery: (delivery != 0).then_some(delivery),
+            wparam: usize::try_from(u64::from_le_bytes(self.0[24..32].try_into().ok()?)).ok()?,
+            lparam: usize::try_from(u64::from_le_bytes(self.0[32..40].try_into().ok()?)).ok()?,
+            timestamp: u64::from_le_bytes(self.0[40..48].try_into().ok()?),
+        })
+    }
+
+    pub fn encode(message: &Message) -> Self {
+        let (kind, value) = message.id.to_wire();
+        let mut bytes = [0; 48];
+        bytes[0..4].copy_from_slice(&kind.to_le_bytes());
+        bytes[4..8].copy_from_slice(&value.to_le_bytes());
+        bytes[8..16].copy_from_slice(&message.sender.unwrap_or(0).to_le_bytes());
+        bytes[16..24].copy_from_slice(&message.delivery.unwrap_or(0).to_le_bytes());
+        bytes[24..32].copy_from_slice(&(message.wparam as u64).to_le_bytes());
+        bytes[32..40].copy_from_slice(&(message.lparam as u64).to_le_bytes());
+        bytes[40..48].copy_from_slice(&message.timestamp.to_le_bytes());
+        Self(bytes)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -369,16 +439,13 @@ impl Program {
             .alloc(start.as_u64(), size as u64)
             .map_err(|_| PageMapError::NoMemory())?;
 
-        let res = (|| {
-            let flags = self.private_mapping_flags();
-
-            unsafe {
-                _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags)
-            }
-        })();
-
+        let flags = self.private_mapping_flags();
+        let res = unsafe { _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags) };
         if res.is_err() {
-            unsafe { self.tracker.dealloc(start.as_u64(), size as u64) };
+            unsafe {
+                _guard.unmap_range(start.into(), size as u64)?;
+                self.tracker.dealloc(start.as_u64(), size as u64);
+            }
         }
         res
     }
@@ -409,6 +476,7 @@ impl Program {
             if let Err(error) =
                 _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags)
             {
+                _guard.unmap_range(start.into(), size as u64)?;
                 self.tracker.dealloc(start.as_u64(), size as u64);
                 return Err(error);
             }
@@ -453,10 +521,9 @@ impl Program {
             return Err(PageMapError::RangePinned());
         }
 
-        unsafe { self.tracker.dealloc(start, size) };
-
         unsafe {
             guard.unmap_range(virt_addr.into(), size)?;
+            self.tracker.dealloc(start, size);
         }
 
         Ok(())
@@ -471,80 +538,91 @@ impl Program {
         root_path: Path,
         search_dirs: Vec<Path>,
     ) -> Result<ModuleHandle, LoadError> {
-        let mut queue = Vec::new();
-        queue.push(root_path);
-        let mut mapped = Vec::new();
-        let mut mapped_handles = Vec::new();
-        let mut root_handle = None;
+        let root_name = root_path.file_name().ok_or(LoadError::NoFile)?.to_string();
+        let (search_dirs, existing) = self.module_search_state(search_dirs);
+        let loaders = Self::prepare_module_load(root_path, search_dirs, existing).await?;
+        self.commit_module_load(&root_name, loaders)
+    }
 
-        while let Some(path) = queue.pop() {
-            if let Some(name) = path.file_name() {
-                if self.has_module(name) {
-                    if root_handle.is_none() {
-                        root_handle = self
-                            .modules
-                            .read()
-                            .iter()
-                            .find(|module| {
-                                strip_ext(&module.read().title)
-                                    .eq_ignore_ascii_case(strip_ext(name))
-                            })
-                            .cloned();
-                    }
+    pub async fn load_module_for(
+        program: &ProgramHandle,
+        root_path: Path,
+        search_dirs: Vec<Path>,
+    ) -> Result<ModuleHandle, LoadError> {
+        let root_name = root_path.file_name().ok_or(LoadError::NoFile)?.to_string();
+        let (search_dirs, existing) = program.read().module_search_state(search_dirs);
+        let loaders = Self::prepare_module_load(root_path, search_dirs, existing).await?;
+        program.write().commit_module_load(&root_name, loaders)
+    }
+
+    fn module_search_state(&self, mut search_dirs: Vec<Path>) -> (Vec<Path>, BTreeSet<String>) {
+        search_dirs.extend([
+            self.image_path.parent().unwrap_or(self.working_dir.clone()),
+            Path::from_string(r"C:\bin\mod"),
+            Path::from_string(r"C:\system"),
+        ]);
+        let existing = self.modules.read().iter()
+            .map(|module| strip_ext(&module.read().title).to_ascii_lowercase()).collect();
+        (search_dirs, existing)
+    }
+
+    async fn prepare_module_load(
+        root_path: Path,
+        search_dirs: Vec<Path>,
+        mut seen: BTreeSet<String>,
+    ) -> Result<Vec<PELoader>, LoadError> {
+        let root_name = strip_ext(root_path.file_name().ok_or(LoadError::NoFile)?).to_ascii_lowercase();
+        if seen.contains(&root_name) {
+            return Ok(Vec::new());
+        }
+        let mut pending = vec![PELoader::new(&root_path).await.ok_or(LoadError::NoFile)?];
+        seen.insert(root_name);
+        let mut loaders = Vec::new();
+        while let Some(loader) = pending.pop() {
+            for dll in loader.list_import_dlls() {
+                if !seen.insert(strip_ext(&dll).to_ascii_lowercase()) {
                     continue;
                 }
+                let mut dependency = None;
+                for directory in &search_dirs {
+                    let candidate = directory.clone().join(&dll);
+                    if let Some(loader) = PELoader::new(&candidate).await {
+                        dependency = Some(loader);
+                        break;
+                    }
+                }
+                pending.push(dependency.ok_or(LoadError::NoFile)?);
             }
-            let Some(mut loader) = PELoader::new(&path).await else {
-                self.rollback_module_load(&mapped_handles);
-                return Err(LoadError::NoFile);
-            };
-            let handle = match loader.map_dll_unpatched(self) {
-                Ok(handle) => handle,
+            loaders.push(loader);
+        }
+        Ok(loaders)
+    }
+
+    fn commit_module_load(&mut self, root_name: &str, loaders: Vec<PELoader>) -> Result<ModuleHandle, LoadError> {
+        let mut mapped = Vec::new();
+        let mut mapped_handles = Vec::new();
+        for mut loader in loaders {
+            if self.has_module(loader.file_name()) {
+                continue;
+            }
+            match loader.map_dll_unpatched(self) {
+                Ok(handle) => mapped_handles.push(handle),
                 Err(error) => {
                     self.rollback_module_load(&mapped_handles);
                     return Err(error);
                 }
-            };
-            if root_handle.is_none() {
-                root_handle = Some(handle.clone());
-            }
-            mapped_handles.push(handle);
-
-            for dll in loader.list_import_dlls() {
-                if self.has_module(&dll) {
-                    continue;
-                }
-
-                let mut found = false;
-                for dir in search_dirs.iter().cloned().chain([
-                    self.image_path.parent().unwrap_or(self.working_dir.clone()),
-                    Path::from_string(r"C:\bin\mod"),
-                    Path::from_string(r"C:\system"),
-                ]) {
-                    let candidate = dir.clone().join(&dll);
-                    if PELoader::new(&candidate).await.is_some() {
-                        queue.push(candidate);
-                        found = true;
-                        break;
-                    }
-                }
-
-                if !found {
-                    self.rollback_module_load(&mapped_handles);
-                    return Err(LoadError::NoFile);
-                }
             }
             mapped.push(loader);
         }
-
         for loader in &mut mapped {
-            if let Err(error) = loader.patch_mapped_dll(self) {
+            if let Err(error) = loader.patch_imports(self) {
                 self.rollback_module_load(&mapped_handles);
                 return Err(error);
             }
         }
-
-        root_handle.ok_or(LoadError::NotDLL)
+        self.modules.read().iter()
+            .find(|module| strip_ext(&module.read().title).eq_ignore_ascii_case(strip_ext(root_name)))
+            .cloned().ok_or(LoadError::NotDLL)
     }
 
     fn rollback_module_load(&mut self, modules: &[ModuleHandle]) {
@@ -576,33 +654,14 @@ impl Program {
     }
 
     pub fn kill(&mut self) -> Result<(), LoadError> {
-        let main_tid = match &self.main_thread {
-            Some(handle) => handle.inner.read().executer_id.unwrap(),
-            None => return Err(LoadError::NoMainThread),
-        };
-
-        let managed = self.managed_threads.lock();
-
-        loop {
+        let main_thread = self.main_thread.as_ref().ok_or(LoadError::NoMainThread)?;
+        let mut tasks = self.managed_threads.lock().clone();
+        tasks.push(main_thread.clone());
+        for task in &tasks {
+            let _ = scheduler().delete_task(task.task_id());
+        }
+        while tasks.iter().any(|task| scheduler().get_task_by_id(task.task_id()).is_some()) {
             enable_interrupts_and_halt();
-
-            let mut running = managed.len() + 1;
-
-            if scheduler().get_task_by_id(main_tid).is_none() {
-                running -= 1;
-            }
-            for tid in &*managed {
-                if scheduler()
-                    .get_task_by_id(tid.inner.read().executer_id.unwrap())
-                    .is_none()
-                {
-                    running -= 1;
-                }
-            }
-
-            if running == 0 {
-                break;
-            }
         }
 
         self.user_memory
@@ -726,6 +785,10 @@ impl Program {
     }
 
     pub fn receive_message(&self, msg: Message) {
+        let sender_pid = msg.sender
+            .and_then(|sender| self.handle_table.read().resolve(sender))
+            .and_then(|object| obj_as_program(&object))
+            .map(|program| program.read().pid);
         let rule_opt = {
             let rules = self.routing_rules.lock();
             rules
@@ -733,7 +796,7 @@ impl Program {
                 .find(|r| {
                     r.msg_id == msg.id
                         && r.from_pid
-                            .is_none_or(|pid| msg.sender.is_some() && r.from_pid == Some(pid))
+                            .is_none_or(|pid| sender_pid == Some(pid))
                 })
                 .cloned()
         };
@@ -863,7 +926,7 @@ impl ProgramManager {
     pub fn start_pid(&self, pid: u64) -> Option<TaskHandle> {
         let handle = self.get(pid)?;
         let task_arc = {
-            let prog = handle.write();
+            let prog = handle.read();
             prog.main_thread.as_ref()?.clone()
         };
         let tid = task_arc.task_id();
@@ -872,14 +935,11 @@ impl ProgramManager {
     }
 
     pub fn kill_program(&self, pid: u64) -> Result<(), LoadError> {
-        let handle = self
-            .programs
-            .write()
-            .remove(&pid)
-            .ok_or(LoadError::BadPID)?;
-        let _ = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{}", pid));
-        handle.write().handle_table.write().drain();
+        let handle = self.get(pid).ok_or(LoadError::BadPID)?;
         handle.write().kill()?;
+        handle.read().handle_table.write().drain();
+        let _ = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{}", pid));
+        self.programs.write().remove(&pid);
         Ok(())
     }
 

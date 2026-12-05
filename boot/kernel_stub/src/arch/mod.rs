@@ -9,7 +9,7 @@ pub mod aarch64;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("kernel_stub does not have an implementation for this target architecture");
 
-fn validate_tls_fields(
+pub(crate) fn validate_tls_fields(
     image_base: u64,
     image_size: u64,
     raw_start: u64,

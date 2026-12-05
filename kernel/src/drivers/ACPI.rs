@@ -2,7 +2,7 @@ use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
 use acpi::aml::AmlError;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::sync::Arc;
-use core::hint::spin_loop;
+use core::time::Duration;
 use core::ptr::NonNull;
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::paging::mmio::map_physical_pages;
@@ -26,10 +26,6 @@ impl AcpiFirmware {
             unsafe { AcpiTables::from_rsdp(handler, rsdp as usize).expect("failed to parse ACPI") };
         let arc_tab = Arc::new(tables);
         Some(AcpiFirmware { tables: arc_tab })
-    }
-
-    pub fn get_tables(&self) -> Arc<AcpiTables<ACPIImpl>> {
-        self.tables.clone()
     }
 
     pub fn into_tables(self) -> Arc<AcpiTables<ACPIImpl>> {
@@ -125,9 +121,9 @@ impl Handler for ACPIImpl {
     fn write_pci_u8(&self, _: PciAddress, _: u16, _: u8) {}
     fn write_pci_u16(&self, _: PciAddress, _: u16, _: u16) {}
     fn write_pci_u32(&self, _: PciAddress, _: u16, _: u32) {}
-    fn nanos_since_boot(&self) -> u64 { 0 }
-    fn stall(&self, microseconds: u64) { for _ in 0..microseconds.saturating_mul(100) { spin_loop(); } }
-    fn sleep(&self, milliseconds: u64) { self.stall(milliseconds.saturating_mul(1000)); }
+    fn nanos_since_boot(&self) -> u64 { crate::util::TOTAL_TIME.get().map_or(0, |clock| clock.elapsed_nanos()) }
+    fn stall(&self, microseconds: u64) { crate::platform::wait_duration(Duration::from_micros(microseconds)); }
+    fn sleep(&self, milliseconds: u64) { crate::platform::wait_duration(Duration::from_millis(milliseconds)); }
     fn create_mutex(&self) -> Handle { Handle(0) }
     fn acquire(&self, _: Handle, _: u16) -> Result<(), AmlError> { Ok(()) }
     fn release(&self, _: Handle) {}

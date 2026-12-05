@@ -55,17 +55,17 @@ impl Provider {
     pub async fn open_path(
         self,
         path: &Path,
-        flags: &[OpenFlags],
+        flags: OpenFlagsMask,
         write_through: bool,
     ) -> Result<FsOpenResult, KernelError> {
         match self {
             Provider::Bootstrap => Ok(bootstrap(|| {
-                BOOTSTRAP_PROVIDER.open_path_sync(&path.to_string(), flags)
+                BOOTSTRAP_PROVIDER.open_path_sync(path.as_str(), flags)
             })),
             Provider::Vfs => {
                 VFS_PROVIDER
                     .open(FsOpenParams {
-                        flags: OpenFlagsMask::from(flags),
+                        flags,
                         write_through,
                         path: path.clone(),
                     })
@@ -117,17 +117,9 @@ impl Provider {
     ) -> Result<FsReadResult, KernelError> {
         match self {
             Provider::Bootstrap => bootstrap(|| {
-                let mut bytes = vec![0; buffer.len()];
-                let result = BOOTSTRAP_PROVIDER.read_at_sync(file_id, offset, &mut bytes);
-                if result.error.is_none()
-                    && let Err(e) = buffer.copy_from_slice(0, &bytes[..result.bytes_read])
-                {
-                    return Ok(FsReadResult {
-                        bytes_read: 0,
-                        error: Some(error(FileErrorKind::BufferError(e))),
-                    });
-                }
-                Ok(result)
+                Ok(BOOTSTRAP_PROVIDER.read_into(file_id, offset, buffer.len(), |bytes| {
+                    buffer.copy_from_slice(0, bytes).map_err(FileErrorKind::BufferError)
+                }))
             }),
             Provider::Vfs => {
                 VFS_PROVIDER
@@ -201,7 +193,7 @@ impl Provider {
     pub async fn list_dir_path(self, path: &Path) -> Result<FsListDirResult, KernelError> {
         match self {
             Provider::Bootstrap => Ok(bootstrap(|| {
-                BOOTSTRAP_PROVIDER.list_dir_path_sync(&path.to_string())
+                BOOTSTRAP_PROVIDER.list_dir_path_sync(path.as_str())
             })),
             Provider::Vfs => {
                 VFS_PROVIDER
@@ -214,7 +206,7 @@ impl Provider {
     pub async fn make_dir_path(self, path: &Path) -> Result<FsCreateResult, KernelError> {
         match self {
             Provider::Bootstrap => Ok(bootstrap(|| {
-                BOOTSTRAP_PROVIDER.make_dir_path_sync(&path.to_string())
+                BOOTSTRAP_PROVIDER.make_dir_path_sync(path.as_str())
             })),
             Provider::Vfs => {
                 VFS_PROVIDER
@@ -231,7 +223,7 @@ impl Provider {
     pub async fn remove_dir_path(self, path: &Path) -> Result<FsRemoveDirResult, KernelError> {
         match self {
             Provider::Bootstrap => Ok(bootstrap(|| {
-                let result = BOOTSTRAP_PROVIDER.remove_dir_path_sync(&path.to_string());
+                let result = BOOTSTRAP_PROVIDER.remove_dir_path_sync(path.as_str());
                 FsRemoveDirResult {
                     error: result.error,
                 }
@@ -247,7 +239,7 @@ impl Provider {
     pub async fn rename_path(self, src: &Path, dst: &Path) -> Result<FsRenameResult, KernelError> {
         match self {
             Provider::Bootstrap => Ok(bootstrap(|| {
-                BOOTSTRAP_PROVIDER.rename_path_sync(&src.to_string(), &dst.to_string())
+                BOOTSTRAP_PROVIDER.rename_path_sync(src.as_str(), dst.as_str())
             })),
             Provider::Vfs => {
                 VFS_PROVIDER
@@ -263,7 +255,7 @@ impl Provider {
     pub async fn delete_path(self, path: &Path) -> Result<FsDeleteResult, KernelError> {
         match self {
             Provider::Bootstrap => Ok(bootstrap(|| {
-                let result = BOOTSTRAP_PROVIDER.delete_path_sync(&path.to_string());
+                let result = BOOTSTRAP_PROVIDER.delete_path_sync(path.as_str());
                 FsDeleteResult {
                     error: result.error,
                 }

@@ -117,24 +117,20 @@ pub fn map_range(
     let mut remaining = len;
 
     while remaining > 0 {
-        if remaining >= 1024 * 1024 * 1024
+        let mapped_size = if remaining >= 1024 * 1024 * 1024
             && (cur_iova & ((1024 * 1024 * 1024) - 1)) == 0
             && (cur_phys & ((1024 * 1024 * 1024) - 1)) == 0
         {
             ensure_iommu_1gib_mapped(root_phys, cur_iova, cur_phys, permissions, format)?;
 
-            cur_iova += 1024 * 1024 * 1024;
-            cur_phys += 1024 * 1024 * 1024;
-            remaining -= 1024 * 1024 * 1024;
+            1024 * 1024 * 1024
         } else if remaining >= 2 * 1024 * 1024
             && (cur_iova & ((2 * 1024 * 1024) - 1)) == 0
             && (cur_phys & ((2 * 1024 * 1024) - 1)) == 0
         {
             ensure_iommu_2mib_mapped(root_phys, cur_iova, cur_phys, permissions, format)?;
 
-            cur_iova += 2 * 1024 * 1024;
-            cur_phys += 2 * 1024 * 1024;
-            remaining -= 2 * 1024 * 1024;
+            2 * 1024 * 1024
         } else {
             map_4k(
                 root_phys,
@@ -146,10 +142,11 @@ pub fn map_range(
                 format.root_level(),
             )?;
 
-            cur_iova += 4096;
-            cur_phys += 4096;
-            remaining -= 4096;
-        }
+            4096
+        };
+        cur_iova += mapped_size;
+        cur_phys += mapped_size;
+        remaining -= mapped_size;
     }
 
     Ok(())
@@ -408,11 +405,7 @@ impl X86IommuPageTableFormat {
                 flags
             }
             Self::Amd => {
-                let mut flags = amd_permission_flags(permissions);
-                if level > 1 {
-                    flags |= 0 << 9;
-                }
-                flags
+                amd_permission_flags(permissions)
             }
         }
     }

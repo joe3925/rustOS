@@ -8,6 +8,7 @@ use core::slice::from_raw_parts_mut;
 use core::str::from_utf8_unchecked;
 
 pub mod arch;
+mod exports;
 pub mod layout;
 
 pub const RUSTOS_BOOT_INFO_MAGIC: u64 = 0x5255_5354_4F53_5045;
@@ -196,6 +197,9 @@ impl BootPackages {
         self.len == 0
     }
     pub unsafe fn as_slice<'a>(&self) -> &'a [BootPackage] {
+        if self.len == 0 {
+            return &[];
+        }
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 }
@@ -213,6 +217,40 @@ pub struct FdtHeader {
     pub boot_cpuid_phys: u32,
     pub size_dt_strings: u32,
     pub size_dt_struct: u32,
+}
+
+impl FdtHeader {
+    pub const MAGIC: u32 = 0xd00d_feed;
+
+    #[inline]
+    pub fn magic(&self) -> u32 {
+        u32::from_be(self.magic)
+    }
+
+    #[inline]
+    pub fn total_size(&self) -> u32 {
+        u32::from_be(self.totalsize)
+    }
+
+    #[inline]
+    pub fn struct_offset(&self) -> u32 {
+        u32::from_be(self.off_dt_struct)
+    }
+
+    #[inline]
+    pub fn strings_offset(&self) -> u32 {
+        u32::from_be(self.off_dt_strings)
+    }
+
+    #[inline]
+    pub fn strings_size(&self) -> u32 {
+        u32::from_be(self.size_dt_strings)
+    }
+
+    #[inline]
+    pub fn struct_size(&self) -> u32 {
+        u32::from_be(self.size_dt_struct)
+    }
 }
 
 #[derive(Debug)]
@@ -561,4 +599,15 @@ impl KernelSection {
             loaded_address: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct PeTlsDirectory64 {
+    pub start_address_of_raw_data: u64,
+    pub end_address_of_raw_data: u64,
+    pub address_of_index: u64,
+    pub address_of_callbacks: u64,
+    pub size_of_zero_fill: u32,
+    pub characteristics: u32,
 }

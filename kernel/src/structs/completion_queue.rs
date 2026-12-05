@@ -10,7 +10,7 @@ use crate::structs::executor_domain::UserExecutorDomain;
 use crate::structs::stopwatch::Stopwatch;
 use crate::sync_platform::{CompletionPort, CompletionPortPermit};
 use kernel_executor::global_async::ExecutorDomainId;
-use kernel_executor::runtime::runtime::try_spawn_to_port_in_executor_domain;
+use kernel_executor::runtime::runtime::{SpawnToPortError, try_spawn_to_port_in_executor_domain};
 use kernel_sync::channels::mpmc::TryRecvError;
 use kernel_sync::completion::{CompletionPermit, PortReserveError, TaskCompletion, TaskOutcome};
 use super::io_request::request::{
@@ -72,6 +72,20 @@ pub enum CompletionQueueError {
     RequestAlreadyComplete,
     Closed,
     DomainUnavailable,
+    InterruptContext,
+    AllocationFailed,
+    TaskTableFull,
+}
+
+impl From<SpawnToPortError> for CompletionQueueError {
+    fn from(error: SpawnToPortError) -> Self {
+        match error {
+            SpawnToPortError::InvalidDomain | SpawnToPortError::DomainClosing => Self::DomainUnavailable,
+            SpawnToPortError::InterruptContext => Self::InterruptContext,
+            SpawnToPortError::FutureAllocationFailed => Self::AllocationFailed,
+            SpawnToPortError::TaskAllocationFailed => Self::TaskTableFull,
+        }
+    }
 }
 
 impl CompletionQueue {
@@ -179,21 +193,19 @@ impl CompletionQueue {
         self: &Arc<Self>,
         request_id: RequestId,
         permit: IoCompletionPermit,
-        poll_inline: bool,
+        prefer_shared_queue: bool,
         make_future: impl FnOnce() -> F,
     ) -> Result<RequestId, CompletionQueueError> {
-        if try_spawn_to_port_in_executor_domain::<KernelExecutorPlatform, _, _, _>(
+        if let Err(error) = try_spawn_to_port_in_executor_domain::<KernelExecutorPlatform, _, _, _>(
             &self.executor_domain.domain,
             make_future,
             request_id,
             permit,
-            poll_inline,
+            prefer_shared_queue,
             |task| self.request_table.install_task(request_id, task),
-        )
-        .is_err()
-        {
+        ) {
             self.request_table.reap_submitted(request_id);
-            return Err(CompletionQueueError::RequestTableFull);
+            return Err(error.into());
         }
         Ok(request_id)
     }
@@ -205,14 +217,10 @@ impl CompletionQueue {
     ) -> usize {
         let mut submitted = 0usize;
 
-        for (idx, op) in ops.into_iter().enumerate() {
-            if idx >= out_ids.len() {
-                break;
-            }
-
+        for (output, op) in out_ids.iter_mut().zip(ops) {
             match self.enqueue(op) {
                 Ok(request_id) => {
-                    out_ids[idx] = request_id;
+                    *output = request_id;
                     submitted += 1;
                 }
                 Err(_) => break,

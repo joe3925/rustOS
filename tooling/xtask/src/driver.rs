@@ -1,4 +1,4 @@
-use crate::artifacts::{DriverPackageArtifact, DriverProvenance, KernelSdkArtifact};
+use crate::artifacts::{DriverPackageArtifact, DriverProvenance, KernelSdkArtifact, find_pdb};
 use crate::config::{BootPackageSource, BuildPlan};
 use dunce::canonicalize;
 use serde::Deserialize;
@@ -43,6 +43,23 @@ struct DriverConfiguration {
     image: String,
 }
 
+pub fn cargo_manifest(root: &Path, source: &BootPackageSource, offline: bool) -> Result<Option<PathBuf>, String> {
+    match source {
+        BootPackageSource::LocalCargo { manifest } => Ok(Some(manifest.clone())),
+        BootPackageSource::LocalFiles { .. } => Ok(None),
+        BootPackageSource::GitCargo { repository, revision, manifest } => {
+            let checkout = canonicalize(checkout_git(root, repository, revision, offline)?)
+                .map_err(|error| format!("failed to resolve driver checkout: {error}"))?;
+            let local_manifest = canonicalize(checkout.join(manifest))
+                .map_err(|error| format!("failed to resolve driver manifest: {error}"))?;
+            if !local_manifest.starts_with(&checkout) || !local_manifest.is_file() {
+                return Err(format!("git driver manifest escapes its checkout: {}", manifest.display()));
+            }
+            Ok(Some(local_manifest))
+        }
+    }
+}
+
 pub fn resolve_all(
     root: &Path,
     plan: &BuildPlan,
@@ -78,6 +95,7 @@ pub fn resolve_all(
                             manifest,
                             sdk,
                             release,
+                            offline,
                             jobs,
                             ide_output,
                             DriverProvenance::LocalCargo {
@@ -93,38 +111,19 @@ pub fn resolve_all(
                             revision,
                             manifest,
                         } => {
-                            let checkout = {
-                                let _checkout = checkouts
-                                    .lock()
+                            let local_manifest = {
+                                let _checkout = checkouts.lock()
                                     .map_err(|_| "driver checkout lock failed".to_string())?;
-                                checkout_git(root, repository, revision, offline)?
+                                cargo_manifest(root, source, offline)?
+                                    .ok_or_else(|| "Git driver has no Cargo manifest".to_string())?
                             };
-                            let checkout = canonicalize(&checkout).map_err(|err| {
-                                format!(
-                                    "failed to canonicalize git checkout {}: {err}",
-                                    checkout.display()
-                                )
-                            })?;
-                            let local_manifest = checkout.join(manifest);
-                            let local_manifest =
-                                canonicalize(&local_manifest).map_err(|err| {
-                                    format!(
-                                        "failed to resolve git driver manifest {}: {err}",
-                                        local_manifest.display()
-                                    )
-                                })?;
-                            if !local_manifest.starts_with(&checkout) || !local_manifest.is_file() {
-                                return Err(format!(
-                                    "git driver manifest escapes its checkout: {}",
-                                    manifest.display()
-                                ));
-                            }
                             build_cargo_driver(
                                 root,
                                 plan,
                                 &local_manifest,
                                 sdk,
                                 release,
+                                offline,
                                 jobs,
                                 ide_output,
                                 DriverProvenance::GitCargo {
@@ -165,17 +164,39 @@ pub fn resolve_all(
     Ok(packages.into_iter().map(|(_, package)| package).collect())
 }
 
+pub fn cargo_command(
+    root: &Path,
+    plan: &BuildPlan,
+    manifest: &Path,
+    package_id: &str,
+    sdk: &KernelSdkArtifact,
+    action: &str,
+    release: bool,
+    offline: bool,
+) -> Command {
+    let mut command = cargo(root);
+    command.arg(action).arg("--manifest-path").arg(manifest)
+        .args(["-p", package_id, "--target"]).arg(&plan.drivers.target)
+        .args(build_std_args())
+        .env("CARGO_TARGET_DIR", cargo_target_dir(root, &plan.id, manifest))
+        .env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
+    if release { command.arg("--release"); }
+    if offline { command.arg("--offline"); }
+    command
+}
+
 fn build_cargo_driver(
     root: &Path,
     plan: &BuildPlan,
     manifest: &Path,
     sdk: &KernelSdkArtifact,
     release: bool,
+    offline: bool,
     jobs: usize,
     ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
     provenance: DriverProvenance,
 ) -> Result<DriverPackageArtifact, String> {
-    let package = package_metadata(manifest)?;
+    let package = package_metadata(manifest, offline)?;
     let driver_meta = package.metadata.get("rustos-driver").ok_or_else(|| {
         format!(
             "driver package `{}` is missing [package.metadata.rustos-driver]",
@@ -217,31 +238,10 @@ fn build_cargo_driver(
         ));
     }
 
-    let mut command = cargo(root);
-    command
-        .arg("build")
-        .args(["--manifest-path"])
-        .arg(manifest)
-        .args(["-p", &package.id, "--target"])
-        .arg(&plan.drivers.target)
-        .arg("--jobs")
-        .arg(jobs.to_string())
-        .args(build_std_args())
-        .args([
-            "--message-format",
-            "json-render-diagnostics",
-            "--color",
-            "always",
-        ])
-        .env(
-            "CARGO_TARGET_DIR",
-            cargo_target_dir(root, &plan.id, manifest),
-        )
-        .env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
-    configure(&mut command, root, plan, release, &target.name, &plan.drivers.target)?;
-    if release {
-        command.arg("--release");
-    }
+    let mut command = cargo_command(root, plan, manifest, &package.id, sdk, "build", release, offline);
+    command.arg("--jobs").arg(jobs.to_string())
+        .args(["--message-format", "json-render-diagnostics", "--color", "always"]);
+    configure(&mut command, &target.name, &plan.drivers.target)?;
     let binary = cargo_artifact(
         command,
         &package.id,
@@ -262,8 +262,9 @@ pub fn cargo_target_dir(root: &Path, platform: &str, manifest: &Path) -> PathBuf
         .join(format!("{:016x}", hasher.finish()))
 }
 
-fn package_metadata(manifest: &Path) -> Result<CargoPackage, String> {
-    let output = Command::new(var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+fn package_metadata(manifest: &Path, offline: bool) -> Result<CargoPackage, String> {
+    let mut command = Command::new(var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command
         .args([
             "metadata",
             "--format-version",
@@ -271,8 +272,9 @@ fn package_metadata(manifest: &Path) -> Result<CargoPackage, String> {
             "--no-deps",
             "--manifest-path",
         ])
-        .arg(manifest)
-        .output()
+        .arg(manifest);
+    if offline { command.arg("--offline"); }
+    let output = command.output()
         .map_err(|err| {
             format!(
                 "failed to run cargo metadata for {}: {err}",
@@ -308,8 +310,8 @@ fn package_metadata(manifest: &Path) -> Result<CargoPackage, String> {
         })
 }
 
-pub fn cargo_package_identity(manifest: &Path) -> Result<(String, String), String> {
-    let package = package_metadata(manifest)?;
+pub fn cargo_package_identity(manifest: &Path, offline: bool) -> Result<(String, String), String> {
+    let package = package_metadata(manifest, offline)?;
     Ok((package.id, package.name))
 }
 
@@ -367,13 +369,6 @@ fn resolve_files(
     })
 }
 
-fn find_pdb(binary: &Path) -> Option<PathBuf> {
-    let filename = binary.with_extension("pdb").file_name()?.to_owned();
-    let parent = binary.parent()?;
-    [parent.join(&filename), parent.join("deps").join(filename)]
-        .into_iter()
-        .find(|path| path.is_file())
-}
 
 pub fn cargo_artifact(
     mut command: Command,
@@ -404,14 +399,11 @@ pub fn cargo_artifact(
         .spawn()
         .map_err(|err| format!("failed to start {step}: {err}"))?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("failed to capture stdout for {step}"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| format!("failed to capture stderr for {step}"))?;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to capture output for {step}"));
+    };
 
     let stderr_thread = spawn(move || -> Vec<u8> {
         let mut reader = BufReader::new(stderr);
@@ -437,85 +429,95 @@ pub fn cargo_artifact(
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
 
-    loop {
-        line.clear();
+    let outcome = (|| -> Result<(), String> {
+        loop {
+            line.clear();
 
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|err| format!("failed to read cargo output for {step}: {err}"))?;
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|err| format!("failed to read cargo output for {step}: {err}"))?;
 
-        if read == 0 {
-            break;
-        }
+            if read == 0 {
+                break;
+            }
 
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
 
-        if trimmed.is_empty() {
-            continue;
-        }
+            if trimmed.is_empty() {
+                continue;
+            }
 
-        let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
-            println!("{trimmed}");
-            continue;
-        };
+            let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
+                println!("{trimmed}");
+                continue;
+            };
 
-        if matches!(
-            message["reason"].as_str(),
-            Some("compiler-artifact" | "build-script-executed")
-        ) {
-            observation.messages.push(message.clone());
-        }
+            if matches!(
+                message["reason"].as_str(),
+                Some("compiler-artifact" | "build-script-executed")
+            ) {
+                observation.messages.push(message.clone());
+            }
 
-        if let Some(rendered) = message
-            .get("message")
-            .and_then(|value| value.get("rendered"))
-            .and_then(Value::as_str)
-        {
-            print!("{rendered}");
-            let _ = io::stdout().flush();
-        }
-
-        if message.get("reason").and_then(Value::as_str) != Some("compiler-artifact")
-            || message.get("package_id").and_then(Value::as_str) != Some(package_id)
-            || message
-                .get("target")
-                .and_then(|target| target.get("name"))
+            if let Some(rendered) = message
+                .get("message")
+                .and_then(|value| value.get("rendered"))
                 .and_then(Value::as_str)
-                != Some(target_name)
-        {
-            continue;
+            {
+                print!("{rendered}");
+                let _ = io::stdout().flush();
+            }
+
+            if message.get("reason").and_then(Value::as_str) != Some("compiler-artifact")
+                || message.get("package_id").and_then(Value::as_str) != Some(package_id)
+                || message
+                    .get("target")
+                    .and_then(|target| target.get("name"))
+                    .and_then(Value::as_str)
+                    != Some(target_name)
+            {
+                continue;
+            }
+
+            let Some(path) = message
+                .get("filenames")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .find(|path| {
+                    if extension.is_empty() {
+                        path.file_name().and_then(|value| value.to_str()) == Some(target_name)
+                    } else {
+                        path.extension()
+                            .and_then(|value| value.to_str())
+                            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+                    }
+                })
+            else {
+                continue;
+            };
+
+            artifact = Some(path);
         }
 
-        let Some(path) = message
-            .get("filenames")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(PathBuf::from)
-            .find(|path| {
-                if extension.is_empty() {
-                    path.file_name().and_then(|value| value.to_str()) == Some(target_name)
-                } else {
-                    path.extension()
-                        .and_then(|value| value.to_str())
-                        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-                }
-            })
-        else {
-            continue;
-        };
-
-        artifact = Some(path);
+        Ok(())
+    })();
+    drop(reader);
+    if outcome.is_err() {
+        let _ = child.kill();
     }
-
-    let status = child
-        .wait()
-        .map_err(|err| format!("failed to wait for {step}: {err}"))?;
-
-    let stderr = stderr_thread
-        .join()
-        .map_err(|_| format!("stderr forwarding thread panicked during {step}"))?;
+    let waited = child.wait().map_err(|err| format!("failed to wait for {step}: {err}"));
+    if waited.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let joined = stderr_thread.join()
+        .map_err(|_| format!("stderr forwarding thread panicked during {step}"));
+    outcome?;
+    let status = waited?;
+    let stderr = joined?;
 
     if let Ok(mut observations) = ide_output.lock() {
         observations.push(observation);
@@ -534,6 +536,27 @@ pub fn cargo_artifact(
     })
 }
 
+fn verify_checkout(checkout: &Path, repository: &str, revision: &str) -> Result<(), String> {
+    let output = Command::new("git").arg("-C").arg(checkout)
+        .args(["rev-parse", "--verify", &format!("{revision}^{{commit}}")])
+        .output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(format!("cached driver revision cannot be resolved in {}", checkout.display()));
+    }
+    let head = Command::new("git").arg("-C").arg(checkout)
+        .args(["rev-parse", "--verify", "HEAD"]).output().map_err(|error| error.to_string())?;
+    let origin = Command::new("git").arg("-C").arg(checkout)
+        .args(["remote", "get-url", "origin"]).output().map_err(|error| error.to_string())?;
+    let clean = Command::new("git").arg("-C").arg(checkout)
+        .args(["diff", "--quiet", "HEAD", "--"]).status().map_err(|error| error.to_string())?;
+    if !head.status.success() || head.stdout != output.stdout || !origin.status.success()
+        || String::from_utf8_lossy(&origin.stdout).trim() != repository || !clean.success()
+    {
+        return Err(format!("cached driver checkout does not match {repository}@{revision}: {}", checkout.display()));
+    }
+    Ok(())
+}
+
 pub(super) fn checkout_git(
     root: &Path,
     repository: &str,
@@ -543,45 +566,56 @@ pub(super) fn checkout_git(
     let mut hasher = DefaultHasher::new();
     repository.hash(&mut hasher);
     let repository_key = format!("{:016x}", hasher.finish());
-    let revision_key: String = revision
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .collect();
-    let checkout = root
-        .join("target/rustos/sources/git")
-        .join(repository_key)
-        .join(revision_key);
-    if checkout.join(".git").exists() {
+    let revision_key = revision.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let parent = root.join("target/rustos/sources/git").join(repository_key);
+    let checkout = parent.join(revision_key);
+    if checkout.exists() {
+        verify_checkout(&checkout, repository, revision)?;
         return Ok(checkout);
     }
     if offline {
-        return Err(format!(
-            "git driver {repository}@{revision} is not cached and --offline was requested"
-        ));
+        return Err(format!("git driver {repository}@{revision} is not cached and --offline was requested"));
     }
-    let parent = checkout
-        .parent()
-        .expect("git checkout should have a parent");
-    create_dir_all(parent)
-        .map_err(|err| format!("failed to create git cache {}: {err}", parent.display()))?;
-    let status = Command::new("git")
-        .args(["clone", "--no-checkout", repository])
-        .arg(&checkout)
-        .status()
-        .map_err(|err| format!("failed to clone {repository}: {err}"))?;
-    if !status.success() {
-        return Err(format!("git clone failed for {repository} with {status}"));
+    create_dir_all(&parent).map_err(|error| error.to_string())?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?.as_nanos();
+    let staging = parent.join(format!("incoming-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&staging).map_err(|error| error.to_string())?;
+    let result = (|| -> Result<PathBuf, String> {
+        let status = Command::new("git").args(["clone", "--no-checkout", repository])
+            .arg(&staging).status().map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err(format!("git clone failed for {repository} with {status}; staging directory: {}", staging.display()));
+        }
+        let status = Command::new("git").arg("-C").arg(&staging)
+            .args(["checkout", "--detach", revision]).status().map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err(format!("git checkout failed for {repository}@{revision} with {status}; staging directory: {}", staging.display()));
+        }
+        verify_checkout(&staging, repository, revision)?;
+        if let Err(error) = std::fs::rename(&staging, &checkout) {
+            if checkout.is_dir() {
+                verify_checkout(&checkout, repository, revision)?;
+            } else {
+                return Err(format!("cannot publish checkout {}: {error}", staging.display()));
+            }
+        }
+        Ok(checkout)
+
+    })();
+    let cleanup = (|| -> Result<(), String> {
+        if staging.exists() {
+            let parent = canonicalize(&parent).map_err(|error| error.to_string())?;
+            let actual = canonicalize(&staging).map_err(|error| error.to_string())?;
+            if actual.parent() != Some(parent.as_path()) {
+                return Err(format!("staging directory moved outside its cache: {}", staging.display()));
+            }
+            std::fs::remove_dir_all(&staging).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = cleanup {
+        eprintln!("warning: cannot remove private Git staging directory {}: {error}", staging.display());
     }
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&checkout)
-        .args(["checkout", "--detach", revision])
-        .status()
-        .map_err(|err| format!("failed to check out {repository}@{revision}: {err}"))?;
-    if !status.success() {
-        return Err(format!(
-            "git checkout failed for {repository}@{revision} with {status}"
-        ));
-    }
-    Ok(checkout)
+    result
 }

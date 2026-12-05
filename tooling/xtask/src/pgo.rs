@@ -41,9 +41,6 @@ struct Capture {
 
 pub fn configure(
     command: &mut Command,
-    _root: &Path,
-    _plan: &BuildPlan,
-    _release: bool,
     component: &str,
     target: &Path,
 ) -> Result<bool, String> {
@@ -85,32 +82,30 @@ pub fn configure(
                 .to_string()
         })?;
     command.env("CFLAGS", cflags).env("AR", archiver);
-    if generate || profile.is_some() {
-        let mut flags = "-Clinker-plugin-lto\x1f-Clto=fat\x1f-Clink-arg=/opt:lldlto=3".to_string();
-        // Favor runtime savings over code size in both rustc and linker LTO.
-        flags.push_str(concat!(
-            "\x1f-Cllvm-args=-inline-savings-multiplier=16",
-            "\x1f-Clink-arg=/mllvm:-inline-savings-multiplier=16",
-        ));
-        if llvm_target.starts_with("aarch64") {
-            flags.push_str("\x1f--cfg\x1fportable_atomic_no_outline_atomics");
-        }
-        if generate {
-            flags.push_str("\x1f-Cprofile-generate=rustos.profraw\x1f-Zno-profiler-runtime\x1f-Cllvm-args=-instrprof-atomic-counter-update-all");
-        } else if let Some(path) = profile {
-            let path = canonicalize(&path)
-                .map_err(|error| format!("Cannot read PGO profile {}: {error}", path.display()))?;
-            if !path.is_file() {
-                return Err(format!("PGO profile is not a file: {}", path.display()));
-            }
-            flags.push_str(&format!(
-                "\x1f-Cprofile-use={}\x1f-Cllvm-args=-pgo-warn-missing-function",
-                path.display()
-            ));
-            print_status!("==> using PGO for {component}: {}", path.display());
-        }
-        command.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    let mut flags = "-Clinker-plugin-lto\x1f-Clto=fat\x1f-Clink-arg=/opt:lldlto=3".to_string();
+    // Favor runtime savings over code size in both rustc and linker LTO.
+    flags.push_str(concat!(
+        "\x1f-Cllvm-args=-inline-savings-multiplier=16",
+        "\x1f-Clink-arg=/mllvm:-inline-savings-multiplier=16",
+    ));
+    if llvm_target.starts_with("aarch64") {
+        flags.push_str("\x1f--cfg\x1fportable_atomic_no_outline_atomics");
     }
+    if generate {
+        flags.push_str("\x1f-Cprofile-generate=rustos.profraw\x1f-Zno-profiler-runtime\x1f-Cllvm-args=-instrprof-atomic-counter-update-all");
+    } else if let Some(path) = profile {
+        let path = canonicalize(&path)
+            .map_err(|error| format!("Cannot read PGO profile {}: {error}", path.display()))?;
+        if !path.is_file() {
+            return Err(format!("PGO profile is not a file: {}", path.display()));
+        }
+        flags.push_str(&format!(
+            "\x1f-Cprofile-use={}\x1f-Cllvm-args=-pgo-warn-missing-function",
+            path.display()
+        ));
+        print_status!("==> using PGO for {component}: {}", path.display());
+    }
+    command.env("CARGO_ENCODED_RUSTFLAGS", flags);
     if !kernel {
         command.args(["--features", "kernel_api/driver-pgo"]);
     }
@@ -456,8 +451,7 @@ pub fn execute(
                 }
             }
         }
-        candidates.sort_by_key(|(stamp, _)| *stamp);
-        candidates.pop().map(|(_, path)| path).ok_or_else(||
+        candidates.into_iter().max_by_key(|(stamp, _)| *stamp).map(|(_, path)| path).ok_or_else(||
             format!("No merged PGO profiles in {}. Run bench --pgo --merge first", parent.display()))?
     };
     let directory = if directory.is_absolute() {

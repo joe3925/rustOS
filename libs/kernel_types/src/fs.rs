@@ -1,19 +1,34 @@
 use kernel_macros;
-use alloc::vec;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
-use core::fmt::{Debug, Formatter};
-use core::iter::FusedIterator;
+use core::fmt::Formatter;
 use core::mem::take;
-use core::ops::{BitOr, Deref};
-use core::slice::Iter;
+use core::ops::BitOr;
 use crate::dma::{FromDevice, IoBuffer, ToDevice};
 use crate::error::KernelError;
 
 #[repr(C)]
 pub struct File {
-    _private: [u8; 0],
+    inner: core::ptr::NonNull<()>,
+    drop: unsafe extern "C" fn(core::ptr::NonNull<()>),
+}
+
+unsafe impl Send for File {}
+
+impl File {
+    pub unsafe fn from_raw(
+        inner: core::ptr::NonNull<()>,
+        drop: unsafe extern "C" fn(core::ptr::NonNull<()>),
+    ) -> Self {
+        Self { inner, drop }
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        unsafe { (self.drop)(self.inner) };
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -32,10 +47,9 @@ impl From<FileAttribute> for u8 {
         attribute as u8
     }
 }
-impl TryFrom<u8> for FileAttribute {
-    type Error = ();
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Ok(match value {
+impl From<u8> for FileAttribute {
+    fn from(value: u8) -> Self {
+        match value {
             0x01 => FileAttribute::ReadOnly,
             0x02 => FileAttribute::Hidden,
             0x04 => FileAttribute::System,
@@ -44,7 +58,7 @@ impl TryFrom<u8> for FileAttribute {
             0x10 => FileAttribute::Directory,
             0x20 => FileAttribute::Archive,
             _ => FileAttribute::Unknown,
-        })
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +109,18 @@ impl From<&[OpenFlags]> for OpenFlagsMask {
             mask = mask.with(f);
         }
         mask
+    }
+}
+
+impl<const N: usize> From<&[OpenFlags; N]> for OpenFlagsMask {
+    fn from(flags: &[OpenFlags; N]) -> Self {
+        Self::from(flags.as_slice())
+    }
+}
+
+impl From<&Vec<OpenFlags>> for OpenFlagsMask {
+    fn from(flags: &Vec<OpenFlags>) -> Self {
+        Self::from(flags.as_slice())
     }
 }
 
@@ -333,119 +359,23 @@ pub struct Span {
     pub end: usize,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-#[repr(C)]
-pub struct Components64 {
-    buf: Vec<Span>,
-}
-
-impl Components64 {
-    pub const fn new() -> Self {
-        Self { buf: Vec::new() }
-    }
-
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    pub fn as_slice(&self) -> &[Span] {
-        self.buf.as_slice()
-    }
-
-    fn clear_(&mut self) {
-        self.buf.clear();
-    }
-
-    fn last_(&self) -> Option<Span> {
-        self.buf.last().copied()
-    }
-
-    fn push_(&mut self, span: Span) {
-        if self.buf.len() >= 64 {
-            panic!("Path has more than 64 components");
-        }
-
-        self.buf.push(span);
-    }
-
-    fn pop_(&mut self) -> Option<Span> {
-        self.buf.pop()
-    }
-}
-
-impl Default for Components64 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Deref for Components64 {
-    type Target = [Span];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
-
-impl Debug for Components64 {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.buf.iter()).finish()
-    }
-}
-
-impl<'a> IntoIterator for &'a Components64 {
-    type Item = &'a Span;
-    type IntoIter = Iter<'a, Span>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.buf.iter()
-    }
-}
-
-pub struct Components64IntoIter {
-    inner: vec::IntoIter<Span>,
-}
-
-impl Iterator for Components64IntoIter {
-    type Item = Span;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl ExactSizeIterator for Components64IntoIter {}
-
-impl FusedIterator for Components64IntoIter {}
-
-impl IntoIterator for Components64 {
-    type Item = Span;
-    type IntoIter = Components64IntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        Components64IntoIter {
-            inner: self.buf.into_iter(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(C)]
 pub struct Path {
-    pub symlink: Option<char>,
-    pub components: Components64,
+    symlink: Option<char>,
+    components: Vec<Span>,
     raw: String,
 }
 
 impl Path {
+    pub fn symlink(&self) -> Option<char> {
+        self.symlink
+    }
+
+    pub fn components(&self) -> &[Span] {
+        &self.components
+    }
+
     pub fn from_symlink(d: char) -> Self {
         if !d.is_ascii_alphabetic() {
             panic!("Invalid symlink {}", d);
@@ -459,30 +389,49 @@ impl Path {
     }
 
     pub fn from_string_owned(raw: String) -> Self {
-        let bytes = raw.as_bytes();
-
-        let symlink =
-            if bytes.len() >= 2 && bytes[1] == b':' && (bytes[0] as char).is_ascii_alphabetic() {
-                Some(bytes[0] as char)
+        let mut bytes = raw.into_bytes();
+        let symlink = (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
+            .then(|| bytes[0] as char);
+        let mut read = if symlink.is_some() { 2 } else { 0 };
+        let mut write = read;
+        let mut components = Vec::new();
+        if symlink.is_some() {
+            if bytes.len() == 2 {
+                bytes.push(b'/');
+                read = 3;
+            } else if matches!(bytes[read], b'/' | b'\\') {
+                read += 1;
             } else {
-                None
-            };
-
-        let body = if symlink.is_some() {
-            &raw[2..]
-        } else {
-            raw.as_str()
-        };
-
-        let mut out = Self::empty_with_symlink(symlink);
-
-        for comp in body.split(['\\', '/']) {
-            if !comp.is_empty() {
-                out.push_in_place(comp);
+                bytes.insert(read, b'/');
+                read += 1;
             }
+            bytes[write] = b'/';
+            write += 1;
         }
-
-        out
+        while read < bytes.len() {
+            if matches!(bytes[read], b'/' | b'\\') {
+                read += 1;
+                continue;
+            }
+            let start = read;
+            while read < bytes.len() && !matches!(bytes[read], b'/' | b'\\') {
+                read += 1;
+            }
+            if !components.is_empty() {
+                bytes[write] = b'/';
+                write += 1;
+            }
+            let length = read - start;
+            bytes.copy_within(start..read, write);
+            components.push(Span { start: write, end: write + length });
+            write += length;
+        }
+        bytes.truncate(write);
+        Self {
+            symlink,
+            components,
+            raw: String::from_utf8(bytes).expect("path normalization preserves UTF-8"),
+        }
     }
 
     pub fn parse(raw: &str, base: Option<&Self>) -> Self {
@@ -554,12 +503,12 @@ impl Path {
     }
 
     pub fn pop(&mut self) -> Option<String> {
-        let span = self.components.pop_()?;
+        let span = self.components.pop()?;
         let component = self.span_str(span).to_string();
 
         let new_len = self
             .components
-            .last_()
+            .last().copied()
             .map_or_else(|| self.prefix_len(), |last| last.end);
 
         self.raw.truncate(new_len);
@@ -578,7 +527,7 @@ impl Path {
     }
 
     pub fn file_name(&self) -> Option<&str> {
-        self.components.last_().map(|span| self.span_str(span))
+        self.components.last().copied().map(|span| self.span_str(span))
     }
 
     pub fn with_symlink(mut self, symlink: Option<char>) -> Self {
@@ -594,7 +543,7 @@ impl Path {
         let old_raw = take(&mut self.raw);
         let old_components = take(&mut self.components);
 
-        let mut kept = Components64::new();
+        let mut kept = Vec::new();
 
         for span in old_components {
             self.validate_span(&old_raw, span, "normalize");
@@ -604,24 +553,20 @@ impl Path {
             match component {
                 "." => {}
                 ".." => {
-                    kept.pop_();
+                    kept.pop();
                 }
                 _ => {
-                    kept.push_(span);
+                    kept.push(span);
                 }
             }
         }
 
-        self.components.clear_();
+        self.components.clear();
         self.write_prefix();
 
         for span in kept {
             self.push_in_place(&old_raw[span.start..span.end]);
         }
-    }
-
-    pub fn to_string(&self) -> String {
-        self.raw.clone()
     }
 
     pub fn as_str(&self) -> &str {
@@ -644,7 +589,7 @@ impl Path {
     fn empty_with_symlink(symlink: Option<char>) -> Self {
         let mut path = Self {
             symlink,
-            components: Components64::new(),
+            components: Vec::new(),
             raw: String::new(),
         };
 
@@ -673,17 +618,17 @@ impl Path {
         self.raw.push_str(comp);
         let end = self.raw.len();
 
-        self.components.push_(Span { start, end });
+        self.components.push(Span { start, end });
     }
 
     fn pop_in_place(&mut self) -> bool {
-        if self.components.pop_().is_none() {
+        if self.components.pop().is_none() {
             return false;
         }
 
         let new_len = self
             .components
-            .last_()
+            .last().copied()
             .map_or_else(|| self.prefix_len(), |last| last.end);
 
         self.raw.truncate(new_len);
@@ -717,5 +662,17 @@ impl Path {
                 raw
             );
         }
+    }
+}
+
+impl fmt::Display for Path {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for Path {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }

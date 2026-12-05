@@ -230,7 +230,7 @@ fn kernel_pe_info() -> PeInfo {
     PeInfo {
         is_64: true,
         is_dll: false,
-        machine: 0x8664,
+        machine: if cfg!(target_arch = "aarch64") { 0xaa64 } else { 0x8664 },
         characteristics: 0,
         time_date_stamp: 0,
         optional_magic: 0x20b,
@@ -624,6 +624,9 @@ extern "C" fn kernel_tls_self_test_worker(_ctx: usize) {
 }
 
 pub fn test_kernel_tls_runtime() {
+    assert!(TLS_SELF_TEST_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok(),
+        "kernel TLS self-test is already running");
+    TLS_SELF_TEST_RESULT.store(TLS_SELF_TEST_PENDING, Ordering::Release);
     let current = scheduler()
         .get_current_task(current_cpu_id())
         .expect("kernel TLS self-test requires a scheduled task");
@@ -657,11 +660,9 @@ pub fn test_kernel_tls_runtime() {
         0,
     ));
 
-    let mut completed = false;
     while TLS_SELF_TEST_RESULT.load(Ordering::Acquire) == TLS_SELF_TEST_PENDING {
         yield_now();
     }
-    completed = true;
 
     let current_snapshot = unsafe { tls_test_snapshot() };
     unsafe {
@@ -670,7 +671,6 @@ pub fn test_kernel_tls_runtime() {
     let worker_result = TLS_SELF_TEST_RESULT.load(Ordering::Acquire);
     TLS_SELF_TEST_BUSY.store(false, Ordering::Release);
 
-    assert!(completed, "kernel TLS self-test worker did not complete");
     assert!(
         worker_result == TLS_SELF_TEST_PASS,
         "kernel TLS self-test worker failed with state {}",

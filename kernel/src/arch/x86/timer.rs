@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use crate::platform::TimerPlatform;
 use crate::structs::per_cpu_vec::PerCpuVec;
-use super::cpu::{get_cycles, wait_cycle, wait_cycle_idle};
+use super::cpu::{get_cycles, wait_cycle};
 use super::drivers::timer_driver::{PER_CORE_SWITCHES, TIMER, TIMER_TIME_SCHED};
 use super::interrupts::apic::local::{APICOffset, LAPIC};
 use super::platform::X86Platform;
@@ -20,32 +20,9 @@ pub(crate) static APIC_TICKS_PER_NS: PerCpuVec<AtomicU64> = PerCpuVec::new();
 pub(crate) const TIMER_FREQ: u64 = 300;
 
 pub fn wait_duration(d: Duration) {
-    let tsc_hz = TSC_HZ.load(Ordering::SeqCst);
-    if tsc_hz == 0 {
-        panic!("TSC not calibrated");
-    }
-
-    let nanos = d.as_nanos();
-    let hz = tsc_hz as u128;
-
-    let target_delta = nanos.saturating_mul(hz).saturating_add(999_999_999) / 1_000_000_000;
-
-    wait_cycle(target_delta);
+    wait_cycle(duration_to_tsc_cycles(d));
 }
 
-pub fn wait_duration_idle(d: Duration) {
-    let tsc_hz = TSC_HZ.load(Ordering::SeqCst);
-    if tsc_hz == 0 {
-        panic!("TSC not calibrated");
-    }
-
-    let nanos = d.as_nanos();
-    let hz = tsc_hz as u128;
-
-    let target_delta = nanos.saturating_mul(hz).saturating_add(999_999_999) / 1_000_000_000;
-
-    wait_cycle_idle(target_delta);
-}
 pub(crate) fn duration_to_tsc_cycles(d: Duration) -> u128 {
     let tsc_hz = TSC_HZ.load(Ordering::SeqCst);
     if tsc_hz == 0 {

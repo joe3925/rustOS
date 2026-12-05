@@ -3,7 +3,6 @@ use kernel_abi::layout::boot_virtual_layout;
 use std::io;
 use std::env::{split_paths, var, var_os};
 use std::error::Error;
-use std::fs::read_dir;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -27,7 +26,7 @@ fn mimalloc_target(arch: &str) -> Result<MimallocTarget, Box<dyn Error>> {
 fn compile_mimalloc(
     manifest_dir: &Path,
     arch: &str,
-    out_dir: &PathBuf,
+    out_dir: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let workspace_dir = manifest_dir
         .parent()
@@ -95,7 +94,7 @@ fn compile_mimalloc(
 
 fn archive_msvc_static_library(
     objects: &[PathBuf],
-    lib_out: &PathBuf,
+    lib_out: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let attempts = [MsvcLibTool::LlvmLib, MsvcLibTool::LldLink];
     let mut errors = Vec::new();
@@ -128,7 +127,7 @@ impl MsvcLibTool {
     fn archive(
         self,
         objects: &[PathBuf],
-        lib_out: &PathBuf,
+        lib_out: &Path,
     ) -> Result<ExitStatus, io::Error> {
         let mut command = tool_command(self.name());
 
@@ -187,18 +186,15 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 
     let sysroot = String::from_utf8_lossy(&output.stdout);
     let rustlib = PathBuf::from(sysroot.trim()).join("lib").join("rustlib");
-    let entries = read_dir(rustlib).ok()?;
-
-    for entry in entries.flatten() {
-        let bin = entry.path().join("bin");
-        let gcc_ld = bin.join("gcc-ld").join(name);
-        if gcc_ld.is_file() {
-            return Some(gcc_ld);
-        }
-
-        let direct = bin.join(name);
-        if direct.is_file() {
-            return Some(direct);
+    let host = var("HOST").ok()?;
+    let bin = rustlib.join(host).join("bin");
+    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    for directory in [bin.join("gcc-ld"), bin] {
+        for filename in [name, executable.as_str()] {
+            let candidate = directory.join(filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
 
@@ -208,9 +204,11 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 fn find_tool_in_path(name: &str) -> Option<PathBuf> {
     let path = var_os("PATH")?;
     for dir in split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+        for filename in [name.to_string(), format!("{name}{}", std::env::consts::EXE_SUFFIX)] {
+            let candidate = dir.join(filename);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
 

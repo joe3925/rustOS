@@ -62,7 +62,7 @@
     "allow_concurrent_runs": false,
   },
   {
-    "label": "run aarch64 Q35 (TCG)",
+    "label": "run aarch64 virt (TCG)",
     "command": "cargo",
     "args": [
       "run",
@@ -81,7 +81,7 @@
     "allow_concurrent_runs": false,
   },
   {
-    "label": "run aarch64 Q35 (hvf)",
+    "label": "run aarch64 virt (hvf)",
     "command": "cargo",
     "args": [
       "run",

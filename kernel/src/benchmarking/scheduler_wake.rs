@@ -19,7 +19,7 @@ use crate::scheduling::state::SchedState;
 use crate::scheduling::task::{Task, TaskHandle};
 use crate::structs::per_cpu::percpu_by_id;
 use crate::structs::stopwatch::Stopwatch;
-use kernel_executor::runtime::runtime::{TaskOutcome, spawn_join_owned};
+use kernel_executor::runtime::runtime::{TaskOutcome, spawn};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
@@ -128,7 +128,7 @@ extern "C" fn older_thread(context: usize) {
     run.older_exited.store(true, Ordering::Release);
 }
 
-pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         let cpus = processor_count();
         let targets: Vec<_> = (0..cpus).map(|cpu| {
@@ -203,7 +203,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 let join = if mode == 0 { None } else {
                     let run = run.clone();
                     let irq = binding.handle;
-                    Some(spawn_join_owned::<KernelExecutorPlatform, _, _>(async move {
+                    Some(spawn::<KernelExecutorPlatform, _, _>(async move {
                         let mut future = pin!(irq_wait_future(&irq));
                         let mut registered = false;
                         let result = poll_fn(|cx| {
@@ -303,8 +303,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                     values.sort_unstable();
                     for (name, value) in [
                         ("p50", values[values.len() / 2]),
-                        ("p95", values[(values.len() * 95).div_ceil(100) - 1]),
-                        ("p99", values[(values.len() * 99).div_ceil(100) - 1]),
+                        ("p95", crate::benchmarking::nearest_rank(&values, 95)),
+                        ("p99", crate::benchmarking::nearest_rank(&values, 99)),
                     ] {
                         bench_measure(handle, format!("{group}_{metric}_{name}_ns"), value as f64, BenchMetricUnit::Nanoseconds, BenchMetricDirection::LowerIsBetter);
                     }

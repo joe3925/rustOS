@@ -1,18 +1,15 @@
 #![no_std]
 #![no_main]
 
-use alloc::format;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::marker::PhantomData;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel_api::{
-    GLOBAL_CTRL_LINK, IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC,
-    IOCTL_MOUNTMGR_UNMOUNT, error, println, request_handler,
-};
 use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, open_public_protocol};
 use kernel_api::error::{
     DriverErrorKind, ErrorKind, FileErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
@@ -24,17 +21,21 @@ use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
 use kernel_api::kernel_types::pnp::DeviceEvent;
 use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
 use kernel_api::kernel_types::request::IoctlData;
+use kernel_api::pnp::io::{resolve_target, send_down_stack};
 use kernel_api::pnp::{
     DriverStep, pnp_add_class_listener, pnp_create_control_device_and_link,
     pnp_create_device_symlink_top, pnp_create_symlink, pnp_remove_symlink,
     pnp_set_preferred_function_driver,
 };
-use kernel_api::pnp::io::{resolve_target, send_down_stack};
 use kernel_api::reg::{create_key, get_value, set_value, switch_to_vfs_async};
 use kernel_api::request::{DeviceControl, Fs, FsOpen, FsPayload};
 use kernel_api::runtime::spawn_detached;
 use kernel_api::status::Data;
 use kernel_api::util::panic_common;
+use kernel_api::{
+    GLOBAL_CTRL_LINK, IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC, error,
+    println, request_handler,
+};
 use spin::RwLock;
 
 extern crate alloc;
@@ -82,12 +83,7 @@ impl DeviceControlHandler for MountMgrControl {
                 assign_all_labels().await;
                 Ok(DriverStep::Complete)
             }
-            IOCTL_MOUNTMGR_UNMOUNT => Err(error::error(
-                DriverErrorKind::NotImplemented,
-            )),
-            _ => Err(error::error(
-                DriverErrorKind::NotImplemented,
-            )),
+            _ => Err(error::error(DriverErrorKind::NotImplemented)),
         }
     }
 }
@@ -106,9 +102,7 @@ extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &A
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn DriverEntry(
-    _driver: &Arc<DriverObject>,
-) -> Result<(), KernelError> {
+pub extern "C" fn DriverEntry(_driver: &Arc<DriverObject>) -> Result<(), KernelError> {
     let mut init = DeviceInit::new();
     init.ops.register::<DeviceControlOp, MountMgrControl>();
     let control = pnp_create_control_device_and_link(
@@ -159,6 +153,14 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
         ));
     }
 
+    pnp_set_preferred_function_driver(&node.instance_path, &driver_name)
+        .await
+        .with_context(|| {
+            format!(
+                "recording preferred function driver for `{}`",
+                node.instance_path
+            )
+        })?;
     pnp_create_device_symlink_top(node.instance_path.clone(), stable_link.clone()).map_err(
         |error| {
             error_with_message(
@@ -175,14 +177,6 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
         assigned_label: None,
     };
     MOUNTED.write().insert(node.instance_path.clone(), mounted);
-    pnp_set_preferred_function_driver(&node.instance_path, &driver_name)
-        .await
-        .with_context(|| {
-            format!(
-                "recording preferred function driver for `{}`",
-                node.instance_path
-            )
-        })?;
 
     if VFS_ACTIVE.load(Ordering::Acquire) {
         assign_label(&node.instance_path, false).await?;
@@ -395,12 +389,13 @@ fn publish_label(label: &str, stable_id: &str, stable_link: &str) -> Result<(), 
             format_args!("publishing symlink `{plain}` failed: {error:?}"),
         )
     })?;
-    pnp_create_symlink(colon.clone(), stable_link.to_string()).map_err(|error| {
-        error_with_message(
+    if let Err(cause) = pnp_create_symlink(colon.clone(), stable_link.to_string()) {
+        remove_symlink_if_present(plain)?;
+        return Err(error_with_message(
             DriverErrorKind::DeviceError,
-            format_args!("publishing symlink `{colon}` failed: {error:?}"),
-        )
-    })?;
+            format_args!("publishing symlink `{colon}` failed: {cause:?}"),
+        ));
+    }
     PUBLISHED_LABELS
         .write()
         .insert(label.to_string(), stable_id.to_string());
@@ -424,13 +419,15 @@ fn status_blob() -> Vec<u8> {
         if !output.is_empty() {
             output.push('\n');
         }
-        output.push_str(&format!(
+        write!(
+            output,
             "{};{};{};{}",
             volume.instance_path,
             volume.stable_id,
             volume.filesystem_driver_name,
             volume.assigned_label.as_deref().unwrap_or("")
-        ));
+        )
+        .expect("formatting mount status failed");
     }
     output.into_bytes()
 }

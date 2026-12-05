@@ -81,7 +81,7 @@ impl GicV3 {
         isb(SY);
     }
 
-    pub(super) fn init_current_cpu(&self) {
+    pub(crate) fn init_current_cpu(&self) {
         let frame = self.current_redistributor();
         unsafe {
             let waker = (frame + 0x14) as *mut u32;
@@ -126,7 +126,7 @@ impl GicV3 {
             );
         }
     }
-    pub(super) fn acknowledge(&self) -> Option<InterruptToken> {
+    pub(crate) fn acknowledge(&self) -> Option<InterruptToken> {
         let raw = unsafe { read_icc_iar1_el1() };
         let intid = raw & 0x00ff_ffff;
 
@@ -143,13 +143,13 @@ impl GicV3 {
         Some(InterruptToken { raw, interrupt_id })
     }
 
-    pub(super) fn end_interrupt(&self, token: InterruptToken) {
+    pub(crate) fn end_interrupt(&self, token: InterruptToken) {
         unsafe { write_icc_eoir1_el1(token.raw) };
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe { isb(SY) };
     }
 
-    pub(super) fn send_ipi(&self, target: PlatformCpuId, vector: u8) -> bool {
+    pub(crate) fn send_ipi(&self, target: PlatformCpuId, vector: u8) -> bool {
         if vector >= 16 {
             return false;
         }
@@ -177,7 +177,7 @@ impl GicV3 {
         true
     }
 
-    pub(super) fn broadcast_ipi(&self, vector: u8) {
+    pub(crate) fn broadcast_ipi(&self, vector: u8) {
         if vector < 16 {
             unsafe { write_icc_sgi1r_el1((vector as u64) << 24 | 1 << 40) };
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
@@ -185,7 +185,7 @@ impl GicV3 {
         }
     }
 
-    pub(super) fn unmask_spi(&self, intid: u32, target: PlatformCpuId) -> bool {
+    pub(crate) fn unmask_spi(&self, intid: u32, target: PlatformCpuId) -> bool {
         assert!((SPI_START..=SPI_END).contains(&intid));
         let Some(route) = route_affinity(target) else {
             return false;
@@ -200,7 +200,7 @@ impl GicV3 {
         true
     }
 
-    pub(super) fn mask_spi(&self, intid: u32) {
+    pub(crate) fn mask_spi(&self, intid: u32) {
         assert!((SPI_START..=SPI_END).contains(&intid));
         let _lock = self.distributor_lock.lock();
         unsafe {
@@ -210,7 +210,7 @@ impl GicV3 {
         dsb(SY);
     }
 
-    pub(super) fn bind_msi(
+    pub(crate) fn bind_msi(
         &self,
         request: &MsiBindingRequest,
         vector: u8,
@@ -227,7 +227,7 @@ impl GicV3 {
         Some(binding.message)
     }
 
-    pub(super) fn unbind_msi(&self, vector: u8) {
+    pub(crate) fn unbind_msi(&self, vector: u8) {
         if let Some(msi) = &self.msi {
             if let Some(intid) = msi.spi_for_vector(vector) {
                 self.mask_spi(intid);

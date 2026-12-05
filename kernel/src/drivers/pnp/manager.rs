@@ -1,4 +1,5 @@
 use alloc::{format, vec};
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -8,7 +9,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::println;
 use crate::drivers::pnp::device::DevNodeExt;
 use crate::error::error_with_message;
-use crate::executable::program::PROGRAM_MANAGER;
+use crate::executable::program::{PROGRAM_MANAGER, Program};
 use crate::object_manager::manager::{OBJECT_MANAGER, ObjRef, Object, ObjectPayload};
 use crate::registry::reg::{create_key, get_key, get_value, list_keys, set_value};
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
@@ -73,8 +74,9 @@ fn ordered_services(mut items: Vec<FilterItem>) -> Vec<String> {
 fn device_link_path(path: &str) -> String {
     let trimmed = path.trim_start_matches(['\\', '/']);
     let relative = trimmed
-        .strip_prefix("GLOBAL\\")
-        .or_else(|| trimmed.strip_prefix("global\\"))
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("GLOBAL\\"))
+        .map(|_| &trimmed[7..])
         .or_else(|| {
             trimmed
                 .get(..14)
@@ -85,7 +87,7 @@ fn device_link_path(path: &str) -> String {
     format!("\\Links\\Devices\\{}", relative)
 }
 
-fn device_link_path_if_public(path: &str) -> String {
+fn device_link_path_if_public(path: &str) -> Cow<'_, str> {
     let trimmed = path.trim_start_matches(['\\', '/']);
     if trimmed
         .get(..7)
@@ -94,9 +96,9 @@ fn device_link_path_if_public(path: &str) -> String {
             .get(..14)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Links\\Devices\\"))
     {
-        device_link_path(path)
+        Cow::Owned(device_link_path(path))
     } else {
-        path.to_string()
+        Cow::Borrowed(path)
     }
 }
 
@@ -109,7 +111,7 @@ pub struct ClassListener {
 
 pub struct PnpManager {
     hw: RwLock<Arc<HwIndex>>,
-    drivers: RwLock<BTreeMap<String, Arc<DriverObject>>>,
+    drivers: async_lock::Mutex<BTreeMap<String, Arc<DriverObject>>>,
     dev_root: Arc<DevNode>,
     class_listeners: Mutex<BTreeMap<u64, ClassListener>>,
     next_listener_id: AtomicU64,
@@ -122,7 +124,7 @@ impl PnpManager {
     pub fn new() -> Self {
         Self {
             hw: RwLock::new(Arc::new(HwIndex::new())),
-            drivers: RwLock::new(BTreeMap::new()),
+            drivers: async_lock::Mutex::new(BTreeMap::new()),
             dev_root: DevNode::new_root(),
             class_listeners: Mutex::new(BTreeMap::new()),
             next_listener_id: AtomicU64::new(0),
@@ -301,11 +303,19 @@ impl PnpManager {
         class: Option<String>,
         init: DeviceInit,
     ) -> (Arc<DevNode>, Arc<DeviceObject>) {
+        let mut children = parent.children.write();
+        if let Some(existing) = children.iter().find(|child| child.instance_path == instance_path) {
+            if let Some(pdo) = existing.get_pdo() {
+                return (existing.clone(), pdo);
+            }
+        }
         let dev_node = DevNode::new_child(name, instance_path, ids, class, parent);
         let pdo = DeviceObject::new(init);
         pdo.attach_devnode(&dev_node);
 
         dev_node.set_pdo(pdo.clone());
+        children.push(dev_node.clone());
+        drop(children);
 
         let base = format!("\\Device\\{}", dev_node.instance_path);
         let _ = OBJECT_MANAGER.mkdir_p("\\Device");
@@ -414,19 +424,7 @@ impl PnpManager {
 
         for candidate in candidates {
             let driver = self.ensure_loaded(&candidate.pkg).await?;
-            self.ensure_driver_entry(&driver)?;
-            let callback = *driver.evt_probe_device.read();
-            let outcome = match callback {
-                Some(callback) => {
-                    let context = ProbeContext {
-                        devnode: dn.clone(),
-                        lower_target: target.clone(),
-                        generation: target.generation(),
-                    };
-                    callback(&driver, &context).await
-                }
-                None => ProbeOutcome::Match,
-            };
+            let outcome = self.probe_driver(&driver, dn, &target).await;
             match outcome {
                 ProbeOutcome::Match => return Ok(Some(candidate.pkg)),
                 ProbeOutcome::NoMatch => continue,
@@ -438,20 +436,10 @@ impl PnpManager {
             return Ok(None);
         };
         let driver = self.ensure_loaded(&package).await?;
-        self.ensure_driver_entry(&driver)?;
-        let context = ProbeContext {
-            devnode: dn.clone(),
-            lower_target: target,
-            generation: dn.get_pdo().map_or(0, |pdo| pdo.generation()),
-        };
-        let callback = *driver.evt_probe_device.read();
-        match callback {
-            Some(callback) => match callback(&driver, &context).await {
-                ProbeOutcome::Match => Ok(Some(package)),
-                ProbeOutcome::NoMatch => Ok(None),
-                ProbeOutcome::Error(error) => Err(error),
-            },
-            None => Ok(Some(package)),
+        match self.probe_driver(&driver, dn, &target).await {
+            ProbeOutcome::Match => Ok(Some(package)),
+            ProbeOutcome::NoMatch => Ok(None),
+            ProbeOutcome::Error(error) => Err(error),
         }
     }
     fn binding_key(instance_path: &str) -> String {
@@ -553,40 +541,7 @@ impl PnpManager {
             return Ok(Some(pkg.clone()));
         }
 
-        let svc_key = format!("SYSTEM/CurrentControlSet/Services/{svc}");
-
-        let image = match get_value(&svc_key, "ImagePath").await {
-            Some(Data::Str(s)) => Path::from_string(&s),
-            _ => return Ok(None),
-        };
-
-        let toml_path = match get_value(&svc_key, "TomlPath").await {
-            Some(Data::Str(s)) => s,
-            _ => return Ok(None),
-        };
-
-        let start = match get_value(&svc_key, "Start").await {
-            Some(Data::U32(v)) => match v {
-                0 => BootType::Boot,
-                1 => BootType::Demand,
-                2 => BootType::Disabled,
-                _ => BootType::Demand,
-            },
-            _ => BootType::Demand,
-        };
-        let role = match get_value(&svc_key, "Role").await {
-            Some(Data::U32(1)) => DriverRole::Function,
-            _ => return Ok(None),
-        };
-
-        Ok(Some(Arc::new(DriverPackage {
-            name: svc.clone(),
-            image_path: image,
-            toml_path,
-            start,
-            role,
-            hwids: Vec::new(),
-        })))
+        Ok(self.pkg_by_service(&svc).await.filter(|package| package.role == DriverRole::Function))
     }
 
     async fn resolve_filters(
@@ -705,9 +660,9 @@ impl PnpManager {
                 0 => BootType::Boot,
                 1 => BootType::Demand,
                 2 => BootType::Disabled,
-                _ => BootType::Demand,
+                _ => return None,
             },
-            _ => BootType::Demand,
+            _ => return None,
         };
         let role = match get_value(&key, "Role").await {
             Some(Data::U32(0)) => DriverRole::Service,
@@ -746,6 +701,7 @@ impl PnpManager {
         if let Some((_, rva)) = m.exports.iter().find(|(s, _)| s == "DriverEntry") {
             let entry: unsafe extern "C" fn(&Arc<DriverObject>) -> Result<(), KernelError> =
                 unsafe { transmute((m.image_base.as_u64() + *rva as u64) as *const ()) };
+            drop(m);
             match unsafe { entry(drv) } {
                 Ok(()) => {
                     rt.set_state(DriverState::Started);
@@ -1112,7 +1068,7 @@ impl PnpManager {
         &self,
         pkg: &Arc<DriverPackage>,
     ) -> Result<Arc<DriverObject>, KernelError> {
-        let mut map = self.drivers.write();
+        let mut map = self.drivers.lock().await;
 
         if let Some(d) = map.get(&pkg.name).cloned() {
             return Ok(d);
@@ -1120,8 +1076,7 @@ impl PnpManager {
 
         let module = {
             let pm = PROGRAM_MANAGER.get(0).expect("Kernel terminated").clone();
-            let mut prog = pm.write();
-            prog.load_module(pkg.image_path.clone())
+            Program::load_module_for(&pm, pkg.image_path.clone(), Vec::new())
                 .await
                 .map_err(|load_error| {
                     error_with_message(
@@ -1237,32 +1192,13 @@ impl PnpManager {
     }
 
     pub fn resolve_targetio_from_symlink_ref(&self, p: &str) -> Option<IoTarget> {
-        enum ResolvePath<'a> {
-            Borrowed(&'a str),
-            Owned(String),
-        }
-
-        impl ResolvePath<'_> {
-            fn as_str(&self) -> &str {
-                match self {
-                    Self::Borrowed(p) => p,
-                    Self::Owned(p) => p.as_str(),
-                }
-            }
-        }
-
-        let public_path = device_link_path_if_public(p);
-        let mut p = if public_path == p {
-            ResolvePath::Borrowed(p)
-        } else {
-            ResolvePath::Owned(public_path)
-        };
+        let mut p = device_link_path_if_public(p);
         for _ in 0..32 {
-            let o = OBJECT_MANAGER.open(p.as_str()).ok()?;
+            let o = OBJECT_MANAGER.open(p.as_ref()).ok()?;
             match &o.payload {
                 ObjectPayload::Device(d) => return Some(d.clone()),
                 ObjectPayload::Directory(_) => {
-                    p = ResolvePath::Owned(format!("{}\\Top", p.as_str()));
+                    p = Cow::Owned(format!("{}\\Top", p.as_ref()));
                 }
                 ObjectPayload::Symlink(_) => return None,
                 _ => return None,
@@ -1340,32 +1276,16 @@ impl PnpManager {
                 DevNodeState::Empty => 0,
             }
         }
-        fn make_indent(depth: usize) -> String {
-            let mut s = String::new();
-            for _ in 0..depth {
-                s.push_str("  ");
-            }
-            s
-        }
         fn print_node_line(dn: &Arc<DevNode>, depth: usize) {
-            let indent = make_indent(depth);
+            let indent = "  ".repeat(depth);
             let state = dn.get_state();
             let class = dn.class.as_deref().unwrap_or("-");
             let hwid = dn.ids.hardware.first().map(|s| s.as_str()).unwrap_or("-");
             println!(
-                "{}{}  [{}]  class={}  inst={}  hwid={}",
+                "{}{}  [{:?}]  class={}  inst={}  hwid={}",
                 indent,
                 dn.name,
-                match state {
-                    DevNodeState::Empty => "Empty",
-                    DevNodeState::Initialized => "Initialized",
-                    DevNodeState::DriversBound => "DriversBound",
-                    DevNodeState::Started => "Started",
-                    DevNodeState::Stopped => "Stopped",
-                    DevNodeState::SurpriseRemoved => "SurpriseRemoved",
-                    DevNodeState::Deleted => "Deleted",
-                    DevNodeState::Faulted => "Faulted",
-                },
+                state,
                 class,
                 dn.instance_path,
                 hwid
@@ -1382,12 +1302,12 @@ impl PnpManager {
                     parts.push("upper");
                 }
                 if !parts.is_empty() {
-                    let sub = make_indent(depth + 1);
+                    let sub = "  ".repeat(depth + 1);
                     println!("{}stack: {}", sub, parts.join("/"));
                 }
             }
         }
-        fn print_subtree(me: &PnpManager, dn: &Arc<DevNode>, depth: usize) {
+        fn print_subtree(dn: &Arc<DevNode>, depth: usize) {
             print_node_line(dn, depth);
             let mut kids = {
                 let g = dn.children.read();
@@ -1399,11 +1319,11 @@ impl PnpManager {
                     .then_with(|| a.name.cmp(&b.name))
             });
             for ch in kids {
-                print_subtree(me, &ch, depth + 1);
+                print_subtree(&ch, depth + 1);
             }
         }
         let root = self.root();
-        print_subtree(self, &root, 0);
+        print_subtree(&root, 0);
     }
 
     pub fn get_device_target(&self, instance_path: &str) -> Option<IoTarget> {

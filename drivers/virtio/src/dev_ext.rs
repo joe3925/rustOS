@@ -15,11 +15,6 @@ use crate::completion::CompletionTable;
 use crate::outstanding::{PendingOpPool, SubmittedCompletionPool};
 use crate::virtqueue::Virtqueue;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueSelectionStrategy {
-    RoundRobin,
-}
-
 pub struct QueueState {
     pub queue: RwLock<Virtqueue>,
     pub arena: BlkIoSlots,
@@ -54,29 +49,21 @@ pub struct DevExtInner {
     pub notify_base: VirtAddr,
     pub notify_off_multiplier: u32,
     pub queues: Vec<QueueState>,
-    pub queue_count: usize,
-    pub queue_strategy: QueueSelectionStrategy,
     pub rr_counter: AtomicUsize,
     pub capacity: u64,
+    pub flush_supported: bool,
     pub mapped_bars: Mutex<Vec<(u32, KernelMapping, u64)>>,
 }
 
 impl DevExtInner {
     #[inline]
     pub fn select_queue(&self) -> usize {
-        if self.queue_count == 1 {
+        let count = self.queues.len();
+        if count == 1 {
             return 0;
         }
-        match self.queue_strategy {
-            QueueSelectionStrategy::RoundRobin => {
-                let next = self.rr_counter.fetch_add(1, Ordering::Relaxed);
-                if self.queue_count.is_power_of_two() {
-                    next & (self.queue_count - 1)
-                } else {
-                    next % self.queue_count
-                }
-            }
-        }
+        let next = self.rr_counter.fetch_add(1, Ordering::Relaxed);
+        if count.is_power_of_two() { next & (count - 1) } else { next % count }
     }
 
     #[inline]

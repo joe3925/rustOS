@@ -1,10 +1,9 @@
-use core::marker::PhantomData;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::{align_up, record_allocated_frame_range};
-use goblin::pe::tls::ImageTlsDirectory;
+use crate::record_allocated_frame_range;
 use kernel_abi::{
     BootInfo, BootPackages, KernelSections, KernelSymbols, KernelTextSection, MemoryRegionKind,
-    MemoryRegions, Optional,
+    MemoryRegions, Optional, PeTlsDirectory64,
 };
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::Aarch64Platform;
@@ -22,7 +21,6 @@ pub struct LoadedKernel {
     pub image_base: u64,
     pub image_size: u64,
     pub entry: u64,
-    pub section_count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -50,7 +48,7 @@ pub struct KernelImagePermissions {
     pub executable: bool,
 }
 
-pub struct BootInfoParts<TlsDirectory> {
+pub struct BootInfoParts {
     pub memory_regions: MemoryRegions,
     pub kernel_imports: KernelSymbols,
     pub kernel_exports: KernelSymbols,
@@ -58,7 +56,29 @@ pub struct BootInfoParts<TlsDirectory> {
     pub kernel_text: Optional<KernelTextSection>,
     pub boot_packages: BootPackages,
     pub loaded_kernel: LoadedKernel,
-    pub tls_directory: Optional<TlsDirectory>,
+    pub tls_directory: Optional<PeTlsDirectory64>,
+}
+
+impl BootInfoParts {
+    pub fn into_boot_info<A: kernel_abi::BootArchInfo>(self, platform: BootInfo<A>) -> BootInfo<A> {
+        BootInfo {
+            magic: kernel_abi::RUSTOS_BOOT_INFO_MAGIC,
+            flags: 0,
+            memory_regions: self.memory_regions,
+            kernel_imports: self.kernel_imports,
+            kernel_exports: self.kernel_exports,
+            kernel_addr: 0,
+            kernel_len: self.loaded_kernel.image_size,
+            kernel_image_offset: 0,
+            kernel_image_base: self.loaded_kernel.image_base,
+            kernel_image_size: self.loaded_kernel.image_size,
+            kernel_entry: self.loaded_kernel.entry,
+            kernel_text: self.kernel_text,
+            kernel_sections: self.kernel_sections,
+            boot_packages: self.boot_packages,
+            ..platform
+        }
+    }
 }
 
 pub trait Platform {
@@ -74,7 +94,6 @@ pub trait Platform {
 pub trait KernelImagePlatform: Platform {
     type ImageMapper;
     type FrameAllocator;
-    type TlsDirectory: Copy;
 
     fn base_page_size() -> u64;
     fn kernel_image_base() -> u64;
@@ -95,14 +114,6 @@ pub trait KernelImagePlatform: Platform {
         permissions: KernelImagePermissions,
     ) -> Result<(), &'static str>;
 
-    fn tls_directory_from_pe(directory: ImageTlsDirectory) -> Self::TlsDirectory;
-    fn validate_tls_directory(
-        image_base: u64,
-        image_size: u64,
-        directory: &Self::TlsDirectory,
-    ) -> Result<(), &'static str>;
-    fn prepare_tls_directory(directory: &Self::TlsDirectory) -> Result<(), &'static str>;
-
     unsafe fn enter_kernel(entry: u64, boot_info: *const BootInfo<Self::BootArchInfo>) -> !;
 }
 
@@ -113,7 +124,7 @@ pub trait BootloaderPlatform: KernelImagePlatform {
         bootloader_info: &Self::BootloaderInfo,
     ) -> Result<Self::ImageMapper, &'static str>;
 
-    fn init_frame_allocator(bootloader_info: &Self::BootloaderInfo) -> Self::FrameAllocator;
+    fn init_frame_allocator(bootloader_info: &Self::BootloaderInfo) -> Result<Self::FrameAllocator, &'static str>;
 
     fn for_each_memory_region(
         bootloader_info: &Self::BootloaderInfo,
@@ -128,29 +139,28 @@ pub trait BootloaderPlatform: KernelImagePlatform {
 
     fn finalize_boot_info(
         bootloader_info: &mut Self::BootloaderInfo,
-        parts: BootInfoParts<Self::TlsDirectory>,
+        parts: BootInfoParts,
     ) -> Result<BootInfo<Self::BootArchInfo>, &'static str>;
 }
 
-pub struct BootFrameSource<P: BootloaderPlatform> {
-    bootloader_info: *const P::BootloaderInfo,
-    platform: PhantomData<P>,
+pub struct BootFrameSource {
+    regions: Box<[BootloaderMemoryRegion]>,
 }
 
 static NEXT_BOOT_FRAME: AtomicU64 = AtomicU64::new(0);
 
-impl<P: BootloaderPlatform> BootFrameSource<P> {
-    pub fn new(bootloader_info: &P::BootloaderInfo, minimum_address: u64) -> Self {
-        Self {
-            bootloader_info,
-            platform: PhantomData,
-        }
-        .with_minimum(minimum_address)
-    }
-
-    fn with_minimum(self, minimum_address: u64) -> Self {
+impl BootFrameSource {
+    pub fn new<P: BootloaderPlatform>(
+        bootloader_info: &P::BootloaderInfo,
+        minimum_address: u64,
+    ) -> Result<Self, &'static str> {
+        let mut regions = Vec::new();
+        P::for_each_memory_region(bootloader_info, |region| {
+            regions.push(region);
+            Ok(())
+        })?;
         NEXT_BOOT_FRAME.fetch_max(minimum_address, Ordering::SeqCst);
-        self
+        Ok(Self { regions: regions.into_boxed_slice() })
     }
 
     pub fn allocate(&mut self, frame_size: u64) -> Option<u64> {
@@ -158,21 +168,17 @@ impl<P: BootloaderPlatform> BootFrameSource<P> {
             return None;
         }
         let mut best = None;
-        P::for_each_memory_region(unsafe { &*self.bootloader_info }, |region| {
+        for region in &self.regions {
             if region.kind != MemoryRegionKind::Usable || region.end <= region.start {
-                return Ok(());
+                continue;
             }
-            let start = align_up(
-                region.start.max(NEXT_BOOT_FRAME.load(Ordering::SeqCst)),
-                frame_size,
-            );
+            let start = region.start.max(NEXT_BOOT_FRAME.load(Ordering::SeqCst))
+                .checked_add(frame_size - 1)? & !(frame_size - 1);
             let end = region.end & !(frame_size - 1);
             if start < end {
                 best = Some(best.map_or(start, |current: u64| current.min(start)));
             }
-            Ok(())
-        })
-        .ok()?;
+        }
         let frame = best?;
         NEXT_BOOT_FRAME.store(frame.checked_add(frame_size)?, Ordering::SeqCst);
         record_allocated_frame_range(frame, frame_size).ok()?;

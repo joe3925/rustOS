@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use core::cell::Cell;
-use crate::platform;
+use crate::scheduling::scheduler::SCHEDULER;
+use spin::Once;
 use crate::platform::{ActivePlatform, TaskPlatform, activate_kernel_tls};
 use kernel_types::runtime::BlockOnThreadState;
 
@@ -16,9 +17,15 @@ pub(crate) unsafe fn activate(thread_pointer: u64) {
 
 #[inline(always)]
 pub fn ensure_current_thread_runtime_initialized() {
-    platform::ensure_current_thread_runtime_initialized();
+    let _ = current_block_on_thread_state();
 }
 
+#[thread_local]
+static BOOT_BLOCK_ON_STATE: Once<Arc<BlockOnThreadState>> = Once::new();
+
 pub fn current_block_on_thread_state() -> Arc<BlockOnThreadState> {
-    platform::current_block_on_thread_state()
+    if let Some(task) = SCHEDULER.get().and_then(|scheduler| scheduler.get_local_current_task()) {
+        return task.block_on_state.clone();
+    }
+    BOOT_BLOCK_ON_STATE.call_once(|| Arc::new(BlockOnThreadState::new())).clone()
 }

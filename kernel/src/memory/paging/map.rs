@@ -66,7 +66,7 @@ pub(crate) fn allocate_auto_contiguous_kernel_mapping(
         return Err(err);
     }
 
-    match reservation.into_allocated_mapping(0, aligned_size) {
+    match unsafe { reservation.into_allocated_mapping(0, aligned_size) } {
         Ok(mapping) => Ok(mapping),
         Err(reservation) => {
             unsafe { unmap_kernel_range_unchecked(addr, aligned_size) };
@@ -222,13 +222,15 @@ unsafe fn map_range_inner(
             }
 
             if !mapped_this_leaf {
-                unsafe {
-                    rollback_mapped_range(
-                        root,
-                        addr,
-                        mapped_bytes,
-                        UnmapFrameDisposition::FreeMappedFrame,
-                    );
+                if !ignore_already_mapped {
+                    unsafe {
+                        rollback_mapped_range(
+                            root,
+                            addr,
+                            mapped_bytes,
+                            UnmapFrameDisposition::FreeMappedFrame,
+                        );
+                    }
                 }
                 return Err(PageMapError::NoMemory());
             }
@@ -334,7 +336,7 @@ pub(crate) fn map_physical_into_reservation(
     } {
         return Err((reservation, error));
     }
-    match reservation.into_borrowed_mapping(offset, size) {
+    match unsafe { reservation.into_borrowed_mapping(offset, size) } {
         Ok(mapping) => Ok(mapping),
         Err(reservation) => {
             unsafe { unmap_kernel_range_keep_frames_unchecked(virtual_address, size) };
@@ -356,7 +358,7 @@ pub(crate) fn allocate_kernel_mapping(
     if let Err(error) = unsafe { map_kernel_range(virtual_address, size, flags, false) } {
         return Err((reservation, error));
     }
-    match reservation.into_allocated_mapping(offset, size) {
+    match unsafe { reservation.into_allocated_mapping(offset, size) } {
         Ok(mapping) => Ok(mapping),
         Err(reservation) => {
             unsafe { unmap_kernel_range_unchecked(virtual_address, size) };
@@ -427,64 +429,58 @@ unsafe fn unmap_range_with_disposition(
     let mut leaf_reclaims = Vec::new();
     let mut table_reclaims = Vec::new();
 
-    while remaining > 0 {
-        let mut unmapped = false;
-        let mut last_error = None;
+    let result = (|| {
+        while remaining > 0 {
+            let mut unmapped = false;
+            let mut last_error = None;
 
-        for mapping_size in supported_mapping_sizes() {
-            if !legal_mapping_size_for_virtual(*mapping_size, virt, remaining) {
-                continue;
+            for mapping_size in supported_mapping_sizes() {
+                if !legal_mapping_size_for_virtual(*mapping_size, virt, remaining) {
+                    continue;
+                }
+
+                match unsafe {
+                    leaf_reclaims
+                        .try_reserve(1)
+                        .map_err(|_| PageMapError::NoMemory())?;
+                    table_reclaims
+                        .try_reserve(4)
+                        .map_err(|_| PageMapError::NoMemory())?;
+                    <ActivePlatform as PagingPlatform>::unmap_leaf(
+                        root,
+                        &mut allocator,
+                        VirtAddr::new(virt),
+                        *mapping_size,
+                        &mut table_reclaims,
+                    )
+                } {
+                    Ok(Some(physical_address)) => {
+                        leaf_reclaims.push((physical_address, *mapping_size));
+                        virt += mapping_size.bytes;
+                        remaining -= mapping_size.bytes;
+                        unmapped = true;
+                        break;
+                    }
+
+                    Ok(None) => {
+                        virt += mapping_size.bytes;
+                        remaining -= mapping_size.bytes;
+                        unmapped = true;
+                        break;
+                    }
+
+                    Err(error) => {
+                        last_error = Some(error);
+                    }
+                }
             }
 
-            match unsafe {
-                leaf_reclaims
-                    .try_reserve(1)
-                    .map_err(|_| PageMapError::NoMemory())?;
-                table_reclaims
-                    .try_reserve(4)
-                    .map_err(|_| PageMapError::NoMemory())?;
-                <ActivePlatform as PagingPlatform>::unmap_leaf(
-                    root,
-                    &mut allocator,
-                    VirtAddr::new(virt),
-                    *mapping_size,
-                    &mut table_reclaims,
-                )
-            } {
-                Ok(Some(physical_address)) => {
-                    leaf_reclaims.push((physical_address, *mapping_size));
-                    virt += mapping_size.bytes;
-                    remaining -= mapping_size.bytes;
-                    unmapped = true;
-                    break;
-                }
-
-                Ok(None) => {
-                    virt += mapping_size.bytes;
-                    remaining -= mapping_size.bytes;
-                    unmapped = true;
-                    break;
-                }
-
-                Err(error) => {
-                    last_error = Some(error);
-                }
+            if !unmapped {
+                return Err(last_error.unwrap_or(PageMapError::TranslationFailed()));
             }
         }
-
-        if !unmapped {
-            finish_unmap(
-                root,
-                addr,
-                virt.saturating_sub(addr.as_u64()),
-                disposition,
-                &mut allocator,
-                &leaf_reclaims,
-                &table_reclaims,
-            );
-            return Err(last_error.unwrap_or(PageMapError::TranslationFailed()));
-        }
-    }
+        Ok(())
+    })();
 
     finish_unmap(
         root,
@@ -496,7 +492,7 @@ unsafe fn unmap_range_with_disposition(
         &table_reclaims,
     );
 
-    Ok(())
+    result
 }
 
 pub(crate) fn identity_map_kernel_page(
@@ -587,7 +583,8 @@ unsafe fn rollback_mapped_range(
     disposition: UnmapFrameDisposition,
 ) {
     if size != 0 {
-        let _ = unsafe { unmap_range_with_disposition(root, addr, size, disposition) };
+        unsafe { unmap_range_with_disposition(root, addr, size, disposition) }
+            .expect("failed to roll back mapped virtual range");
     }
 }
 

@@ -7,11 +7,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::{cold_path, unlikely};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use kernel_api::request_handler;
+use core::sync::atomic::{AtomicU32, Ordering};
 use kernel_api::device::{
-    DevExtRef, DeviceInit, DeviceObject, DriverObject, open_protocol_to_next_lower,
-    open_public_protocol,
+    DeviceInit, DeviceObject, DriverObject, open_protocol_to_next_lower, open_public_protocol,
 };
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::dma::IoBuffer;
@@ -21,14 +19,14 @@ use kernel_api::kernel_types::io::{
 };
 use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtocolVTable};
 use kernel_api::kernel_types::request::IoctlData;
+use kernel_api::pnp::io::send_next_lower;
 use kernel_api::pnp::{
     DriverStep, InitComplete, PnpOp, PnpOps, QueryResources, RemoveDevice, StartDevice,
     driver_set_evt_device_add,
 };
-use kernel_api::pnp::io::send_next_lower;
 use kernel_api::request::{DeviceControl, Flush, Read, Write};
+use kernel_api::request_handler;
 use kernel_api::util::panic_common;
-use spin::RwLock;
 
 extern crate alloc;
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
@@ -45,9 +43,8 @@ struct DiskIo;
 fn validate_disk_chain(
     requests: impl Iterator<Item = (u64, usize, bool, Option<usize>)>,
     block_size: u64,
-) -> Result<(u64, u64), DriverErrorKind> {
-    let mut request_count = 0u64;
-    let mut bytes = 0u64;
+) -> Result<bool, DriverErrorKind> {
+    let mut any = false;
 
     for (offset, len, no_buffer, buffer_len) in requests {
         if len == 0 {
@@ -69,14 +66,9 @@ fn validate_disk_chain(
         offset
             .checked_add(len)
             .ok_or(DriverErrorKind::InvalidParameter)?;
-        request_count = request_count
-            .checked_add(1)
-            .ok_or(DriverErrorKind::InvalidParameter)?;
-        bytes = bytes
-            .checked_add(len)
-            .ok_or(DriverErrorKind::InvalidParameter)?;
+        any = true;
     }
-    Ok((request_count, bytes))
+    Ok(any)
 }
 
 impl DeviceRead for DiskIo {
@@ -93,7 +85,7 @@ impl DeviceRead for DiskIo {
             return Err(error(DriverErrorKind::InvalidParameter));
         }
 
-        let (requests, bytes) = {
+        let any = {
             let body = &req;
 
             match validate_disk_chain(
@@ -115,7 +107,7 @@ impl DeviceRead for DiskIo {
             }
         };
 
-        if requests == 0 {
+        if !any {
             return Ok(DriverStep::Complete);
         }
 
@@ -139,7 +131,7 @@ impl DeviceWrite for DiskIo {
             return Err(error(DriverErrorKind::InvalidParameter));
         }
 
-        let (requests, bytes) = {
+        let any = {
             let body = &req;
 
             match validate_disk_chain(
@@ -161,7 +153,7 @@ impl DeviceWrite for DiskIo {
             }
         };
 
-        if requests == 0 {
+        if !any {
             return Ok(DriverStep::Complete);
         }
 
@@ -172,7 +164,10 @@ impl DeviceWrite for DiskIo {
 }
 impl DeviceFlush for DiskIo {
     #[request_handler]
-    async fn handler<'req, 'b>(_dev: &Arc<DeviceObject>, _req: &'b mut Flush) -> Result<DriverStep, KernelError> {
+    async fn handler<'req, 'b>(
+        _dev: &Arc<DeviceObject>,
+        _req: &'b mut Flush,
+    ) -> Result<DriverStep, KernelError> {
         send_next_lower(_dev.clone(), _req)
             .await
             .with_context(|| "forwarding disk flush to the lower device")
@@ -208,16 +203,12 @@ impl DeviceControlHandler for DiskIo {
 
 struct DiskExt {
     block_size: AtomicU32,
-    props_ready: AtomicBool,
-    info: RwLock<Option<DiskInfo>>,
 }
 
 impl Default for DiskExt {
     fn default() -> Self {
         Self {
             block_size: AtomicU32::new(0),
-            props_ready: AtomicBool::new(false),
-            info: RwLock::new(None),
         }
     }
 }
@@ -228,13 +219,10 @@ async fn disk_pnp_start<'req, 'data, 'b>(
     _op: PnpOp,
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
-    let devnode = match dev.dev_node.get() {
-        Some(dn) => match dn.upgrade() {
-            Some(dn) => dn,
-            None => return Err(error(DriverErrorKind::Unsuccessful)),
-        },
-        None => return Err(error(DriverErrorKind::Unsuccessful)),
-    };
+    dev.dev_node
+        .get()
+        .and_then(|node| node.upgrade())
+        .ok_or_else(|| error(DriverErrorKind::Unsuccessful))?;
 
     Ok(DriverStep::Continue)
 }
@@ -287,7 +275,7 @@ async fn disk_pnp_remove<'req, 'data, 'b>(
 }
 
 #[inline]
-fn disk_ext<'a>(dev: &'a Arc<DeviceObject>) -> DevExtRef<'a, DiskExt> {
+fn disk_ext<'a>(dev: &'a Arc<DeviceObject>) -> &'a DiskExt {
     dev.try_devext::<DiskExt>().expect("disk dev ext missing")
 }
 
@@ -299,16 +287,14 @@ fn query_props_sync(dev: &Arc<DeviceObject>) -> Result<(), KernelError> {
             return Err(error(kind));
         }
     };
-    let di = (proto.query)(&proto.provider())
-        .with_context(|| "querying lower-disk properties")?;
+    let di = (proto.query)(&proto.provider()).with_context(|| "querying lower-disk properties")?;
 
-    let dx = disk_ext(dev);
-    *dx.info.write() = Some(di.clone());
-    dx.block_size
-        .store(di.logical_block_size.max(1), Ordering::Release);
-    dx.props_ready.store(true, Ordering::Release);
+    if di.logical_block_size == 0 {
+        return Err(error(DriverErrorKind::InvalidParameter));
+    }
+    disk_ext(dev)
+        .block_size
+        .store(di.logical_block_size, Ordering::Release);
 
     Ok(())
 }
-
-

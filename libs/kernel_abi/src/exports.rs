@@ -1,0 +1,215 @@
+#[macro_export]
+macro_rules! kernel_exports {
+    ($consumer:ident) => {
+        $consumer! {
+
+
+    fn kernel_alloc(layout: ::core::alloc::Layout) -> *mut u8;
+    fn kernel_free(ptr: *mut u8, layout: ::core::alloc::Layout) -> ();
+    #[cfg_attr(irq_check, irq::forbidden)]
+    fn print(s: &str) -> ();
+    fn panic_common(mod_name: &'static str, info: &::core::panic::PanicInfo) -> !;
+    fn random_number() -> u64;
+    fn wait_duration(time: ::core::time::Duration) -> ();
+    fn get_rsdp() -> u64;
+    fn get_device_tree_blob() -> Option<*const ::kernel_types::fdt::FdtHeader>;
+    fn get_current_cpu_id() -> usize;
+    fn get_current_platform_cpu_id() -> usize;
+    fn kernel_cycle_counter_frequency_hz() -> u64;
+    fn kernel_capture_error_backtrace(output: &mut ::kernel_types::error::ErrorBacktrace) -> ();
+    fn kernel_resolve_error_context_module(instruction_pointer: usize) -> Option<::alloc::string::String>;
+
+    fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: ::alloc::string::String) -> u64;
+    fn kill_kernel_task_by_id(id: u64) -> Result<(), ::kernel_types::status::TaskError>;
+    fn pnp_queue_dpc(func: ::kernel_types::DpcFn, arg: usize) -> ();
+    fn try_steal_blocking_one() -> bool;
+    fn park_self_and_yield() -> ();
+    fn wake_task(id: u64) -> ();
+
+    fn kernel_interrupt_bind_wired(
+        source: ::kernel_types::irq::HardwareInterruptId,
+        handler: &::kernel_types::irq::IrqHandlerDescriptor,
+        ctx: usize,
+    ) -> ::kernel_types::irq::IrqHandle;
+    fn kernel_interrupt_bind_msi(
+        request: &::kernel_types::irq::MsiBindingRequest,
+        handler: &::kernel_types::irq::IrqHandlerDescriptor,
+        ctx: usize,
+        out: &mut ::kernel_types::irq::MsiBinding,
+    ) -> bool;
+    fn irq_handle_create(drop_hook: ::kernel_types::irq::DropHook) -> ::kernel_types::irq::IrqHandle;
+
+    fn irq_handle_unregister(h: &::kernel_types::irq::IrqHandle) -> ();
+    fn irq_handle_is_closed(h: &::kernel_types::irq::IrqHandle) -> bool;
+
+    fn irq_handle_set_user_ctx(h: &::kernel_types::irq::IrqHandle, v: usize) -> ();
+    fn irq_handle_get_user_ctx(h: &::kernel_types::irq::IrqHandle) -> usize;
+
+    fn irq_handle_wait_abi(h: &::kernel_types::irq::IrqHandle, meta: ::kernel_types::irq::IrqMeta) -> ::kernel_types::async_ffi::AbiFuture<'static, ::kernel_types::irq::IrqWaitResult>;
+
+    fn kernel_pci_read_config_u32(address: ::kernel_types::pci::PciConfigAddress, out: &mut u32) -> bool;
+    fn kernel_pci_write_config_u32(address: ::kernel_types::pci::PciConfigAddress, value: u32) -> bool;
+
+    fn kernel_dma_base_page_size() -> u64;
+    fn kernel_dma_register_pci_pdo(
+        pdo: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+        identity: ::kernel_types::dma::DmaPciDeviceIdentity,
+    ) -> Result<(), ::kernel_types::error::DriverErrorKind>;
+    fn kernel_dma_register_platform_pdo(
+        pdo: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+        identity: ::kernel_types::dma::DeviceMmuPlatformDeviceIdentity,
+    ) -> Result<(), ::kernel_types::error::DriverErrorKind>;
+    fn kernel_dma_open_device_handle(
+        device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+    ) -> Result<::kernel_types::dma::DmaDeviceHandle, ::kernel_types::error::DriverErrorKind>;
+    fn kernel_dma_query_device_state(device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>) -> Option<::kernel_types::dma::DmaDeviceState>;
+    fn kernel_dma_map_buffer<'regions>(
+        device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+        buffer: &::kernel_types::dma::DmaBufferView<'regions>,
+        strategy: ::kernel_types::dma::DmaMappingStrategy,
+    ) -> Result<::kernel_types::dma::DmaMappedBuffer, ::kernel_types::dma::DmaMapError>;
+    fn kernel_dma_map_persistent_contiguous_backing(
+        device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+        backing: &::kernel_types::dma::IoBufferBacking<'_>,
+    ) -> Result<(), ::kernel_types::dma::DmaMapError>;
+
+    fn allocate_auto_kernel_mapping(
+        size: u64,
+        flags: ::kernel_types::arch::PageFlags,
+    ) -> Result<::kernel_types::memory::KernelMapping, ::kernel_types::status::PageMapError>;
+    fn allocate_auto_contiguous_kernel_mapping(
+        size: u64,
+        flags: ::kernel_types::arch::PageFlags,
+    ) -> Result<::kernel_types::memory::KernelMapping, ::kernel_types::status::PageMapError>;
+    fn kernel_base_page_size() -> u64;
+    fn map_physical_pages(
+        phys: ::kernel_types::arch::PhysAddr,
+        size: u64,
+        cache: ::kernel_types::memory::PhysicalMappingCache,
+    ) -> Result<::kernel_types::memory::KernelMapping, ::kernel_types::status::PageMapError>;
+    fn resolve_virtual_range_frame(
+        root: ::kernel_types::arch::AddressSpaceRoot,
+        addr: ::kernel_types::arch::VirtAddr,
+    ) -> Option<(u64, ::kernel_types::arch::PhysAddr)>;
+    fn kernel_address_space_root() -> ::kernel_types::arch::AddressSpaceRoot;
+
+    fn reg_get_value(key_path: &str, name: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Option<::kernel_types::status::Data>>;
+    fn reg_set_value(
+        key_path: &str,
+        name: &str,
+        data: ::kernel_types::status::Data,
+    ) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+    fn reg_create_key(path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+    fn reg_delete_key(path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
+    fn reg_delete_value(key_path: &str, name: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
+    fn reg_list_keys(base_path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>>;
+    fn reg_list_values(base_path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>>;
+    fn switch_to_vfs_async() -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+
+    fn file_open(path: &::kernel_types::fs::Path, flags: ::kernel_types::fs::OpenFlagsMask) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::kernel_types::fs::File, ::kernel_types::error::KernelError>>;
+    fn fs_list_dir(path: &::kernel_types::fs::Path) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>>;
+    fn fs_remove_dir(path: &::kernel_types::fs::Path) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+    fn fs_make_dir(path: &::kernel_types::fs::Path) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+    fn vfs_notify_label_published(
+        label_ptr: *const u8,
+        label_len: usize,
+        symlink_ptr: *const u8,
+        symlink_len: usize,
+    ) -> ();
+    fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: usize) -> ();
+
+
+    fn pnp_create_pdo(
+        parent_devnode: &::alloc::sync::Arc<::kernel_types::device::DevNode>,
+        name: ::alloc::string::String,
+        instance_path: ::alloc::string::String,
+        ids: ::kernel_types::pnp::DeviceIds,
+        class: Option<::alloc::string::String>,
+    ) -> (::alloc::sync::Arc<::kernel_types::device::DevNode>, ::alloc::sync::Arc<::kernel_types::device::DeviceObject>);
+
+    fn pnp_create_child_devnode_and_pdo_with_init(
+        parent: &::alloc::sync::Arc<::kernel_types::device::DevNode>,
+        name: ::alloc::string::String,
+        instance_path: ::alloc::string::String,
+        ids: ::kernel_types::pnp::DeviceIds,
+        class: Option<::alloc::string::String>,
+        init: ::kernel_types::device::DeviceInit,
+    ) -> (::alloc::sync::Arc<::kernel_types::device::DevNode>, ::alloc::sync::Arc<::kernel_types::device::DeviceObject>);
+
+    fn pnp_bind_and_start(dn: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+    fn pnp_get_device_target(instance_path: &str) -> Option<::kernel_types::io::IoTarget>;
+    fn pnp_set_preferred_function_driver(
+        instance_path: &str,
+        driver_name: &str,
+    ) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+
+    fn pnp_create_symlink(link_path: ::alloc::string::String, target_path: ::alloc::string::String) -> Result<(), ::kernel_types::object_manager::OmError>;
+    fn pnp_replace_symlink(link_path: ::alloc::string::String, target_path: ::alloc::string::String) -> Result<(), ::kernel_types::object_manager::OmError>;
+    fn pnp_create_device_symlink_top(
+        instance_path: ::alloc::string::String,
+        link_path: ::alloc::string::String,
+    ) -> Result<(), ::kernel_types::object_manager::OmError>;
+    fn pnp_remove_symlink(link_path: ::alloc::string::String) -> Result<(), ::kernel_types::error::DriverErrorKind>;
+
+    fn pnp_create_control_device_with_init(name: ::alloc::string::String, init: ::kernel_types::device::DeviceInit)
+    -> ::alloc::sync::Arc<::kernel_types::device::DeviceObject>;
+
+    fn pnp_create_control_device_and_link(
+        name: ::alloc::string::String,
+        init: ::kernel_types::device::DeviceInit,
+        link_path: ::alloc::string::String,
+    ) -> ::alloc::sync::Arc<::kernel_types::device::DeviceObject>;
+
+    fn pnp_add_class_listener(
+        class: ::alloc::string::String,
+        callback: ::kernel_types::ClassEventCallback,
+        dev_obj: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+    ) -> ();
+
+    fn pnp_invalidate_device_relations(
+        device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+        relation: ::kernel_types::pnp::DeviceRelationType,
+    ) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+
+    fn kernel_platform_cpu_ids() -> ::alloc::vec::Vec<::kernel_types::irq::PlatformCpuId>;
+
+    fn bench_kernel_window_create(cfg: ::kernel_types::benchmark::BenchWindowConfig) -> ::kernel_types::benchmark::BenchWindowHandle;
+    fn bench_kernel_window_destroy(handle: ::kernel_types::benchmark::BenchWindowHandle) -> bool;
+    fn bench_kernel_window_start(handle: ::kernel_types::benchmark::BenchWindowHandle) -> bool;
+    fn bench_kernel_window_stop(handle: ::kernel_types::benchmark::BenchWindowHandle) -> bool;
+    fn bench_kernel_window_persist(handle: ::kernel_types::benchmark::BenchWindowHandle) -> ::kernel_types::async_ffi::AbiFuture<'static, bool>;
+    fn bench_kernel_suite_register(descriptor: ::kernel_types::benchmark::BenchSuiteDescriptor) -> bool;
+    fn bench_kernel_case_start(handle: ::kernel_types::benchmark::BenchRunHandle, case: ::alloc::string::String) -> bool;
+    fn bench_kernel_case_end(handle: ::kernel_types::benchmark::BenchRunHandle) -> bool;
+    fn bench_kernel_case_fail(handle: ::kernel_types::benchmark::BenchRunHandle, reason: ::alloc::string::String) -> bool;
+    fn bench_kernel_measure(
+        handle: ::kernel_types::benchmark::BenchRunHandle,
+        metric: ::alloc::string::String,
+        value: f64,
+        unit: ::kernel_types::benchmark::BenchMetricUnit,
+        direction: ::kernel_types::benchmark::BenchMetricDirection,
+        tolerance_percent: f64,
+    ) -> bool;
+
+    fn bench_kernel_submit_rip_sample(
+        core: ::kernel_types::benchmark::BenchCoreId,
+        rip: u64,
+        stack_ptr: *const u64,
+        stack_len: usize,
+    ) -> ();
+    fn bench_kernel_span_begin(tag: ::kernel_types::benchmark::BenchTag, object_id: ::kernel_types::benchmark::BenchObjectId) -> Option<::kernel_types::benchmark::BenchSpanId>;
+    fn bench_kernel_span_end(span_id: ::kernel_types::benchmark::BenchSpanId, tag: ::kernel_types::benchmark::BenchTag, object_id: ::kernel_types::benchmark::BenchObjectId) -> ();
+
+    fn kernel_spawn_joinable_abi(fut: ::kernel_types::async_ffi::AbiFuture<'static, ()>) -> ::kernel_types::async_ffi::AbiFuture<'static, bool>;
+    fn kernel_spawn_detached_abi(fut: ::kernel_types::async_ffi::AbiFuture<'static, ()>) -> ();
+    fn kernel_block_on_context() -> ::kernel_types::runtime::BlockOnContext;
+    fn kernel_task_cancellation_guard() -> ::kernel_types::runtime::TaskCancellationGuard;
+    fn kernel_spawn_blocking_raw(trampoline: extern "C" fn(usize, bool), ctx: usize) -> ();
+
+    fn routing_resolve_path_to_device(path: &str) -> Option<::kernel_types::io::IoTarget>;
+
+    fn kernel_yield_now() -> ();
+    fn kernel_mapping_drop(base: ::kernel_types::arch::VirtAddr, size: u64, owns_frames: bool) -> ();
+        }
+    };
+}

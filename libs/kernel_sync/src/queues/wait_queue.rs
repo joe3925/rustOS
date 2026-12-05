@@ -1,15 +1,7 @@
 use alloc::vec::Vec;
-use core::sync::atomic;
-use core::sync::atomic::AtomicU64;
 use crate::platform::contract::Platform;
 use crate::queues::stack::TreiberStack;
 use crate::sync::atomic::{AtomicUsize, Ordering};
-
-static NEXT_WAIT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
-
-fn alloc_wait_queue_id() -> u64 {
-    NEXT_WAIT_QUEUE_ID.fetch_add(1, atomic::Ordering::Relaxed)
-}
 
 pub struct WaitQueue<P: Platform> {
     id: u64,
@@ -20,7 +12,7 @@ pub struct WaitQueue<P: Platform> {
 impl<P: Platform> WaitQueue<P> {
     pub fn new() -> Self {
         Self {
-            id: alloc_wait_queue_id(),
+            id: P::allocate_wait_queue_id(),
             q: TreiberStack::new(),
             len: AtomicUsize::new(0),
         }

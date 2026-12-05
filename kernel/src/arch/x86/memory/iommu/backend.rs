@@ -9,7 +9,7 @@ use core::slice::from_raw_parts;
 use crate::drivers::ACPI::ACPIImpl;
 use crate::memory::device_mmu::{
     DeviceMmuAttachment, DeviceMmuBackend, DeviceMmuBackendInfo, DeviceMmuCapabilities,
-    DeviceMmuDeviceIdentity, DeviceMmuDiscoveryResult, DeviceMmuDomain, DeviceMmuDomainInfo,
+    DeviceMmuDeviceIdentity, DeviceMmuDiscoveryError, DeviceMmuDiscoveryResult, DeviceMmuDomain, DeviceMmuDomainInfo,
     DeviceMmuError, DeviceMmuMapPermissions, DeviceMmuResult,
 };
 use crate::memory::paging::map::{
@@ -131,43 +131,25 @@ impl X86DeviceMmu {
     pub fn try_init_from_acpi(
         tables: &AcpiTables<ACPIImpl>,
     ) -> DeviceMmuDiscoveryResult<Option<Self>> {
-        init_table_arena()?;
-
         let Some(info) = try_discover_x86_iommu_from_acpi(tables)? else {
             return Ok(None);
         };
+        Self::init_from_info(info).map(Some).map_err(Into::into)
+    }
+
+    pub fn init_from_info(info: X86PlatformIommuInfo) -> DeviceMmuResult<Self> {
+        init_table_arena()?;
 
         match info {
             X86PlatformIommuInfo::Intel(info) => {
                 let backend = IntelVtdBackend::init(&info)?;
-                Ok(Some(Self::Intel {
-                    backend,
-                    domains: Mutex::new(X86DomainTable::new()),
-                }))
-            }
-            X86PlatformIommuInfo::Amd(info) => {
-                let backend = AmdViBackend::init(&info)?;
-                Ok(Some(Self::Amd {
-                    backend,
-                    domains: Mutex::new(X86DomainTable::new()),
-                }))
-            }
-        }
-    }
-
-    pub fn init_from_info(info: X86PlatformIommuInfo) -> DeviceMmuResult<Self> {
-        init_table_arena().map_err(map_iommu_error)?;
-
-        match info {
-            X86PlatformIommuInfo::Intel(info) => {
-                let backend = IntelVtdBackend::init(&info).map_err(map_iommu_error)?;
                 Ok(Self::Intel {
                     backend,
                     domains: Mutex::new(X86DomainTable::new()),
                 })
             }
             X86PlatformIommuInfo::Amd(info) => {
-                let backend = AmdViBackend::init(&info).map_err(map_iommu_error)?;
+                let backend = AmdViBackend::init(&info)?;
                 Ok(Self::Amd {
                     backend,
                     domains: Mutex::new(X86DomainTable::new()),
@@ -180,20 +162,12 @@ impl X86DeviceMmu {
         &self,
         identity: DmaPciDeviceIdentity,
     ) -> DeviceMmuResult<DeviceMmuDomainInfo> {
-        match self {
-            Self::Intel { backend, domains } => {
-                let raw = backend.create_domain(identity).map_err(map_iommu_error)?;
-                let mut domains = domains.lock();
-                let (handle, raw) = domains.insert(raw);
-                Ok(domain_info_from_raw(handle, &raw))
-            }
-            Self::Amd { backend, domains } => {
-                let raw = backend.create_domain(identity).map_err(map_iommu_error)?;
-                let mut domains = domains.lock();
-                let (handle, raw) = domains.insert(raw);
-                Ok(domain_info_from_raw(handle, &raw))
-            }
-        }
+        let (raw, domains) = match self {
+            Self::Intel { backend, domains } => (backend.create_domain(identity)?, domains),
+            Self::Amd { backend, domains } => (backend.create_domain(identity)?, domains),
+        };
+        let (handle, raw) = domains.lock().insert(raw);
+        Ok(domain_info_from_raw(handle, &raw))
     }
 
     fn create_platform_domain(
@@ -202,37 +176,23 @@ impl X86DeviceMmu {
     ) -> DeviceMmuResult<DeviceMmuDomainInfo> {
         validate_platform_translation_ids(identity)?;
 
-        match self {
-            Self::Intel { backend, domains } => {
-                let raw = backend
-                    .create_platform_domain(identity)
-                    .map_err(map_iommu_error)?;
-                let mut domains = domains.lock();
-                let (handle, raw) = domains.insert(raw);
-                Ok(domain_info_from_raw(handle, &raw))
-            }
-            Self::Amd { backend, domains } => {
-                let raw = backend
-                    .create_platform_domain(identity)
-                    .map_err(map_iommu_error)?;
-                let mut domains = domains.lock();
-                let (handle, raw) = domains.insert(raw);
-                Ok(domain_info_from_raw(handle, &raw))
-            }
-        }
+        let (raw, domains) = match self {
+            Self::Intel { backend, domains } => (backend.create_platform_domain(identity)?, domains),
+            Self::Amd { backend, domains } => (backend.create_platform_domain(identity)?, domains),
+        };
+        let (handle, raw) = domains.lock().insert(raw);
+        Ok(domain_info_from_raw(handle, &raw))
     }
 
     fn raw_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<Arc<IommuDomain>> {
         match self {
-            Self::Intel { domains, .. } => domains.lock().get(domain),
-            Self::Amd { domains, .. } => domains.lock().get(domain),
+            Self::Intel { domains, .. } | Self::Amd { domains, .. } => domains.lock().get(domain),
         }
     }
 
     fn remove_raw_domain(&self, domain: &DeviceMmuDomain) -> Option<Arc<IommuDomain>> {
         match self {
-            Self::Intel { domains, .. } => domains.lock().remove(domain),
-            Self::Amd { domains, .. } => domains.lock().remove(domain),
+            Self::Intel { domains, .. } | Self::Amd { domains, .. } => domains.lock().remove(domain),
         }
     }
 
@@ -259,7 +219,6 @@ impl X86DeviceMmu {
         };
 
         page_table::map_range(raw.root_phys, iova, phys, len, permissions, format)
-            .map_err(map_iommu_error)
     }
 }
 
@@ -303,8 +262,8 @@ impl DeviceMmuBackend for X86DeviceMmu {
         match identity {
             DeviceMmuDeviceIdentity::Pci(pci) => {
                 match self {
-                    Self::Intel { backend, .. } => backend.attach(&raw).map_err(map_iommu_error)?,
-                    Self::Amd { backend, .. } => backend.attach(&raw).map_err(map_iommu_error)?,
+                    Self::Intel { backend, .. } => backend.attach(&raw)?,
+                    Self::Amd { backend, .. } => backend.attach(&raw)?,
                 }
 
                 Ok(DeviceMmuAttachment {
@@ -320,10 +279,10 @@ impl DeviceMmuBackend for X86DeviceMmu {
                 match self {
                     Self::Intel { backend, .. } => backend
                         .attach_platform(&raw, platform)
-                        .map_err(map_iommu_error)?,
+                        ?,
                     Self::Amd { backend, .. } => backend
                         .attach_platform(&raw, platform)
-                        .map_err(map_iommu_error)?,
+                        ?,
                 }
 
                 Ok(DeviceMmuAttachment {
@@ -390,10 +349,6 @@ impl DeviceMmuBackend for X86DeviceMmu {
 
         Ok(())
     }
-}
-
-fn map_iommu_error(err: IommuError) -> DeviceMmuError {
-    err
 }
 
 fn domain_info_from_raw(handle: u64, raw: &IommuDomain) -> DeviceMmuDomainInfo {
@@ -625,43 +580,31 @@ pub enum AmdIvhdDeviceEntry {
 pub fn try_discover_x86_iommu_from_acpi(
     tables: &AcpiTables<ACPIImpl>,
 ) -> DeviceMmuDiscoveryResult<Option<X86PlatformIommuInfo>> {
+    let intel = || tables.find_table::<DmarTable>().map(parse_intel_dmar).transpose();
+    let amd = || tables.find_table::<IvrsTable>().map(parse_amd_ivrs).transpose();
     match detect_boot_iommu_vendor() {
-        BootIommuVendor::Intel => {
-            if has_table::<DmarTable>(tables) {
-                Ok(Some(X86PlatformIommuInfo::Intel(parse_intel_dmar(tables))))
-            } else if has_table::<IvrsTable>(tables) {
-                Ok(Some(X86PlatformIommuInfo::Amd(parse_amd_ivrs(tables))))
-            } else {
-                Ok(None)
-            }
-        }
         BootIommuVendor::Amd => {
-            if has_table::<IvrsTable>(tables) {
-                Ok(Some(X86PlatformIommuInfo::Amd(parse_amd_ivrs(tables))))
-            } else if has_table::<DmarTable>(tables) {
-                Ok(Some(X86PlatformIommuInfo::Intel(parse_intel_dmar(tables))))
-            } else {
-                Ok(None)
+            if let Some(info) = amd()? {
+                return Ok(Some(X86PlatformIommuInfo::Amd(info)));
             }
+            Ok(intel()?.map(X86PlatformIommuInfo::Intel))
         }
-        BootIommuVendor::Unknown => {
-            if has_table::<DmarTable>(tables) {
-                Ok(Some(X86PlatformIommuInfo::Intel(parse_intel_dmar(tables))))
-            } else if has_table::<IvrsTable>(tables) {
-                Ok(Some(X86PlatformIommuInfo::Amd(parse_amd_ivrs(tables))))
-            } else {
-                Ok(None)
+        BootIommuVendor::Intel | BootIommuVendor::Unknown => {
+            if let Some(info) = intel()? {
+                return Ok(Some(X86PlatformIommuInfo::Intel(info)));
             }
+            Ok(amd()?.map(X86PlatformIommuInfo::Amd))
         }
     }
 }
 
-fn parse_intel_dmar(tables: &AcpiTables<ACPIImpl>) -> IntelPlatformIommuInfo {
-    let table = require_table::<DmarTable>(tables, "DMAR");
+fn parse_intel_dmar(
+    table: PhysicalMapping<ACPIImpl, DmarTable>,
+) -> DeviceMmuDiscoveryResult<IntelPlatformIommuInfo> {
     let bytes = table_bytes(&table);
     let payload = bytes
         .get(size_of::<DmarTable>()..)
-        .expect("DMAR payload is truncated");
+        .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
 
     let host_address_width = table.width;
     let flags = table.flags;
@@ -673,14 +616,14 @@ fn parse_intel_dmar(tables: &AcpiTables<ACPIImpl>) -> IntelPlatformIommuInfo {
 
     while offset < payload.len() {
         if offset + size_of::<DmarSubtableHeader>() > payload.len() {
-            panic!("DMAR subtable header is truncated");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
-        let header = read_packed::<DmarSubtableHeader>(payload, offset);
+        let header = unsafe { read_packed::<DmarSubtableHeader>(payload, offset) }?;
         let length = header.length as usize;
 
         if length < size_of::<DmarSubtableHeader>() || offset + length > payload.len() {
-            panic!("DMAR subtable length is invalid");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
         let subtable = &payload[offset..offset + length];
@@ -688,11 +631,11 @@ fn parse_intel_dmar(tables: &AcpiTables<ACPIImpl>) -> IntelPlatformIommuInfo {
         match header.subtable_type {
             DMAR_TYPE_HARDWARE_UNIT => {
                 if length < size_of::<DmarHardwareUnit>() {
-                    panic!("DMAR hardware unit is too short");
+                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                 }
 
-                let unit = read_packed::<DmarHardwareUnit>(payload, offset);
-                let scopes = parse_intel_device_scopes(&subtable[size_of::<DmarHardwareUnit>()..]);
+                let unit = unsafe { read_packed::<DmarHardwareUnit>(payload, offset) }?;
+                let scopes = parse_intel_device_scopes(&subtable[size_of::<DmarHardwareUnit>()..])?;
                 let platform_routes = build_intel_platform_routes(&scopes);
 
                 remapper_units.push(IntelRemapperUnit {
@@ -707,15 +650,15 @@ fn parse_intel_dmar(tables: &AcpiTables<ACPIImpl>) -> IntelPlatformIommuInfo {
             }
             DMAR_TYPE_RESERVED_MEMORY => {
                 if length < size_of::<DmarReservedMemory>() {
-                    panic!("DMAR reserved memory structure is too short");
+                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                 }
 
-                let reserved = read_packed::<DmarReservedMemory>(payload, offset);
+                let reserved = unsafe { read_packed::<DmarReservedMemory>(payload, offset) }?;
                 let scopes =
-                    parse_intel_device_scopes(&subtable[size_of::<DmarReservedMemory>()..]);
+                    parse_intel_device_scopes(&subtable[size_of::<DmarReservedMemory>()..])?;
 
                 if reserved.end_address < reserved.base_address {
-                    panic!("DMAR reserved region has an inverted address range");
+                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                 }
 
                 reserved_regions.push(IntelReservedRegion {
@@ -728,10 +671,10 @@ fn parse_intel_dmar(tables: &AcpiTables<ACPIImpl>) -> IntelPlatformIommuInfo {
             }
             DMAR_TYPE_HARDWARE_AFFINITY => {
                 if length < size_of::<DmarHardwareAffinity>() {
-                    panic!("DMAR hardware affinity structure is too short");
+                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                 }
 
-                let affinity = read_packed::<DmarHardwareAffinity>(payload, offset);
+                let affinity = unsafe { read_packed::<DmarHardwareAffinity>(payload, offset) }?;
                 affinities.push((affinity.base_address, affinity.proximity_domain));
             }
             _ => {}
@@ -741,7 +684,7 @@ fn parse_intel_dmar(tables: &AcpiTables<ACPIImpl>) -> IntelPlatformIommuInfo {
     }
 
     if remapper_units.is_empty() {
-        panic!("mandatory IOMMU policy: DMAR contains no remapping hardware units");
+        return Err(DeviceMmuDiscoveryError::MalformedFirmware);
     }
 
     for unit in remapper_units.iter_mut() {
@@ -753,23 +696,24 @@ fn parse_intel_dmar(tables: &AcpiTables<ACPIImpl>) -> IntelPlatformIommuInfo {
         }
     }
 
-    IntelPlatformIommuInfo {
+    Ok(IntelPlatformIommuInfo {
         host_address_width,
         flags,
         remapper_units,
         reserved_regions,
-    }
+    })
 }
 
-fn parse_amd_ivrs(tables: &AcpiTables<ACPIImpl>) -> AmdPlatformIommuInfo {
-    let table = require_table::<IvrsTable>(tables, "IVRS");
+fn parse_amd_ivrs(
+    table: PhysicalMapping<ACPIImpl, IvrsTable>,
+) -> DeviceMmuDiscoveryResult<AmdPlatformIommuInfo> {
     let bytes = table_bytes(&table);
     let payload = bytes
         .get(size_of::<IvrsTable>()..)
-        .expect("IVRS payload is truncated");
+        .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
 
     let info = table.info;
-    let target_ivhd_type = select_amd_ivhd_type(payload);
+    let target_ivhd_type = select_amd_ivhd_type(payload)?;
     let mut remapper_units = Vec::new();
     let mut reserved_regions = Vec::new();
 
@@ -777,14 +721,14 @@ fn parse_amd_ivrs(tables: &AcpiTables<ACPIImpl>) -> AmdPlatformIommuInfo {
 
     while offset < payload.len() {
         if offset + size_of::<IvrsHeader>() > payload.len() {
-            panic!("IVRS block header is truncated");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
-        let header = read_packed::<IvrsHeader>(payload, offset);
+        let header = unsafe { read_packed::<IvrsHeader>(payload, offset) }?;
         let length = header.length as usize;
 
         if length < size_of::<IvrsHeader>() || offset + length > payload.len() {
-            panic!("IVRS block length is invalid");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
         let block = &payload[offset..offset + length];
@@ -797,20 +741,17 @@ fn parse_amd_ivrs(tables: &AcpiTables<ACPIImpl>) -> AmdPlatformIommuInfo {
                 }
 
                 if length < IVRS_HARDWARE_MIN_LENGTH {
-                    panic!("IVRS hardware block is too short");
+                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                 }
 
-                let capability_offset = read_u16(block, 6);
-                let register_base = read_u64(block, 8);
-                let segment = read_u16(block, 16);
-                let unit_info = read_u16(block, 18);
-                let feature_reporting = if length >= 24 { read_u32(block, 20) } else { 0 };
+                let capability_offset = read_u16(block, 6)?;
+                let register_base = read_u64(block, 8)?;
+                let segment = read_u16(block, 16)?;
+                let unit_info = read_u16(block, 18)?;
+                let feature_reporting = if length >= 24 { read_u32(block, 20)? } else { 0 };
 
                 if (feature_reporting & IVHD_ATTR_HATDIS) != 0 {
-                    panic!(
-                        "iommu: AMD IVRS reports host DMA translation disabled for remapper at {:#x}; if using QEMU, pass -device amd-iommu,dma-translation=on,dma-remap=on",
-                        register_base
-                    );
+                    return Err(DeviceMmuDiscoveryError::Unsupported);
                 }
 
                 let (efr_image, device_entries_offset) =
@@ -818,17 +759,17 @@ fn parse_amd_ivrs(tables: &AcpiTables<ACPIImpl>) -> AmdPlatformIommuInfo {
                         (None, 24usize)
                     } else {
                         if length < 40 {
-                            panic!("extended IVRS hardware block is too short");
+                            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                         }
 
-                        (Some(read_u64(block, 24)), 40usize)
+                        (Some(read_u64(block, 24)?), 40usize)
                     };
 
                 let device_entries = parse_amd_device_entries(
                     block
                         .get(device_entries_offset..)
-                        .expect("IVRS device entries are truncated"),
-                );
+                        .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?,
+                )?;
 
                 let platform_routes = build_amd_platform_routes(&device_entries);
 
@@ -848,19 +789,19 @@ fn parse_amd_ivrs(tables: &AcpiTables<ACPIImpl>) -> AmdPlatformIommuInfo {
             }
             IVRS_TYPE_MEMORY_ALL | IVRS_TYPE_MEMORY_SPECIFIED | IVRS_TYPE_MEMORY_RANGE => {
                 if length < size_of::<IvrsMemoryBlock>() {
-                    panic!("IVRS memory definition block is too short");
+                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                 }
 
-                let memory = read_packed::<IvrsMemoryBlock>(payload, offset);
+                let memory = unsafe { read_packed::<IvrsMemoryBlock>(payload, offset) }?;
 
                 if memory.memory_length == 0 {
-                    panic!("IVRS memory definition block has zero length");
+                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                 }
 
                 let limit_address = memory
                     .start_address
                     .checked_add(memory.memory_length - 1)
-                    .expect("IVRS memory definition range overflowed");
+                    .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
 
                 let (applies_to_all, requester_id_start, requester_id_end) = match header.block_type
                 {
@@ -892,10 +833,10 @@ fn parse_amd_ivrs(tables: &AcpiTables<ACPIImpl>) -> AmdPlatformIommuInfo {
     }
 
     if remapper_units.is_empty() {
-        panic!("mandatory IOMMU policy: IVRS contains no IVHD remapper blocks");
+        return Err(DeviceMmuDiscoveryError::MalformedFirmware);
     }
 
-    AmdPlatformIommuInfo {
+    Ok(AmdPlatformIommuInfo {
         ivinfo_raw: info,
         efr_supported: (info & 0x1) != 0,
         dma_guard_opt_in: (info & 0x2) != 0,
@@ -905,24 +846,24 @@ fn parse_amd_ivrs(tables: &AcpiTables<ACPIImpl>) -> AmdPlatformIommuInfo {
         ht_ats_reserved: (info & (1 << 22)) != 0,
         remapper_units,
         reserved_regions,
-    }
+    })
 }
 
-fn select_amd_ivhd_type(payload: &[u8]) -> u8 {
+fn select_amd_ivhd_type(payload: &[u8]) -> DeviceMmuDiscoveryResult<u8> {
     let mut offset = 0usize;
     let mut target_device_id = None;
     let mut target_ivhd_type = None;
 
     while offset < payload.len() {
         if offset + size_of::<IvrsHeader>() > payload.len() {
-            panic!("IVRS block header is truncated");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
-        let header = read_packed::<IvrsHeader>(payload, offset);
+        let header = unsafe { read_packed::<IvrsHeader>(payload, offset) }?;
         let length = header.length as usize;
 
         if length < size_of::<IvrsHeader>() || offset + length > payload.len() {
-            panic!("IVRS block length is invalid");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
         match header.block_type {
@@ -942,7 +883,7 @@ fn select_amd_ivhd_type(payload: &[u8]) -> u8 {
         offset += length;
     }
 
-    target_ivhd_type.unwrap_or(IVRS_TYPE_HARDWARE_10)
+    Ok(target_ivhd_type.unwrap_or(IVRS_TYPE_HARDWARE_10))
 }
 
 fn build_intel_platform_routes(scopes: &[IntelDeviceScope]) -> Vec<X86PlatformDeviceRoute> {
@@ -1042,33 +983,33 @@ fn fnv1a64_u64(mut hash: u64, value: u64) -> u64 {
     hash
 }
 
-fn parse_intel_device_scopes(bytes: &[u8]) -> Vec<IntelDeviceScope> {
+fn parse_intel_device_scopes(bytes: &[u8]) -> DeviceMmuDiscoveryResult<Vec<IntelDeviceScope>> {
     let mut scopes = Vec::new();
     let mut offset = 0usize;
 
     while offset < bytes.len() {
         if offset + size_of::<DmarDeviceScopeHeader>() > bytes.len() {
-            panic!("DMAR device scope header is truncated");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
-        let header = read_packed::<DmarDeviceScopeHeader>(bytes, offset);
+        let header = unsafe { read_packed::<DmarDeviceScopeHeader>(bytes, offset) }?;
         let length = header.length as usize;
 
         if length < size_of::<DmarDeviceScopeHeader>() || offset + length > bytes.len() {
-            panic!("DMAR device scope length is invalid");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
         let path_bytes = &bytes[offset + size_of::<DmarDeviceScopeHeader>()..offset + length];
 
         if (path_bytes.len() % size_of::<DmarPciPath>()) != 0 {
-            panic!("DMAR device scope path is malformed");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
         let mut path = Vec::with_capacity(path_bytes.len() / size_of::<DmarPciPath>());
         let mut path_offset = 0usize;
 
         while path_offset < path_bytes.len() {
-            let step = read_packed::<DmarPciPath>(path_bytes, path_offset);
+            let step = unsafe { read_packed::<DmarPciPath>(path_bytes, path_offset) }?;
             path.push(IntelPciPath {
                 device: step.device,
                 function: step.function,
@@ -1086,26 +1027,26 @@ fn parse_intel_device_scopes(bytes: &[u8]) -> Vec<IntelDeviceScope> {
         offset += length;
     }
 
-    scopes
+    Ok(scopes)
 }
 
-fn parse_amd_device_entries(bytes: &[u8]) -> Vec<AmdIvhdDeviceEntry> {
+fn parse_amd_device_entries(bytes: &[u8]) -> DeviceMmuDiscoveryResult<Vec<AmdIvhdDeviceEntry>> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
 
     while offset < bytes.len() {
         if offset + IVRS_DEVICE_ENTRY_MIN_LENGTH > bytes.len() {
-            panic!("IVRS device entry header is truncated");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
         let entry_type = bytes[offset];
         let entry_length = amd_device_entry_length(entry_type);
 
         if offset + entry_length > bytes.len() {
-            panic!("IVRS device entry overruns its IVHD block");
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
         }
 
-        let requester_id = read_u16(bytes, offset + 1);
+        let requester_id = read_u16(bytes, offset + 1)?;
         let settings = bytes[offset + 3];
 
         let entry = match entry_type {
@@ -1127,35 +1068,35 @@ fn parse_amd_device_entries(bytes: &[u8]) -> Vec<AmdIvhdDeviceEntry> {
             IVRS_DEVICE_ALIAS_SELECT => AmdIvhdDeviceEntry::AliasSelect {
                 requester_id,
                 settings,
-                used_id: read_u16(bytes, offset + 5),
+                used_id: read_u16(bytes, offset + 5)?,
             },
             IVRS_DEVICE_ALIAS_START_RANGE => AmdIvhdDeviceEntry::AliasStartRange {
                 requester_id,
                 settings,
-                used_id: read_u16(bytes, offset + 5),
+                used_id: read_u16(bytes, offset + 5)?,
             },
             IVRS_DEVICE_EXT_SELECT => AmdIvhdDeviceEntry::ExtSelect {
                 requester_id,
                 settings,
-                extended_data: read_u32(bytes, offset + 4),
+                extended_data: read_u32(bytes, offset + 4)?,
             },
             IVRS_DEVICE_EXT_START_RANGE => AmdIvhdDeviceEntry::ExtStartRange {
                 requester_id,
                 settings,
-                extended_data: read_u32(bytes, offset + 4),
+                extended_data: read_u32(bytes, offset + 4)?,
             },
             IVRS_DEVICE_SPECIAL => AmdIvhdDeviceEntry::Special {
                 requester_id,
                 settings,
                 handle: bytes[offset + 4],
-                used_id: read_u16(bytes, offset + 5),
+                used_id: read_u16(bytes, offset + 5)?,
                 variety: bytes[offset + 7],
             },
             IVRS_DEVICE_ACPI_HID => AmdIvhdDeviceEntry::AcpiHid {
                 requester_id,
                 settings,
-                hardware_id: read_u64(bytes, offset + 4),
-                compatible_id: read_u64(bytes, offset + 12),
+                hardware_id: read_u64(bytes, offset + 4)?,
+                compatible_id: read_u64(bytes, offset + 12)?,
                 uid_type: bytes[offset + 20],
                 uid_length: bytes[offset + 21],
             },
@@ -1169,24 +1110,7 @@ fn parse_amd_device_entries(bytes: &[u8]) -> Vec<AmdIvhdDeviceEntry> {
         offset += entry_length;
     }
 
-    entries
-}
-
-fn has_table<T: AcpiTable>(tables: &AcpiTables<ACPIImpl>) -> bool {
-    tables.find_table::<T>().is_some()
-}
-
-fn require_table<T: AcpiTable>(
-    tables: &AcpiTables<ACPIImpl>,
-    name: &str,
-) -> PhysicalMapping<ACPIImpl, T> {
-    match tables.find_table::<T>() {
-        Some(table) => table,
-        None => panic!(
-            "mandatory IOMMU policy: ACPI {} is missing or invalid",
-            name
-        ),
-    }
+    Ok(entries)
 }
 
 fn table_bytes<'a, H: Handler, T>(table: &'a PhysicalMapping<H, T>) -> &'a [u8] {
@@ -1198,36 +1122,31 @@ fn table_bytes<'a, H: Handler, T>(table: &'a PhysicalMapping<H, T>) -> &'a [u8] 
     }
 }
 
-fn read_packed<T: Copy>(bytes: &[u8], offset: usize) -> T {
-    assert!(offset + size_of::<T>() <= bytes.len());
-
-    unsafe { read_unaligned(bytes.as_ptr().add(offset).cast::<T>()) }
+unsafe fn read_packed<T: Copy>(bytes: &[u8], offset: usize) -> DeviceMmuDiscoveryResult<T> {
+    let end = offset.checked_add(size_of::<T>())
+        .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    let bytes = bytes.get(offset..end).ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    Ok(unsafe { read_unaligned(bytes.as_ptr().cast::<T>()) })
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    let slice = bytes
-        .get(offset..offset + 2)
-        .expect("ACPI field is truncated");
-
-    u16::from_le_bytes([slice[0], slice[1]])
+fn read_u16(bytes: &[u8], offset: usize) -> DeviceMmuDiscoveryResult<u16> {
+    let end = offset.checked_add(2).ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    let bytes = bytes.get(offset..end).ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    let slice = bytes
-        .get(offset..offset + 4)
-        .expect("ACPI field is truncated");
-
-    u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+fn read_u32(bytes: &[u8], offset: usize) -> DeviceMmuDiscoveryResult<u32> {
+    let end = offset.checked_add(4).ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    let bytes = bytes.get(offset..end).ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    let slice = bytes
-        .get(offset..offset + 8)
-        .expect("ACPI field is truncated");
-
-    u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ])
+fn read_u64(bytes: &[u8], offset: usize) -> DeviceMmuDiscoveryResult<u64> {
+    let end = offset.checked_add(8).ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    let bytes = bytes.get(offset..end).ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    Ok(u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]))
 }
 
 fn amd_device_entry_length(entry_type: u8) -> usize {

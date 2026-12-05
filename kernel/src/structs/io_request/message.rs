@@ -1,13 +1,11 @@
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::{Debug, Formatter, Result};
 use core::future::Future;
-use core::mem::{size_of, take};
+use core::mem::size_of;
 use core::pin::Pin;
-use core::slice::from_raw_parts;
 use core::task::{Context, Poll, Waker};
-use crate::executable::program::{Message, ProgramHandle, QueueHandle};
+use crate::executable::program::{Message, ProgramHandle, QueueHandle, UserMessage};
 use crate::memory::io_buffer::OwnedIoBuffer;
 use crate::object_manager::behavior::CONFIGURE_BIT;
 use crate::object_manager::manager::{InterfaceMask, Object, ObjectPayload};
@@ -20,7 +18,7 @@ use super::request::{IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IoRequestO
 
 struct DeliveryInner {
     completion: Option<IoRequestOutput>,
-    waiters: Vec<Waker>,
+    waiter: Option<Waker>,
 }
 
 pub struct MessageDelivery {
@@ -40,21 +38,21 @@ impl MessageDelivery {
         Arc::new(Self {
             inner: Mutex::new(DeliveryInner {
                 completion: None,
-                waiters: Vec::new(),
+                waiter: None,
             }),
         })
     }
 
     pub fn complete(&self, output: IoRequestOutput) -> bool {
-        let waiters = {
+        let waiter = {
             let mut inner = self.inner.lock();
             if inner.completion.is_some() {
                 return false;
             }
             inner.completion = Some(output);
-            take(&mut inner.waiters)
+            inner.waiter.take()
         };
-        for waiter in waiters {
+        if let Some(waiter) = waiter {
             waiter.wake();
         }
         true
@@ -65,12 +63,10 @@ impl MessageDelivery {
         if let Some(output) = inner.completion {
             return Poll::Ready(output);
         }
-        if inner
-            .waiters
-            .iter()
-            .all(|waiter| !waiter.will_wake(cx.waker()))
-        {
-            inner.waiters.push(cx.waker().clone());
+        if let Some(waiter) = &mut inner.waiter {
+            waiter.clone_from(cx.waker());
+        } else {
+            inner.waiter = Some(cx.waker().clone());
         }
         Poll::Pending
     }
@@ -141,7 +137,7 @@ impl Future for MqReceiveFuture {
             Poll::Ready(Err(AsyncRecvError::Empty)) | Poll::Pending => return Poll::Pending,
         };
 
-        let message_size = size_of::<Message>();
+        let message_size = size_of::<UserMessage>();
         if this
             .buffer
             .as_ref()
@@ -150,11 +146,9 @@ impl Future for MqReceiveFuture {
             return Poll::Ready(IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL));
         }
 
-        let bytes = unsafe {
-            from_raw_parts(&message as *const Message as *const u8, message_size)
-        };
+        let wire = UserMessage::encode(&message);
         let mut buffer = this.buffer.take().unwrap();
-        let result = buffer.copy_from_slice(bytes);
+        let result = buffer.copy_from_slice(&wire.0);
         drop(buffer);
         Poll::Ready(match result {
             Ok(()) => IoRequestOutput::success(message_size as u64, 0),

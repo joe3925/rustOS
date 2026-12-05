@@ -46,14 +46,14 @@ pub const GLOBAL_CTRL_LINK: &str = "\\GLOBAL\\MountMgr";
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => ({
-        unsafe{$crate::util::print(&$crate::alloc::format!($($arg)*))};
+        $crate::util::print(&$crate::alloc::format!($($arg)*));
     });
 }
 
 #[macro_export]
 macro_rules! println {
-    () => ($crate::print!("\n"));
-    ($($arg:tt)*) => ($crate::print!("{}\n", $crate::alloc::format!($($arg)*)));
+    () => ($crate::util::print("\n"));
+    ($($arg:tt)*) => ($crate::print!("{}\n", core::format_args!($($arg)*)));
 }
 
 #[macro_export]
@@ -66,16 +66,12 @@ macro_rules! print_no_fmt {
 #[macro_export]
 macro_rules! println_no_format {
     () => {{
-        unsafe {
-            $crate::util::print("\n");
-        }
+        $crate::util::print("\n");
     }};
 
     ($s:expr_2021) => {{
-        unsafe {
-            $crate::util::print($s);
-            $crate::util::print("\n");
-        }
+        $crate::util::print($s);
+        $crate::util::print("\n");
     }};
 }
 #[unsafe(no_mangle)]

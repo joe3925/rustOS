@@ -17,3 +17,4 @@ configuration = "src/i8042.toml"
 
 [dependencies]
 kernel_api = { workspace = true }
+spin = { version = "0.10.0", default-features = false, features = ["once"] }

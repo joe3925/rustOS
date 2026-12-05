@@ -1,5 +1,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
+use kernel_types::runtime::BlockOnThreadState;
 use core::mem;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
@@ -65,8 +67,7 @@ pub struct TaskRef {
     /// Used for mutex, condvar, channel wait queues
     pub wait_next: WaitState,
 
-    /// Intrusive wait queue link for IPI scheduling
-    pub inbound_next: AtomicU64,
+    pub(crate) block_on_state: Arc<BlockOnThreadState>,
 
     /// The inner task data (context, stack, etc.) - requires lock for access
     pub inner: RwLock<Task>,
@@ -257,10 +258,9 @@ impl TaskUpdate<'_> {
         self.notify_cpu = Some(cpu as u32);
     }
 
-    pub(crate) fn with_class_state<T, R>(&self, f: impl FnOnce(&T) -> R) -> R {
+    pub(crate) fn with_class_state<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> R {
         let binding = unsafe { &*self.task.sched_binding.as_mut_ptr() };
-        let ptr = binding.class_state();
-        f(unsafe { ptr.cast::<T>().as_ref() })
+        f(binding.class_state::<T>())
     }
 
     pub(crate) fn set_pending_sched_binding(
@@ -547,7 +547,6 @@ pub struct Task {
     pub fpu_state: FpuState,
     pub kernel_tls: Option<KernelTls>,
     pub parent_pid: u64,
-    pub executer_id: Option<u64>,
 
     // Accounting (can be accessed via inner lock or made atomic if needed)
 }
@@ -581,48 +580,8 @@ impl Task {
         parent_pid: u64,
         sched_binding: TaskSchedBinding,
     ) -> TaskHandle {
-        let cpu_id = current_cpu_id();
-
-        let stack_top = stack_pointer.as_u64();
-        let guard_page = initial_guard_page(stack_top, stack_size);
         let state = new_user_task_context(entry_point, context, stack_pointer);
-
-        let kernel_tls = new_kernel_tls();
-        let tls_thread_pointer = kernel_tls
-            .as_ref()
-            .map_or(0, kernel_tls_thread_pointer);
-
-        let inner_task = Task {
-            name,
-            context: state,
-            fpu_state: FpuState::default(),
-            kernel_tls,
-            parent_pid,
-            executer_id: None,
-        };
-
-        let active_domain_id = sched_binding.domain_id();
-
-        TaskHandle::new(TaskRef {
-            reclaim: ReclaimNode::new(reclaim_task),
-            references: AtomicUsize::new(1),
-            id: AtomicU64::new(0),
-            sched_state: AtomicU8::new(SchedState::Runnable as u8),
-            target_cpu: AtomicUsize::new(cpu_id),
-            wait_next: WaitState::new(WAIT_QUEUE_NONE),
-            inbound_next: AtomicU64::new(0),
-            inner: RwLock::new(inner_task),
-            is_kernel_mode: AtomicBool::new(false),
-            stack_start: AtomicU64::new(stack_top),
-            guard_page: AtomicU64::new(guard_page),
-            stack_size: AtomicU64::new(stack_size),
-            kernel_stack: Mutex::new(None),
-            tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
-            sched_binding: RwLock::new(sched_binding),
-            active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
-            pending_sched_binding: UnsafeCell::new(None),
-            pending_sched_binding_present: AtomicBool::new(false),
-        })
+        Self::from_start(state, name, parent_pid, stack_pointer.as_u64(), stack_size, None, sched_binding)
     }
 
     pub fn new_kernel_mode(
@@ -650,7 +609,6 @@ impl Task {
         parent_pid: u64,
         sched_binding: TaskSchedBinding,
     ) -> TaskHandle {
-        let cpu_id = current_cpu_id();
         let kernel_stack = allocate_kernel_stack(stack_size).unwrap_or_else(|error| {
             panic!(
                 "Failed to allocate {:?} stack: {:?}; physical used={}, usable={}",
@@ -661,40 +619,43 @@ impl Task {
             );
         });
         let stack_top = kernel_stack.top();
-        let stack_top_u64 = stack_top.as_u64();
-        let guard_page = initial_guard_page(stack_top_u64, stack_size.as_bytes());
         let state = new_kernel_task_context(entry_point, context, stack_top);
+        Self::from_start(state, name, parent_pid, stack_top.as_u64(), stack_size.as_bytes(), Some(kernel_stack), sched_binding)
+    }
 
+    fn from_start(
+        state: State,
+        name: String,
+        parent_pid: u64,
+        stack_top: u64,
+        stack_size: u64,
+        kernel_stack: Option<KernelStack>,
+        sched_binding: TaskSchedBinding,
+    ) -> TaskHandle {
         let kernel_tls = new_kernel_tls();
-        let tls_thread_pointer = kernel_tls
-            .as_ref()
-            .map_or(0, kernel_tls_thread_pointer);
-
+        let tls_thread_pointer = kernel_tls.as_ref().map_or(0, kernel_tls_thread_pointer);
         let inner_task = Task {
             name,
             context: state,
             fpu_state: FpuState::default(),
             kernel_tls,
             parent_pid,
-            executer_id: None,
         };
-
         let active_domain_id = sched_binding.domain_id();
-
         TaskHandle::new(TaskRef {
             reclaim: ReclaimNode::new(reclaim_task),
             references: AtomicUsize::new(1),
             id: AtomicU64::new(0),
             sched_state: AtomicU8::new(SchedState::Runnable as u8),
-            target_cpu: AtomicUsize::new(cpu_id),
+            target_cpu: AtomicUsize::new(current_cpu_id()),
             wait_next: WaitState::new(WAIT_QUEUE_NONE),
-            inbound_next: AtomicU64::new(0),
+            block_on_state: Arc::new(BlockOnThreadState::new()),
             inner: RwLock::new(inner_task),
-            is_kernel_mode: AtomicBool::new(true),
-            stack_start: AtomicU64::new(stack_top_u64),
-            guard_page: AtomicU64::new(guard_page),
-            stack_size: AtomicU64::new(stack_size.as_bytes()),
-            kernel_stack: Mutex::new(Some(kernel_stack)),
+            is_kernel_mode: AtomicBool::new(kernel_stack.is_some()),
+            stack_start: AtomicU64::new(stack_top),
+            guard_page: AtomicU64::new(initial_guard_page(stack_top, stack_size)),
+            stack_size: AtomicU64::new(stack_size),
+            kernel_stack: Mutex::new(kernel_stack),
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
@@ -739,11 +700,7 @@ const TASK_ID_INDEX_BITS: u64 = 32;
 const TASK_ID_INDEX_MASK: u64 = (1u64 << TASK_ID_INDEX_BITS) - 1;
 const TASK_ID_MAX_GENERATION: u64 = 1u64 << (64 - TASK_ID_INDEX_BITS);
 
-#[derive(Debug)]
-#[repr(u32)]
-pub enum TaskError {
-    NotFound(u64),
-}
+pub use kernel_types::status::TaskError;
 
 const TASK_SLOT_EMPTY: usize = 0;
 const TASK_SLOT_RESERVED: usize = 1;

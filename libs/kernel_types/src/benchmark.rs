@@ -252,7 +252,7 @@ pub enum BenchSuiteStatus {
 }
 
 pub type BenchSuiteCallback =
-    extern "C" fn(BenchRunHandle) -> AbiFuture<BenchSuiteStatus>;
+    extern "C" fn(BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus>;
 
 /// Owned metadata copied into the kernel suite registry.
 #[repr(C)]

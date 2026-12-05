@@ -15,7 +15,7 @@ use kernel_types::status::Data;
 use prost::Message;
 use reg::get_value;
 use registry_format::{
-    BootOwnership, CreateKey, DeleteKey, DeleteValue, Delta, Key, Registry, RegistryBatch,
+    OWNED_SNAPSHOT_VERSION, WAL_VERSION, BootOwnership, CreateKey, DeleteKey, DeleteValue, Delta, Key, Registry, RegistryBatch,
     RegistrySnapshot, SetValue, Value, decode_frame, delta, encode_frame, reconcile, value,
 };
 use registry_format::reconcile::{canonical_path, decode_owned_snapshot, merge};
@@ -28,13 +28,13 @@ const WAL_PATH: &str = "C:\\system\\registry\\registry.wal";
 
 const REGISTRY_SCHEMA_VERSION: u32 = 1;
 const SNAPSHOT_VERSION: u32 = 1;
-const WAL_VERSION: u32 = 2;
+
 
 const SNAPSHOT_PATHS: [&str; 2] = [
     "C:\\system\\registry\\registry.0.pb",
     "C:\\system\\registry\\registry.1.pb",
 ];
-const OWNED_SNAPSHOT_VERSION: u32 = 2;
+
 const MIN_CHECKPOINT_BYTES: u64 = 256 * 1024;
 const CLASS_LIST: &[(&str, &str)] = &[
     ("disk", "Block storage"),
@@ -51,25 +51,6 @@ const CLASS_LIST: &[(&str, &str)] = &[
     ("serial", "Serial ports / UART"),
     ("parallel", "Parallel ports"),
 ];
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum RegDelta {
-    CreateKey {
-        path: String,
-    },
-    DeleteKey {
-        path: String,
-    },
-    SetValue {
-        key_path: String,
-        name: String,
-        data: Data,
-    },
-    DeleteValue {
-        key_path: String,
-        name: String,
-    },
-}
 
 struct RegistryState {
     registry: Registry,
@@ -128,7 +109,7 @@ impl RegistryStore {
         apply: F,
     ) -> Result<(), KernelError>
     where
-        F: FnOnce(&mut RegistryState) -> Result<(), KernelError>,
+        F: FnOnce(&mut RegistryState),
     {
         let seq = self
             .state
@@ -141,7 +122,7 @@ impl RegistryStore {
         }
         {
             let mut state = self.state.write();
-            apply(&mut state)?;
+            apply(&mut state);
             state.wal_seq = seq;
             state.deltas_since_snapshot += 1;
             if !state.bootstrap {
@@ -174,7 +155,6 @@ impl RegistryStore {
         };
         self.commit(&mut io, &delta, |state| {
             create_key_inner(&mut state.registry, &path);
-            Ok(())
         })
         .await
     }
@@ -204,7 +184,6 @@ impl RegistryStore {
 
         self.commit(&mut io, &delta, |state| {
             delete_key_inner(&mut state.registry, path);
-            Ok(())
         })
         .await?;
         Ok(true)
@@ -232,10 +211,8 @@ impl RegistryStore {
             })),
         };
         self.commit(&mut io, &delta, |state| {
-            let key = walk_mut(&mut state.registry, key_path)
-                .ok_or_else(|| error(RegistryErrorKind::KeyNotFound))?;
+            let key = walk_mut(&mut state.registry, key_path).expect("validated registry key disappeared");
             key.values.insert(name.to_string(), value);
-            Ok(())
         })
         .await
     }
@@ -276,7 +253,6 @@ impl RegistryStore {
             if let Some(key) = walk_mut(&mut state.registry, key_path) {
                 key.values.remove(name);
             }
-            Ok(())
         })
         .await?;
         Ok(true)
@@ -495,7 +471,7 @@ async fn close_preserving_error(file: File, error: KernelError, context: &str) -
     }
 }
 
-async fn load_best_snapshot() -> Result<(Registry, u64), KernelError> {
+async fn load_legacy_snapshot() -> Result<(Registry, u64), KernelError> {
     let bytes = read_file(REG_PATH).await?;
     decode_snapshot(&bytes)
 }
@@ -670,7 +646,7 @@ async fn load_registry_state() -> Result<(RegistryState, u64, bool), KernelError
         }
     }
     if best.is_none() {
-        match load_best_snapshot().await {
+        match load_legacy_snapshot().await {
             Ok((registry, seq)) => {
                 let mut state = empty_state(registry, false);
                 state.wal_seq = seq;
@@ -723,92 +699,6 @@ fn join_path(base: &str, name: &str) -> String {
     }
 }
 
-fn emit_created_tree(path: &str, key: &Key, out: &mut Vec<RegDelta>) {
-    out.push(RegDelta::CreateKey {
-        path: path.to_string(),
-    });
-
-    for (name, data) in &key.values {
-        out.push(RegDelta::SetValue {
-            key_path: path.to_string(),
-            name: name.clone(),
-            data: data_from_value(data.clone())
-                .expect("registry contains a value without a value kind"),
-        });
-    }
-
-    for (name, child) in &key.sub_keys {
-        emit_created_tree(&join_path(path, name), child, out);
-    }
-}
-
-fn diff_key(path: &str, from: &Key, to: &Key, out: &mut Vec<RegDelta>) {
-    for name in from.values.keys() {
-        if !to.values.contains_key(name) {
-            out.push(RegDelta::DeleteValue {
-                key_path: path.to_string(),
-                name: name.clone(),
-            });
-        }
-    }
-
-    for (name, value) in &to.values {
-        if from.values.get(name) != Some(value) {
-            out.push(RegDelta::SetValue {
-                key_path: path.to_string(),
-                name: name.clone(),
-                data: data_from_value(value.clone())
-                    .expect("registry contains a value without a value kind"),
-            });
-        }
-    }
-
-    for name in from.sub_keys.keys() {
-        if !to.sub_keys.contains_key(name) {
-            out.push(RegDelta::DeleteKey {
-                path: join_path(path, name),
-            });
-        }
-    }
-
-    for (name, key) in &to.sub_keys {
-        let child_path = join_path(path, name);
-
-        match from.sub_keys.get(name) {
-            Some(previous) => {
-                diff_key(&child_path, previous, key, out);
-            }
-
-            None => {
-                emit_created_tree(&child_path, key, out);
-            }
-        }
-    }
-}
-
-pub fn diff_registry(from: &Registry, to: &Registry) -> Vec<RegDelta> {
-    let mut deltas = Vec::new();
-
-    for name in from.root.keys() {
-        if !to.root.contains_key(name) {
-            deltas.push(RegDelta::DeleteKey { path: name.clone() });
-        }
-    }
-
-    for (name, key) in &to.root {
-        match from.root.get(name) {
-            Some(previous) => {
-                diff_key(name, previous, key, &mut deltas);
-            }
-
-            None => {
-                emit_created_tree(name, key, &mut deltas);
-            }
-        }
-    }
-
-    deltas
-}
 
 fn print_key(name: &str, key: &Key, depth: usize) {
     let indent = "  ".repeat(depth);
@@ -826,6 +716,18 @@ fn print_key(name: &str, key: &Key, depth: usize) {
 
 pub mod reg {
     use super::*;
+
+    pub fn contains_key(path: &str) -> bool {
+        REGISTRY.get().is_some_and(|store| walk(&store.state.read().registry, path).is_some())
+    }
+
+    pub fn get_values(path: &str) -> Option<Vec<(String, Data)>> {
+        let store = REGISTRY.get()?;
+        let state = store.state.read();
+        walk(&state.registry, path)?.values.iter().map(|(name, value)| {
+            data_from_value(value.clone()).ok().map(|value| (name.clone(), value))
+        }).collect()
+    }
 
     pub async fn get_key(path: &str) -> Option<Key> {
         let store = REGISTRY.get()?;
@@ -940,31 +842,7 @@ pub async fn rebind_and_persist_after_provider_switch() -> Result<bool, KernelEr
         )
         .map_err(|message| error(RegistryErrorKind::EncodingFailed).with_context(message))?
     };
-    let changes: Vec<Delta> = diff_registry(&before, &runtime.registry)
-        .into_iter()
-        .map(|delta| Delta {
-            delta: Some(match delta {
-                RegDelta::CreateKey { path } => {
-                    delta::Delta::CreateKey(CreateKey { path })
-                }
-                RegDelta::DeleteKey { path } => {
-                    delta::Delta::DeleteKey(DeleteKey { path })
-                }
-                RegDelta::SetValue {
-                    key_path,
-                    name,
-                    data,
-                } => delta::Delta::SetValue(SetValue {
-                    key_path,
-                    name,
-                    data: Some(value_from_data(&data)),
-                }),
-                RegDelta::DeleteValue { key_path, name } => {
-                    delta::Delta::DeleteValue(DeleteValue { key_path, name })
-                }
-            }),
-        })
-        .collect();
+    let changes = reconcile::diff_registry(&before, &runtime.registry);
     #[cfg(feature = "boot-timings")]
     let merge_ms = timing.elapsed_millis();
     #[cfg(feature = "boot-timings")]

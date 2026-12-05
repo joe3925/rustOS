@@ -481,10 +481,6 @@ impl Scheduler {
         }
 
         let mut selected = None;
-        let mut selected_context = None;
-        let mut selected_fpu = None;
-        let mut selected_root = None;
-        let mut selected_pid = 0;
         for _ in 0..TASK_TABLE_INITIAL_SLOTS {
             let Some(mut candidate) = self.domains.pick_next(access, now_cycles) else {
                 break;
@@ -527,16 +523,11 @@ impl Scheduler {
                         Err(()) => None,
                     }
                 };
-                if root.is_some() {
-                    selected_context = Some(inner.context);
-                    selected_fpu = Some(inner.fpu_state.clone());
-                    selected_pid = inner.parent_pid;
-                }
-                root
+                root.map(|root| (inner.context, inner.fpu_state.clone(), root, inner.parent_pid))
             } else {
                 None
             };
-            let Some(root) = prepared else {
+            let Some((context, fpu, root, pid)) = prepared else {
                 let hint = candidate.target_cpu();
                 self.domains.enqueue(
                     candidate.domain_id(),
@@ -546,8 +537,7 @@ impl Scheduler {
                 );
                 continue;
             };
-            selected_root = Some(root);
-            selected = Some(candidate);
+            selected = Some((candidate, context, fpu, root, pid));
             break;
         }
 
@@ -571,17 +561,14 @@ impl Scheduler {
                 }
             }
             let idle = core.idle_task.clone().try_into_update().ok()?;
-            {
+            let (context, fpu, pid) = {
                 let inner = idle.inner.try_read()?;
-                selected_context = Some(inner.context);
-                selected_fpu = Some(inner.fpu_state.clone());
-                selected_root = Some(kernel_address_space_root());
-                selected_pid = inner.parent_pid;
-            }
-            selected = Some(idle);
+                (inner.context, inner.fpu_state.clone(), inner.parent_pid)
+            };
+            selected = Some((idle, context, fpu, kernel_address_space_root(), pid));
         }
 
-        let mut next = selected.unwrap();
+        let (mut next, context, fpu, root, pid) = selected.unwrap();
         if let Some(previous) = local.current.as_ref() {
             let Some(mut inner) = previous.inner.try_write() else {
                 if !TaskHandle::ptr_eq(&next, &core.idle_task) {
@@ -634,16 +621,15 @@ impl Scheduler {
             }
         }
 
-        let root = selected_root.unwrap();
         if current_address_space_root() != root {
             unsafe { switch_address_space_root(root) };
         }
         self.restore_thread_local_storage(&next);
         if next.tls_thread_pointer.load(Ordering::Relaxed) != 0 {
-            CURRENT_PROCESS_ID.set(selected_pid);
+            CURRENT_PROCESS_ID.set(pid);
         }
-        unsafe { restore_task_context(selected_context.as_ref().unwrap(), state) };
-        restore_fpu_state(selected_fpu.as_ref().unwrap());
+        unsafe { restore_task_context(&context, state) };
+        restore_fpu_state(&fpu);
         core.current_is_idle
             .store(TaskHandle::ptr_eq(&next, &core.idle_task), Ordering::Release);
         core.current_task_id

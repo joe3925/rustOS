@@ -25,6 +25,7 @@ pub const VIRTIO_STATUS_FAILED: u8 = 128;
 
 pub const VIRTIO_BLK_T_IN: u32 = 0;
 pub const VIRTIO_BLK_T_OUT: u32 = 1;
+pub const VIRTIO_BLK_T_FLUSH: u32 = 4;
 
 #[repr(C)]
 pub struct VirtioBlkReqHeader {
@@ -59,6 +60,7 @@ pub struct DeviceInitResult {
     pub capacity: u64,
     /// Number of request queues supported by device (1 if MQ not supported).
     pub num_queues: u16,
+    pub flush_supported: bool,
 }
 
 /// Negotiate features and read device configuration.
@@ -66,6 +68,7 @@ pub struct DeviceInitResult {
 pub(crate) unsafe fn init_device(
     common_cfg: VirtAddr,
     device_cfg: VirtAddr,
+    device_cfg_len: u64,
 ) -> Result<DeviceInitResult, &'static str> {
     unsafe { common_write_u8(common_cfg, COMMON_DEVICE_STATUS, 0) };
 
@@ -101,7 +104,7 @@ pub(crate) unsafe fn init_device(
     }
 
     // Check for feature support
-    let mq_supported = (dev_features & VIRTIO_BLK_F_MQ) != 0;
+    let mq_supported = (dev_features & VIRTIO_BLK_F_MQ) != 0 && device_cfg_len >= 36;
     let indirect_supported = (dev_features & VIRTIO_F_INDIRECT_DESC) != 0;
     let flush_supported = (dev_features & VIRTIO_BLK_F_FLUSH) != 0;
     let access_platform_supported = (dev_features & VIRTIO_F_ACCESS_PLATFORM) != 0;
@@ -189,6 +192,7 @@ pub(crate) unsafe fn init_device(
     Ok(DeviceInitResult {
         capacity,
         num_queues,
+        flush_supported,
     })
 }
 
@@ -299,7 +303,6 @@ impl BlkIoSlots {
             desc_count += 1;
 
             let data_flags = if is_write { 0 } else { VRING_DESC_F_WRITE };
-            let mut segment_bytes = 0u64;
 
             for seg in data_segments {
                 if unlikely(seg.byte_len == 0) {
@@ -319,7 +322,6 @@ impl BlkIoSlots {
                 (*table_ptr.add(desc_count)).next = (desc_count + 1) as u16;
 
                 desc_count += 1;
-                segment_bytes = segment_bytes.saturating_add(seg.byte_len as u64);
             }
 
             if unlikely(desc_count + 1 > BLK_INDIRECT_DESC_CAPACITY) {
@@ -348,11 +350,5 @@ impl BlkIoSlots {
     pub fn get_status(&self, head: u16) -> u8 {
         let slot_ptr = self.get_slot_ptr(head);
         unsafe { read_volatile(&(*slot_ptr).status) }
-    }
-}
-
-impl Drop for BlkIoSlots {
-    fn drop(&mut self) {
-        self.destroy();
     }
 }

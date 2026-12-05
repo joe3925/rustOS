@@ -6,7 +6,7 @@ use kernel_types::benchmark::{BenchRunHandle, BenchSuiteStatus};
 use super::{bench_case_end, bench_case_fail, bench_case_start};
 use super::task_batch::run_task_batch;
 
-pub(super) extern "C" fn executor_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(super) extern "C" fn executor_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         if !bench_case_start(handle, "correctness".to_string()) {
             return BenchSuiteStatus::Failed;

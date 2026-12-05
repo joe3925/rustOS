@@ -104,6 +104,7 @@ where
     D: IoBufferAccess + 'static,
 {
     pub(crate) fn new(capacity: usize) -> Option<Self> {
+        if capacity > u16::MAX as usize { return None; }
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).ok()?;
 
@@ -291,6 +292,7 @@ where
 
 impl SubmittedCompletionPool {
     pub(crate) fn new(capacity: usize) -> Option<Self> {
+        if capacity > u16::MAX as usize { return None; }
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).ok()?;
 

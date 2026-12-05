@@ -2,7 +2,7 @@ use core::any::type_name;
 use fmt::{Debug, Formatter};
 use ptr::{copy_nonoverlapping, read};
 use super::*;
-use super::backing::{BackingMemory, LeaseChunkRange, LeaseHandle};
+use super::backing::{BackingMemory, LeaseChunkRange, LeaseHandle, NO_DMA_RECORD};
 use super::construction::{
     checked_slice, checked_slice_mut, describe_virtual_buffer_to_frames,
     validate_dma_mapping_layout,
@@ -344,7 +344,6 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
     pub fn dma_buffer_view(&self) -> Result<DmaBufferView<'_>, IoBufferError> {
         if let Some(backing) = self.backing() {
             return Ok(DmaBufferView::from_iobuffer_parts(
-                self.len,
                 &backing.extents,
                 &backing.frames,
                 self.offset,
@@ -360,7 +359,6 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                     .ok_or(IoBufferError::PhysicalDescriptionMissing)?
                     .phys;
                 Ok(DmaBufferView::from_iobuffer_parts(
-                    virt.len,
                     &phys.extents,
                     &phys.frames,
                     0,
@@ -424,19 +422,58 @@ impl<'backing, 'data> IoBuffer<'backing, 'data, Bidirectional> {
 }
 
 impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> {
+    fn visit_cpu_chunks(
+        &self,
+        offset: usize,
+        len: usize,
+        mut visit: impl FnMut(*mut u8, usize, usize),
+    ) -> Result<(), IoBufferError> {
+        let mut skip = offset;
+        let mut copied = 0usize;
+        for region in self.regions() {
+            if copied == len {
+                break;
+            }
+            if skip >= region.len() {
+                skip -= region.len();
+                continue;
+            }
+            let take = min(region.len() - skip, len - copied);
+            if let Some(address) = region.virtual_address() {
+                visit((address + skip) as *mut u8, copied, take);
+            } else if region.page_frames().iter().any(|frame| frame.cpu_address().as_u64() == 0)
+                || !visit_frame_chunks(
+                    region.page_frames(),
+                    region.frame_offset() + skip,
+                    take,
+                    |address, done, count| visit(address as *mut u8, copied + done, count),
+                )
+            {
+                return Err(IoBufferError::InvalidBackingKind);
+            }
+            copied += take;
+            skip = 0;
+        }
+        if copied == len {
+            Ok(())
+        } else {
+            Err(IoBufferError::InvalidBackingKind)
+        }
+    }
+
     pub fn try_as_slice(&self) -> Option<&[u8]> {
         if let Some(backing) = self.backing() {
             return match backing.memory {
                 BackingMemory::SingleRead { ptr, len, .. }
                 | BackingMemory::SingleWrite { ptr, len, .. } => {
-                    checked_slice(ptr as *const u8, len, self.offset, self.len)
+                    unsafe { checked_slice(ptr as *const u8, len, self.offset, self.len) }
                 }
                 _ => None,
             };
         }
         match &self.source {
             IoBufferSource::Virt(virt) => {
-                checked_slice(virt.virt_base as *const u8, virt.len, self.offset, self.len)
+                unsafe { checked_slice(virt.virt_base as *const u8, virt.len, self.offset, self.len) }
             }
             IoBufferSource::Backing { .. } | IoBufferSource::Factory { .. } => unreachable!(),
         }
@@ -470,49 +507,9 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             return Ok(());
         }
 
-        let mut skip = offset;
-        let mut copied = 0usize;
-        for region in self.regions() {
-            if copied == dst.len() {
-                break;
-            }
-            if skip >= region.len() {
-                skip -= region.len();
-                continue;
-            }
-
-            let take = min(region.len() - skip, dst.len() - copied);
-            if let Some(addr) = region.virtual_address() {
-                unsafe {
-                    copy_nonoverlapping(
-                        (addr + skip) as *const u8,
-                        dst.as_mut_ptr().add(copied),
-                        take,
-                    );
-                }
-            } else if region
-                .page_frames()
-                .iter()
-                .any(|frame| frame.cpu_address().as_u64() == 0)
-                || !copy_from_io_buffer_frames(
-                    region.page_frames(),
-                    region.frame_offset() + skip,
-                    unsafe { dst.as_mut_ptr().add(copied) },
-                    take,
-                )
-            {
-                return Err(IoBufferError::InvalidBackingKind);
-            }
-
-            copied += take;
-            skip = 0;
-        }
-
-        if copied == dst.len() {
-            Ok(())
-        } else {
-            Err(IoBufferError::InvalidBackingKind)
-        }
+        self.visit_cpu_chunks(offset, dst.len(), |address, copied, count| unsafe {
+            copy_nonoverlapping(address as *const u8, dst.as_mut_ptr().add(copied), count);
+        })
     }
 }
 
@@ -521,11 +518,11 @@ impl<'backing, 'data, Access: WritableIoBufferAccess> IoBuffer<'backing, 'data, 
         match &self.source {
             IoBufferSource::Factory { .. } => None,
             IoBufferSource::Virt(virt) => {
-                checked_slice_mut(virt.virt_base as *mut u8, virt.len, self.offset, self.len)
+                unsafe { checked_slice_mut(virt.virt_base as *mut u8, virt.len, self.offset, self.len) }
             }
             IoBufferSource::Backing { backing, .. } => match backing.memory {
                 BackingMemory::SingleWrite { ptr, len, .. } => {
-                    checked_slice_mut(ptr as *mut u8, len, self.offset, self.len)
+                    unsafe { checked_slice_mut(ptr as *mut u8, len, self.offset, self.len) }
                 }
                 _ => None,
             },
@@ -546,49 +543,9 @@ impl<'backing, 'data, Access: WritableIoBufferAccess> IoBuffer<'backing, 'data, 
             return Ok(());
         }
 
-        let mut skip = offset;
-        let mut copied = 0usize;
-        for region in self.regions() {
-            if copied == src.len() {
-                break;
-            }
-            if skip >= region.len() {
-                skip -= region.len();
-                continue;
-            }
-
-            let take = min(region.len() - skip, src.len() - copied);
-            if let Some(addr) = region.virtual_address() {
-                unsafe {
-                    copy_nonoverlapping(
-                        src.as_ptr().add(copied),
-                        (addr + skip) as *mut u8,
-                        take,
-                    );
-                }
-            } else if region
-                .page_frames()
-                .iter()
-                .any(|frame| frame.cpu_address().as_u64() == 0)
-                || !copy_to_io_buffer_frames(
-                    region.page_frames(),
-                    region.frame_offset() + skip,
-                    unsafe { src.as_ptr().add(copied) },
-                    take,
-                )
-            {
-                return Err(IoBufferError::InvalidBackingKind);
-            }
-
-            copied += take;
-            skip = 0;
-        }
-
-        if copied == src.len() {
-            Ok(())
-        } else {
-            Err(IoBufferError::InvalidBackingKind)
-        }
+        self.visit_cpu_chunks(offset, src.len(), |address, copied, count| unsafe {
+            copy_nonoverlapping(src.as_ptr().add(copied), address, count);
+        })
     }
 }
 
@@ -715,7 +672,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         let backing = *backing;
         let lease = *lease;
 
-        match backing.clear_lease_dma_record(lease) {
+        match backing.set_lease_dma_record(lease, NO_DMA_RECORD) {
             Ok(()) => Ok(ManuallyDrop::into_inner(this)),
             Err(err) => Err((ManuallyDrop::into_inner(this), err)),
         }
@@ -814,28 +771,6 @@ impl<'backing, 'data, Access: IoBufferAccess> Debug for IoBuffer<'backing, 'data
             .field("dma_mapped", &self.is_dma_mapped())
             .finish()
     }
-}
-
-fn copy_from_io_buffer_frames(
-    frames: &[PhysicalFrameExtent],
-    buffer_offset: usize,
-    dst: *mut u8,
-    len: usize,
-) -> bool {
-    visit_frame_chunks(frames, buffer_offset, len, |address, done, count| unsafe {
-        copy_nonoverlapping(address as *const u8, dst.add(done), count);
-    })
-}
-
-fn copy_to_io_buffer_frames(
-    frames: &[PhysicalFrameExtent],
-    buffer_offset: usize,
-    src: *const u8,
-    len: usize,
-) -> bool {
-    visit_frame_chunks(frames, buffer_offset, len, |address, done, count| unsafe {
-        copy_nonoverlapping(src.add(done), address as *mut u8, count);
-    })
 }
 
 fn visit_frame_chunks(

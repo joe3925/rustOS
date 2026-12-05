@@ -142,7 +142,7 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
     ]
 }
 
-extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         if !bench_case_start(handle, "lease-create-drop".to_string()) {
             return BenchSuiteStatus::Failed;
@@ -243,7 +243,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStat
             scratch,
         )
         .unwrap();
-        scratch = high_water.into_scratch();
+        scratch = high_water.into_scratch().unwrap_or_else(|_| panic!("active I/O backing cannot become scratch"));
         for _ in 0..1_000 {
             let backing = IoBufferBacking::from_scratch(
                 IoBufferBackingDesc::SliceMut(&mut scratch_bytes[..4]),
@@ -252,7 +252,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStat
             )
             .unwrap();
             drop(backing.create_from_device(0, 4).unwrap());
-            scratch = backing.into_scratch();
+            scratch = backing.into_scratch().unwrap_or_else(|_| panic!("active I/O backing cannot become scratch"));
         }
         for _ in 0..IOBUFFER_TRIALS {
             let timer = Stopwatch::start();
@@ -264,7 +264,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStat
                 )
                 .unwrap();
                 drop(black_box(backing.create_from_device(0, 4).unwrap()));
-                scratch = backing.into_scratch();
+                scratch = backing.into_scratch().unwrap_or_else(|_| panic!("active I/O backing cannot become scratch"));
             }
             bench_measure_with_tolerance(
                 handle,
@@ -307,7 +307,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStat
     .into_abi()
 }
 
-extern "C" fn executor_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+extern "C" fn executor_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         if !executor_queue_stress(handle).await {
             return BenchSuiteStatus::Failed;
@@ -378,7 +378,7 @@ fn queue_value(value: u64) -> u64 {
     }
     result
 }
-extern "C" fn c_drive_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+extern "C" fn c_drive_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         let repetition = current_repetition().await;
         let seed = 0x2026_1104u64.wrapping_add(repetition as u64);

@@ -1,6 +1,6 @@
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use crate::debug_metadata::host_hello_received;
+use crate::debug_metadata::{host_hello_received, register_sink};
 use crate::platform::current_is_in_interrupt;
 use spin::Mutex;
 
@@ -10,6 +10,7 @@ const MODULE_READY_PREFIX: &[u8] = b"RUSTOS_MODULE_READY id=";
 const RX_LINE_CAPACITY: usize = 128;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static TRANSMIT_FAILED: AtomicBool = AtomicBool::new(false);
 static LAST_READY_MODULE: AtomicU32 = AtomicU32::new(0);
 pub(crate) static RX_CONTEXT_READY: AtomicBool = AtomicBool::new(false);
 
@@ -86,10 +87,16 @@ fn parse_rx_line(mut line: &[u8]) -> RxEvent {
     RxEvent::ModuleReady(value)
 }
 
-pub fn begin_initialize() -> bool {
-    INITIALIZED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+pub fn initialize(
+    initialize_serial: impl FnOnce(),
+    sink: fn(&[u8]) -> bool,
+    read_byte: impl FnMut() -> Option<u8>,
+) {
+    if INITIALIZED.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        initialize_serial();
+        register_sink(sink);
+        poll_rx_once(read_byte);
+    }
 }
 
 pub fn poll_rx_once(mut read_byte: impl FnMut() -> Option<u8>) {
@@ -128,15 +135,25 @@ pub fn poll_rx_once(mut read_byte: impl FnMut() -> Option<u8>) {
     }
 }
 
+pub fn write_metadata(bytes: &[u8], mut write_byte: impl FnMut(u8) -> bool) -> bool {
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        for &byte in META_PREFIX.iter().chain(line) {
+            if !write_byte(byte) {
+                TRANSMIT_FAILED.store(true, Ordering::Release);
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn metadata_sink(
     bytes: &[u8],
     read_byte: impl FnMut() -> Option<u8>,
-    write_bytes: impl FnOnce(&[u8]),
-) {
+    write_bytes: impl FnOnce(&[u8]) -> bool,
+) -> bool {
     poll_rx_once(read_byte);
-    if !bytes.is_empty() {
-        write_bytes(bytes);
-    }
+    bytes.is_empty() || write_bytes(bytes)
 }
 
 pub fn sync_debug_module_load(module_id: u32, mut poll: impl FnMut()) {
@@ -147,6 +164,9 @@ pub fn sync_debug_module_load(module_id: u32, mut poll: impl FnMut()) {
         return;
     }
     while LAST_READY_MODULE.load(Ordering::Acquire) < module_id {
+        if TRANSMIT_FAILED.load(Ordering::Acquire) {
+            return;
+        }
         poll();
         spin_loop();
     }

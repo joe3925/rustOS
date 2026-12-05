@@ -15,7 +15,7 @@ fn pci_cfg1_addr(address: PciConfigAddress) -> Option<u32> {
     if address.segment != 0
         || address.device >= 32
         || address.function >= 8
-        || address.offset > 0xFFC
+        || address.offset > 0xFF
     {
         return None;
     }

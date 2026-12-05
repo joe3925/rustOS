@@ -11,12 +11,6 @@ use x86_64::registers::model_specific::Msr;
 
 pub(crate) static LAPIC: Once<Lapic> = Once::new();
 
-pub(crate) trait LocalApic {
-    unsafe fn init(&self, logical_id: u8);
-    fn init_timer(&self);
-    unsafe fn send_ipi(&self, dest: IpiDest, kind: IpiKind);
-}
-
 pub(crate) struct Lapic {
     base_addr: VirtAddr,
     mapping: KernelMapping,
@@ -80,8 +74,8 @@ impl Lapic {
     }
 }
 
-impl LocalApic for Lapic {
-    unsafe fn init(&self, logical_id: u8) { unsafe {
+impl Lapic {
+    pub(crate) unsafe fn init(&self, logical_id: u8) { unsafe {
         let mut apic_base = Msr::new(0x1B);
         let mut value = apic_base.read();
         if value & (1 << 11) == 0 {
@@ -103,14 +97,14 @@ impl LocalApic for Lapic {
         self.write(APICOffset::Tpr, 0);
     }}
 
-    fn init_timer(&self) {
+    pub(crate) fn init_timer(&self) {
         self.write(APICOffset::Svr, self.read(APICOffset::Svr) | 0x100);
         self.write(APICOffset::LvtT, 0x20 | (1 << 17));
         self.write(APICOffset::Tdcr, 0x3);
         self.write(APICOffset::Ticr, TIMER_FREQ as u32);
     }
 
-    unsafe fn send_ipi(&self, dest: IpiDest, kind: IpiKind) { unsafe {
+    pub(crate) unsafe fn send_ipi(&self, dest: IpiDest, kind: IpiKind) { unsafe {
         let mut hi = 0u32;
         let shorthand = match dest {
             IpiDest::ApicId(id) => {

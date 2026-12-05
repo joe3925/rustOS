@@ -17,7 +17,6 @@ const UART_FLAGS: usize = 6;
 const UART_RX_EMPTY: u32 = 1 << 4;
 const UART_TX_FULL: u32 = 1 << 5;
 
-const META_PREFIX: &[u8] = b"\x1eRUSTOS_META ";
 
 static UART_VIRT_BASE: AtomicUsize = AtomicUsize::new(UART_BASE);
 
@@ -40,13 +39,14 @@ fn try_write_byte_unlocked(byte: u8) -> bool {
 }
 
 #[inline]
-fn write_byte_unlocked(byte: u8) {
+fn write_byte_unlocked(byte: u8) -> bool {
     for _ in 0..100_000 {
         if try_write_byte_unlocked(byte) {
-            return;
+            return true;
         }
         spin_loop();
     }
+    false
 }
 
 fn write_bytes_unlocked(bytes: &[u8]) {
@@ -64,28 +64,8 @@ pub(crate) fn try_read_byte() -> Option<u8> {
 }
 
 impl ConsolePlatform for Aarch64Platform {
-    fn serial_write_metadata_bytes(bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-
-        let mut start = 0;
-
-        for (index, &byte) in bytes.iter().enumerate() {
-            if byte != b'\n' {
-                continue;
-            }
-
-            write_bytes_unlocked(META_PREFIX);
-            write_bytes_unlocked(&bytes[start..=index]);
-
-            start = index + 1;
-        }
-
-        if start < bytes.len() {
-            write_bytes_unlocked(META_PREFIX);
-            write_bytes_unlocked(&bytes[start..]);
-        }
+    fn serial_write_metadata_bytes(bytes: &[u8]) -> bool {
+        crate::arch::debug_transport::write_metadata(bytes, write_byte_unlocked)
     }
 
     fn init_early_serial_mapping() -> Result<(), PageMapError> {

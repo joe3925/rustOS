@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
@@ -63,21 +64,26 @@ pub(crate) struct MpmcRing<T> {
 
 impl<T> MpmcRing<T> {
     pub fn new(capacity: usize) -> Self {
+        Self::try_new(capacity).expect("queue allocation failed")
+    }
+
+    pub fn try_new(capacity: usize) -> Result<Self, TryReserveError> {
         assert!(capacity > 0);
         assert!(capacity <= isize::MAX as usize);
 
-        let mut slots = Vec::with_capacity(capacity);
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity)?;
 
         for i in 0..capacity {
             slots.push(QueueSlot::new(i));
         }
 
-        Self {
+        Ok(Self {
             slots,
             push_pos: AtomicUsize::new(0),
             pop_pos: AtomicUsize::new(0),
             len: AtomicUsize::new(0),
-        }
+        })
     }
 
     pub fn try_push_wait_free(&self, value: T) -> Result<(), BoundedMpmcPushError<T>> {
@@ -222,22 +228,17 @@ struct QueueSegment<T> {
     writers: AtomicUsize,
 }
 
-pub struct MpmcQueue<T> {
+pub struct MpmcQueue<T, const GROWABLE: bool = false> {
     first: *mut QueueSegment<T>,
     head: AtomicPtr<QueueSegment<T>>,
     tail: AtomicPtr<QueueSegment<T>>,
     len: AtomicUsize,
-    growable: bool,
 }
 
-pub type BoundedMpmcQueue<T> = MpmcQueue<T>;
+pub type BoundedMpmcQueue<T> = MpmcQueue<T, false>;
 
-impl<T> MpmcQueue<T> {
+impl<T, const GROWABLE: bool> MpmcQueue<T, GROWABLE> {
     pub fn new(capacity: usize) -> Self {
-        Self::with_growth(capacity, false)
-    }
-
-    pub fn with_growth(capacity: usize, growable: bool) -> Self {
         let first = Box::into_raw(Box::new(QueueSegment {
             ring: MpmcRing::new(capacity),
             next: AtomicPtr::new(null_mut()),
@@ -248,12 +249,11 @@ impl<T> MpmcQueue<T> {
             head: AtomicPtr::new(first),
             tail: AtomicPtr::new(first),
             len: AtomicUsize::new(0),
-            growable,
         }
     }
 
     pub fn try_push_wait_free(&self, value: T) -> Result<(), BoundedMpmcPushError<T>> {
-        if !self.growable {
+        if !GROWABLE {
             return unsafe { &*self.first }.ring.try_push_wait_free(value);
         }
         let tail = self.tail.load(Ordering::Acquire);
@@ -305,7 +305,7 @@ impl<T> MpmcQueue<T> {
     pub fn grow(&self) -> usize {
         let tail = self.tail.load(Ordering::Acquire);
         let segment = unsafe { &*tail };
-        if !self.growable || !segment.ring.is_full() {
+        if !GROWABLE || !segment.ring.is_full() {
             return self.capacity();
         }
         let mut next = segment.next.load(Ordering::Acquire);
@@ -344,7 +344,7 @@ impl<T> MpmcQueue<T> {
     }
 
     pub fn try_pop_wait_free(&self) -> Result<T, BoundedMpmcPopError> {
-        if !self.growable {
+        if !GROWABLE {
             return unsafe { &*self.first }.ring.try_pop_wait_free();
         }
         let head = self.head.load(Ordering::Acquire);
@@ -379,7 +379,7 @@ impl<T> MpmcQueue<T> {
             match self.try_pop_wait_free() {
                 Ok(value) => return Some(value),
                 Err(BoundedMpmcPopError::Empty) => return None,
-                Err(BoundedMpmcPopError::Contended) if self.growable => wait_for_segment_writer(),
+                Err(BoundedMpmcPopError::Contended) if GROWABLE => wait_for_segment_writer(),
                 Err(BoundedMpmcPopError::Contended) => spin_loop(),
             }
         }
@@ -390,7 +390,7 @@ impl<T> MpmcQueue<T> {
     }
 
     pub fn len(&self) -> usize {
-        if self.growable {
+        if GROWABLE {
             self.len.load(Ordering::Acquire)
         } else {
             unsafe { &*self.first }.ring.len()
@@ -406,7 +406,7 @@ impl<T> MpmcQueue<T> {
     }
 }
 
-impl<T> Drop for MpmcQueue<T> {
+impl<T, const GROWABLE: bool> Drop for MpmcQueue<T, GROWABLE> {
     fn drop(&mut self) {
         let mut segment = self.first;
         while !segment.is_null() {
@@ -417,8 +417,8 @@ impl<T> Drop for MpmcQueue<T> {
     }
 }
 
-unsafe impl<T: Send> Send for MpmcQueue<T> {}
-unsafe impl<T: Send> Sync for MpmcQueue<T> {}
+unsafe impl<T: Send, const GROWABLE: bool> Send for MpmcQueue<T, GROWABLE> {}
+unsafe impl<T: Send, const GROWABLE: bool> Sync for MpmcQueue<T, GROWABLE> {}
 
 #[inline]
 fn sequence_diff(a: usize, b: usize) -> isize {

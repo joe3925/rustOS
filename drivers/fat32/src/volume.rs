@@ -1,26 +1,23 @@
-use alloc::format;
+use crate::block_dev::{BlockDev, FatIoError};
+use crate::control::ext_mut;
+use crate::reader_pool::{ReaderLease, ReaderPool};
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::mem;
-use core::ops::Deref;
-use core::ptr::with_exposed_provenance_mut;
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::block_dev::{BlockDev, FatIoError};
-use crate::control::ext_mut;
-use crate::reader_pool::{ReaderLease, ReaderPool, ReaderSlot};
 use fatfs::{
     CachedFileState, File, IoBase, IoKind, LossyOemCpConverter, NullTimeProvider, SeekFrom, Write,
 };
-use kernel_api::request_handler;
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, FileErrorKind, KernelError, error};
 use kernel_api::fs::{
     FileAttribute, FsAppendResult, FsCloseResult, FsCreateResult, FsDeleteResult, FsFlushResult,
-    FsGetInfoResult, FsListDirResult, FsOpenResult, FsReadResult, FsRemoveDirResult, FsRenameResult,
-    FsSeekResult, FsSeekWhence, FsSetLenResult, FsWriteResult, FsZeroRangeResult,
+    FsGetInfoResult, FsListDirResult, FsOpenResult, FsReadResult, FsRemoveDirResult,
+    FsRenameResult, FsSeekResult, FsSeekWhence, FsSetLenResult, FsWriteResult, FsZeroRangeResult,
 };
 use kernel_api::kernel_types::dma::{
     IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc, ToDevice,
@@ -32,6 +29,7 @@ use kernel_api::request::{
     FlushOwner, FsAppend, FsClose, FsCreate, FsDelete, FsFlush, FsGetInfo, FsOpen, FsRead,
     FsReadDir, FsRemoveDir, FsRename, FsSeek, FsSetLen, FsWrite, FsZeroRange,
 };
+use kernel_api::request_handler;
 use kernel_sync::locks::AsyncRwLock;
 use spin::{Mutex, Once};
 
@@ -98,6 +96,52 @@ struct FileState {
     cached: CachedFileState,
     revision: u64,
     unavailable: bool,
+}
+
+struct CachedFileEdit<'state, 'fs> {
+    state: &'state mut FileState,
+    file: Option<FatFile<'fs>>,
+    committed: bool,
+}
+
+impl<'state, 'fs> CachedFileEdit<'state, 'fs> {
+    fn new(state: &'state mut FileState, fs: &'fs Fs) -> Self {
+        let file = state.cached.clone().into_file(fs);
+        Self {
+            state,
+            file: Some(file),
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl<'fs> Deref for CachedFileEdit<'_, 'fs> {
+    type Target = FatFile<'fs>;
+    fn deref(&self) -> &Self::Target {
+        self.file.as_ref().unwrap()
+    }
+}
+
+impl DerefMut for CachedFileEdit<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.file.as_mut().unwrap()
+    }
+}
+
+impl Drop for CachedFileEdit<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            self.state.cached = file.into_cached_state();
+        }
+        if !self.committed {
+            self.state.unavailable = true;
+            self.state.revision = self.state.revision.wrapping_add(1);
+        }
+    }
 }
 
 impl FileState {
@@ -251,36 +295,22 @@ impl MountedFat32 {
     }
 
     fn acquire_io(&self, owner: u64) -> Result<ReaderLease<'_>, KernelError> {
-        let mut lease = ReaderLease {
-            pool: &self.readers,
-            slot: self.readers.take(false),
-            pending: false,
-        };
-        if let Some(slot) = lease.slot.as_mut() {
-            let next = mem::take(&mut slot.next);
-            if next != 0 {
-                self.readers
-                    .put(unsafe { Box::from_raw(with_exposed_provenance_mut(next)) });
-            }
-            slot.reader.owner = owner;
-        } else {
-            lease.slot = Some(Box::new(ReaderSlot {
-                reader: BlockDev::new(
-                    self.volume_target.clone(),
-                    self.sector_size,
-                    self.total_sectors,
-                    owner,
-                )?,
-                next: 0,
-            }));
-        }
+        let mut lease = self.readers.acquire(|| {
+            BlockDev::new(
+                self.volume_target.clone(),
+                self.sector_size,
+                self.total_sectors,
+                owner,
+            )
+        })?;
+        lease.owner = owner;
         Ok(lease)
     }
 }
 
-fn map_fatfs_err(err: &FsError) -> KernelError {
+fn map_fatfs_err(err: FsError) -> KernelError {
     match err {
-        fatfs::Error::Io(err) => err.0.clone(),
+        fatfs::Error::Io(err) => err.0,
         fatfs::Error::NotFound => error(FileErrorKind::PathNotFound),
         fatfs::Error::AlreadyExists => error(FileErrorKind::AlreadyExists),
         fatfs::Error::InvalidInput => error(FileErrorKind::BadPath),
@@ -309,10 +339,10 @@ async fn flush_file(
     send_flush_owner(vdx, owner).await?;
     {
         let _metadata = vdx.metadata.write().await;
-        let mut file = state.cached.clone().into_file(&vdx.fs);
+        let mut file = CachedFileEdit::new(&mut *state, &vdx.fs);
         let result = file.flush().await;
-        state.cached = file.into_cached_state();
-        result.map_err(|err| map_fatfs_err(&err))?;
+        file.commit();
+        result.map_err(map_fatfs_err)?;
     }
     send_flush_owner(vdx, METADATA_OWNER_ID).await
 }
@@ -370,19 +400,17 @@ async fn trim_file(
 ) -> Result<(), KernelError> {
     send_flush_owner(vdx, owner).await?;
     let _metadata = vdx.metadata.write().await;
-    let mut file = state.cached.clone().into_file(&vdx.fs);
+    let mut file = CachedFileEdit::new(&mut *state, &vdx.fs);
     let result = async {
         file.seek(SeekFrom::Start(size)).await?;
         file.truncate().await?;
         file.flush().await
     }
     .await;
-    state.cached = file.into_cached_state();
+    file.commit();
     state.revision = state.revision.wrapping_add(1);
-    if result.is_err() {
-        state.unavailable = true;
-    }
-    result.map_err(|err| map_fatfs_err(&err))
+    state.unavailable = result.is_err();
+    result.map_err(map_fatfs_err)
 }
 
 async fn write_cached_file<'buffer>(
@@ -407,8 +435,8 @@ async fn write_cached_file<'buffer>(
         .filter(|end| *end <= u32::MAX as u64)
         .ok_or_else(|| error(FileErrorKind::FileTooLarge))?;
     let mut lease = vdx.acquire_io(node.owner)?;
-    let block = &mut lease.slot.as_mut().unwrap().reader;
-    let mut file = state.cached.clone().into_file(&vdx.fs);
+    let block = &mut *lease;
+    let mut file = CachedFileEdit::new(&mut *state, &vdx.fs);
     let result = async {
         if end > old_size {
             let _metadata = vdx.metadata.write().await;
@@ -420,11 +448,10 @@ async fn write_cached_file<'buffer>(
         } else {
             file.seek_with(block, SeekFrom::Start(offset)).await?;
         }
-        file.write_iobuffer_with(block, buffer, IoKind::Data)
-            .await
+        file.write_iobuffer_with(block, buffer, IoKind::Data).await
     }
     .await;
-    state.cached = file.into_cached_state();
+    file.commit();
     if end > old_size {
         state.revision = state.revision.wrapping_add(1);
     }
@@ -432,15 +459,17 @@ async fn write_cached_file<'buffer>(
         Ok(written) => {
             if end > old_size && offset.saturating_add(written as u64) < end {
                 let size = old_size.max(offset.saturating_add(written as u64));
+                state.unavailable = true;
                 trim_file(vdx, &mut state, node.owner, size).await?;
             }
             written
         }
         Err(err) => {
             if end > old_size {
+                state.unavailable = true;
                 trim_file(vdx, &mut state, node.owner, old_size).await?;
             }
-            return Err(map_fatfs_err(&err));
+            return Err(map_fatfs_err(err));
         }
     };
     ctx.pos.store(offset + written as u64, Ordering::Release);
@@ -470,10 +499,10 @@ impl FileSystem for Fat32Fs {
                         .root_dir()
                         .open_dir(path)
                         .await
-                        .map_err(|err| map_fatfs_err(&err))?;
+                        .map_err(map_fatfs_err)?;
                     None
                 }
-                Err(err) => return Err(map_fatfs_err(&err)),
+                Err(err) => return Err(map_fatfs_err(err)),
             };
             let size = if let Some(file) = &file {
                 let state = file.state.read().await;
@@ -567,12 +596,11 @@ impl FileSystem for Fat32Fs {
             };
             let mut file = cached.into_file(&vdx.fs);
             let mut lease = vdx.acquire_io(node.owner)?;
-            let block = &mut lease.slot.as_mut().unwrap().reader;
+            let block = &mut *lease;
             let read = async {
                 file.seek_with(block, SeekFrom::Start(params.offset))
                     .await?;
-                file.read_iobuffer_with(block, buffer, IoKind::Data)
-                    .await
+                file.read_iobuffer_with(block, buffer, IoKind::Data).await
             }
             .await;
             {
@@ -584,7 +612,7 @@ impl FileSystem for Fat32Fs {
                     }
                 }
             }
-            let bytes = read.map_err(|err| map_fatfs_err(&err))?;
+            let bytes = read.map_err(map_fatfs_err)?;
             ctx.pos
                 .store(params.offset + bytes as u64, Ordering::Release);
             Ok(bytes)
@@ -726,15 +754,15 @@ impl FileSystem for Fat32Fs {
                         .root_dir()
                         .create_dir(params.path.as_str())
                         .await
-                        .map_err(|err| map_fatfs_err(&err))?;
+                        .map_err(map_fatfs_err)?;
                 } else {
                     let mut file = vdx
                         .fs
                         .root_dir()
                         .create_file(params.path.as_str())
                         .await
-                        .map_err(|err| map_fatfs_err(&err))?;
-                    file.flush().await.map_err(|err| map_fatfs_err(&err))?;
+                        .map_err(map_fatfs_err)?;
+                    file.flush().await.map_err(map_fatfs_err)?;
                 }
             }
             send_flush_owner(&vdx, METADATA_OWNER_ID).await
@@ -761,12 +789,12 @@ impl FileSystem for Fat32Fs {
                     .root_dir()
                     .open_dir(path)
                     .await
-                    .map_err(|err| map_fatfs_err(&err))?;
+                    .map_err(map_fatfs_err)?;
                 vdx.fs
                     .root_dir()
                     .remove(path)
                     .await
-                    .map_err(|err| map_fatfs_err(&err))?;
+                    .map_err(map_fatfs_err)?;
             }
             send_flush_owner(&vdx, METADATA_OWNER_ID).await
         }
@@ -787,10 +815,7 @@ impl FileSystem for Fat32Fs {
             {
                 let _namespace = vdx.namespace.write().await;
                 let path = req.payload.params.path.as_str();
-                let node = vdx
-                    .resolve_file(path)
-                    .await
-                    .map_err(|err| map_fatfs_err(&err))?;
+                let node = vdx.resolve_file(path).await.map_err(map_fatfs_err)?;
                 let mut state = node.state.write().await;
                 state.check()?;
                 flush_file(&vdx, &mut state, node.owner).await?;
@@ -800,7 +825,7 @@ impl FileSystem for Fat32Fs {
                     .root_dir()
                     .remove(path)
                     .await
-                    .map_err(|err| map_fatfs_err(&err))?;
+                    .map_err(map_fatfs_err)?;
                 if let Some(entry) = state.cached.entry_pos() {
                     vdx.files.lock().remove(&entry);
                 }
@@ -827,7 +852,7 @@ impl FileSystem for Fat32Fs {
                 let node = match vdx.resolve_file(params.src.as_str()).await {
                     Ok(node) => Some(node),
                     Err(fatfs::Error::NotFound | fatfs::Error::InvalidInput) => None,
-                    Err(err) => return Err(map_fatfs_err(&err)),
+                    Err(err) => return Err(map_fatfs_err(err)),
                 };
                 let mut state = match &node {
                     Some(node) => Some(node.state.write().await),
@@ -862,13 +887,15 @@ impl FileSystem for Fat32Fs {
                     Err(err) => {
                         if !matches!(
                             err,
-                            fatfs::Error::AlreadyExists | fatfs::Error::NotFound | fatfs::Error::InvalidInput
+                            fatfs::Error::AlreadyExists
+                                | fatfs::Error::NotFound
+                                | fatfs::Error::InvalidInput
                         ) {
                             if let Some(state) = state.as_mut() {
                                 state.unavailable = true;
                             }
                         }
-                        return Err(map_fatfs_err(&err));
+                        return Err(map_fatfs_err(err));
                     }
                 }
             }
@@ -910,7 +937,7 @@ impl FileSystem for Fat32Fs {
             },
             Err(err) => FsListDirResult {
                 names: None,
-                error: Some(map_fatfs_err(&err)),
+                error: Some(map_fatfs_err(err)),
             },
         });
         Ok(DriverStep::Complete)
@@ -974,8 +1001,8 @@ impl FileSystem for Fat32Fs {
                 trim_file(&vdx, &mut state, node.owner, params.new_size).await?;
             } else {
                 let mut lease = vdx.acquire_io(node.owner)?;
-                let block = &mut lease.slot.as_mut().unwrap().reader;
-                let mut file = state.cached.clone().into_file(&vdx.fs);
+                let block = &mut *lease;
+                let mut file = CachedFileEdit::new(&mut *state, &vdx.fs);
                 let result = async {
                     {
                         let _metadata = vdx.metadata.write().await;
@@ -985,11 +1012,12 @@ impl FileSystem for Fat32Fs {
                     write_file_zeros(&mut file, block, params.new_size - old_size).await
                 }
                 .await;
-                state.cached = file.into_cached_state();
+                file.commit();
                 state.revision = state.revision.wrapping_add(1);
                 if let Err(err) = result {
+                    state.unavailable = true;
                     trim_file(&vdx, &mut state, node.owner, old_size).await?;
-                    return Err(map_fatfs_err(&err));
+                    return Err(map_fatfs_err(err));
                 }
             }
             ctx.pos.fetch_min(params.new_size, Ordering::AcqRel);
@@ -1051,17 +1079,17 @@ impl FileSystem for Fat32Fs {
                 return Err(error(FileErrorKind::BadPath));
             }
             let len = params.len.min(size - params.offset);
-            let mut file = state.cached.clone().into_file(&vdx.fs);
+            let mut file = CachedFileEdit::new(&mut *state, &vdx.fs);
             let mut lease = vdx.acquire_io(node.owner)?;
-            let block = &mut lease.slot.as_mut().unwrap().reader;
+            let block = &mut *lease;
             let result = async {
                 file.seek_with(block, SeekFrom::Start(params.offset))
                     .await?;
                 write_file_zeros(&mut file, block, len).await
             }
             .await;
-            state.cached = file.into_cached_state();
-            result.map_err(|err| map_fatfs_err(&err))?;
+            file.commit();
+            result.map_err(map_fatfs_err)?;
             flush_file(&vdx, &mut state, node.owner).await
         }
         .await;

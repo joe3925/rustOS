@@ -1,13 +1,10 @@
 use core::arch::{asm, naked_asm};
-use crate::arch::{
-    AddressSpaceRoot, PagingPlatform, PhysAddr, PlatformInfo, TranslatedBlock, VirtAddr,
-};
+use crate::arch::PlatformInfo;
 
 pub struct Platform;
 
-pub type X86Platform = Platform;
 impl PlatformInfo for Platform {
-    const NAME: &'static str = "x86_64";
+    const NAME: &'static str = "aarch64";
 
     fn cycle_counter() -> u64 {
         let value: u64;
@@ -25,31 +22,6 @@ impl PlatformInfo for Platform {
     }
 }
 
-impl PagingPlatform for Platform {
-    fn translate_addr(addr: VirtAddr) -> Option<TranslatedBlock> {
-        sys_resolve_virtual_range_frame(addr).map(|(block_size, phys_addr)| TranslatedBlock {
-            phys_addr,
-            block_size,
-        })
-    }
-}
-#[cfg(any(test, feature = "hosted-tests"))]
-fn sys_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
-    Some((Size4KiB::SIZE, PhysAddr::new(addr.as_u64())))
-}
-
-#[cfg(not(any(test, feature = "hosted-tests")))]
-fn sys_resolve_virtual_range_frame(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
-    unsafe extern "C" {
-        fn resolve_virtual_range_frame(
-            root: AddressSpaceRoot,
-            addr: VirtAddr,
-        ) -> Option<(u64, PhysAddr)>;
-        fn kernel_address_space_root() -> AddressSpaceRoot;
-    }
-
-    unsafe { resolve_virtual_range_frame(kernel_address_space_root(), addr) }
-}
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __chkstk() {

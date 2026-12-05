@@ -140,6 +140,7 @@ pub struct DeviceMmuDomain {
     domain_id: u64,
     translation_unit_index: u32,
     capabilities: DeviceMmuCapabilities,
+    page_size: u64,
     iova_start: u64,
     iova_end: u64,
     iova_allocations: Mutex<[Option<CachedIovaRange>; MAX_IOVA_ALLOCATIONS]>,
@@ -166,6 +167,7 @@ impl DeviceMmuDomain {
             domain_id: info.domain_id,
             translation_unit_index: info.translation_unit_index,
             capabilities: info.capabilities,
+            page_size: granularity,
             iova_start: info.iova_start,
             iova_end: info.iova_end,
             iova_allocations: Mutex::new([None; MAX_IOVA_ALLOCATIONS]),
@@ -189,7 +191,7 @@ impl DeviceMmuDomain {
 
     #[inline]
     pub fn device_page_size(&self) -> u64 {
-        self.capabilities.base_page_size().unwrap_or(0)
+        self.page_size
     }
 
     #[inline]
@@ -342,7 +344,6 @@ impl DeviceMmuSystem {
         identity: DeviceMmuDeviceIdentity,
     ) -> DeviceMmuResult<Arc<DeviceMmuDomain>> {
         let info = self.backend.create_domain(identity)?;
-        info.capabilities.validate()?;
         Ok(Arc::new(DeviceMmuDomain::new(info)?))
     }
 
@@ -376,10 +377,6 @@ impl DeviceMmuSystem {
 
         let page_size = domain.device_page_size();
 
-        if page_size == 0 {
-            return Err(DeviceMmuError::InvalidDomain);
-        }
-
         if (iova % page_size) != 0 || (phys % page_size) != 0 || (len % page_size) != 0 {
             return Err(DeviceMmuError::InvalidRange);
         }
@@ -400,10 +397,6 @@ impl DeviceMmuSystem {
 
         let page_size = domain.device_page_size();
 
-        if page_size == 0 {
-            return Err(DeviceMmuError::InvalidDomain);
-        }
-
         if (iova % page_size) != 0 || (phys % page_size) != 0 || (len % page_size) != 0 {
             return Err(DeviceMmuError::InvalidRange);
         }
@@ -423,10 +416,6 @@ impl DeviceMmuSystem {
         }
 
         let page_size = domain.device_page_size();
-
-        if page_size == 0 {
-            return Err(DeviceMmuError::InvalidDomain);
-        }
 
         if (iova % page_size) != 0 {
             return Err(DeviceMmuError::InvalidRange);
@@ -461,10 +450,6 @@ impl DeviceMmuSystem {
         }
 
         let page_size = domain.device_page_size();
-
-        if page_size == 0 {
-            return Err(DeviceMmuError::InvalidDomain);
-        }
 
         if (iova % page_size) != 0 || (len % page_size) != 0 {
             return Err(DeviceMmuError::InvalidRange);

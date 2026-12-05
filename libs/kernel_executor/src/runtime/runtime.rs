@@ -7,7 +7,7 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::hint::{cold_path, spin_loop};
-use core::marker::{PhantomData, PhantomPinned};
+use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{drop_in_place, with_exposed_provenance_mut};
@@ -17,7 +17,6 @@ use crate::future_allocation::FutureAllocation;
 use crate::global_async::{ExecutorDomain, ExecutorDomainId, GlobalAsyncExecutor};
 use crate::platform::{
     ExecutorPlatform, ExecutorSuspendGuard, ExecutorThreadLocal, Job, current_executor_context,
-    with_executor_local,
 };
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -198,42 +197,23 @@ where
     let waker = block_on_waker::<E>(None);
     let ptr = waker.data().cast::<BlockOnWakeState>().cast_mut();
     let state = unsafe { &*ptr };
-    let output = {
-        let mut cx = Context::from_waker(&waker);
-        let mut future = future;
-
-        loop {
-            let poll = unsafe { Pin::new_unchecked(&mut future) }.poll(&mut cx);
-            drain_retired_block_on_states::<E>();
-            match poll {
-                Poll::Ready(v) => break v,
-                Poll::Pending => {}
-            }
-
-            if !state.ready.swap(false, Ordering::AcqRel) && !try_steal_blocking_one::<E>() {
-                yield_now::<E>();
-            }
+    let output = crate::thread_state::drive_future(future, &waker, || {
+        drain_retired_block_on_states::<E>();
+        if !state.ready.swap(false, Ordering::AcqRel) && !try_steal_blocking_one::<E>() {
+            yield_now::<E>();
         }
-    };
+    });
     let _waker = ManuallyDrop::new(waker);
     unsafe { release_block_on_wake_state::<E, false>(ptr) };
     drain_retired_block_on_states::<E>();
     output
 }
 
-pub struct JoinStorage<T> {
+pub(crate) struct JoinStorage<T> {
     output: UnsafeCell<MaybeUninit<TaskOutcome<T>>>,
-    _pin: PhantomPinned,
 }
 
 impl<T> JoinStorage<T> {
-    pub const fn new() -> Self {
-        Self {
-            output: UnsafeCell::new(MaybeUninit::uninit()),
-            _pin: PhantomPinned,
-        }
-    }
-
     pub(crate) unsafe fn write(&self, output: TaskOutcome<T>) {
         unsafe {
             (*self.output.get()).write(output);
@@ -253,21 +233,6 @@ impl<T> JoinStorage<T> {
 
 unsafe impl<T: Send> Send for JoinStorage<T> {}
 unsafe impl<T: Send> Sync for JoinStorage<T> {}
-
-pub fn spawn<'a, E: ExecutorPlatform, F, T>(
-    storage: Pin<&'a mut JoinStorage<T>>,
-    future: F,
-) -> JoinHandle<'a, T, E>
-where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static,
-{
-    spawn_in_executor_domain::<E, _, _>(
-        E::default_domain(),
-        storage,
-        future,
-    )
-}
 
 #[inline(always)]
 fn reserve_future<E: ExecutorPlatform, F>(
@@ -290,59 +255,19 @@ fn reserve_future<E: ExecutorPlatform, F>(
     (allocation, slot_handle, slot)
 }
 
-pub fn spawn_in_executor_domain<'a, E: ExecutorPlatform, F, T>(
-    domain: &ExecutorDomain<E>,
-    storage: Pin<&'a mut JoinStorage<T>>,
-    future: F,
-) -> JoinHandle<'a, T, E>
-where
-    F: Future<Output = T> + Send + 'static,
-    T: Send + 'static,
-{
-    assert!(
-        !E::in_interrupt_context(),
-        "attempted to spawn a task from interrupt context"
-    );
-    let storage_ptr = unsafe { storage.get_unchecked_mut() as *mut JoinStorage<T> };
-    let executor = GlobalAsyncExecutor::<E>::global();
-    with_executor_local::<E, _>(|local| {
-            let domain_id = domain.id();
-            let slab = executor.task_table.get().expect("task table not initialized");
-            let (allocation, slot_handle, slot) =
-                reserve_future::<E, _>(slab, local, future, 3, Layout::new::<F>());
-
-            let (shard_idx, local_idx, generation) = slot_handle.indices();
-
-            unsafe { slot.init_joinable::<F, T, false>(domain_id, allocation, storage_ptr) };
-
-            let encoded = slot_handle.encoded_ptr();
-            executor.enqueue_task::<true, false, false>(domain, local, encoded, slot);
-
-            JoinHandle {
-                shard_idx: shard_idx as u8,
-                local_idx: local_idx as u32,
-                generation,
-                consumed: false,
-                slot: Some(slot),
-                storage: storage_ptr,
-                _marker: PhantomData,
-            }
-        })
-}
-
-pub struct JoinHandle<'a, T: Send + 'static, E: ExecutorPlatform> {
+pub struct OwnedJoinHandle<T: Send + 'static, E: ExecutorPlatform> {
     shard_idx: u8,
     local_idx: u32,
     generation: u32,
     consumed: bool,
     slot: Option<&'static TaskSlot>,
     storage: *mut JoinStorage<T>,
-    _marker: PhantomData<(&'a mut JoinStorage<T>, fn() -> E)>,
+    _marker: PhantomData<fn() -> E>,
 }
 
-unsafe impl<T: Send + 'static, E: ExecutorPlatform> Send for JoinHandle<'_, T, E> {}
+unsafe impl<T: Send + 'static, E: ExecutorPlatform> Send for OwnedJoinHandle<T, E> {}
 
-impl<T: Send + 'static, E: ExecutorPlatform> Future for JoinHandle<'_, T, E> {
+impl<T: Send + 'static, E: ExecutorPlatform> Future for OwnedJoinHandle<T, E> {
     type Output = TaskOutcome<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -356,47 +281,28 @@ impl<T: Send + 'static, E: ExecutorPlatform> Future for JoinHandle<'_, T, E> {
             return Poll::Ready(TaskOutcome::Cancelled);
         };
 
-        if slot.is_completed() {
-            let result = unsafe { (&*this.storage).take() };
-
-            unsafe {
-                get_task_table::<E>().decrement_owned_refs(
-                    slot,
-                    this.shard_idx as usize,
-                    this.local_idx as usize,
-                    this.generation,
-                    1,
-                );
-            }
-
-            this.consumed = true;
-            Poll::Ready(result)
-        } else {
+        if !slot.is_completed() {
             slot.update_join_waker(cx.waker());
-
-            if slot.is_completed() {
-                let result = unsafe { (&*this.storage).take() };
-
-                unsafe {
-                    get_task_table::<E>().decrement_owned_refs(
-                        slot,
-                        this.shard_idx as usize,
-                        this.local_idx as usize,
-                        this.generation,
-                        1,
-                    );
-                }
-
-                this.consumed = true;
-                Poll::Ready(result)
-            } else {
-                Poll::Pending
+            if !slot.is_completed() {
+                return Poll::Pending;
             }
         }
+        let result = unsafe { (&*this.storage).take() };
+        unsafe {
+            get_task_table::<E>().decrement_owned_refs(
+                slot,
+                this.shard_idx as usize,
+                this.local_idx as usize,
+                this.generation,
+                1,
+            );
+        }
+        this.consumed = true;
+        Poll::Ready(result)
     }
 }
 
-impl<T: Send + 'static, E: ExecutorPlatform> Drop for JoinHandle<'_, T, E> {
+impl<T: Send + 'static, E: ExecutorPlatform> Drop for OwnedJoinHandle<T, E> {
     fn drop(&mut self) {
         if !self.consumed && let Some(slot) = self.slot {
             let slab = get_task_table::<E>();
@@ -438,33 +344,18 @@ impl<T: Send + 'static, E: ExecutorPlatform> Drop for JoinHandle<'_, T, E> {
     }
 }
 
-pub struct OwnedJoinHandle<T: Send + 'static, E: ExecutorPlatform> {
-    handle: JoinHandle<'static, T, E>,
-}
-
-impl<T: Send + 'static, E: ExecutorPlatform> Future for OwnedJoinHandle<T, E> {
-    type Output = TaskOutcome<T>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
-        unsafe { Pin::new_unchecked(&mut this.handle) }.poll(cx)
-    }
-}
-
-#[doc(hidden)]
-pub fn spawn_join_owned<E: ExecutorPlatform, F, T>(future: F) -> OwnedJoinHandle<T, E>
+pub fn spawn<E: ExecutorPlatform, F, T>(future: F) -> OwnedJoinHandle<T, E>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    spawn_join_owned_in_executor_domain::<E, _, _>(
+    spawn_in_executor_domain::<E, _, _>(
         E::default_domain(),
         future,
     )
 }
 
-#[doc(hidden)]
-pub fn spawn_join_owned_in_executor_domain<E: ExecutorPlatform, F, T>(
+pub fn spawn_in_executor_domain<E: ExecutorPlatform, F, T>(
     domain: &ExecutorDomain<E>,
     future: F,
 ) -> OwnedJoinHandle<T, E>
@@ -477,7 +368,7 @@ where
         "attempted to spawn a task from interrupt context"
     );
     let executor = GlobalAsyncExecutor::<E>::global();
-    let handle = with_executor_local::<E, _>(|local| {
+    let handle = executor.with_active_executor_domain(domain.id(), |domain, local| {
         let slab = executor.task_table.get().expect("task table not initialized");
         let layout = Layout::from_size_align(
             size_of::<F>().max(size_of::<JoinStorage<T>>()),
@@ -487,11 +378,11 @@ where
             reserve_future::<E, _>(slab, local, future, 3, layout.pad_to_align());
         let storage = allocation.ptr.as_ptr().cast::<JoinStorage<T>>();
         let (shard_idx, local_idx, generation) = slot_handle.indices();
-        unsafe { slot.init_joinable::<F, T, true>(domain.id(), allocation, storage) };
+        unsafe { slot.init_joinable::<F, T>(domain.id(), allocation, storage) };
         executor.enqueue_task::<true, false, false>(
             domain, local, slot_handle.encoded_ptr(), slot,
         );
-        JoinHandle {
+        OwnedJoinHandle {
             shard_idx: shard_idx as u8,
             local_idx: local_idx as u32,
             generation,
@@ -500,8 +391,16 @@ where
             storage,
             _marker: PhantomData,
         }
+    }).unwrap_or_else(|_| OwnedJoinHandle {
+        shard_idx: 0,
+        local_idx: 0,
+        generation: 0,
+        consumed: false,
+        slot: None,
+        storage: core::ptr::null_mut(),
+        _marker: PhantomData,
     });
-    OwnedJoinHandle { handle }
+    handle
 }
 
 pub fn spawn_detached<E: ExecutorPlatform, F>(future: F)
@@ -525,7 +424,7 @@ pub fn spawn_detached_in_executor_domain<E: ExecutorPlatform, F>(
         "attempted to spawn a task from interrupt context"
     );
     let executor = GlobalAsyncExecutor::<E>::global();
-    with_executor_local::<E, _>(|local| {
+    let _ = executor.with_active_executor_domain(domain.id(), |domain, local| {
             let domain_id = domain.id();
             let slab = executor.task_table.get().expect("task table not initialized");
             let (allocation, slot_handle, slot) =
@@ -534,7 +433,7 @@ pub fn spawn_detached_in_executor_domain<E: ExecutorPlatform, F>(
 
             let encoded = slot_handle.encoded_ptr();
             executor.enqueue_task::<true, true, false>(domain, local, encoded, slot);
-        })
+        });
 }
 
 unsafe fn release_unpublished_future<F>(allocation: FutureAllocation) {
@@ -820,7 +719,7 @@ pub fn try_spawn_to_port_in_executor_domain<E: ExecutorPlatform, F, P, T>(
     make_future: impl FnOnce() -> F,
     completion_key: u64,
     permit: P,
-    poll_inline: bool,
+    prefer_shared_queue: bool,
     on_spawn: impl FnOnce(TaskToken),
 ) -> Result<TaskToken, SpawnToPortError>
 where
@@ -832,40 +731,40 @@ where
         return Err(SpawnToPortError::InterruptContext);
     }
     let executor = GlobalAsyncExecutor::<E>::global();
-    let allocation = FutureAllocation::allocate(
-        size_of::<PortFuture<F, P, T>>(),
-        align_of::<PortFuture<F, P, T>>(),
-    )
-    .ok_or(SpawnToPortError::FutureAllocationFailed)?;
-    unsafe {
-        allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>().write(PortFuture {
-            future: make_future(),
-            permit: Some(permit),
-            key: completion_key,
-            token: 0,
-            completed: false,
-            _output: PhantomData,
-        });
-    }
-    let slab = executor.task_table.get().expect("task table not initialized");
-    let reserved = with_executor_local::<E, _>(|local| slab.allocate_with_refs::<true>(2, Some(local)));
-    let Some((handle, slot)) = reserved else {
-        unsafe { release_unpublished_future::<PortFuture<F, P, T>>(allocation) };
-        return Err(SpawnToPortError::TaskAllocationFailed);
-    };
-    let token = TaskToken::from_raw(handle.encoded_ptr()).expect("invalid reserved task token");
-    unsafe { (*allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>()).token = token.raw() };
-    unsafe { slot.init_detached::<PortFuture<F, P, T>>(ExecutorDomainId::from_raw(0), allocation) };
-    on_spawn(token);
-    with_executor_local::<E, _>(|local| {
-        slot.domain_id.store(domain.id().raw(), Ordering::Release);
-        if poll_inline {
-            executor.enqueue_task::<true, true, false>(domain, local, handle.encoded_ptr(), slot);
-        } else {
-            executor.enqueue_task::<true, false, false>(domain, local, handle.encoded_ptr(), slot);
+    executor.with_active_executor_domain(domain.id(), |domain, local| {
+        let allocation = FutureAllocation::allocate(
+            size_of::<PortFuture<F, P, T>>(),
+            align_of::<PortFuture<F, P, T>>(),
+        )
+        .ok_or(SpawnToPortError::FutureAllocationFailed)?;
+        unsafe {
+            allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>().write(PortFuture {
+                future: make_future(),
+                permit: Some(permit),
+                key: completion_key,
+                token: 0,
+                completed: false,
+                _output: PhantomData,
+            });
         }
-    });
-    Ok(token)
+        let slab = executor.task_table.get().expect("task table not initialized");
+        let reserved = slab.allocate_with_refs::<true>(2, Some(local));
+        let Some((handle, slot)) = reserved else {
+            unsafe { release_unpublished_future::<PortFuture<F, P, T>>(allocation) };
+            return Err(SpawnToPortError::TaskAllocationFailed);
+        };
+        let token = TaskToken::from_raw(handle.encoded_ptr()).expect("invalid reserved task token");
+        unsafe { (*allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>()).token = token.raw() };
+        unsafe { slot.init_detached::<PortFuture<F, P, T>>(ExecutorDomainId::from_raw(0), allocation) };
+        on_spawn(token);
+            slot.domain_id.store(domain.id().raw(), Ordering::Release);
+            if prefer_shared_queue {
+                executor.enqueue_task::<true, true, false>(domain, local, handle.encoded_ptr(), slot);
+            } else {
+                executor.enqueue_task::<true, false, false>(domain, local, handle.encoded_ptr(), slot);
+            }
+        Ok(token)
+    })?
 }
 
 pub fn abort_task<E: ExecutorPlatform>(token: TaskToken) -> bool {

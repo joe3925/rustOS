@@ -56,7 +56,7 @@ impl CachePage {
         }
     }
 
-    pub(super) fn reset_for_lba(&self, _lba: u64) {
+    pub(super) fn reset(&self) {
         self.prefetched.store(false, Ordering::Relaxed);
         self.valid_mask.store(0, Ordering::Release);
         self.dirty_mask.store(0, Ordering::Release);

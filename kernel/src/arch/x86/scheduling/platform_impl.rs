@@ -1,20 +1,16 @@
 use alloc::sync::Arc;
 use core::arch::asm;
-use core::ptr::copy_nonoverlapping;
-use core::sync::atomic::Ordering;
 use crate::arch::tls::mimalloc_heap_for_thread;
 use crate::platform::{CpuPlatform, TaskPlatform};
 use crate::scheduling::task::{IDLE_MAGIC_LOWER, IDLE_UUID_UPPER};
 use crate::structs::per_cpu::{PERCPU_MIMALLOC_HEAP_OFF, PERCPU_TLS_ARRAY_POINTER_OFF};
 use kernel_types::arch::VirtAddr;
 use kernel_types::runtime::BlockOnThreadState;
-use spin::Mutex;
 use super::tls;
 use super::state::{FpuState, State};
 use super::super::gdt::PER_CPU_GDT;
 use super::super::platform::X86Platform;
 use super::super::syscalls::yield_interrupt::task_yield_interrupt;
-use super::tls::for_kernel_thread;
 
 pub(crate) use super::entry::{idle_task, task_return_trampoline};
 
@@ -23,10 +19,9 @@ pub type TaskEntry = extern "C" fn(usize);
 const C_SHADOW_SPACE_BYTES: u64 = 32;
 const RETURN_ADDRESS_BYTES: u64 = 8;
 const C_ENTRY_FRAME_BYTES: u64 = RETURN_ADDRESS_BYTES + C_SHADOW_SPACE_BYTES;
-static BLOCK_ON_THREAD_STATE: Mutex<Option<Arc<BlockOnThreadState>>> = Mutex::new(None);
 
 fn new_task_context(entry_point: TaskEntry, context: usize, stack_top: VirtAddr) -> State {
-    let mut state = State::new(0);
+    let mut state = State::new();
     state.rip = entry_point as u64;
     state.rcx = context as u64;
     state.rsp = initial_c_entry_rsp(stack_top.as_u64());
@@ -87,45 +82,17 @@ impl TaskPlatform for X86Platform {
     }
 
     fn save_fpu_state(state: &mut Self::FpuState) {
-        let active_exception_fpu = Self::current_percpu()
-            .active_exception_fpu
-            .load(Ordering::Relaxed);
-
-        if active_exception_fpu != 0 {
-            unsafe {
-                copy_nonoverlapping(
-                    active_exception_fpu as *const FpuState,
-                    state as *mut FpuState,
-                    1,
-                );
-            }
-            return;
-        }
-
-        state.save();
+        #[cfg_attr(irq_check, irq::trusted(unsafe))]
+        unsafe { crate::arch::save_fpu_with_exception_frame(state, |state| state.save()) };
     }
 
     fn restore_fpu_state(state: &Self::FpuState) {
-        let active_exception_fpu = Self::current_percpu()
-            .active_exception_fpu
-            .load(Ordering::Relaxed);
-
-        if active_exception_fpu != 0 {
-            unsafe {
-                copy_nonoverlapping(
-                    state as *const FpuState,
-                    active_exception_fpu as *mut FpuState,
-                    1,
-                );
-            }
-            return;
-        }
-
-        state.restore();
+        #[cfg_attr(irq_check, irq::trusted(unsafe))]
+        unsafe { crate::arch::restore_fpu_with_exception_frame(state, |state| state.restore()) };
     }
 
     fn new_kernel_tls() -> Option<Self::KernelTls> {
-        for_kernel_thread()
+        Self::KernelTls::for_kernel_thread()
     }
 
     fn kernel_tls_thread_pointer(tls: &Self::KernelTls) -> u64 {
@@ -149,18 +116,11 @@ impl TaskPlatform for X86Platform {
     }
 
     fn ensure_current_thread_runtime_initialized() {
-        let mut state = BLOCK_ON_THREAD_STATE.lock();
-        if state.is_none() {
-            *state = Some(Arc::new(BlockOnThreadState::new()));
-        }
+        crate::scheduling::tls::ensure_current_thread_runtime_initialized();
     }
 
     fn current_block_on_thread_state() -> Arc<BlockOnThreadState> {
-        BLOCK_ON_THREAD_STATE
-            .lock()
-            .as_ref()
-            .cloned()
-            .expect("kernel block_on state is not initialized for the current thread")
+        crate::scheduling::tls::current_block_on_thread_state()
     }
 
     fn request_task_yield() {

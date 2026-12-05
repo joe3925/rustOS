@@ -72,6 +72,12 @@ impl AddressSpacePlatform for Aarch64Platform {
     fn create_user_root<A: PageTableFrameAllocator>(
         allocator: &mut A,
     ) -> Result<AddressSpaceRoot, PageMapError> {
+        let kernel_table_address = boot_info()
+            .arch_info
+            .physical_memory_offset
+            .checked_add(Self::kernel_root().as_u64())
+            .ok_or(PageMapError::TranslationFailed())?;
+
         let root_phys = allocator
             .allocate_page_table_frame()
             .ok_or(PageMapError::NoMemory())?;
@@ -101,11 +107,6 @@ impl AddressSpacePlatform for Aarch64Platform {
         }
 
         let entries = table_size as usize / size_of::<u64>();
-        let kernel_table_address = boot_info()
-            .arch_info
-            .physical_memory_offset
-            .checked_add(Self::kernel_root().as_u64())
-            .ok_or(PageMapError::TranslationFailed())?;
         let kernel_table = kernel_table_address as *const u64;
         let new_table = root_virt.address().as_mut_ptr::<u64>();
         for index in entries / 2..entries {

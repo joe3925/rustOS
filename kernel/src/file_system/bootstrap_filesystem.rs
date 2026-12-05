@@ -72,16 +72,7 @@ impl Node {
             children: BTreeMap::new(),
         }
     }
-    fn size(&self, fs: &BootstrapProvider, path: &str) -> u64 {
-        if self.is_dir {
-            return 0;
-        }
-        match self.data.as_ref().unwrap() {
-            DataRef::Boot(b) => b.len() as u64,
-            DataRef::Ram(v) => v.len() as u64,
-            DataRef::Alias(t) => fs.size_of(t) as u64,
-        }
-    }
+
 }
 
 pub struct BootstrapProvider {
@@ -176,22 +167,21 @@ impl BootstrapProvider {
         Ok(p)
     }
 
-    fn size_of(&self, path: &str) -> usize {
-        let map = self.nodes.read();
-        match map.get(path) {
-            None => 0,
-            Some(n) => {
-                if n.is_dir {
-                    0
-                } else {
-                    match n.data.as_ref().unwrap() {
-                        DataRef::Boot(b) => b.len(),
-                        DataRef::Ram(v) => v.len(),
-                        DataRef::Alias(t) => self.size_of(t),
-                    }
-                }
+    fn file_data<'a>(nodes: &'a BTreeMap<String, Node>, path: &'a str) -> Result<&'a [u8], FileErrorKind> {
+        let mut current = path;
+        for _ in 0..=nodes.len() {
+            let node = nodes.get(current).ok_or(FileErrorKind::PathNotFound)?;
+            match node.data.as_ref() {
+                Some(DataRef::Boot(bytes) | DataRef::Ram(bytes)) => return Ok(bytes),
+                Some(DataRef::Alias(target)) => current = target,
+                None => return Err(FileErrorKind::BadPath),
             }
         }
+        Err(FileErrorKind::CorruptFilesystem)
+    }
+
+    fn size_of(&self, path: &str) -> usize {
+        Self::file_data(&self.nodes.read(), path).map_or(0, <[u8]>::len)
     }
 
     pub(crate) fn seek_handle_sync(
@@ -227,30 +217,27 @@ impl BootstrapProvider {
         })
     }
 
-    fn read_slice(&self, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, FileErrorKind> {
-        let mut cur = path.to_string();
-
-        let data_vec = loop {
-            let map = self.nodes.read();
-            let node = map.get(&cur).ok_or(FileErrorKind::PathNotFound)?;
-
-            if node.is_dir {
-                return Err(FileErrorKind::BadPath);
-            }
-
-            match node.data.as_ref().unwrap() {
-                DataRef::Boot(b) => break b.clone(),
-                DataRef::Ram(v) => break v.clone(),
-                DataRef::Alias(t) => {
-                    cur = t.clone();
-                }
-            }
-        };
-
-        let total = data_vec.len();
-        let off = min(offset as usize, total);
-        let take = min(len as usize, total.saturating_sub(off));
-        Ok(data_vec[off..off + take].to_vec())
+    pub(crate) fn read_into(
+        &self,
+        file_id: u64,
+        offset: u64,
+        len: usize,
+        copy: impl FnOnce(&[u8]) -> Result<(), FileErrorKind>,
+    ) -> FsReadResult {
+        let result: Result<usize, FileErrorKind> = (|| {
+            let handles = self.handles.read();
+            let path = handles.get(&file_id).ok_or(FileErrorKind::PathNotFound)?;
+            let nodes = self.nodes.read();
+            let bytes = Self::file_data(&nodes, path)?;
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(bytes.len());
+            let count = len.min(bytes.len() - start);
+            copy(&bytes[start..start + count])?;
+            Ok(count)
+        })();
+        match result {
+            Ok(bytes_read) => FsReadResult { bytes_read, error: None },
+            Err(kind) => FsReadResult { bytes_read: 0, error: Some(error(kind)) },
+        }
     }
 
     fn write_slice(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, FileErrorKind> {
@@ -276,7 +263,7 @@ impl BootstrapProvider {
 
                 Err(FileErrorKind::UnknownFailure)
             }
-            DataRef::Alias(_t) => Ok(data.len() as u32),
+            DataRef::Alias(_) => Err(FileErrorKind::UnknownFailure),
         }
     }
 
@@ -336,7 +323,7 @@ impl BootstrapProvider {
 }
 
 impl BootstrapProvider {
-    pub(crate) fn open_path_sync(&self, path: &str, flags: &[OpenFlags]) -> FsOpenResult {
+    pub(crate) fn open_path_sync(&self, path: &str, flags: OpenFlagsMask) -> FsOpenResult {
         let p = match self.must_c(path) {
             Ok(p) => p,
             Err(e) => {
@@ -350,8 +337,8 @@ impl BootstrapProvider {
         };
 
         // Check create flags (order in slice does not matter)
-        let wants_create_new = flags.iter().any(|f| matches!(f, OpenFlags::CreateNew));
-        let wants_create = wants_create_new || flags.iter().any(|f| matches!(f, OpenFlags::Create));
+        let wants_create_new = flags.contains(OpenFlags::CreateNew);
+        let wants_create = wants_create_new || flags.contains(OpenFlags::Create);
 
         let (exists, is_dir) = {
             let map = self.nodes.read();
@@ -396,7 +383,7 @@ impl BootstrapProvider {
         let (is_dir, size) = {
             let map = self.nodes.read();
             match map.get(&p) {
-                Some(n) => (n.is_dir, n.size(self, &p)),
+                Some(n) => (n.is_dir, Self::file_data(&map, &p).map_or(0, |bytes| bytes.len() as u64)),
                 None => (false, 0),
             }
         };
@@ -421,31 +408,10 @@ impl BootstrapProvider {
     }
 
     pub(crate) fn read_at_sync(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> FsReadResult {
-        let path = match self.handles.read().get(&file_id) {
-            Some(p) => p.clone(),
-            None => {
-                return (FsReadResult {
-                    bytes_read: 0,
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                });
-            }
-        };
-        match self.read_slice(&path, offset, buf.len() as u32) {
-            Ok(v) => {
-                let n = v.len().min(buf.len());
-                buf[..n].copy_from_slice(&v[..n]);
-                (FsReadResult {
-                    bytes_read: n,
-                    error: None,
-                })
-            }
-            Err(e) => {
-                (FsReadResult {
-                    bytes_read: 0,
-                    error: Some(error(e)),
-                })
-            }
-        }
+        self.read_into(file_id, offset, buf.len(), |bytes| {
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
     }
 
     pub(crate) fn write_at_sync(&self, file_id: u64, offset: u64, data: &[u8]) -> FsWriteResult {
@@ -494,7 +460,7 @@ impl BootstrapProvider {
             let map = self.nodes.read();
             match map.get(&path) {
                 None => (false, false, 0u64),
-                Some(n) => (true, n.is_dir, n.size(self, &path)),
+                Some(n) => (true, n.is_dir, Self::file_data(&map, &path).map_or(0, |bytes| bytes.len() as u64)),
             }
         };
         if !exists {
@@ -588,25 +554,19 @@ impl BootstrapProvider {
         };
 
         let mut map = self.nodes.write();
-
-        let src_node_exists = match map.get(&s) {
-            Some(n) if !n.is_dir => true,
-            Some(_) => {
-                return (FsRenameResult {
-                    error: Some(error(FileErrorKind::BadPath)),
-                });
-            }
-            None => {
-                return (FsRenameResult {
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                });
-            }
-        };
-
-        if !src_node_exists {
-            return (FsRenameResult {
-                error: Some(error(FileErrorKind::PathNotFound)),
-            });
+        if let Err(kind) = Self::file_data(&map, &s) {
+            return FsRenameResult { error: Some(error(kind)) };
+        }
+        if s == d {
+            return FsRenameResult { error: None };
+        }
+        if let Some(destination) = map.get(&d) {
+            return FsRenameResult {
+                error: match destination.data.as_ref() {
+                    Some(DataRef::Alias(target)) if target == &s => None,
+                    _ => Some(error(FileErrorKind::AlreadyExists)),
+                },
+            };
         }
 
         let dparent = parent_of(&d).to_string();

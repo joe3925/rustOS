@@ -4,8 +4,8 @@ use crate::global_async::GlobalAsyncExecutor;
 use crate::growable_slab::{GrowableSlab, MAX_LOCAL_SLOTS, SLAB_GENERATION_MASK, SlabHandle};
 use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, with_executor_local};
 use crate::sync::atomic::{AtomicUsize, Ordering};
-use super::config::{SlabConfig, SlabConfigBuilder};
-use super::constants::{MAX_SLOTS_PER_SHARD, MIN_SLOTS_PER_SHARD, NUM_SHARDS};
+use super::config::SlabConfig;
+use super::constants::NUM_SHARDS;
 use super::ptr::{decode_slab_task_ptr, encode_slab_task_ptr};
 use super::slot::TaskSlot;
 
@@ -28,27 +28,20 @@ fn unpack_ref(packed: u64) -> u32 {
     packed as u32 & REF_MASK
 }
 
-fn new_task_slot() -> TaskSlot {
-    TaskSlot::new()
-}
-
 pub struct TaskTable<E: ExecutorPlatform> {
     pub(crate) slab: GrowableSlab<TaskSlot, E>,
     retired_head: AtomicUsize,
 }
 
 impl<E: ExecutorPlatform> TaskTable<E> {
-    fn new(mut config: SlabConfig) -> Self {
-        config.slots_per_shard = config
-            .slots_per_shard
-            .clamp(MIN_SLOTS_PER_SHARD, MAX_SLOTS_PER_SHARD);
-        let max_chunks = MAX_LOCAL_SLOTS / config.slots_per_shard;
+    fn new(config: SlabConfig) -> Self {
+        let max_chunks = MAX_LOCAL_SLOTS / config.slots_per_chunk;
         Self {
             slab: GrowableSlab::new(
                 NUM_SHARDS,
-                config.slots_per_shard,
+                config.slots_per_chunk,
                 max_chunks,
-                new_task_slot,
+                TaskSlot::new,
             ),
             retired_head: AtomicUsize::new(0),
         }
@@ -327,13 +320,6 @@ pub fn init_task_table<E: ExecutorPlatform>(config: SlabConfig) {
     GlobalAsyncExecutor::<E>::global()
         .task_table
         .call_once(|| TaskTable::<E>::new(config));
-}
-
-pub fn init_task_table_with<E: ExecutorPlatform, F>(configure: F)
-where
-    F: FnOnce(SlabConfigBuilder) -> SlabConfigBuilder,
-{
-    init_task_table::<E>(configure(SlabConfigBuilder::new()).build());
 }
 
 pub fn get_task_table<E: ExecutorPlatform>() -> &'static TaskTable<E> {

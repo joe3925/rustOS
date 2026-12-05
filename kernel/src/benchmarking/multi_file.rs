@@ -10,7 +10,7 @@ use crate::file_system::file::File;
 use crate::platform::{current_cpu_id, cycle_counter};
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use crate::structs::stopwatch::Stopwatch;
-use kernel_executor::runtime::runtime::spawn_join_owned;
+use kernel_executor::runtime::runtime::spawn;
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
@@ -230,7 +230,7 @@ async fn run_worker(mut input: WorkerInput, shared: Arc<Shared>) -> WorkerResult
     result
 }
 
-pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         if !bench_case_start(handle, "mixed-load".into()) {
             return BenchSuiteStatus::Failed;
@@ -296,7 +296,7 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<B
         });
         let mut workers = Vec::with_capacity(WORKERS);
         for input in inputs {
-            workers.push(spawn_join_owned::<KernelExecutorPlatform, _, _>(run_worker(input, shared.clone())));
+            workers.push(spawn::<KernelExecutorPlatform, _, _>(run_worker(input, shared.clone())));
         }
         shared.barrier.wait().await;
         println!("[multi-file-ready] workers={} files={} file_bytes={} duration_ns={}",
@@ -339,9 +339,9 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<B
                 samples.sort_unstable();
                 let count = samples.len();
                 let mean_ns = samples.iter().map(|value| *value as u128).sum::<u128>() / count as u128;
-                let p50_ns = samples[(count * 50).div_ceil(100) - 1];
-                let p95_ns = samples[(count * 95).div_ceil(100) - 1];
-                let p99_ns = samples[(count * 99).div_ceil(100) - 1];
+                let p50_ns = crate::benchmarking::nearest_rank(&samples, 50);
+                let p95_ns = crate::benchmarking::nearest_rank(&samples, 95);
+                let p99_ns = crate::benchmarking::nearest_rank(&samples, 99);
                 let operation = ["read", "write", "flush"][kind];
                 println!("[multi-file-latency] id={} operation={} count={} mean_ns={} p50_ns={} p95_ns={} p99_ns={} max_ns={}",
                     id, operation, count, mean_ns, p50_ns, p95_ns, p99_ns, samples[count - 1]);

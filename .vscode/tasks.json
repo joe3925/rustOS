@@ -2,38 +2,46 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "dbg full build",
-            "type": "shell",
-            "command": "Set-Location '${workspaceFolder}\\drivers'; cargo build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Set-Location '${workspaceFolder}'; cargo run -p xtask; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-            "problemMatcher": []
-        },
-        {
-            "label": "dbg kernel build",
-            "type": "shell",
-            "command": "Set-Location '${workspaceFolder}'; cargo run -p xtask; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
-            "problemMatcher": []
-        },
-        {
-            "label": "dbg launch",
-            "type": "shell",
-            "command": "cd ${workspaceFolder}/target/debug; ./os.exe",
-            "problemMatcher": [],
-            "isBackground": true
-        },
-        {
-            "label": "dbg full chain",
-            "dependsOn": [
-                "dbg full build",
-                "dbg launch"
+            "label": "Build rustOS",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "run",
+                "-p",
+                "xtask",
+                "--",
+                "build",
+                "--platform",
+                "x86_64-uefi"
             ],
-            "dependsOrder": "sequence",
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
             "problemMatcher": []
         },
         {
-            "label": "dbg kernel chain",
+            "label": "Launch rustOS debugger",
+            "type": "process",
+            "command": "cargo",
+            "args": [
+                "run",
+                "-p",
+                "xtask",
+                "--",
+                "qemu",
+                "--platform",
+                "x86_64-uefi",
+                "--launch",
+                "qemu-x86_64-q35-whpx",
+                "--debug",
+                "--detach",
+                "--lldb-meta"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
             "dependsOn": [
-                "dbg kernel build",
-                "dbg launch"
+                "Build rustOS"
             ],
             "dependsOrder": "sequence",
             "problemMatcher": []

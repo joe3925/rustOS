@@ -13,6 +13,7 @@ pub trait Platform: Sized + 'static {
     fn current_task() -> Option<Self::Task>;
     fn task_id(task: &Self::Task) -> u64;
     fn same_task(a: &Self::Task, b: &Self::Task) -> bool;
+    fn allocate_wait_queue_id() -> u64;
 
     fn current_cpu_id() -> usize {
         0

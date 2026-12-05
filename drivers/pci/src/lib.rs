@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use dev_ext::{
     DevExt, McfgSegment, PciPdoExt, PrtEntry, ecam_bus_base_from_segment, header_type_config,
-    hwids_for, instance_path_for, load_segments_from_parent, map_ecam_bus, map_ecam_segment_range,
+    hwids_for, instance_path_for, map_ecam_bus, map_ecam_segment_range,
     name_for, parse_ecam_segments_from_blob, parse_prt_from_blob, platform_config_access_available,
     probe_function_config, scan_ecam_bus_mapped,
 };
@@ -23,7 +23,7 @@ use kernel_api::kernel_types::dma::{
 use kernel_api::kernel_types::pci::{Bar, MsixInfo};
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::protocol::pci::{PciProtocol, PciProtocolVTable};
-use kernel_api::memory::{KernelMapping, VirtAddr};
+use kernel_api::memory::KernelMapping;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
     QueryResources, ResourceSet, StartDevice, driver_set_evt_device_add,
@@ -47,15 +47,12 @@ static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
 
 extern "C" fn pci_proto_get_bar(dev: &Arc<DeviceObject>, index: u8) -> Option<Bar> {
     let ext = dev.try_devext::<PciPdoExt>().ok()?;
-    if index >= 6 {
-        return None;
-    }
-    Some(ext.bars[index as usize])
+    ext.bars.get(index as usize).copied()
 }
 
 extern "C" fn pci_proto_get_config_space_phys(dev: &Arc<DeviceObject>) -> Option<(u64, u64)> {
     let ext = dev.try_devext::<PciPdoExt>().ok()?;
-    Some((ext.cfg_phys, 4096))
+    (ext.cfg_phys != 0).then_some((ext.cfg_phys, 4096))
 }
 
 extern "C" fn pci_proto_get_gsi(dev: &Arc<DeviceObject>) -> Option<u16> {
@@ -151,18 +148,7 @@ pub async fn pci_bus_pnp_start<'req, 'data, 'b>(
                 return Ok(DriverStep::Continue);
             }
         }
-        Err(error) if error.kind() == ErrorKind::Driver(DriverErrorKind::NoSuchDevice) => {
-            let segs = load_segments_from_parent(&device)
-                .await
-                .with_context(|| "loading PCI segments from the parent device")?;
-            if let Ok(ext) = device.try_devext::<DevExt>() {
-                if !segs.is_empty() {
-                    ext.segments.call_once(|| segs);
-                }
-            } else {
-                return Ok(DriverStep::Continue);
-            }
-        }
+        Err(error) if error.kind() == ErrorKind::Driver(DriverErrorKind::NoSuchDevice) => {}
         Err(error) => {
             return Err(error.with_context("querying parent resources for PCI ECAM data"));
         }
@@ -198,11 +184,11 @@ fn resolve_gsi(p: &mut PciPdoExt, prt: &[PrtEntry]) {
     }
 }
 
-#[derive(Clone, Copy)]
 struct BusWork {
     seg: McfgSegment,
     bus: u8,
-    bus_base: VirtAddr,
+    first_bus: u8,
+    mapping: Arc<KernelMapping>,
 }
 
 pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError> {
@@ -225,7 +211,7 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
         }
     };
 
-    let prt_arc: Arc<[PrtEntry]> = Arc::from(prt_vec.clone());
+    let prt_arc: Arc<[PrtEntry]> = Arc::from(prt_vec);
 
     if segments.is_none() {
         if !platform_config_access_available() {
@@ -244,7 +230,7 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
                 let func_span = if multi { 0u8..8 } else { 0u8..1 };
                 for func in func_span {
                     if let Some(mut p) = probe_function_config(bus, dev, func) {
-                        resolve_gsi(&mut p, prt_vec.as_slice());
+                        resolve_gsi(&mut p, prt_arc.as_ref());
                         make_pdo_for_function(&devnode, &p);
                     }
                 }
@@ -253,17 +239,15 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
         return Ok(());
     }
 
-    let mut mappings: Vec<KernelMapping> = Vec::new();
     let mut work: Vec<BusWork> = Vec::new();
 
     for seg in segments.unwrap() {
         match map_ecam_segment_range(&seg) {
             Ok(map) => {
+                let mapping = Arc::new(map);
                 for bus in seg.start_bus..=seg.end_bus {
-                    let bus_base = ecam_bus_base_from_segment(&map, seg.start_bus, bus);
-                    work.push(BusWork { seg, bus, bus_base });
+                    work.push(BusWork { seg, bus, first_bus: seg.start_bus, mapping: mapping.clone() });
                 }
-                mappings.push(map);
             }
             Err(e) => {
                 println!(
@@ -273,9 +257,7 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
                 for bus in seg.start_bus..=seg.end_bus {
                     match map_ecam_bus(&seg, bus) {
                         Ok(mapping) => {
-                            let bus_base = mapping.address();
-                            work.push(BusWork { seg, bus, bus_base });
-                            mappings.push(mapping);
+                            work.push(BusWork { seg, bus, first_bus: bus, mapping: Arc::new(mapping) });
                         }
                         Err(be) => {
                             println!(
@@ -291,13 +273,11 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
 
     let mut joins = Vec::new();
     for w in work {
-        let seg_copy = w.seg;
-        let bus = w.bus;
-        let bus_base = w.bus_base;
         let prt_copy = prt_arc.clone();
 
         joins.push(spawn_blocking(move || {
-            let mut devices = unsafe { scan_ecam_bus_mapped(&seg_copy, bus, bus_base) };
+            let bus_base = ecam_bus_base_from_segment(&w.mapping, w.first_bus, w.bus);
+            let mut devices = unsafe { scan_ecam_bus_mapped(&w.seg, w.bus, bus_base) };
 
             if !prt_copy.is_empty() {
                 for p in devices.iter_mut() {
@@ -317,7 +297,6 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
         }
     }
 
-    drop(mappings);
     Ok(())
 }
 
@@ -382,39 +361,7 @@ pub async fn pci_pdo_query_id<'req, 'data, 'b>(
     _op: PnpOp,
     req: &'b mut QueryId,
 ) -> Result<DriverStep, KernelError> {
-    let ext = match dev.try_devext::<PciPdoExt>() {
-        Ok(g) => g,
-        Err(_) => {
-            return Err(error(
-                DriverErrorKind::NoSuchDevice,
-            ));
-        }
-    };
-
-    match req.id_type {
-        QueryIdType::HardwareIds => {
-            let (hw, _cmp, _) = hwids_for(&ext);
-            req.ids.extend(hw);
-        }
-        QueryIdType::CompatibleIds => {
-            let (_hw, cmp, _) = hwids_for(&ext);
-            req.ids.extend(cmp);
-        }
-        QueryIdType::DeviceId => {
-            let (hw, _, _) = hwids_for(&ext);
-            if let Some(primary) = hw.first() {
-                req.ids.push(primary.clone());
-            } else {
-                return Err(error(
-                    DriverErrorKind::NoSuchDevice,
-                ));
-            }
-        }
-        QueryIdType::InstanceId => {
-            req.ids.push(instance_path_for(&ext));
-        }
-    }
-    Ok(DriverStep::Complete)
+    kernel_api::pnp::query_stored_device_id(dev, req)
 }
 
 #[request_handler]

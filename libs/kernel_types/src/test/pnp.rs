@@ -8,7 +8,7 @@ extern "C" fn start_device_handler(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
     _request: &mut StartDevice,
-) -> AbiFuture<Result<DriverStep, KernelError>> {
+) -> AbiFuture<'static, Result<DriverStep, KernelError>> {
     async { Ok(DriverStep::Complete) }.into_abi()
 }
 

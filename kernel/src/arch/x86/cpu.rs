@@ -1,7 +1,6 @@
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::_rdtsc;
-use core::mem::forget;
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::println;
 use crate::idt::interrupt_impl::register_local_interrupt;
@@ -41,17 +40,6 @@ pub fn wait_cycle(cycles: u128) {
         }
     }
 }
-pub fn wait_cycle_idle(cycles: u128) {
-    let start = get_cycles() as u128;
-    loop {
-        //task_yield();
-        let current = get_cycles();
-        if (current as u128 >= cycles + start) {
-            return;
-        }
-    }
-}
-
 pub fn get_cpu_info() -> CpuId<CpuIdReaderNative> {
     #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
     unsafe { CpuId::new() }
@@ -158,11 +146,11 @@ pub fn init_percpu_gs(cpu_id: usize) -> &'static PerCpu {
     p.mimalloc_heap.store(0, Ordering::Relaxed);
     unsafe { set_gs_bases(ptr) };
     if p.soft_irq_stack_top.load(Ordering::Relaxed) == 0 {
-        let stack = allocate_kernel_stack(StackSize::Medium)
-            .expect("failed to allocate soft IRQ stack");
+        let stack_top = allocate_kernel_stack(StackSize::Medium)
+            .expect("failed to allocate soft IRQ stack")
+            .into_permanent();
         p.soft_irq_stack_top
-            .store(stack.top().as_u64() as usize, Ordering::Release);
-        forget(stack);
+            .store(stack_top.as_u64() as usize, Ordering::Release);
     }
     set_irq_context_query(irq_context_query);
     register_local_interrupt(

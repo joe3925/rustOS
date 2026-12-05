@@ -841,25 +841,18 @@ impl SparseRangeRadix {
                 }
                 return Err(SparseRangeRadixError::OutOfRange);
             }
-            if let Some(occupied) = self.find_allocated_root(aligned) {
-                if occupied as u128 >= aligned + count as u128 {
-                    match self.try_claim(aligned as u64, count) {
-                        Ok(()) => return Ok(aligned as u64),
-                        Err(SparseRangeRadixError::Conflict) => {}
-                        Err(error) => return Err(error),
-                    }
-                    cursor = aligned + alignment as u128;
-                } else {
-                    cursor = occupied as u128 + 1;
-                }
-            } else {
-                match self.try_claim(aligned as u64, count) {
-                    Ok(()) => return Ok(aligned as u64),
-                    Err(SparseRangeRadixError::Conflict) => {}
-                    Err(error) => return Err(error),
-                }
-                cursor = aligned + alignment as u128;
+            if let Some(occupied) = self.find_allocated_root(aligned)
+                && (occupied as u128) < aligned + count as u128
+            {
+                cursor = occupied as u128 + 1;
+                continue;
             }
+            match self.try_claim(aligned as u64, count) {
+                Ok(()) => return Ok(aligned as u64),
+                Err(SparseRangeRadixError::Conflict) => {}
+                Err(error) => return Err(error),
+            }
+            cursor = aligned + alignment as u128;
         }
     }
 

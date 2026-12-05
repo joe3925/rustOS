@@ -9,11 +9,11 @@ use kernel_abi::{MemoryRegion, MemoryRegionKind};
 use kernel_types::arch::PhysAddr;
 use kernel_types::state_map::AtomicStateMap;
 use super::frame_bitmap::{
-    BitmapResizeError, FrameBitmap, RuntimeFrameBitmap, bit_is_set,
+    BitmapResizeError, FrameBitmap, RuntimeFrameBitmap, align_frame_index, bit_is_set, div_ceil_u64,
     bitmap_layout_for_physical_coverage, build_memory_bitmap, clear_range, clear_unused_tail_bits,
     count_set_bits_up_to, first_set_bit_in_range, low_reserved_frames,
     mark_unused_tail_bits_allocated, physical_coverage_for_ram,
-    preserve_reclaimed_free_bits_limited, preserve_set_bits_limited, range_fits_bitmap, set_range,
+    preserve_reclaimed_free_bits_limited, preserve_set_bits_limited, set_range,
     set_range_count_new, usable_region_bytes_below,
 };
 use super::layout::base_page_size;
@@ -466,24 +466,9 @@ fn allocate_contiguous_frames_aligned_runtime(
 }
 
 fn free_mapping_frame_runtime(runtime: &RuntimeFrameBitmap, base: PhysAddr, size: MappingSize) {
-    let Some(len) = base_frame_count_for_mapping(size) else {
+    let Some((base_idx, len)) = mapping_frame_range(base, size, runtime.frame_capacity()) else {
         return;
     };
-    let Some(base_idx) = frame_index(base.as_u64()) else {
-        return;
-    };
-
-    if base_idx < cached_low_reserved_frames() {
-        return;
-    }
-
-    let Some(end) = base_idx.checked_add(len) else {
-        return;
-    };
-
-    if end > runtime.frame_capacity() {
-        return;
-    }
 
     unsafe { runtime.free_contiguous_frames(base_idx, len) };
 
@@ -500,25 +485,11 @@ fn release_reserved_mapping_frame_runtime(
     size: MappingSize,
 ) {
     let runtime = &state.memory;
-    let Some(len) = base_frame_count_for_mapping(size) else {
-        return;
-    };
-    let Some(base_idx) = frame_index(base.as_u64()) else {
+    let Some((base_idx, len)) = mapping_frame_range(base, size, runtime.frame_capacity()) else {
         return;
     };
 
-    if base_idx < cached_low_reserved_frames() {
-        return;
-    }
-
-    let Some(end) = base_idx.checked_add(len) else {
-        return;
-    };
-
-    if end > runtime.frame_capacity() {
-        return;
-    }
-
+    let end = base_idx + len;
     if !frame_range_is_boot_info_usable(base_idx, len) {
         let mut cursor = base_idx;
         let mut newly_reclaimed = 0usize;
@@ -681,26 +652,15 @@ fn allocate_contiguous_frames_aligned_boot(
 }
 
 fn free_mapping_frame_boot(base: PhysAddr, size: MappingSize) {
-    let Some(len) = base_frame_count_for_mapping(size) else {
-        return;
-    };
-    let Some(base_idx) = frame_index(base.as_u64()) else {
-        return;
-    };
-
-    if base_idx < cached_low_reserved_frames() {
-        return;
-    }
-
     let mut bm = MEMORY_BITMAP.write();
     if let Some(state) = RUNTIME_MEMORY_BITMAP.get() {
         drop(bm);
         free_mapping_frame_runtime(&state.memory, base, size);
         return;
     }
-    if !range_fits_bitmap(&bm, base_idx, len) {
+    let Some((base_idx, len)) = mapping_frame_range(base, size, bm.frame_capacity()) else {
         return;
-    }
+    };
 
     clear_range(bm.as_mut_slice(), base_idx, len);
     USED_MEMORY_BYTES.fetch_sub(
@@ -710,26 +670,15 @@ fn free_mapping_frame_boot(base: PhysAddr, size: MappingSize) {
 }
 
 fn release_reserved_mapping_frame_boot(base: PhysAddr, size: MappingSize) {
-    let Some(len) = base_frame_count_for_mapping(size) else {
-        return;
-    };
-    let Some(base_idx) = frame_index(base.as_u64()) else {
-        return;
-    };
-
-    if base_idx < cached_low_reserved_frames() {
-        return;
-    }
-
     let mut bm = MEMORY_BITMAP.write();
     if let Some(state) = RUNTIME_MEMORY_BITMAP.get() {
         drop(bm);
         release_reserved_mapping_frame_runtime(state, base, size);
         return;
     }
-    if !range_fits_bitmap(&bm, base_idx, len) {
+    let Some((base_idx, len)) = mapping_frame_range(base, size, bm.frame_capacity()) else {
         return;
-    }
+    };
 
     if !frame_range_is_boot_info_usable(base_idx, len) {
         let mut reclaimed = RECLAIMED_MEMORY_BITMAP.write();
@@ -804,6 +753,15 @@ fn frame_is_boot_info_usable(frame_idx: usize) -> bool {
     frame_range_is_boot_info_usable(frame_idx, 1)
 }
 
+fn mapping_frame_range(base: PhysAddr, size: MappingSize, capacity: usize) -> Option<(usize, usize)> {
+    let len = base_frame_count_for_mapping(size)?;
+    let start = frame_index(base.as_u64())?;
+    if start < cached_low_reserved_frames() || start.checked_add(len)? > capacity {
+        return None;
+    }
+    Some((start, len))
+}
+
 fn base_frame_count_for_mapping(size: MappingSize) -> Option<usize> {
     let frame_size = cached_frame_size();
     if size.bytes == 0 || size.bytes % frame_size != 0 {
@@ -840,19 +798,6 @@ fn cached_low_reserved_frames() -> usize {
     }
 }
 
-fn align_frame_index(index: usize, align: usize) -> Option<usize> {
-    if align <= 1 {
-        return Some(index);
-    }
-
-    let rem = index % align;
-    if rem == 0 {
-        Some(index)
-    } else {
-        index.checked_add(align - rem)
-    }
-}
-
 fn checked_frame_phys(frame_idx: usize, frame_size: u64) -> Option<u64> {
     (frame_idx as u64).checked_mul(frame_size)
 }
@@ -880,13 +825,4 @@ fn refresh_boot_usable_stats(memory_regions: &[MemoryRegion], covered_phys: u64)
 
 fn saturating_usize_from_u64(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
-}
-
-fn div_ceil_u64(value: u64, divisor: u64) -> Option<u64> {
-    if divisor == 0 {
-        return None;
-    }
-
-    let add = divisor - 1;
-    value.checked_add(add).map(|v| v / divisor)
 }

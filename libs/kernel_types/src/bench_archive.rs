@@ -191,9 +191,6 @@ impl BenchArchiveFormat {
         out[0..8].copy_from_slice(&BENCH_ARCHIVE_FILE_MAGIC);
         put_u16(&mut out, 8, BENCH_ARCHIVE_VERSION);
         put_u16(&mut out, 10, BENCH_ARCHIVE_FILE_HEADER_LEN as u16);
-        put_u32(&mut out, 12, 0);
-        put_u64(&mut out, 16, 0);
-        put_u64(&mut out, 24, 0);
         out
     }
 
@@ -208,7 +205,6 @@ impl BenchArchiveFormat {
         put_u16(&mut out, 12, meta.kind.as_u16());
         put_u16(&mut out, 14, meta.flags);
         put_u32(&mut out, 16, meta.path_len);
-        put_u32(&mut out, 20, 0);
         put_u64(&mut out, 24, meta.data_len);
         put_u64(&mut out, 32, meta.sequence);
         put_u64(&mut out, 40, meta.timestamp_ns);

@@ -1,15 +1,9 @@
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kernel_api::println;
-use kernel_api::device::DeviceObject;
-use kernel_api::error::KernelError;
 use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfigAddress};
 use kernel_api::memory::{KernelMapping, PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pci::{pci_read_config_u32, pci_write_config_u32};
-use kernel_api::pnp::{QueryResources, ResourceSet};
-use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::status::PageMapError;
 use spin::Once;
 #[cfg(not(target_arch = "aarch64"))]
@@ -98,12 +92,20 @@ fn probe_msix_capability(config: &impl ConfigAccess) -> Option<MsixInfo> {
 
     let mut cap_ptr = (config.read32(0x34)? & 0xFF) as u16;
 
-    while cap_ptr != 0 && cap_ptr < 0x100 {
+    let mut visited = [false; 64];
+    while cap_ptr != 0 {
+        if !(0x40..=0xFC).contains(&cap_ptr) || cap_ptr & 3 != 0 || visited[(cap_ptr / 4) as usize] {
+            return None;
+        }
+        visited[(cap_ptr / 4) as usize] = true;
         let cap_header = config.read32(cap_ptr)?;
         let cap_id = (cap_header & 0xFF) as u8;
         let next_ptr = ((cap_header >> 8) & 0xFF) as u16;
 
         if cap_id == 0x11 {
+            if cap_ptr > 0xF4 {
+                return None;
+            }
             let msg_ctrl = (cap_header >> 16) as u16;
             let table_size = (msg_ctrl & 0x7FF) + 1;
 
@@ -241,12 +243,12 @@ fn probe_function_with(
     func: u8,
     cfg_phys: u64,
 ) -> Option<PciPdoExt> {
-    let vendor = config.read32(0x00)? & 0xFFFF;
+    let did_vid = config.read32(0x00)?;
+    let vendor = did_vid & 0xFFFF;
     if vendor == 0xFFFF {
         return None;
     }
 
-    let did_vid = config.read32(0x00)?;
     let device_id = ((did_vid >> 16) & 0xFFFF) as u16;
     let vendor_id = (did_vid & 0xFFFF) as u16;
     let command = (config.read32(0x04)? & 0xFFFF) as u16;
@@ -478,86 +480,39 @@ pub fn name_for(p: &PciPdoExt) -> String {
     format!("PCI_{}_{}_{}", p.bus, p.dev, p.func)
 }
 
-pub fn parse_ecam_segments_from_blob(blob: &[u8]) -> Vec<McfgSegment> {
-    let mut segs = Vec::new();
-    let mut i = 0usize;
-    while i + 8 <= blob.len() {
-        if &blob[i..i + 4] == b"ECAM" {
-            let cnt =
-                u32::from_le_bytes([blob[i + 4], blob[i + 5], blob[i + 6], blob[i + 7]]) as usize;
-            let mut off = i + 8;
-            for _ in 0..cnt {
-                if off + 12 > blob.len() {
-                    break;
-                }
-                let base = u64::from_le_bytes([
-                    blob[off],
-                    blob[off + 1],
-                    blob[off + 2],
-                    blob[off + 3],
-                    blob[off + 4],
-                    blob[off + 5],
-                    blob[off + 6],
-                    blob[off + 7],
-                ]);
-                let seg = u16::from_le_bytes([blob[off + 8], blob[off + 9]]);
-                let sb = blob[off + 10];
-                let eb = blob[off + 11];
-                segs.push(McfgSegment::new(base, seg, sb, eb));
-                off += 12;
-            }
-            break;
-        }
-        i += 1;
+fn resource_block<'a>(blob: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut offset = 0usize;
+    while offset < blob.len() {
+        let header = blob.get(offset..offset.checked_add(8)?)?;
+        let count = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
+        let item_size = match &header[..4] { b"ECAM" => 12, b"PIRT" => 4, _ => 1 };
+        let start = offset.checked_add(8)?;
+        let end = start.checked_add(count.checked_mul(item_size)?)?;
+        let payload = blob.get(start..end)?;
+        if &header[..4] == wanted { return Some(payload); }
+        offset = end;
     }
-    segs
+    None
+}
+
+pub fn parse_ecam_segments_from_blob(blob: &[u8]) -> Vec<McfgSegment> {
+    resource_block(blob, b"ECAM").unwrap_or_default()
+        .chunks_exact(12)
+        .filter_map(|entry| {
+            let base = u64::from_le_bytes(entry[..8].try_into().ok()?);
+            let seg = u16::from_le_bytes(entry[8..10].try_into().ok()?);
+            let (start, end) = (entry[10], entry[11]);
+            (start <= end).then_some(McfgSegment::new(base, seg, start, end))
+        }).collect()
 }
 
 pub fn parse_prt_from_blob(blob: &[u8]) -> Vec<PrtEntry> {
-    let mut entries = Vec::new();
-    let mut i = 0usize;
-    while i + 8 <= blob.len() {
-        if &blob[i..i + 4] == b"PIRT" {
-            let cnt =
-                u32::from_le_bytes([blob[i + 4], blob[i + 5], blob[i + 6], blob[i + 7]]) as usize;
-            let mut off = i + 8;
-            for _ in 0..cnt {
-                if off + 4 > blob.len() {
-                    break;
-                }
-                let device = blob[off];
-                let pin = blob[off + 1];
-                let gsi = u16::from_le_bytes([blob[off + 2], blob[off + 3]]);
-                entries.push(PrtEntry { device, pin, gsi });
-                off += 4;
-            }
-            break;
-        }
-        i += 1;
-    }
-    entries
-}
-
-pub async fn load_segments_from_parent(
-    device: &Arc<DeviceObject>,
-) -> Result<Vec<McfgSegment>, KernelError> {
-    let mut handle = QueryResources {
-        resources: ResourceSet::default(),
-    };
-    send_next_lower(device.clone(), &mut handle)
-        .await
-        .map_err(|error| error.with_context("querying parent PCI resources"))?;
-
-    let blob = match handle.resources {
-        ResourceSet::Encoded(blob) => blob,
-        _ => Vec::new(),
-    };
-
-    let segs: Vec<McfgSegment> = parse_ecam_segments_from_blob(&blob);
-    if segs.is_empty() {
-        println!("[PCI] no ECAM block found in parent resources");
-    }
-    Ok(segs)
+    resource_block(blob, b"PIRT").unwrap_or_default().chunks_exact(4)
+        .filter_map(|entry| {
+            let (device, pin) = (entry[0], entry[1]);
+            let gsi = u16::from_le_bytes([entry[2], entry[3]]);
+            (device < 32 && pin < 4).then_some(PrtEntry { device, pin, gsi })
+        }).collect()
 }
 
 #[inline]

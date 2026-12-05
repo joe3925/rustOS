@@ -97,13 +97,16 @@ pub fn classify_id(id: &str) -> MatchClass {
     }
 }
 pub fn escape_key(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        out.push(match b {
-            b'\\' | b'/' => '#',
-            b':' => '_',
-            _ => b as char,
-        });
+    for byte in s.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 15) as usize] as char);
+        }
     }
     out
 }
@@ -134,9 +137,9 @@ pub async fn build_hw_index() -> Result<HwIndex, KernelError> {
                 0 => BootType::Boot,
                 1 => BootType::Demand,
                 2 => BootType::Disabled,
-                _ => BootType::Disabled,
+                _ => continue,
             },
-            _ => BootType::Demand,
+            _ => continue,
         };
 
         let dt = match parse_driver_toml(&Path::from_string(&toml_path)).await {

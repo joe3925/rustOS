@@ -163,19 +163,18 @@ unsafe fn copy_boot_info(src: &ActiveBootInfo) -> ActiveBootInfo {
     }
 }
 
-unsafe fn copy_memory_regions(src: &MemoryRegions) -> MemoryRegions {
-    unsafe {
-        if src.len() > MAX_BOOT_MEMORY_REGIONS {
-            panic!("kernel_pe_entry received too many memory regions");
-        }
-        if !src.is_empty() && src.as_ptr().is_null() {
-            panic!("kernel_pe_entry received a null memory region array");
-        }
+unsafe fn copy_boot_array<T: Copy>(source: *const T, count: usize, destination: *mut T, capacity: usize) {
+    assert!(count <= capacity, "kernel_pe_entry received too many boot array entries");
+    assert!(count == 0 || !source.is_null(), "kernel_pe_entry received a null boot array");
+    if count != 0 {
+        unsafe { copy_nonoverlapping(source, destination, count) };
+    }
+}
 
-        let dst = addr_of_mut!(BOOT_MEMORY_REGIONS).cast::<MemoryRegion>();
-        if !src.is_empty() {
-            copy_nonoverlapping(src.as_ptr(), dst, src.len());
-        }
+unsafe fn copy_memory_regions(src: &MemoryRegions) -> MemoryRegions {
+    let dst = addr_of_mut!(BOOT_MEMORY_REGIONS).cast::<MemoryRegion>();
+    unsafe {
+        copy_boot_array(src.as_ptr(), src.len(), dst, MAX_BOOT_MEMORY_REGIONS);
         MemoryRegions::from_raw_parts(dst, src.len())
     }
 }
@@ -238,18 +237,7 @@ unsafe fn copy_kernel_sections_into(
     capacity: usize,
 ) -> KernelSections {
     unsafe {
-        if src.len() > capacity {
-            panic!("kernel_pe_entry received too many kernel sections");
-        }
-
-        if !src.is_empty() && src.as_ptr().is_null() {
-            panic!("kernel_pe_entry received a null kernel section array");
-        }
-
-        if !src.is_empty() {
-            copy_nonoverlapping(src.as_ptr(), dst, src.len());
-        }
-
+        copy_boot_array(src.as_ptr(), src.len(), dst, capacity);
         KernelSections::from_raw_parts(dst.cast_const(), src.len())
     }
 }

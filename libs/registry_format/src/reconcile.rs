@@ -176,7 +176,7 @@ pub fn replay(
     };
     let mut previous = None;
     while out.valid_len < bytes.len() {
-        let (seq, payload, len) = match decode_frame(&bytes[out.valid_len..], 2) {
+        let (seq, payload, len) = match decode_frame(&bytes[out.valid_len..], crate::WAL_VERSION) {
             Ok(frame) => frame,
             Err(FrameError::WrongVersion) => return Err("unsupported WAL version"),
             Err(_) => break,
@@ -207,7 +207,7 @@ pub fn decode_owned_snapshot(
     schema_version: u32,
 ) -> Result<(u64, Registry, BootOwnership), &'static str> {
     let (seq, payload, len) =
-        decode_frame(bytes, 2).map_err(|_| "invalid snapshot frame")?;
+        decode_frame(bytes, crate::OWNED_SNAPSHOT_VERSION).map_err(|_| "invalid snapshot frame")?;
     if len != bytes.len() {
         return Err("trailing snapshot bytes");
     }
@@ -218,4 +218,49 @@ pub fn decode_owned_snapshot(
         return Err("unsupported registry schema");
     }
     Ok((seq, registry, snapshot.boot_ownership.unwrap_or_default()))
+}
+
+pub fn diff_registry(from: &Registry, to: &Registry) -> Vec<Delta> {
+    use crate::{CreateKey, DeleteKey, DeleteValue, SetValue, delta};
+    fn compare(path: &str, from: Option<&Key>, to: &Key, out: &mut Vec<Delta>) {
+        if from.is_none() {
+            out.push(Delta { delta: Some(delta::Delta::CreateKey(CreateKey { path: path.to_string() })) });
+        }
+        if let Some(from) = from {
+            for name in from.values.keys() {
+                if !to.values.contains_key(name) {
+                    out.push(Delta { delta: Some(delta::Delta::DeleteValue(DeleteValue {
+                        key_path: path.to_string(), name: name.clone(),
+                    })) });
+                }
+            }
+        }
+        for (name, value) in &to.values {
+            if from.and_then(|key| key.values.get(name)) != Some(value) {
+                out.push(Delta { delta: Some(delta::Delta::SetValue(SetValue {
+                    key_path: path.to_string(), name: name.clone(), data: Some(value.clone()),
+                })) });
+            }
+        }
+        if let Some(from) = from {
+            for name in from.sub_keys.keys() {
+                if !to.sub_keys.contains_key(name) {
+                    out.push(Delta { delta: Some(delta::Delta::DeleteKey(DeleteKey { path: format!("{path}/{name}") })) });
+                }
+            }
+        }
+        for (name, child) in &to.sub_keys {
+            compare(&format!("{path}/{name}"), from.and_then(|key| key.sub_keys.get(name)), child, out);
+        }
+    }
+    let mut out = Vec::new();
+    for name in from.root.keys() {
+        if !to.root.contains_key(name) {
+            out.push(Delta { delta: Some(delta::Delta::DeleteKey(DeleteKey { path: name.clone() })) });
+        }
+    }
+    for (name, key) in &to.root {
+        compare(name, from.root.get(name), key, &mut out);
+    }
+    out
 }

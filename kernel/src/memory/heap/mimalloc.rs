@@ -1,11 +1,10 @@
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::ffi::{c_char, c_void};
+use core::ffi::{CStr, c_char, c_void};
 use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
-use core::slice::{from_raw_parts, from_raw_parts_mut};
-use core::str::from_utf8_unchecked;
+use core::slice::from_raw_parts_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::println;
 use crate::memory::heap::heap::{
@@ -22,7 +21,7 @@ use crate::structs::linked_list::{LinkedList, ListNode};
 use crate::util::boot_info;
 use kernel_abi::MemoryRegionKind;
 use kernel_types::arch::{PageFlags, VirtAddr};
-use spin::{Mutex, MutexGuard};
+use spin::Mutex;
 #[cfg(debug_assertions)]
 use core::sync::atomic::AtomicU64;
 #[cfg(feature = "kernel-bench")]
@@ -122,23 +121,34 @@ impl MimallocCommitTracker {
             .is_some_and(|value| (value & (1usize << bit)) != 0)
     }
 
-    #[inline(always)]
-    fn mark_range(&mut self, start: usize, end: usize) {
-        for chunk in start..end {
-            let word = chunk / MIMALLOC_COMMIT_BITMAP_BITS;
-            let bit = chunk % MIMALLOC_COMMIT_BITMAP_BITS;
-            self.bitmap[word] |= 1usize << bit;
+    fn next_run(&self, cursor: &mut usize, end: usize, committed: bool) -> Option<usize> {
+        while *cursor < end && self.chunk_is_set(*cursor) != committed {
+            *cursor += 1;
         }
+        if *cursor == end {
+            return None;
+        }
+        let start = *cursor;
+        *cursor += 1;
+        while *cursor < end && self.chunk_is_set(*cursor) == committed {
+            *cursor += 1;
+        }
+        Some(start)
     }
 
     #[inline(always)]
-    fn clear_range(&mut self, start: usize, end: usize) {
+    fn set_range(&mut self, start: usize, end: usize, committed: bool) {
         for chunk in start..end {
             let word = chunk / MIMALLOC_COMMIT_BITMAP_BITS;
             let bit = chunk % MIMALLOC_COMMIT_BITMAP_BITS;
-            self.bitmap[word] &= !(1usize << bit);
+            if committed {
+                self.bitmap[word] |= 1usize << bit;
+            } else {
+                self.bitmap[word] &= !(1usize << bit);
+            }
         }
     }
+
 }
 
 static MIMALLOC_COMMIT_TRACKER: Mutex<MimallocCommitTracker> =
@@ -194,7 +204,7 @@ unsafe extern "C" {
     fn rustos_mi_manage_arena(start: *mut c_void, size: usize) -> bool;
 }
 
-static MIMALLOC_OS_ALLOCATOR: Locked<RangeAllocator> = Locked::new(RangeAllocator::new(0, 0));
+static MIMALLOC_OS_ALLOCATOR: Mutex<RangeAllocator> = Mutex::new(RangeAllocator::new(0, 0));
 
 pub unsafe fn enable_mimalloc_impl() {
     unsafe {
@@ -411,22 +421,6 @@ fn mimalloc_record_realloc(old_size: usize, new_size: usize, start: u64) {
     MIMALLOC_REALLOC_CYCLES.fetch_add(elapsed, Ordering::Relaxed);
 }
 
-pub struct Locked<A> {
-    inner: Mutex<A>,
-}
-
-impl<A> Locked<A> {
-    pub const fn new(inner: A) -> Self {
-        Self {
-            inner: Mutex::new(inner),
-        }
-    }
-
-    pub fn lock(&self) -> MutexGuard<'_, A> {
-        self.inner.lock()
-    }
-}
-
 static MIMALLOC_OS_FREE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct RangeAllocator {
@@ -641,14 +635,11 @@ extern "C" fn mimalloc_output_cb(msg: *const c_char, _arg: *mut c_void) {
     if msg.is_null() {
         return;
     }
-    let mut len = 0;
-    while unsafe { *msg.add(len) } != 0 {
-        len += 1;
+    let message = unsafe { CStr::from_ptr(msg) };
+    match message.to_str() {
+        Ok(message) => println!("MIMALLOC: {}", message.trim_end()),
+        Err(_) => println!("MIMALLOC: invalid UTF-8 output"),
     }
-    let s = unsafe {
-        from_utf8_unchecked(from_raw_parts(msg as *const u8, len))
-    };
-    println!("MIMALLOC: {}", s.trim_end());
 }
 
 extern "C" fn mimalloc_error_cb(err: i32, _arg: *mut c_void) {
@@ -739,18 +730,7 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
         };
 
         let mut chunk = first_chunk;
-        while chunk < last_chunk {
-            if tracker.chunk_is_set(chunk) {
-                chunk += 1;
-                continue;
-            }
-
-            let run_start = chunk;
-            chunk += 1;
-            while chunk < last_chunk && !tracker.chunk_is_set(chunk) {
-                chunk += 1;
-            }
-
+        while let Some(run_start) = tracker.next_run(&mut chunk, last_chunk, false) {
             let run_addr = tracker.track_start + run_start * MIMALLOC_COMMIT_GRANULARITY;
             let run_size = (chunk - run_start) * MIMALLOC_COMMIT_GRANULARITY;
             let start_addr = VirtAddr::new(run_addr as u64);
@@ -772,7 +752,7 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
                 return false;
             }
 
-            tracker.mark_range(run_start, chunk);
+            tracker.set_range(run_start, chunk, true);
             MIMALLOC_ARENA_COMMITTED.fetch_add(run_size, Ordering::Relaxed);
             #[cfg(debug_assertions)]
             {
@@ -832,18 +812,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
     };
 
     let mut chunk = first_chunk;
-    while chunk < last_chunk {
-        if !tracker.chunk_is_set(chunk) {
-            chunk += 1;
-            continue;
-        }
-
-        let run_start = chunk;
-        chunk += 1;
-        while chunk < last_chunk && tracker.chunk_is_set(chunk) {
-            chunk += 1;
-        }
-
+    while let Some(run_start) = tracker.next_run(&mut chunk, last_chunk, true) {
         let run_addr = tracker.track_start + run_start * MIMALLOC_COMMIT_GRANULARITY;
         let run_size = (chunk - run_start) * MIMALLOC_COMMIT_GRANULARITY;
 
@@ -852,7 +821,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
                 .expect("mimalloc failed to decommit heap range");
         }
 
-        tracker.clear_range(run_start, chunk);
+        tracker.set_range(run_start, chunk, false);
         MIMALLOC_ARENA_COMMITTED.fetch_sub(run_size, Ordering::Relaxed);
     }
 

@@ -1,5 +1,5 @@
 use crate::layout::aarch64::BOOT_VIRTUAL_LAYOUT;
-use crate::{BootArchInfo, Optional};
+use crate::{BootArchInfo, Optional, PeTlsDirectory64};
 
 pub const KERNEL_PE_BASE: u64 = BOOT_VIRTUAL_LAYOUT.kernel_image_base;
 pub const STUB_IMAGE_BASE: u64 = BOOT_VIRTUAL_LAYOUT.stub_image_base;
@@ -20,18 +20,7 @@ pub struct Aarch64BootArchInfo {
     pub tcr_el1: u64,
     pub tcr2_el1: u64,
     pub ttbr1_el1: u64,
-    pub pe_tls_directory: Optional<Aarch64PeTlsDirectory>,
-}
-
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct Aarch64PeTlsDirectory {
-    pub start_address_of_raw_data: u64,
-    pub end_address_of_raw_data: u64,
-    pub address_of_index: u64,
-    pub address_of_callbacks: u64,
-    pub size_of_zero_fill: u32,
-    pub characteristics: u32,
+    pub pe_tls_directory: Optional<PeTlsDirectory64>,
 }
 
 impl Aarch64BootArchInfo {

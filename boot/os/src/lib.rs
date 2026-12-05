@@ -7,16 +7,17 @@ use gpt::partition_types::EFI;
 use serde::Deserialize;
 use serde_json::{Value, from_str};
 use std::fs;
-use std::env::{join_paths, split_paths, temp_dir, var_os};
+use std::env::{join_paths, split_paths, var_os};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions, create_dir_all, read_dir};
-use std::io::{Seek, SeekFrom, Write, copy};
+use std::fs::{File, OpenOptions, create_dir_all};
+use std::io::{Read, Seek, SeekFrom, copy};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use tempfile::NamedTempFile;
 
 const AARCH64_BOOTLOADER_REPOSITORY: &str = "https://github.com/joe3925/aarch64-bootloader.git";
-const AARCH64_BOOTLOADER_BRANCH: &str = "main";
+const STUB_MANIFEST: &str = include_str!("../../kernel_stub/Cargo.toml");
 const AARCH64_BOOTLOADER_PACKAGE: &str = "aarch64-bootloader";
 const AARCH64_BOOTLOADER_TARGET: &str = "aarch64-unknown-uefi";
 const AARCH64_EFI_PATH: &str = "/EFI/BOOT/BOOTAA64.EFI";
@@ -58,10 +59,13 @@ pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, String> {
     }
     ensure_output_parent(request.output)?;
 
+    let output_parent = request.output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let staged = NamedTempFile::new_in(output_parent)
+        .map_err(|err| format!("failed to stage boot image: {err}"))?;
     match request.bootloader.provider.as_str() {
         "rust-osdev-x86_64" => {
             require_uefi(&request.bootloader.firmware, "rust-osdev-x86_64")?;
-            create_x86_64_image(request.stub, request.output)?;
+            create_x86_64_image(request.stub, staged.path())?;
         }
         "rustos-aarch64" => {
             require_uefi(&request.bootloader.firmware, "rustos-aarch64")?;
@@ -72,11 +76,13 @@ pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, String> {
                 &request.bootloader.framebuffer_height,
             )?;
             let bootloader = build_aarch64_bootloader(&request, &layout)?;
-            create_aarch64_image(&bootloader, request.stub, request.output, &layout)?;
+            create_aarch64_image(&bootloader, request.stub, staged.path(), &layout)?;
         }
         provider => return Err(format!("unsupported bootloader provider `{provider}`")),
     }
 
+    staged.as_file().sync_all().map_err(|err| format!("failed to flush boot image: {err}"))?;
+    staged.persist(request.output).map_err(|err| format!("failed to publish boot image {}: {err}", request.output.display()))?;
     Ok(request.output.to_path_buf())
 }
 
@@ -91,7 +97,7 @@ fn require_uefi(firmware: &str, provider: &str) -> Result<(), String> {
 }
 
 fn ensure_output_parent(output: &Path) -> Result<(), String> {
-    if let Some(parent) = output.parent() {
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         create_dir_all(parent).map_err(|err| {
             format!(
                 "failed to create boot image directory {}: {err}",
@@ -127,11 +133,17 @@ impl Aarch64ImageLayout {
         let config_path = ImagePath::parse(config_path, "AArch64 boot config path")?;
         let payload_path = ImagePath::parse(payload_path, "AArch64 stub payload path")?;
         let efi_path = ImagePath::parse(AARCH64_EFI_PATH, "AArch64 EFI path")?;
-        if config_path.collides_with(&payload_path)
-            || config_path.collides_with(&efi_path)
-            || payload_path.collides_with(&efi_path)
-        {
-            return Err("AArch64 boot image paths must not collide".to_string());
+        let startup_path = ImagePath::parse(AARCH64_STARTUP_PATH, "AArch64 startup path")?;
+        let paths = [&config_path, &payload_path, &efi_path, &startup_path];
+        for (index, path) in paths.iter().enumerate() {
+            if paths[index + 1..].iter().any(|other| path.collides_with(other)) {
+                return Err("AArch64 boot image paths must not collide".to_string());
+            }
+        }
+        for dimension in [framebuffer_width, framebuffer_height] {
+            if dimension != "auto" && dimension.parse::<core::num::NonZeroU32>().is_err() {
+                return Err(format!("invalid framebuffer dimension `{dimension}`"));
+            }
         }
         Ok(Self {
             config_path,
@@ -191,7 +203,10 @@ impl ImagePath {
     }
 
     fn collides_with(&self, other: &Self) -> bool {
-        self.fat.eq_ignore_ascii_case(&other.fat)
+        let left = self.fat.to_ascii_lowercase();
+        let right = other.fat.to_ascii_lowercase();
+        left == right || left.strip_prefix(&right).is_some_and(|tail| tail.starts_with('/'))
+            || right.strip_prefix(&left).is_some_and(|tail| tail.starts_with('/'))
     }
 }
 
@@ -199,9 +214,14 @@ fn build_aarch64_bootloader(
     request: &ImageRequest<'_>,
     layout: &Aarch64ImageLayout,
 ) -> Result<PathBuf, String> {
-    let source_dir = temp_dir()
-        .join("rustos-aarch64-bootloader")
-        .join(AARCH64_BOOTLOADER_BRANCH);
+    let stub_manifest: toml::Value = toml::from_str(STUB_MANIFEST)
+        .map_err(|err| format!("invalid kernel stub manifest: {err}"))?;
+    let revision = stub_manifest["target"]["cfg(target_arch = \"aarch64\")"]["dependencies"]["bootloader-api"]["rev"]
+        .as_str().ok_or("AArch64 bootloader API must pin a revision")?;
+    if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("AArch64 bootloader revision must be a full commit hash".to_string());
+    }
+    let source_dir = request.workspace_root.join("target/bootloader-sources").join(revision);
     if !source_dir.join(".git").is_dir() {
         if request.offline {
             return Err(format!(
@@ -233,7 +253,7 @@ fn build_aarch64_bootloader(
     if !request.offline {
         let output = Command::new("git")
             .current_dir(&source_dir)
-            .args(["fetch", "origin", AARCH64_BOOTLOADER_BRANCH])
+            .args(["fetch", "origin", revision])
             .output()
             .map_err(|err| format!("failed to fetch AArch64 bootloader: {err}"))?;
         if !output.status.success() {
@@ -247,7 +267,7 @@ fn build_aarch64_bootloader(
     let output = Command::new("git")
         .current_dir(&source_dir)
         .args(["checkout", "--detach", "--force"])
-        .arg(format!("origin/{AARCH64_BOOTLOADER_BRANCH}"))
+        .arg(revision)
         .output()
         .map_err(|err| format!("failed to select AArch64 bootloader revision: {err}"))?;
     if !output.status.success() {
@@ -338,29 +358,24 @@ fn find_cargo_executable(stdout: &str, package: &str) -> Option<PathBuf> {
 }
 
 pub fn path_with_rust_linkers() -> Option<OsString> {
-    let rustc = var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(rustc)
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sysroot = String::from_utf8_lossy(&output.stdout);
-    let rustlib = PathBuf::from(sysroot.trim()).join("lib").join("rustlib");
-    let mut paths = Vec::new();
-    for entry in read_dir(rustlib).ok()?.flatten() {
-        let bin = entry.path().join("bin");
+    static LINKER_PATHS: OnceLock<Option<Vec<PathBuf>>> = OnceLock::new();
+    let linker_paths = LINKER_PATHS.get_or_init(|| {
+        let rustc = var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let output = Command::new(&rustc).args(["--print", "sysroot"]).output().ok()?;
+        if !output.status.success() { return None; }
+        let version = Command::new(&rustc).arg("-vV").output().ok()?;
+        if !version.status.success() { return None; }
+        let version = String::from_utf8_lossy(&version.stdout);
+        let host = version.lines().find_map(|line| line.strip_prefix("host: "))?;
+        let sysroot = String::from_utf8_lossy(&output.stdout);
+        let bin = PathBuf::from(sysroot.trim()).join("lib/rustlib").join(host).join("bin");
+        let mut paths = Vec::new();
         let gcc_ld = bin.join("gcc-ld");
-        if gcc_ld.is_dir() {
-            paths.push(gcc_ld);
-        }
-        if bin.is_dir() {
-            paths.push(bin);
-        }
-    }
-    paths.extend(split_paths(&var_os("PATH").unwrap_or_default()));
-    join_paths(paths).ok()
+        if gcc_ld.is_dir() { paths.push(gcc_ld); }
+        if bin.is_dir() { paths.push(bin); }
+        Some(paths)
+    }).as_ref()?;
+    join_paths(linker_paths.iter().cloned().chain(split_paths(&var_os("PATH").unwrap_or_default()))).ok()
 }
 
 fn create_aarch64_image(
@@ -370,11 +385,18 @@ fn create_aarch64_image(
     layout: &Aarch64ImageLayout,
 ) -> Result<(), String> {
     let config = layout.config();
-    let partition_size = fat_partition_size(&[
-        file_len(bootloader, "AArch64 EFI bootloader")?,
-        file_len(stub, "AArch64 stub")?,
-        config.len() as u64,
-    ])?;
+    enum Input<'a> { Host(&'a Path), Bytes(&'a [u8]) }
+    let entries = [
+        (AARCH64_EFI_PATH, Input::Host(bootloader)),
+        (AARCH64_STARTUP_PATH, Input::Bytes(AARCH64_STARTUP)),
+        (layout.payload_path.as_fat_path(), Input::Host(stub)),
+        (layout.config_path.as_fat_path(), Input::Bytes(config.as_slice())),
+    ];
+    let sizes: Result<Vec<_>, String> = entries.iter().map(|(_, source)| match source {
+        Input::Host(path) => file_len(path, "boot image input"),
+        Input::Bytes(bytes) => Ok(bytes.len() as u64),
+    }).collect();
+    let partition_size = fat_partition_size(&sizes?)?;
     let fat_file = NamedTempFile::new()
         .map_err(|err| format!("failed to create temporary FAT image: {err}"))?;
     fat_file
@@ -391,10 +413,15 @@ fn create_aarch64_image(
         let filesystem = FileSystem::new(fat_file.as_file(), FsOptions::new())
             .map_err(|err| format!("failed to open AArch64 EFI partition: {err}"))?;
         let root = filesystem.root_dir();
-        write_host_file(&root, AARCH64_EFI_PATH, bootloader)?;
-        write_bytes(&root, AARCH64_STARTUP_PATH, AARCH64_STARTUP)?;
-        write_host_file(&root, layout.payload_path.as_fat_path(), stub)?;
-        write_bytes(&root, layout.config_path.as_fat_path(), &config)?;
+        for (path, source) in entries {
+            match source {
+                Input::Host(source) => {
+                    let file = File::open(source).map_err(|err| format!("failed to open {}: {err}", source.display()))?;
+                    write_image_entry(&root, path, file)?;
+                }
+                Input::Bytes(bytes) => write_image_entry(&root, path, bytes)?,
+            }
+        }
     }
 
     create_gpt_disk(fat_file.path(), output)
@@ -422,34 +449,16 @@ fn file_len(path: &Path, what: &str) -> Result<u64, String> {
         .map_err(|err| format!("failed to read {what} {}: {err}", path.display()))
 }
 
-fn write_host_file<T: ReadWriteSeek>(
+fn write_image_entry<T: ReadWriteSeek>(
     root: &Dir<'_, T>,
     image_path: &str,
-    source: &Path,
+    mut source: impl Read,
 ) -> Result<(), String> {
-    let mut source_file = File::open(source)
-        .map_err(|err| format!("failed to open image input {}: {err}", source.display()))?;
     let mut destination = create_fat_file(root, image_path)?;
-    destination
-        .truncate()
-        .map_err(|err| format!("failed to truncate FAT file {image_path}: {err}"))?;
-    copy(&mut source_file, &mut destination)
-        .map_err(|err| format!("failed to copy {} to {image_path}: {err}", source.display()))?;
+    destination.truncate().map_err(|err| format!("failed to truncate FAT file {image_path}: {err}"))?;
+    copy(&mut source, &mut destination)
+        .map_err(|err| format!("failed to write FAT file {image_path}: {err}"))?;
     Ok(())
-}
-
-fn write_bytes<T: ReadWriteSeek>(
-    root: &Dir<'_, T>,
-    image_path: &str,
-    contents: &[u8],
-) -> Result<(), String> {
-    let mut destination = create_fat_file(root, image_path)?;
-    destination
-        .truncate()
-        .map_err(|err| format!("failed to truncate FAT file {image_path}: {err}"))?;
-    destination
-        .write_all(contents)
-        .map_err(|err| format!("failed to write FAT file {image_path}: {err}"))
 }
 
 fn create_fat_file<'a, T: ReadWriteSeek>(

@@ -1,9 +1,7 @@
 use acpi::sdt::madt::{Madt, MadtEntry};
-use core::slice::from_raw_parts;
 use crate::machine::machine_info;
-use crate::util::boot_info;
-use device_tree::{DeviceTree, Node};
-use kernel_types::fdt::FdtHeader;
+use device_tree::Node;
+use super::super::machine::property_u32;
 
 #[derive(Clone, Copy)]
 pub(super) struct GicDescription {
@@ -79,15 +77,7 @@ fn discover_gicv3_acpi() -> Option<GicDescription> {
 }
 
 fn discover_gicv3_fdt() -> Option<GicDescription> {
-    let header = boot_info().fdt_header.into_option()?;
-    let header = unsafe { &*header.cast::<FdtHeader>() };
-    let blob = unsafe {
-        from_raw_parts(
-            header as *const _ as *const u8,
-            header.total_size() as usize,
-        )
-    };
-    let tree = DeviceTree::load(blob).ok()?;
+    let tree = machine_info().firmware().device_tree().ok()??;
     find_gicv3_node(&tree.root, 2, 2)
 }
 
@@ -96,13 +86,16 @@ fn find_gicv3_node(
     parent_address_cells: u32,
     parent_size_cells: u32,
 ) -> Option<GicDescription> {
-    let address_cells = node_u32(node, "#address-cells").unwrap_or(parent_address_cells);
-    let size_cells = node_u32(node, "#size-cells").unwrap_or(parent_size_cells);
+    let address_cells = property_u32(node, "#address-cells").unwrap_or(parent_address_cells);
+    let size_cells = property_u32(node, "#size-cells").unwrap_or(parent_size_cells);
     if node.prop_raw("compatible").is_some_and(|value| {
         value
             .split(|byte| *byte == 0)
             .any(|part| part == b"arm,gic-v3")
     }) {
+        if !(1..=2).contains(&parent_address_cells) || !(1..=2).contains(&parent_size_cells) {
+            return None;
+        }
         let reg = node.prop_raw("reg")?;
         let stride = (parent_address_cells + parent_size_cells) as usize * 4;
         if stride == 0 || reg.len() < stride * 2 {
@@ -141,11 +134,6 @@ fn find_gicv3_node(
     node.children
         .iter()
         .find_map(|child| find_gicv3_node(child, address_cells, size_cells))
-}
-
-fn node_u32(node: &Node, name: &str) -> Option<u32> {
-    let value = node.prop_raw(name)?;
-    Some(u32::from_be_bytes(value.get(0..4)?.try_into().ok()?))
 }
 
 fn read_cells(value: &[u8], offset: usize, cells: u32) -> Option<u64> {

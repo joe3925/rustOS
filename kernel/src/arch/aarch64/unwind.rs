@@ -16,7 +16,7 @@ use super::scheduling::state::TaskContext;
 pub struct UnwindContext {
     pc: u64,
     sp: u64,
-    registers: [u64; 12],
+    registers: [u64; 10],
     fp: u64,
     lr: u64,
     pc_is_return_address: bool,
@@ -50,7 +50,7 @@ impl UnwindPlatform for Aarch64Platform {
         let mut context = UnwindContext {
             pc: 0,
             sp: 0,
-            registers: [0; 12],
+            registers: [0; 10],
             fp: 0,
             lr: 0,
             pc_is_return_address: false,
@@ -343,27 +343,20 @@ fn unwind_packed(
         return Err(STATUS_BAD_UNWIND_INFO);
     }
 
-    let instruction_count = packed_code_count(reg_i, reg_f, homes, chain, frame_size)?;
+    let int_size = reg_i * 8 + u32::from(chain == 1) * 8;
+    let fp_size = if reg_f == 0 { 0 } else { (reg_f + 1) * 8 };
+    let save_size = (int_size + fp_size + homes * 64 + 15) & !15;
+    let local_size = frame_size.checked_sub(save_size).ok_or(STATUS_BAD_UNWIND_INFO)?;
+    let instruction_count = packed_code_count(reg_i, reg_f, homes, chain, local_size);
 
     if flag == 1 {
         let instruction = function_offset / 4;
-
-        if instruction < instruction_count
-            || function_offset >= function_length - instruction_count * 4
-        {
+        let epilog_size = instruction_count.checked_mul(4).ok_or(STATUS_BAD_UNWIND_INFO)?;
+        let epilog_start = function_length.checked_sub(epilog_size).ok_or(STATUS_BAD_UNWIND_INFO)?;
+        if instruction < instruction_count || function_offset >= epilog_start {
             return Err(STATUS_UNSUPPORTED_OPCODE);
         }
     }
-
-    let int_size = reg_i * 8 + u32::from(chain == 1) * 8;
-
-    let fp_size = if reg_f == 0 { 0 } else { (reg_f + 1) * 8 };
-
-    let save_size = (int_size + fp_size + homes * 64 + 15) & !15;
-
-    let local_size = frame_size
-        .checked_sub(save_size)
-        .ok_or(STATUS_BAD_UNWIND_INFO)?;
 
     let save_base = context
         .sp
@@ -396,21 +389,7 @@ fn unwind_packed(
     Ok(())
 }
 
-fn packed_code_count(
-    reg_i: u32,
-    reg_f: u32,
-    homes: u32,
-    chain: u32,
-    frame: u32,
-) -> Result<u32, u32> {
-    let int_size = reg_i * 8 + u32::from(chain == 1) * 8;
-
-    let fp_size = if reg_f == 0 { 0 } else { (reg_f + 1) * 8 };
-
-    let saves = (int_size + fp_size + homes * 64 + 15) & !15;
-
-    let local = frame.checked_sub(saves).ok_or(STATUS_BAD_UNWIND_INFO)?;
-
+fn packed_code_count(reg_i: u32, reg_f: u32, homes: u32, chain: u32, local: u32) -> u32 {
     let fp_count = if reg_f == 0 { 0 } else { (reg_f + 2) / 2 };
 
     let mut count = (reg_i + 1) / 2 + fp_count + homes * 4;
@@ -425,7 +404,7 @@ fn packed_code_count(
         1 + u32::from(local > 4080)
     };
 
-    Ok(count)
+    count
 }
 
 fn code_count(codes: &[u8], start: usize) -> Result<usize, u32> {
@@ -502,12 +481,15 @@ fn execute_codes(
                 context.sp = add_sp(context.sp, (opcode & 31) as u64 * 16)?;
             }
 
-            0x20..=0x3f => {
-                let address = context.sp;
-
-                restore_pair(context, bounds, 19, address)?;
-
-                context.sp = add_sp(context.sp, (opcode & 31) as u64 * 8)?;
+            0x20..=0x3f | 0xc8..=0xcf => {
+                let pair = decode_pair_base(context, codes, index - length)?;
+                restore_pair(context, bounds, pair.reg, pair.address)?;
+                let advance = match opcode {
+                    0x20..=0x3f => (opcode & 31) as u64 * 8,
+                    0xcc..=0xcf => ((bytes[1] & 63) as u64 + 1) * 8,
+                    _ => 0,
+                };
+                context.sp = add_sp(context.sp, advance)?;
             }
 
             0x40..=0x7f => {
@@ -529,27 +511,6 @@ fn execute_codes(
                 let amount = ((((opcode & 7) as u64) << 8) | bytes[1] as u64) * 16;
 
                 context.sp = add_sp(context.sp, amount)?;
-            }
-
-            0xc8..=0xcb => {
-                let reg = 19 + ((opcode & 3) << 2) + (bytes[1] >> 6);
-
-                let address = context
-                    .sp
-                    .checked_add((bytes[1] & 63) as u64 * 8)
-                    .ok_or(STATUS_BAD_STACK_READ)?;
-
-                restore_pair(context, bounds, reg, address)?;
-            }
-
-            0xcc..=0xcf => {
-                let reg = 19 + ((opcode & 3) << 2) + (bytes[1] >> 6);
-
-                let address = context.sp;
-
-                restore_pair(context, bounds, reg, address)?;
-
-                context.sp = add_sp(context.sp, ((bytes[1] & 63) as u64 + 1) * 8)?;
             }
 
             0xd0..=0xd3 => {
@@ -756,42 +717,15 @@ fn decode_pair_base(context: &UnwindContext, codes: &[u8], index: usize) -> Resu
         }
 
         0xe7 => {
-            if bytes.len() != 3 || bytes[1] & 0x80 != 0 || bytes[1] & 0x40 == 0 {
+            if bytes[1] & 0x40 == 0 {
                 return Err(STATUS_BAD_UNWIND_INFO);
             }
-
-            let preindexed = bytes[1] & 0x20 != 0;
-
-            let reg = bytes[1] & 0x1f;
-
-            let kind = bytes[2] >> 6;
-
-            let offset = (bytes[2] & 0x3f) as u64 * 16;
-
-            let address = if preindexed {
-                context.sp
-            } else {
-                context
-                    .sp
-                    .checked_add(offset)
-                    .ok_or(STATUS_BAD_STACK_READ)?
-            };
-
-            let (kind, stride) = match kind {
-                0 => (SavedPairKind::Integer, 16),
-                1 => (SavedPairKind::Float64, 16),
-                2 => (SavedPairKind::Float128, 32),
-                3 => {
-                    return Err(STATUS_UNSUPPORTED_OPCODE);
-                }
-                _ => unreachable!(),
-            };
-
+            let saved = decode_save_any(context.sp, bytes)?;
             Ok(SavedPair {
-                kind,
-                reg,
-                address,
-                stride,
+                kind: saved.kind,
+                reg: saved.reg,
+                address: saved.address,
+                stride: if matches!(saved.kind, SavedPairKind::Float128) { 32 } else { 16 },
             })
         }
 
@@ -799,68 +733,51 @@ fn decode_pair_base(context: &UnwindContext, codes: &[u8], index: usize) -> Resu
     }
 }
 
+struct SavedAny {
+    kind: SavedPairKind,
+    reg: u8,
+    pair: bool,
+    preindexed: bool,
+    offset: u64,
+    address: u64,
+}
+
+fn decode_save_any(sp: u64, bytes: &[u8]) -> Result<SavedAny, u32> {
+    if bytes.len() != 3 || bytes[1] & 0x80 != 0 {
+        return Err(STATUS_BAD_UNWIND_INFO);
+    }
+    let pair = bytes[1] & 0x40 != 0;
+    let preindexed = bytes[1] & 0x20 != 0;
+    let kind = match bytes[2] >> 6 {
+        0 => SavedPairKind::Integer,
+        1 => SavedPairKind::Float64,
+        2 => SavedPairKind::Float128,
+        _ => return Err(STATUS_UNSUPPORTED_OPCODE),
+    };
+    let scale = if pair || preindexed || matches!(kind, SavedPairKind::Float128) { 16 } else { 8 };
+    let offset = (bytes[2] & 0x3f) as u64 * scale;
+    let address = if preindexed { sp } else {
+        sp.checked_add(offset).ok_or(STATUS_BAD_STACK_READ)?
+    };
+    Ok(SavedAny { kind, reg: bytes[1] & 0x1f, pair, preindexed, offset, address })
+}
+
 fn execute_save_any(
     context: &mut UnwindContext,
     bounds: StackBounds,
     bytes: &[u8],
 ) -> Result<(), u32> {
-    if bytes.len() != 3 || bytes[1] & 0x80 != 0 {
-        return Err(STATUS_BAD_UNWIND_INFO);
-    }
-
-    let pair = bytes[1] & 0x40 != 0;
-
-    let preindexed = bytes[1] & 0x20 != 0;
-
-    let reg = bytes[1] & 0x1f;
-
-    let kind = bytes[2] >> 6;
-
-    let offset_field = bytes[2] & 0x3f;
-
-    let scale = match kind {
-        0 | 1 => {
-            if pair || preindexed {
-                16
-            } else {
-                8
-            }
-        }
-
-        2 => 16,
-
-        3 => {
-            return Err(STATUS_UNSUPPORTED_OPCODE);
-        }
-
-        _ => unreachable!(),
-    };
-
-    let offset = offset_field as u64 * scale;
-
-    let address = if preindexed {
-        context.sp
-    } else {
-        context
-            .sp
-            .checked_add(offset)
-            .ok_or(STATUS_BAD_STACK_READ)?
-    };
-
-    if kind == 0 {
-        restore_reg(context, bounds, reg, address)?;
-
-        if pair {
-            let next_reg = reg.checked_add(1).ok_or(STATUS_BAD_UNWIND_INFO)?;
-
-            restore_reg(context, bounds, next_reg, address + 8)?;
+    let saved = decode_save_any(context.sp, bytes)?;
+    if matches!(saved.kind, SavedPairKind::Integer) {
+        restore_reg(context, bounds, saved.reg, saved.address)?;
+        if saved.pair {
+            let next_reg = saved.reg.checked_add(1).ok_or(STATUS_BAD_UNWIND_INFO)?;
+            restore_reg(context, bounds, next_reg, saved.address + 8)?;
         }
     }
-
-    if preindexed {
-        context.sp = add_sp(context.sp, offset)?;
+    if saved.preindexed {
+        context.sp = add_sp(context.sp, saved.offset)?;
     }
-
     Ok(())
 }
 
@@ -927,8 +844,6 @@ impl UnwindContext {
                 state.x[26],
                 state.x[27],
                 state.x[28],
-                0,
-                0,
             ],
 
             fp: state.x[29],

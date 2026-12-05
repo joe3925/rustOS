@@ -1,8 +1,8 @@
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
 use kernel_api::irq::IrqHandle;
-use kernel_sync::locks::AsyncMutex;
 use kernel_api::kernel_types::port::Port;
 use kernel_api::spin::Once;
+use kernel_sync::locks::AsyncMutex;
 #[repr(C)]
 pub struct Ports {
     pub data: Port<u16>,
@@ -61,23 +61,7 @@ impl DevExt {
         }
     }
 
-    #[inline]
-    pub fn set_present(&self, v: bool) {
-        self.present.store(v, Ordering::Release)
-    }
-    #[inline]
-    pub fn is_present(&self) -> bool {
-        self.present.load(Ordering::Acquire)
-    }
-    #[inline]
-    pub fn set_enumerated(&self, v: bool) {
-        self.enumerated.store(v, Ordering::Release)
-    }
-    #[inline]
-    pub fn is_enumerated(&self) -> bool {
-        self.enumerated.load(Ordering::Acquire)
-    }
-    pub unsafe fn irq(&self) -> Option<&IrqHandle> {
+    pub fn irq(&self) -> Option<&IrqHandle> {
         self.irq_handle.get()
     }
 }

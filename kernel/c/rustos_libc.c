@@ -1,10 +1,11 @@
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-int errno;
+_Thread_local int errno;
 
 size_t strnlen(const char* s, size_t max_len) {
   size_t n = 0;
@@ -68,41 +69,73 @@ size_t wcslen(const wchar_t* s) {
   return n;
 }
 
+static unsigned int rustos_digit(unsigned char value) {
+  if (value >= '0' && value <= '9') {
+    return value - '0';
+  }
+  if (value >= 'a' && value <= 'z') {
+    return value - 'a' + 10;
+  }
+  if (value >= 'A' && value <= 'Z') {
+    return value - 'A' + 10;
+  }
+  return 36;
+}
+
 long strtol(const char* nptr, char** endptr, int base) {
   if (endptr != NULL) {
     *endptr = (char*)nptr;
   }
-
-  if (nptr == NULL) {
-    return 0;
-  }
-
-  if (base != 0 && base != 10) {
+  if (nptr == NULL || (base != 0 && (base < 2 || base > 36))) {
+    errno = EINVAL;
     return 0;
   }
 
   const char* p = nptr;
-  int sign = 1;
-
-  if (*p == '-') {
-    sign = -1;
-    p++;
-  } else if (*p == '+') {
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v') {
     p++;
   }
-
-  long value = 0;
-
-  while (*p >= '0' && *p <= '9') {
-    value = value * 10 + (*p - '0');
+  const int negative = *p == '-';
+  if (*p == '-' || *p == '+') {
     p++;
   }
+  if ((base == 0 || base == 16) && p[0] == '0'
+      && (p[1] == 'x' || p[1] == 'X') && rustos_digit((unsigned char)p[2]) < 16) {
+    base = 16;
+    p += 2;
+  } else if (base == 0) {
+    base = *p == '0' ? 8 : 10;
+  }
 
-  if (endptr != NULL) {
+  const char* digits = p;
+  const unsigned long limit = negative ? (unsigned long)LONG_MAX + 1UL : (unsigned long)LONG_MAX;
+  const unsigned long cutoff = limit / (unsigned int)base;
+  const unsigned int cutlim = (unsigned int)(limit % (unsigned int)base);
+  unsigned long value = 0;
+  int overflow = 0;
+  for (;;) {
+    const unsigned int digit = rustos_digit((unsigned char)*p);
+    if (digit >= (unsigned int)base) {
+      break;
+    }
+    if (value > cutoff || (value == cutoff && digit > cutlim)) {
+      overflow = 1;
+    } else if (!overflow) {
+      value = value * (unsigned int)base + digit;
+    }
+    p++;
+  }
+  if (endptr != NULL && p != digits) {
     *endptr = (char*)p;
   }
-
-  return value * sign;
+  if (overflow) {
+    errno = ERANGE;
+    return negative ? LONG_MIN : LONG_MAX;
+  }
+  if (negative) {
+    return value == (unsigned long)LONG_MAX + 1UL ? LONG_MIN : -(long)value;
+  }
+  return (long)value;
 }
 
 char* getenv(const char* name) {

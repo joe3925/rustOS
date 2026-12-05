@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use syn::{
     Attribute, Data, DeriveInput, Error, FnArg, GenericParam, Generics, ImplItemFn, ItemFn, Pat,
     ReturnType, Signature, Token, Type, TypePath, WhereClause, WherePredicate, parse2,
-    parse_macro_input, parse_quote, parse_str, visit,
+    parse_macro_input, parse_quote, visit,
 };
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
@@ -466,49 +466,13 @@ fn request_into_case_items(
     (case_ident, items)
 }
 
-fn repr_kinds(attrs: &[Attribute]) -> Vec<String> {
-    let mut out = Vec::new();
-
-    for attr in attrs {
-        if !attr.path().is_ident("repr") {
-            continue;
-        }
-
-        let _ = attr.parse_nested_meta(|meta| {
-            if let Some(ident) = meta.path.get_ident() {
-                out.push(ident.to_string());
-            }
-            Ok(())
-        });
+fn repr_kinds(attrs: &[Attribute]) -> syn::Result<Vec<String>> {
+    let mut kinds = Vec::new();
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
+        let metas = attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)?;
+        kinds.extend(metas.iter().filter_map(|meta| meta.path().get_ident().map(ToString::to_string)));
     }
-
-    out
-}
-
-fn has_struct_layout_repr(attrs: &[Attribute]) -> bool {
-    let reprs = repr_kinds(attrs);
-
-    for repr in reprs {
-        if repr == "C" || repr == "transparent" {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn has_enum_layout_repr(attrs: &[Attribute]) -> bool {
-    let reprs = repr_kinds(attrs);
-
-    for repr in reprs {
-        match repr.as_str() {
-            "C" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64"
-            | "isize" => return true,
-            _ => {}
-        }
-    }
-
-    false
+    Ok(kinds)
 }
 
 #[proc_macro_derive(
@@ -522,6 +486,10 @@ pub fn derive_request_payload(input: TokenStream) -> TokenStream {
         Err(err) => return err.to_compile_error().into(),
     };
 
+    let reprs = match repr_kinds(&input.attrs) {
+        Ok(reprs) => reprs,
+        Err(error) => return error.to_compile_error().into(),
+    };
     let needs_ffi_safe = match &input.data {
         Data::Union(_) => {
             return Error::new_spanned(
@@ -531,8 +499,8 @@ pub fn derive_request_payload(input: TokenStream) -> TokenStream {
             .to_compile_error()
             .into();
         }
-        Data::Struct(_) => !has_struct_layout_repr(&input.attrs),
-        Data::Enum(_) => !has_enum_layout_repr(&input.attrs),
+        Data::Struct(_) => !reprs.iter().any(|repr| matches!(repr.as_str(), "C" | "transparent")),
+        Data::Enum(_) => !reprs.iter().any(|repr| matches!(repr.as_str(), "C" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")),
     };
 
     let ident = input.ident;
@@ -757,7 +725,7 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
             return e.to_compile_error().into();
         }
 
-        return transform_function(&mut func).into();
+        return transform_handler(&func.attrs, &func.vis, &mut func.sig, &func.block).into();
     }
 
     if let Ok(mut func) = parse2::<ImplItemFn>(input2) {
@@ -765,7 +733,7 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
             return e.to_compile_error().into();
         }
 
-        return transform_impl_function(&mut func).into();
+        return transform_handler(&func.attrs, &func.vis, &mut func.sig, &func.block).into();
     }
 
     Error::new(
@@ -857,109 +825,55 @@ fn validate_function(sig: &Signature) -> syn::Result<()> {
                 "#[request_handler] function must return Result<DriverStep, KernelError>",
             ));
         }
-        ReturnType::Type(_, ty) => {
-            let type_str = quote!(#ty).to_string();
-            if !type_str.contains("Result")
-                || !type_str.contains("DriverStep")
-                || !type_str.contains("KernelError")
-            {
-                return Err(Error::new_spanned(
-                    ty,
-                    "#[request_handler] function must return Result<DriverStep, KernelError>",
-                ));
-            }
-        }
+        ReturnType::Type(_, _) => {}
     }
 
     Ok(())
 }
 
-fn transform_function(func: &mut ItemFn) -> proc_macro2::TokenStream {
-    let attrs = &func.attrs;
-    let vis = &func.vis;
-    let sig = &mut func.sig;
-    let body = &func.block;
-
+fn transform_handler(
+    attrs: &[Attribute],
+    vis: &syn::Visibility,
+    sig: &mut Signature,
+    body: &syn::Block,
+) -> proc_macro2::TokenStream {
     let fn_ident = sig.ident.clone();
     let obj_expr = choose_object_id_expr(sig);
-
-    // Remove async keyword
-    sig.asyncness = None;
-    sig.abi = Some(parse_str("extern \"C\"").expect("Failed to parse C ABI"));
-
-    // Set the return type to AbiFuture<Result<DriverStep, KernelError>>.
-    sig.output = parse_quote!(
-        -> ::kernel_api::async_ffi::AbiFuture<
-            Result<::kernel_api::pnp::DriverStep, ::kernel_api::error::KernelError>
-        >
-    );
-
-    let original_stmts = &body.stmts;
-
-    let new_body = quote! {
-        {
-            ::kernel_api::async_ffi::FutureExt::into_abi(
-                async move {
-                    let _bench_span = {
-                        let __obj: u64 = #obj_expr;
-                        ::kernel_api::benchmark::span(
-                            stringify!(#fn_ident),
-                            ::kernel_api::benchmark::object_id(__obj),
-                        )
-                    };
-
-                    #(#original_stmts)*
-                }
-            )
-        }
+    let original_output = match &sig.output {
+        ReturnType::Type(_, ty) => ty.clone(),
+        ReturnType::Default => unreachable!(),
     };
-
-    quote! {
-        #(#attrs)*
-        #vis #sig #new_body
+    let lifetime = sig.inputs.iter().find_map(|arg| {
+        let FnArg::Typed(input) = arg else { return None };
+        let Type::Reference(reference) = &*input.ty else { return None };
+        reference.mutability.and(reference.lifetime.clone())
+    }).unwrap_or_else(|| {
+        let lifetime: syn::Lifetime = parse_quote!('__request);
+        sig.generics.params.insert(0, parse_quote!('__request));
+        lifetime
+    });
+    for arg in &mut sig.inputs {
+        if let FnArg::Typed(input) = arg {
+            if let Type::Reference(reference) = &mut *input.ty {
+                reference.lifetime = Some(lifetime.clone());
+            }
+        }
     }
-}
-
-fn transform_impl_function(func: &mut ImplItemFn) -> proc_macro2::TokenStream {
-    let attrs = &func.attrs;
-    let vis = &func.vis;
-    let sig = &mut func.sig;
-    let body = &func.block;
-
-    let fn_ident = sig.ident.clone();
-    let obj_expr = choose_object_id_expr(sig);
-
     sig.asyncness = None;
-    sig.abi = Some(parse_str("extern \"C\"").expect("Failed to parse C ABI"));
-    sig.output = parse_quote!(
-        -> ::kernel_api::async_ffi::AbiFuture<
-            Result<::kernel_api::pnp::DriverStep, ::kernel_api::error::KernelError>
-        >
-    );
-
-    let original_stmts = &body.stmts;
-
-    let new_body = quote! {
-        {
-            ::kernel_api::async_ffi::FutureExt::into_abi(
-                async move {
-                    let _bench_span = {
-                        let __obj: u64 = #obj_expr;
-                        ::kernel_api::benchmark::span(
-                            stringify!(#fn_ident),
-                            ::kernel_api::benchmark::object_id(__obj),
-                        )
-                    };
-
-                    #(#original_stmts)*
-                }
-            )
-        }
-    };
-
+    sig.abi = Some(parse_quote!(extern "C"));
+    sig.output = parse_quote!(-> ::kernel_api::async_ffi::AbiFuture<#lifetime, #original_output>);
+    let statements = &body.stmts;
     quote! {
         #(#attrs)*
-        #vis #sig #new_body
+        #vis #sig {
+            ::kernel_api::async_ffi::FutureExt::into_abi(async move {
+                let _bench_span = ::kernel_api::benchmark::span(
+                    stringify!(#fn_ident),
+                    ::kernel_api::kernel_types::benchmark::BenchObjectId(#obj_expr),
+                );
+                #(#statements)*
+            })
+        }
     }
 }
 
@@ -972,10 +886,10 @@ fn choose_object_id_expr(sig: &Signature) -> proc_macro2::TokenStream {
         let ident = &pat_ident.ident;
 
         if type_is_arc(&pat_ty.ty) {
-            return quote!(::alloc::sync::Arc::as_ptr(&#ident) as usize as u64);
+            return quote!(::kernel_api::alloc::sync::Arc::as_ptr(&#ident) as usize as u64);
         }
 
-        return quote!(::core::ptr::addr_of!(#ident) as usize as u64);
+        return quote!(0u64);
     }
 
     quote!(0u64)

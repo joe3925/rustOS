@@ -2,7 +2,7 @@ use kernel_abi::layout::boot_virtual_layout;
 use serde::Deserialize;
 use std::env::{var, var_os};
 use std::fs::{copy, create_dir_all, read, read_to_string, write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use toml::from_str;
 
 #[derive(Deserialize)]
@@ -27,25 +27,21 @@ struct KernelPeTarget {
     image_end_limit: u64,
 }
 
-fn kernel_pe_target() -> KernelPeTarget {
-    let target_arch = var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let layout = boot_virtual_layout(&target_arch).unwrap_or_else(|| {
-        panic!("no boot virtual layout for target architecture `{target_arch}`")
-    });
-    match target_arch.as_str() {
+fn kernel_pe_target(target_arch: &str, image_base: u64, image_end_limit: u64) -> KernelPeTarget {
+    match target_arch {
         "x86_64" => KernelPeTarget {
             machine: 0x8664,
             machine_name: "x86_64",
             optional_magic: 0x20B,
-            image_base: layout.kernel_image_base,
-            image_end_limit: layout.stub_image_base,
+            image_base,
+            image_end_limit,
         },
         "aarch64" => KernelPeTarget {
             machine: 0xAA64,
             machine_name: "aarch64",
             optional_magic: 0x20B,
-            image_base: layout.kernel_image_base,
-            image_end_limit: layout.stub_image_base,
+            image_base,
+            image_end_limit,
         },
         _ => panic!("kernel_stub build does not have an implementation for target architecture `{target_arch}`"),
     }
@@ -66,7 +62,7 @@ fn main() {
     let Some(kernel_pe) = kernel_pe_path() else {
         return;
     };
-    validate_kernel_pe(&kernel_pe, kernel_pe_target());
+    validate_kernel_pe(&kernel_pe, kernel_pe_target(&target_arch, layout.kernel_image_base, layout.stub_image_base));
     generate_boot_packages();
 
     println!("cargo:rerun-if-changed={}", kernel_pe.display());
@@ -86,7 +82,7 @@ fn kernel_pe_path() -> Option<PathBuf> {
         return Some(path);
     }
 
-    return None;
+    None
 }
 
 fn generate_boot_packages() {
@@ -151,7 +147,7 @@ fn generate_boot_packages() {
         .expect("failed to generate boot package descriptors");
 }
 
-fn validate_kernel_pe(path: &PathBuf, target: KernelPeTarget) {
+fn validate_kernel_pe(path: &Path, target: KernelPeTarget) {
     let bytes = read(path).unwrap_or_else(|err| {
         panic!(
             "failed to read kernel PE artifact {}: {err}",
@@ -159,11 +155,11 @@ fn validate_kernel_pe(path: &PathBuf, target: KernelPeTarget) {
         )
     });
 
-    let pe_offset = read_u32(&bytes, 0x3c) as usize;
-    if read_u16(&bytes, 0) != 0x5A4D {
+    let pe_offset = u32::from_le_bytes(read_bytes(&bytes, 0x3c)) as usize;
+    if u16::from_le_bytes(read_bytes(&bytes, 0)) != 0x5A4D {
         panic!("kernel artifact is not an MZ/PE image: {}", path.display());
     }
-    if read_u32(&bytes, pe_offset) != 0x0000_4550 {
+    if u32::from_le_bytes(read_bytes(&bytes, pe_offset)) != 0x0000_4550 {
         panic!(
             "kernel artifact has an invalid PE signature: {}",
             path.display()
@@ -172,10 +168,10 @@ fn validate_kernel_pe(path: &PathBuf, target: KernelPeTarget) {
 
     let coff = pe_offset + 4;
     let optional = coff + 20;
-    let machine = read_u16(&bytes, coff);
-    let magic = read_u16(&bytes, optional);
-    let image_base = read_u64(&bytes, optional + 24);
-    let image_size = read_u32(&bytes, optional + 56) as u64;
+    let machine = u16::from_le_bytes(read_bytes(&bytes, coff));
+    let magic = u16::from_le_bytes(read_bytes(&bytes, optional));
+    let image_base = u64::from_le_bytes(read_bytes(&bytes, optional + 24));
+    let image_size = u32::from_le_bytes(read_bytes(&bytes, optional + 56)) as u64;
 
     if machine != target.machine {
         panic!(
@@ -203,23 +199,9 @@ fn validate_kernel_pe(path: &PathBuf, target: KernelPeTarget) {
     }
 }
 
-fn read_u16(bytes: &[u8], offset: usize) -> u16 {
-    let data = bytes
-        .get(offset..offset + 2)
-        .unwrap_or_else(|| panic!("kernel PE is truncated at offset 0x{offset:x}"));
-    u16::from_le_bytes(data.try_into().unwrap())
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> u32 {
-    let data = bytes
-        .get(offset..offset + 4)
-        .unwrap_or_else(|| panic!("kernel PE is truncated at offset 0x{offset:x}"));
-    u32::from_le_bytes(data.try_into().unwrap())
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> u64 {
-    let data = bytes
-        .get(offset..offset + 8)
-        .unwrap_or_else(|| panic!("kernel PE is truncated at offset 0x{offset:x}"));
-    u64::from_le_bytes(data.try_into().unwrap())
+fn read_bytes<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+    let end = offset.checked_add(N).expect("kernel PE field offset overflows");
+    bytes.get(offset..end)
+        .unwrap_or_else(|| panic!("kernel PE is truncated at offset 0x{offset:x}"))
+        .try_into().unwrap()
 }

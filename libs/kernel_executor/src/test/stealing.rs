@@ -3,7 +3,7 @@ use core::hint::spin_loop;
 use core::task::Poll;
 use crate::global_async::{ExecutorDomain, ExecutorDomainConfig, GlobalAsyncExecutor};
 use crate::runtime::runtime::{
-    TaskOutcome, block_on, spawn_detached_in_executor_domain, spawn_join_owned_in_executor_domain,
+    TaskOutcome, block_on, spawn_detached_in_executor_domain, spawn_in_executor_domain,
 };
 use crate::test_support::{
     TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, wait_until,
@@ -14,25 +14,26 @@ use std::thread::yield_now;
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
+fn link(domain: Arc<ExecutorDomain<TestExecutorPlatform>>, count: Arc<AtomicUsize>) {
+    let child_domain = domain.clone();
+    spawn_detached_in_executor_domain::<TestExecutorPlatform, _>(&domain, async move {
+        if count.fetch_add(1, Ordering::Relaxed) < 64 {
+            link(child_domain, count);
+        }
+    });
+}
+
 #[test]
 fn older_spawn_progresses_while_parent_self_wakes() {
     let _lock = global_runtime_lock();
     init_threaded_runtime();
     let executor = GlobalAsyncExecutor::<TestExecutorPlatform>::global();
     let domain = executor.create_executor_domain(ExecutorDomainConfig::default());
-    fn link(domain: Arc<ExecutorDomain<TestExecutorPlatform>>, count: Arc<AtomicUsize>) {
-        let child_domain = domain.clone();
-        spawn_detached_in_executor_domain::<TestExecutorPlatform, _>(&domain, async move {
-            if count.fetch_add(1, Ordering::Relaxed) < 64 {
-                link(child_domain, count);
-            }
-        });
-    }
     let parent_domain = domain.clone();
-    let parent = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
+    let parent = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
         let count = Arc::new(AtomicUsize::new(0));
         let observed = count.clone();
-        let old = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move { observed.load(Ordering::Relaxed) });
+        let old = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move { observed.load(Ordering::Relaxed) });
         link(parent_domain, count);
         let mut polls = 0;
         poll_fn(|cx| {
@@ -60,19 +61,11 @@ fn older_spawn_is_not_starved_by_new_spawn_chain() {
     init_threaded_runtime();
     let executor = GlobalAsyncExecutor::<TestExecutorPlatform>::global();
     let domain = executor.create_executor_domain(ExecutorDomainConfig::default());
-    fn link(domain: Arc<ExecutorDomain<TestExecutorPlatform>>, count: Arc<AtomicUsize>) {
-        let child_domain = domain.clone();
-        spawn_detached_in_executor_domain::<TestExecutorPlatform, _>(&domain, async move {
-            if count.fetch_add(1, Ordering::Relaxed) < 64 {
-                link(child_domain, count);
-            }
-        });
-    }
     let parent_domain = domain.clone();
-    let parent = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
+    let parent = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
         let count = Arc::new(AtomicUsize::new(0));
         let observed = count.clone();
-        let old = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move { observed.load(Ordering::Relaxed) });
+        let old = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move { observed.load(Ordering::Relaxed) });
         link(parent_domain, count);
         old.await
     });
@@ -93,13 +86,13 @@ fn displaced_child_starts_before_parent_returns_from_poll() {
     }
     let domain = executor.create_executor_domain(ExecutorDomainConfig::default());
     let parent_domain = domain.clone();
-    let parent = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
+    let parent = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
         let started = Arc::new(AtomicBool::new(false));
         let flag = started.clone();
-        let child = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move {
+        let child = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move {
             flag.store(true, Ordering::Release);
         });
-        let local_child = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(
+        let local_child = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(
             &parent_domain,
             async {},
         );
@@ -123,12 +116,12 @@ fn spawned_children_complete_across_local_and_shared_queues() {
     let executor = GlobalAsyncExecutor::<TestExecutorPlatform>::global();
     let domain = executor.create_executor_domain(ExecutorDomainConfig::default());
     let parent_domain = domain.clone();
-    let parent = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
+    let parent = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
         let started = Arc::new(AtomicUsize::new(0));
         let mut children = Vec::new();
         for i in 0..1024 {
             let flag = started.clone();
-            children.push(spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move {
+            children.push(spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&parent_domain, async move {
                 flag.fetch_add(1, Ordering::Relaxed);
                 i
             }));
@@ -159,7 +152,7 @@ fn destroying_domain_drops_unpolled_deque_and_overflow_children_once() {
     let release = Arc::new(AtomicBool::new(false));
     let (d, r, g) = (dropped.clone(), ready.clone(), release.clone());
     let parent_domain = domain.clone();
-    let parent = spawn_join_owned_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
+    let parent = spawn_in_executor_domain::<TestExecutorPlatform, _, _>(&domain, async move {
         for _ in 0..1024 {
             let marker = DropCount(d.clone());
             spawn_detached_in_executor_domain::<TestExecutorPlatform, _>(&parent_domain, async move {

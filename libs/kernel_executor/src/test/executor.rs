@@ -8,8 +8,8 @@ use core::pin::Pin;
 use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use crate::runtime::runtime::{JoinAll, block_on, spawn_join_owned};
-use crate::runtime::slab::constants::{INLINE_FUTURE_ALIGN, JOINABLE_STORAGE_SIZE};
+use crate::runtime::runtime::{JoinAll, block_on, spawn};
+use crate::test_support::{BASELINE_FUTURE_ALIGN, LARGE_FUTURE_THRESHOLD};
 use crate::test_support::{
     TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, test_shard_count, wait_until,
 };
@@ -31,7 +31,7 @@ const REQUESTS_PER_TASK: usize = 3;
 // Windows will run out of sockets if this number is too big
 const NETWORK_CONCURRENCY_PER_SHARD: usize = 32;
 
-const LARGE_FUTURE_PADDING: usize = JOINABLE_STORAGE_SIZE + 1;
+const LARGE_FUTURE_PADDING: usize = LARGE_FUTURE_THRESHOLD + 1;
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
@@ -546,28 +546,28 @@ where
     F: Future,
 {
     assert!(
-        size_of_val(future) <= JOINABLE_STORAGE_SIZE,
+        size_of_val(future) <= LARGE_FUTURE_THRESHOLD,
         "expected executor stress future to fit joinable inline storage: size {} > {}",
         size_of_val(future),
-        JOINABLE_STORAGE_SIZE
+        LARGE_FUTURE_THRESHOLD
     );
     assert!(
-        align_of::<F>() <= INLINE_FUTURE_ALIGN,
+        align_of::<F>() <= BASELINE_FUTURE_ALIGN,
         "expected executor stress future alignment to fit joinable inline storage: align {} > {}",
         align_of::<F>(),
-        INLINE_FUTURE_ALIGN
+        BASELINE_FUTURE_ALIGN
     );
     assert!(
-        size_of::<F::Output>() <= JOINABLE_STORAGE_SIZE,
+        size_of::<F::Output>() <= LARGE_FUTURE_THRESHOLD,
         "expected executor stress result to fit joinable inline storage: size {} > {}",
         size_of::<F::Output>(),
-        JOINABLE_STORAGE_SIZE
+        LARGE_FUTURE_THRESHOLD
     );
     assert!(
-        align_of::<F::Output>() <= INLINE_FUTURE_ALIGN,
+        align_of::<F::Output>() <= BASELINE_FUTURE_ALIGN,
         "expected executor stress result alignment to fit joinable inline storage: align {} > {}",
         align_of::<F::Output>(),
-        INLINE_FUTURE_ALIGN
+        BASELINE_FUTURE_ALIGN
     );
 }
 
@@ -576,28 +576,28 @@ where
     F: Future,
 {
     assert!(
-        size_of_val(future) > JOINABLE_STORAGE_SIZE,
+        size_of_val(future) > LARGE_FUTURE_THRESHOLD,
         "expected executor stress future to exceed joinable inline storage: size {} <= {}",
         size_of_val(future),
-        JOINABLE_STORAGE_SIZE
+        LARGE_FUTURE_THRESHOLD
     );
     assert!(
-        align_of::<F>() <= INLINE_FUTURE_ALIGN,
+        align_of::<F>() <= BASELINE_FUTURE_ALIGN,
         "large executor stress future should miss inline storage by size, not alignment: align {} > {}",
         align_of::<F>(),
-        INLINE_FUTURE_ALIGN
+        BASELINE_FUTURE_ALIGN
     );
     assert!(
-        size_of::<F::Output>() <= JOINABLE_STORAGE_SIZE,
+        size_of::<F::Output>() <= LARGE_FUTURE_THRESHOLD,
         "expected executor stress result to fit joinable inline storage: size {} > {}",
         size_of::<F::Output>(),
-        JOINABLE_STORAGE_SIZE
+        LARGE_FUTURE_THRESHOLD
     );
     assert!(
-        align_of::<F::Output>() <= INLINE_FUTURE_ALIGN,
+        align_of::<F::Output>() <= BASELINE_FUTURE_ALIGN,
         "expected executor stress result alignment to fit joinable inline storage: align {} > {}",
         align_of::<F::Output>(),
-        INLINE_FUTURE_ALIGN
+        BASELINE_FUTURE_ALIGN
     );
 }
 
@@ -641,13 +641,13 @@ fn run_saturated_executor_http_test(future_set: HttpStressFutureSet) {
                 assert_future_exceeds_joinable_inline_storage(&future);
                 saw_large = true;
             }
-            handles.push(spawn_join_owned::<TestExecutorPlatform, _, _>(future));
+            handles.push(spawn::<TestExecutorPlatform, _, _>(future));
         } else {
             if !saw_inline {
                 assert_future_fits_joinable_inline_storage(&future);
                 saw_inline = true;
             }
-            handles.push(spawn_join_owned::<TestExecutorPlatform, _, _>(future));
+            handles.push(spawn::<TestExecutorPlatform, _, _>(future));
         }
 
         progress.fetch_add(1, Ordering::AcqRel);

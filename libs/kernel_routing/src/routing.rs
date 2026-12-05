@@ -49,7 +49,7 @@ fn routing_error(kind: DriverErrorKind) -> KernelError {
 macro_rules! println {
     () => { $crate::print("\n") };
     ($($arg:tt)*) => {
-        $crate::print(&alloc::format!("{}\n", core::format_args!($($arg)*)))
+        $crate::print(&$crate::alloc::format!("{}\n", core::format_args!($($arg)*)))
     };
 }
 
@@ -73,7 +73,7 @@ pub trait IoRequest: RoutedOperation {
         handler: Self::Handler,
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Self,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 }
 
 pub trait PnpRequest: RoutedOperation {
@@ -87,7 +87,7 @@ pub trait PnpRequest: RoutedOperation {
         dev: &'a Arc<DeviceObject>,
         op: PnpOp,
         req: &'a mut Self,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 
     fn default_result_for_unhandled() -> Result<DriverStep, KernelError> {
         match Self::OP.unhandled_behavior() {
@@ -128,46 +128,14 @@ where
 }
 
 macro_rules! impl_io_request {
-    (
-        for<$lt:lifetime> $ty:ty,
-        $handler_ty:ty,
-        $slot:ident
-    ) => {
-        impl<$lt> IoRequest for $ty {
-            type Handler = $handler_ty;
-
-            #[inline]
-            fn handler(ops: &DeviceOps) -> Option<&IoHandler<Self::Handler>> {
-                ops.$slot.as_handler()
-            }
-
-            #[inline]
-            fn call<'a>(
-                handler: Self::Handler,
-                dev: &'a Arc<DeviceObject>,
-                req: &'a mut Self,
-            ) -> AbiFuture<Result<DriverStep, KernelError>> {
-                handler(dev, req)
-            }
-        }
-
-        impl<$lt> RoutedOperation for $ty {
-            #[inline]
-            fn invoke_at<'a>(
-                dev: &'a Arc<DeviceObject>,
-                req: &'a mut Self,
-            ) -> impl Future<Output = Option<Result<DriverStep, KernelError>>> + Send + 'a {
-                invoke_io_handler::<Self>(dev, req)
-            }
-        }
+    (for<$lt:lifetime> $ty:ty, $handler_ty:ty, $slot:ident) => {
+        impl_io_request!(@impl [<$lt>] $ty, $handler_ty, $slot);
     };
-
-    (
-        $ty:ty,
-        $handler_ty:ty,
-        $slot:ident
-    ) => {
-        impl IoRequest for $ty {
+    ($ty:ty, $handler_ty:ty, $slot:ident) => {
+        impl_io_request!(@impl [] $ty, $handler_ty, $slot);
+    };
+    (@impl [$($generics:tt)*] $ty:ty, $handler_ty:ty, $slot:ident) => {
+        impl $($generics)* IoRequest for $ty {
             type Handler = $handler_ty;
 
             #[inline]
@@ -180,12 +148,12 @@ macro_rules! impl_io_request {
                 handler: Self::Handler,
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Self,
-            ) -> AbiFuture<Result<DriverStep, KernelError>> {
+            ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
                 handler(dev, req)
             }
         }
 
-        impl RoutedOperation for $ty {
+        impl $($generics)* RoutedOperation for $ty {
             #[inline]
             fn invoke_at<'a>(
                 dev: &'a Arc<DeviceObject>,
@@ -249,7 +217,7 @@ where
         handler: Self::Handler,
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Self,
-    ) -> AbiFuture<Result<DriverStep, KernelError>> {
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         O::call(handler, dev, req)
     }
 }
@@ -271,39 +239,13 @@ where
 
 macro_rules! impl_pnp_request {
     (for<$lt:lifetime> $ty:ty, $op:expr, $handler_ty:ty, $slot:ident) => {
-        impl<$lt> PnpRequest for $ty {
-            const OP: PnpOp = $op;
-            type Handler = $handler_ty;
-
-            fn handler(ops: &PnpOps) -> Option<&PnpHandler<Self::Handler>> {
-                ops.$slot.as_handler()
-            }
-
-            fn call<'a>(
-                handler: Self::Handler,
-                dev: &'a Arc<DeviceObject>,
-                op: PnpOp,
-                req: &'a mut Self,
-            ) -> AbiFuture<Result<DriverStep, KernelError>> {
-                handler(dev, op, req)
-            }
-        }
-
-        impl<$lt> RoutedOperation for $ty {
-            fn invoke_at<'a>(
-                dev: &'a Arc<DeviceObject>,
-                req: &'a mut Self,
-            ) -> impl Future<Output = Option<Result<DriverStep, KernelError>>> + Send + 'a {
-                invoke_pnp_handler::<Self>(dev, req)
-            }
-
-            fn default_result_for_unhandled(&self) -> Result<DriverStep, KernelError> {
-                <$ty as PnpRequest>::default_result_for_unhandled()
-            }
-        }
+        impl_pnp_request!(@impl [<$lt>] $ty, $op, $handler_ty, $slot);
     };
     ($ty:ty, $op:expr, $handler_ty:ty, $slot:ident) => {
-        impl PnpRequest for $ty {
+        impl_pnp_request!(@impl [] $ty, $op, $handler_ty, $slot);
+    };
+    (@impl [$($generics:tt)*] $ty:ty, $op:expr, $handler_ty:ty, $slot:ident) => {
+        impl $($generics)* PnpRequest for $ty {
             const OP: PnpOp = $op;
             type Handler = $handler_ty;
 
@@ -316,12 +258,12 @@ macro_rules! impl_pnp_request {
                 dev: &'a Arc<DeviceObject>,
                 op: PnpOp,
                 req: &'a mut Self,
-            ) -> AbiFuture<Result<DriverStep, KernelError>> {
+            ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
                 handler(dev, op, req)
             }
         }
 
-        impl RoutedOperation for $ty {
+        impl $($generics)* RoutedOperation for $ty {
             fn invoke_at<'a>(
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Self,
@@ -391,10 +333,6 @@ impl_pnp_request!(
     stop_device
 );
 
-fn default_unhandled<K: RoutedOperation>(req: &K) -> Result<DriverStep, KernelError> {
-    req.default_result_for_unhandled()
-}
-
 async fn call_one_device<K: RoutedOperation>(
     dev: &Arc<DeviceObject>,
     req: &mut K,
@@ -402,9 +340,9 @@ async fn call_one_device<K: RoutedOperation>(
     match K::invoke_at(dev, req).await {
         Some(result) => match result? {
             DriverStep::Complete => Ok(DriverStep::Complete),
-            DriverStep::Continue => default_unhandled(req),
+            DriverStep::Continue => req.default_result_for_unhandled(),
         },
-        None => default_unhandled(req),
+        None => req.default_result_for_unhandled(),
     }
 }
 
@@ -414,24 +352,15 @@ async fn call_down_stack<K: RoutedOperation>(
 ) -> Result<DriverStep, KernelError> {
     loop {
         match K::invoke_at(&dev, req).await {
-            Some(result) => match result? {
-                DriverStep::Complete => return Ok(DriverStep::Complete),
-                DriverStep::Continue => {
-                    let lower = dev.lower_device.read().clone();
-                    match lower {
-                        Some(lower) => dev = lower,
-                        None => return default_unhandled(req),
-                    }
-                }
-            },
-            None => {
-                let lower = dev.lower_device.read().clone();
-                match lower {
-                    Some(lower) => dev = lower,
-                    None => return default_unhandled(req),
-                }
-            }
+            Some(Err(error)) => return Err(error),
+            Some(Ok(DriverStep::Complete)) => return Ok(DriverStep::Complete),
+            Some(Ok(DriverStep::Continue)) | None => {}
         }
+        let lower = dev.lower_device.read().clone();
+        let Some(next) = lower else {
+            return req.default_result_for_unhandled();
+        };
+        dev = next;
     }
 }
 

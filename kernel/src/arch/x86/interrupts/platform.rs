@@ -18,7 +18,7 @@ use kernel_types::irq::{
     MsiBindingRequest, MsiMessage, PlatformCpuId,
 };
 use super::apic::controller::APIC;
-use super::apic::local::{IpiDest, IpiKind, LAPIC, LocalApic};
+use super::apic::local::{IpiDest, IpiKind, LAPIC};
 use super::entry::{EntryOptions, EntryStack, InterruptCompletion};
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts::{are_enabled, disable, enable, enable_and_hlt};

@@ -1,4 +1,3 @@
-use alloc::format;
 use alloc::alloc::{alloc, dealloc, handle_alloc_error};
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -9,7 +8,7 @@ use core::any::type_name;
 use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, align_of, size_of};
-use core::ptr::{drop_in_place, null_mut, read, write};
+use core::ptr::{NonNull, drop_in_place, null_mut, read, write};
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::str::{from_utf8_unchecked, from_utf8_unchecked_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -621,6 +620,7 @@ pub const fn strip_lifetimes_and_borrows(input: &[u8], out: &mut [u8; 512]) -> u
             i += 1;
         }
     }
+    assert!(i == input.len(), "request payload type name exceeds tag capacity");
     o
 }
 pub fn type_name_stripped<T>() -> String {
@@ -685,67 +685,38 @@ impl<'data> IoctlData<'data> {
     }
 
     pub fn from_t<T: RequestPayload<'data>>(value: T) -> Self {
-        let size = size_of::<T>();
-        let align = align_of::<T>();
-
-        /// Typed dropper that only runs T's destructor (no deallocation)
         extern "C" fn typed_dropper<T>(ptr: *mut u8) {
             unsafe { drop_in_place(ptr as *mut T) };
         }
 
-        if size <= INLINE_THRESHOLD && align <= INLINE_ALIGN {
-            // INLINE PATH: Copy value into inline buffer
-            let mut result = Self {
-                inline: InlineBuffer::new(),
-                data_ptr: null_mut(),
-                metadata: 0,
-                heap_layout: Layout::new::<()>(),
-                tag: Some(T::RUNTIME_TAG),
-                shared_viewer: T::shared_view_raw_parts,
-                mut_viewer: T::mut_view_raw_parts,
-                can_into_converter: T::can_into_request_data,
-                into_converter: T::into_request_data,
-                dropper: typed_dropper::<T>,
-                size,
-                mode: StorageMode::Inline,
-                _marker: PhantomData,
-            };
-
-            unsafe {
-                let dst = result.inline.as_mut_ptr() as *mut T;
-                write(dst, value);
-            }
-
-            result
+        let size = size_of::<T>();
+        let mut result = Self::empty();
+        let ptr = if size <= INLINE_THRESHOLD && align_of::<T>() <= INLINE_ALIGN {
+            result.inline.as_mut_ptr()
         } else {
-            // HEAP PATH: Allocate with correct Layout
             let layout = Layout::new::<T>();
-            let ptr = unsafe { alloc(layout) };
-
+            let ptr = if size == 0 {
+                NonNull::<T>::dangling().as_ptr().cast::<u8>()
+            } else {
+                unsafe { alloc(layout) }
+            };
             if ptr.is_null() {
                 handle_alloc_error(layout);
             }
-
-            unsafe {
-                write(ptr as *mut T, value);
-            }
-
-            Self {
-                inline: InlineBuffer::new(),
-                data_ptr: ptr,
-                metadata: 0,
-                heap_layout: layout,
-                tag: Some(T::RUNTIME_TAG),
-                shared_viewer: T::shared_view_raw_parts,
-                mut_viewer: T::mut_view_raw_parts,
-                can_into_converter: T::can_into_request_data,
-                into_converter: T::into_request_data,
-                dropper: typed_dropper::<T>,
-                size,
-                mode: StorageMode::HeapTyped,
-                _marker: PhantomData,
-            }
-        }
+            result.data_ptr = ptr;
+            result.heap_layout = layout;
+            result.mode = StorageMode::HeapTyped;
+            ptr
+        };
+        unsafe { write(ptr.cast::<T>(), value) };
+        result.tag = Some(T::RUNTIME_TAG);
+        result.shared_viewer = T::shared_view_raw_parts;
+        result.mut_viewer = T::mut_view_raw_parts;
+        result.can_into_converter = T::can_into_request_data;
+        result.into_converter = T::into_request_data;
+        result.dropper = typed_dropper::<T>;
+        result.size = size;
+        result
     }
 
     #[inline]
@@ -843,9 +814,11 @@ impl<'data> IoctlData<'data> {
 
     fn release_owned_storage_without_drop(&mut self) {
         if let StorageMode::HeapTyped = self.mode {
-            if !self.data_ptr.is_null() {
-                unsafe {
-                    dealloc(self.data_ptr, self.heap_layout);
+            if !self.data_ptr.is_null() && self.heap_layout.size() != 0 {
+                if self.heap_layout.size() != 0 {
+                    unsafe {
+                        dealloc(self.data_ptr, self.heap_layout);
+                    }
                 }
             }
         }
@@ -953,7 +926,7 @@ impl<'data> Drop for IoctlData<'data> {
         match self.mode {
             StorageMode::Inline => {
                 // Run dropper for typed data
-                if self.tag.is_some() && self.size > 0 {
+                if self.tag.is_some() {
                     (self.dropper)(self.inline.as_mut_ptr());
                 }
                 // Inline buffer is part of struct, no deallocation needed
@@ -964,24 +937,14 @@ impl<'data> Drop for IoctlData<'data> {
                     (self.dropper)(self.data_ptr);
 
                     // Deallocate with stored Layout
-                    unsafe {
-                        dealloc(self.data_ptr, self.heap_layout);
+                    if self.heap_layout.size() != 0 {
+                        unsafe {
+                            dealloc(self.data_ptr, self.heap_layout);
+                        }
                     }
                 }
             }
         }
-    }
-}
-
-impl<'data> IoctlData<'data> {
-    /// Print metadata without the actual data payload
-    pub fn print_meta(&self) -> String {
-        format!(
-            "IoctlData {{ tag: {:?}, size: {}, mode: {:?} }}",
-            self.tag,
-            self.size,
-            self.mode
-        )
     }
 }
 
@@ -1037,7 +1000,7 @@ impl<'io> Read<'io> {
     #[inline]
     pub fn iter_mut(&mut self) -> ReadIterMut<'_, 'io> {
         ReadIterMut {
-            next: AtomicPtr::new(self as *mut Self),
+            next: self as *mut Self,
             _marker: PhantomData,
         }
     }
@@ -1065,15 +1028,18 @@ impl<'a, 'io> Iterator for ReadIter<'a, 'io> {
 }
 
 pub struct ReadIterMut<'a, 'io> {
-    next: AtomicPtr<Read<'io>>,
+    next: *mut Read<'io>,
     _marker: PhantomData<&'a mut Read<'io>>,
 }
+
+unsafe impl<'a, 'io> Send for ReadIterMut<'a, 'io> where Read<'io>: Send {}
+unsafe impl<'a, 'io> Sync for ReadIterMut<'a, 'io> where Read<'io>: Sync {}
 
 impl<'a, 'io> Iterator for ReadIterMut<'a, 'io> {
     type Item = &'a mut Read<'io>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let current = self.next.load(Ordering::Relaxed);
+        let current = self.next;
 
         if current.is_null() {
             return None;
@@ -1082,7 +1048,7 @@ impl<'a, 'io> Iterator for ReadIterMut<'a, 'io> {
         let current_ref = unsafe { &mut *current };
         let next = current_ref.next.load(Ordering::Acquire);
 
-        self.next.store(next, Ordering::Relaxed);
+        self.next = next;
 
         Some(current_ref)
     }
@@ -1143,7 +1109,7 @@ impl<'io> Write<'io> {
     #[inline]
     pub fn iter_mut(&mut self) -> WriteIterMut<'_, 'io> {
         WriteIterMut {
-            next: AtomicPtr::new(self as *mut Self),
+            next: self as *mut Self,
             _marker: PhantomData,
         }
     }
@@ -1171,15 +1137,18 @@ impl<'a, 'io> Iterator for WriteIter<'a, 'io> {
 }
 
 pub struct WriteIterMut<'a, 'io> {
-    next: AtomicPtr<Write<'io>>,
+    next: *mut Write<'io>,
     _marker: PhantomData<&'a mut Write<'io>>,
 }
+
+unsafe impl<'a, 'io> Send for WriteIterMut<'a, 'io> where Write<'io>: Send {}
+unsafe impl<'a, 'io> Sync for WriteIterMut<'a, 'io> where Write<'io>: Sync {}
 
 impl<'a, 'io> Iterator for WriteIterMut<'a, 'io> {
     type Item = &'a mut Write<'io>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let current = self.next.load(Ordering::Relaxed);
+        let current = self.next;
 
         if current.is_null() {
             return None;
@@ -1188,7 +1157,7 @@ impl<'a, 'io> Iterator for WriteIterMut<'a, 'io> {
         let current_ref = unsafe { &mut *current };
         let next = current_ref.next.load(Ordering::Acquire);
 
-        self.next.store(next, Ordering::Relaxed);
+        self.next = next;
 
         Some(current_ref)
     }
@@ -1276,7 +1245,7 @@ macro_rules! define_fs_request_operations {
                 handler: Self::Handler,
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Fs<'data, Self>,
-            ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>>;
+            ) -> AbiFuture<'a, Result<DriverStep, crate::error::KernelError>>;
         }
 
         $(
@@ -1295,7 +1264,7 @@ macro_rules! define_fs_request_operations {
                     handler: Self::Handler,
                     dev: &'a Arc<DeviceObject>,
                     req: &'a mut Fs<'data, Self>,
-                ) -> AbiFuture<Result<DriverStep, crate::error::KernelError>> {
+                ) -> AbiFuture<'a, Result<DriverStep, crate::error::KernelError>> {
                     handler(dev, req)
                 }
             }

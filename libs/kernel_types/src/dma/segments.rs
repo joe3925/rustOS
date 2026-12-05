@@ -1,6 +1,4 @@
-use core::cmp;
 use core::iter::FusedIterator;
-use core::marker::PhantomData;
 use super::*;
 
 pub struct IoBufferRegion<'a> {
@@ -570,17 +568,6 @@ pub struct DmaBufferRegion<'frames> {
 }
 
 impl<'frames> DmaBufferRegion<'frames> {
-    const fn new(
-        frame_offset: usize,
-        byte_len: usize,
-        frames: &'frames [PhysicalFrameExtent],
-    ) -> Self {
-        Self {
-            frame_offset,
-            byte_len,
-            frames,
-        }
-    }
     #[inline]
     pub const fn frame_offset(&self) -> usize {
         self.frame_offset
@@ -601,7 +588,6 @@ impl<'frames> DmaBufferRegion<'frames> {
 }
 
 pub struct DmaBufferView<'a> {
-    byte_len: usize,
     extents: &'a [IoBufferExtent],
     frames: &'a [PhysicalFrameExtent],
     start: usize,
@@ -610,14 +596,12 @@ pub struct DmaBufferView<'a> {
 
 impl<'a> DmaBufferView<'a> {
     pub(super) const fn from_iobuffer_parts(
-        byte_len: usize,
         extents: &'a [IoBufferExtent],
         frames: &'a [PhysicalFrameExtent],
         start: usize,
         len: usize,
     ) -> Self {
         Self {
-            byte_len,
             extents,
             frames,
             start,
@@ -626,93 +610,32 @@ impl<'a> DmaBufferView<'a> {
     }
 
     pub const fn len(&self) -> usize {
-        self.byte_len
+        self.len
     }
 
     pub const fn is_empty(&self) -> bool {
-        self.byte_len == 0
+        self.len == 0
     }
 
-    pub fn regions(&self) -> DmaBufferRegionIter<'a, '_> {
-        DmaBufferRegionIter::new(self.extents, self.frames, self.start, self.len)
-    }
-}
-
-pub struct DmaBufferRegionIter<'a, 'view> {
-    extents: &'a [IoBufferExtent],
-    frames: &'a [PhysicalFrameExtent],
-    marker: PhantomData<&'view ()>,
-    extent_index: usize,
-    logical_cursor: usize,
-    view_start: usize,
-    view_end: usize,
-}
-
-impl<'a, 'view> DmaBufferRegionIter<'a, 'view> {
-    fn new(
-        extents: &'a [IoBufferExtent],
-        frames: &'a [PhysicalFrameExtent],
-        view_start: usize,
-        len: usize,
-    ) -> Self {
-        Self {
-            extents,
-            frames,
-            marker: PhantomData,
-            extent_index: 0,
-            logical_cursor: 0,
-            view_start,
-            view_end: view_start.saturating_add(len),
+    pub fn regions(&self) -> DmaBufferRegionIter<'a> {
+        DmaBufferRegionIter {
+            inner: IoBufferRegionIter::new(self.extents, self.frames, self.start, self.len),
         }
     }
 }
 
-impl<'a, 'view> Iterator for DmaBufferRegionIter<'a, 'view> {
+pub struct DmaBufferRegionIter<'a> {
+    inner: IoBufferRegionIter<'a>,
+}
+
+impl<'a> Iterator for DmaBufferRegionIter<'a> {
     type Item = DmaBufferRegion<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_iobuffer_region(self.extents, self.frames)
-    }
-}
-
-impl<'a, 'view> DmaBufferRegionIter<'a, 'view> {
-    fn next_iobuffer_region(
-        &mut self,
-        extents: &'a [IoBufferExtent],
-        frames: &'a [PhysicalFrameExtent],
-    ) -> Option<DmaBufferRegion<'a>> {
-        while self.extent_index < extents.len() && self.logical_cursor < self.view_end {
-            let extent = extents[self.extent_index];
-
-            let extent_start = self.logical_cursor;
-            let extent_end = extent_start.checked_add(extent.byte_len)?;
-
-            self.logical_cursor = extent_end;
-            self.extent_index += 1;
-
-            let start = cmp::max(extent_start, self.view_start);
-            let end = cmp::min(extent_end, self.view_end);
-
-            if start >= end {
-                continue;
-            }
-
-            let offset_in_extent = start.checked_sub(extent_start)?;
-            let region_len = end.checked_sub(start)?;
-
-            let (first_frame, frame_count, frame_offset) =
-                extent_subrange_frames(extent, frames, offset_in_extent, region_len)?;
-
-            let frame_end = first_frame.checked_add(frame_count)?;
-            let region_frames = frames.get(first_frame..frame_end)?;
-
-            return Some(DmaBufferRegion::new(
-                frame_offset,
-                region_len,
-                region_frames,
-            ));
-        }
-
-        None
+        self.inner.next().map(|region| DmaBufferRegion {
+            frame_offset: region.frame_offset(),
+            byte_len: region.len(),
+            frames: region.page_frames(),
+        })
     }
 }

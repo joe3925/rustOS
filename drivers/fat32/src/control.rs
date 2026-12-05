@@ -1,36 +1,36 @@
-use alloc::format;
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
-use core::sync::atomic::AtomicU64;
 use crate::block_dev::BlockDev;
 use crate::reader_pool::{ReaderPool, ReaderSlot};
 use crate::volume::{
     FILE_HANDLE_CAPACITY, FIRST_FILE_OWNER_ID, Fat32Fs, FileHandleTable, METADATA_OWNER_ID,
     MountedFat32, VolCtrlDevExt,
 };
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::sync::Arc;
+use core::sync::atomic::AtomicU64;
 use fatfs::{Error, FileSystem, FsOptions, IoKind, Read};
-use kernel_api::request_handler;
 use kernel_api::device::{
-    DevExtRef, DeviceInit, DeviceObject, DriverObject, ProtocolHandle, open_protocol_to_next_lower,
+    DeviceInit, DeviceObject, DriverObject, ProtocolHandle, open_protocol_to_next_lower,
     open_public_protocol,
 };
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_api::kernel_types::pnp::{ProbeContext, ProbeOutcome};
 use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
+use kernel_api::pnp::io::send_down_stack;
 use kernel_api::pnp::{
     DriverStep, PnpOp, PnpOps, RemoveDevice, StartDevice, driver_set_evt_device_add,
     driver_set_evt_probe_device,
 };
-use kernel_api::pnp::io::send_down_stack;
 use kernel_api::request::Flush;
+use kernel_api::request_handler;
 use kernel_sync::locks::AsyncRwLock;
 use portable_atomic::AtomicU128;
 use spin::Mutex;
 
 #[inline]
-pub fn ext_mut<'a, T>(dev: &'a Arc<DeviceObject>) -> DevExtRef<'a, T> {
+pub fn ext_mut<'a, T: 'static>(dev: &'a Arc<DeviceObject>) -> &'a T {
     dev.try_devext()
         .expect("failed to get FAT32 device extension")
 }
@@ -42,18 +42,17 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
         error(DriverErrorKind::InvalidParameter)
             .with_context("FAT32 volume partition information has no GPT entry")
     })?;
-    let sector_size = if info.disk.logical_block_size == 0 {
-        512
-    } else {
-        u16::try_from(info.disk.logical_block_size)
-            .map_err(|_| error(DriverErrorKind::InvalidParameter))
-            .with_context(|| {
-                format!(
-                    "FAT32 logical block size {} does not fit in u16",
-                    info.disk.logical_block_size
-                )
-            })?
-    };
+    if info.disk.logical_block_size == 0 {
+        return Err(error(DriverErrorKind::InvalidParameter));
+    }
+    let sector_size = u16::try_from(info.disk.logical_block_size)
+        .map_err(|_| error(DriverErrorKind::InvalidParameter))
+        .with_context(|| {
+            format!(
+                "FAT32 logical block size {} does not fit in u16",
+                info.disk.logical_block_size
+            )
+        })?;
     let sectors = entry
         .last_lba
         .checked_sub(entry.first_lba)
@@ -61,8 +60,7 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
         .ok_or_else(|| {
             error(DriverErrorKind::InvalidParameter).with_context(format!(
                 "invalid FAT32 GPT LBA range {}..={}",
-                entry.first_lba,
-                entry.last_lba
+                entry.first_lba, entry.last_lba
             ))
         })?;
     Ok((sector_size, sectors))
@@ -71,7 +69,7 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
 extern "C" fn fat32_probe(
     _driver: &Arc<DriverObject>,
     context: &ProbeContext,
-) -> AbiFuture<ProbeOutcome> {
+) -> AbiFuture<'static, ProbeOutcome> {
     let context = context.clone();
     async move {
         let protocol = match open_public_protocol::<VolumeProtocol>(&context.devnode) {
@@ -172,10 +170,7 @@ async fn fat32_start(
                 .with_context(|| "opening the lower volume protocol while starting FAT32");
         }
     };
-    let (sector_size, sectors) = match volume_geometry(&protocol) {
-        Ok(geometry) => geometry,
-        Err(err) => return Err(err),
-    };
+    let (sector_size, sectors) = volume_geometry(&protocol)?;
     let Some(volume_target) = device.lower_device.read().clone() else {
         return Err(error(DriverErrorKind::NoSuchDevice))
             .with_context(|| "starting FAT32 without a lower volume target");
@@ -253,9 +248,7 @@ async fn fat32_remove(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn DriverEntry(
-    driver: &Arc<DriverObject>,
-) -> Result<(), KernelError> {
+pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
     driver_set_evt_probe_device(driver, fat32_probe);
     driver_set_evt_device_add(driver, fat32_device_add);
     Ok(())

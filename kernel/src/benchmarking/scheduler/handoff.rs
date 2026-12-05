@@ -30,7 +30,7 @@ struct Pair {
     stop: AtomicBool,
 }
 
-pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         clock_cost(handle);
         let cpus = processor_count();

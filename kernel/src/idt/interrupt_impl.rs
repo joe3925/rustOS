@@ -110,7 +110,7 @@ pub extern "C" fn irq_handle_signal_n(h: &IrqHandle, meta: IrqMeta, n: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn irq_handle_wait_abi(h: &IrqHandle, _meta: IrqMeta) -> AbiFuture<IrqWaitResult> {
+pub extern "C" fn irq_handle_wait_abi(h: &IrqHandle, _meta: IrqMeta) -> AbiFuture<'static, IrqWaitResult> {
     irq_wait_future(h).into_abi()
 }
 
@@ -261,32 +261,26 @@ impl Future for IrqWaitFuture {
     type Output = IrqWaitResult;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = unsafe { self.get_unchecked_mut() };
+        let this = self.get_mut();
 
         let Some(poll) = irq_manager().with_handle(this.handle, |handle| {
             if handle.is_closed() {
                 return Poll::Ready(IrqWaitResult::closed());
             }
 
-            if let Some(slot) = this.slot {
-                let poll = poll_slot(handle, slot, cx);
-
-                if matches!(poll, Poll::Ready(_)) {
-                    this.slot = None;
+            let slot = match this.slot {
+                Some(slot) => slot,
+                None => {
+                    if let Some(result) = try_consume_pending(handle) {
+                        return Poll::Ready(result);
+                    }
+                    let Some(slot) = alloc_waiter_slot(handle) else {
+                        return Poll::Ready(IrqWaitResult::rescue());
+                    };
+                    this.slot = Some(slot);
+                    slot
                 }
-
-                return poll;
-            }
-
-            if let Some(result) = try_consume_pending(handle) {
-                return Poll::Ready(result);
-            }
-
-            let Some(slot) = alloc_waiter_slot(handle) else {
-                return Poll::Ready(IrqWaitResult::rescue());
             };
-
-            this.slot = Some(slot);
 
             let poll = poll_slot(handle, slot, cx);
 

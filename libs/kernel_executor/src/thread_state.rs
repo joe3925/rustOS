@@ -1,5 +1,19 @@
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::future::Future;
+use core::task::{Context, Poll, Waker};
 
+pub fn drive_future<F: Future>(future: F, waker: &Waker, mut wait: impl FnMut()) -> F::Output {
+    let mut future = core::pin::pin!(future);
+    let mut context = Context::from_waker(waker);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        wait();
+    }
+}
+
+#[derive(Debug)]
 #[repr(C)]
 pub struct BlockOnThreadState {
     ready: AtomicBool,

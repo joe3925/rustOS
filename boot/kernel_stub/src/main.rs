@@ -17,7 +17,7 @@ use kernel_abi::{
     BootInfo, BootPackages, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
     KernelSymbols, KernelTextSection, MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS,
     MAX_KERNEL_IMPORT_SYMBOLS, MAX_KERNEL_SECTIONS, MAX_KERNEL_SYMBOL_STRING_BYTES, MemoryRegion,
-    MemoryRegionKind, MemoryRegions, Optional,
+    MemoryRegionKind, MemoryRegions, Optional, PeTlsDirectory64,
 };
 use platform::{
     ActivePlatform, BootInfoParts, BootloaderMemoryRegion, BootloaderPlatform,
@@ -111,14 +111,17 @@ pub fn start(boot_info: &'static mut <ActivePlatform as BootloaderPlatform>::Boo
     ActivePlatform::init_debug();
     serial_println("kernel_stub: loading embedded PE kernel");
 
-    let mut frame_allocator = ActivePlatform::init_frame_allocator(boot_info);
+    let mut frame_allocator = ActivePlatform::init_frame_allocator(boot_info)
+        .unwrap_or_else(|err| fatal::<ActivePlatform>(err));
     let mut mapper =
         ActivePlatform::init_mapper(boot_info).unwrap_or_else(|err| fatal::<ActivePlatform>(err));
 
-    let loaded = load_kernel_pe::<ActivePlatform>(&mut mapper, &mut frame_allocator)
+    let pe = PE::parse(KERNEL_PE)
+        .unwrap_or_else(|_| fatal::<ActivePlatform>("kernel_stub: embedded kernel is not a PE image"));
+    let (loaded, tls_directory) = load_kernel_pe::<ActivePlatform>(&pe, &mut mapper, &mut frame_allocator)
         .unwrap_or_else(|err| fatal::<ActivePlatform>(err));
     let handoff =
-        build_handoff(boot_info, loaded).unwrap_or_else(|err| fatal::<ActivePlatform>(err));
+        build_handoff(boot_info, loaded, &pe, tls_directory).unwrap_or_else(|err| fatal::<ActivePlatform>(err));
 
     serial_println("kernel_stub: jumping to PE kernel");
 
@@ -126,14 +129,14 @@ pub fn start(boot_info: &'static mut <ActivePlatform as BootloaderPlatform>::Boo
 }
 
 fn load_kernel_pe<P>(
+    pe: &PE<'_>,
     mapper: &mut P::ImageMapper,
     frame_allocator: &mut P::FrameAllocator,
-) -> Result<LoadedKernel, &'static str>
+) -> Result<(LoadedKernel, Optional<PeTlsDirectory64>), &'static str>
 where
     P: KernelImagePlatform,
 {
-    let pe = PE::parse(KERNEL_PE).map_err(|_| "kernel_stub: embedded kernel is not a PE image")?;
-    validate_kernel_pe::<P>(&pe)?;
+    validate_kernel_pe::<P>(pe)?;
 
     let opt = pe
         .header
@@ -156,19 +159,14 @@ where
         copy_section(image_base, image_size, section)?;
     }
 
-    prepare_kernel_pe_tls::<P>(image_base, image_size, &pe)?;
+    let tls_directory = prepare_kernel_pe_tls(image_base, image_size, pe)?;
     apply_section_permissions::<P>(mapper, image_base, image_size, &pe.sections)?;
 
     let entry = image_base
         .checked_add(pe.entry as u64)
         .ok_or("kernel_stub: PE entry address overflow")?;
 
-    Ok(LoadedKernel {
-        image_base,
-        image_size,
-        entry,
-        section_count: pe.sections.len(),
-    })
+    Ok((LoadedKernel { image_base, image_size, entry }, tls_directory))
 }
 
 fn validate_kernel_pe<P>(pe: &PE<'_>) -> Result<(), &'static str>
@@ -203,23 +201,35 @@ where
     Ok(())
 }
 
-fn prepare_kernel_pe_tls<P>(
+fn prepare_kernel_pe_tls(
     image_base: u64,
     image_size: u64,
     pe: &PE<'_>,
-) -> Result<(), &'static str>
-where
-    P: KernelImagePlatform,
-{
+) -> Result<Optional<PeTlsDirectory64>, &'static str> {
     let Some(tls) = pe.tls_data.as_ref() else {
-        return Ok(());
+        return Ok(Optional::None);
     };
-
-    let directory = P::tls_directory_from_pe(tls.image_tls_directory);
-    P::validate_tls_directory(image_base, image_size, &directory)?;
-    P::prepare_tls_directory(&directory)?;
-
-    Ok(())
+    let raw = tls.image_tls_directory;
+    let directory = PeTlsDirectory64 {
+        start_address_of_raw_data: raw.start_address_of_raw_data,
+        end_address_of_raw_data: raw.end_address_of_raw_data,
+        address_of_index: raw.address_of_index,
+        address_of_callbacks: raw.address_of_callbacks,
+        size_of_zero_fill: raw.size_of_zero_fill,
+        characteristics: raw.characteristics,
+    };
+    arch::validate_tls_fields(
+        image_base,
+        image_size,
+        directory.start_address_of_raw_data,
+        directory.end_address_of_raw_data,
+        directory.address_of_index,
+        directory.address_of_callbacks,
+    )?;
+    if directory.address_of_index != 0 {
+        unsafe { (directory.address_of_index as *mut u32).write(0) };
+    }
+    Ok(Optional::Some(directory))
 }
 
 fn directory_present(dir: Option<&DataDirectory>) -> bool {
@@ -301,13 +311,13 @@ where
 fn build_handoff(
     boot_info: &'static mut <ActivePlatform as BootloaderPlatform>::BootloaderInfo,
     loaded: LoadedKernel,
+    pe: &PE<'_>,
+    tls_directory: Optional<PeTlsDirectory64>,
 ) -> Result<&'static mut ActiveBootInfo, &'static str> {
     let memory_region_count = translate_memory_regions::<ActivePlatform>(boot_info)?;
-    let section_count = translate_kernel_sections(loaded.image_base, loaded.section_count)?;
-    let kernel_text = translate_kernel_text_section(loaded.image_base)?;
-    let tls_directory =
-        translate_kernel_tls_directory::<ActivePlatform>(loaded.image_base, loaded.image_size)?;
-    let (kernel_import_count, kernel_export_count) = translate_kernel_symbols()?;
+    let section_count = translate_kernel_sections(loaded.image_base, &pe.sections)?;
+    let kernel_text = translate_kernel_text_section(loaded.image_base, &pe.sections);
+    let (kernel_import_count, kernel_export_count) = translate_kernel_symbols(pe)?;
 
     unsafe {
         let parts = BootInfoParts {
@@ -421,13 +431,8 @@ fn push_translated_region(
     Ok(())
 }
 
-fn translate_kernel_sections(image_base: u64, section_count: usize) -> Result<usize, &'static str> {
-    let pe = PE::parse(KERNEL_PE).map_err(|_| "kernel_stub: failed to reparse PE sections")?;
-    if section_count != pe.sections.len() {
-        return Err("kernel_stub: PE section count changed unexpectedly");
-    }
-
-    for (idx, section) in pe.sections.iter().enumerate() {
+fn translate_kernel_sections(image_base: u64, sections: &[SectionTable]) -> Result<usize, &'static str> {
+    for (idx, section) in sections.iter().enumerate() {
         if idx >= MAX_KERNEL_SECTIONS {
             return Err("kernel_stub: too many PE sections for handoff");
         }
@@ -444,46 +449,25 @@ fn translate_kernel_sections(image_base: u64, section_count: usize) -> Result<us
         }
     }
 
-    Ok(section_count)
+    Ok(sections.len())
 }
 
 fn translate_kernel_text_section(
     image_base: u64,
-) -> Result<Optional<KernelTextSection>, &'static str> {
-    let pe = PE::parse(KERNEL_PE).map_err(|_| "kernel_stub: failed to reparse PE .text")?;
-
-    for section in &pe.sections {
+    sections: &[SectionTable],
+) -> Optional<KernelTextSection> {
+    for section in sections {
         if section.name == *b".text\0\0\0" {
-            let size = max(section.virtual_size, section.size_of_raw_data) as u64;
-            return Ok(Optional::Some(KernelTextSection {
+            return Optional::Some(KernelTextSection {
                 base: image_base + section.virtual_address as u64,
-                size,
-            }));
+                size: max(section.virtual_size, section.size_of_raw_data) as u64,
+            });
         }
     }
-
-    Ok(Optional::None)
+    Optional::None
 }
 
-fn translate_kernel_tls_directory<P>(
-    image_base: u64,
-    image_size: u64,
-) -> Result<Optional<P::TlsDirectory>, &'static str>
-where
-    P: KernelImagePlatform,
-{
-    let pe = PE::parse(KERNEL_PE).map_err(|_| "kernel_stub: failed to reparse PE TLS")?;
-    let Some(tls) = pe.tls_data.as_ref() else {
-        return Ok(Optional::None);
-    };
-
-    let directory = P::tls_directory_from_pe(tls.image_tls_directory);
-    P::validate_tls_directory(image_base, image_size, &directory)?;
-    Ok(Optional::Some(directory))
-}
-
-fn translate_kernel_symbols() -> Result<(usize, usize), &'static str> {
-    let pe = PE::parse(KERNEL_PE).map_err(|_| "kernel_stub: failed to reparse PE symbols")?;
+fn translate_kernel_symbols(pe: &PE<'_>) -> Result<(usize, usize), &'static str> {
 
     unsafe {
         ABI_KERNEL_SYMBOL_STRING_LEN = 0;
@@ -503,7 +487,7 @@ fn translate_kernel_symbols() -> Result<(usize, usize), &'static str> {
         import_count += 1;
     }
 
-    let export_module = pe.name.unwrap_or("kernel");
+    let export_module = store_kernel_symbol_string(pe.name.unwrap_or("kernel"))?;
     let mut export_count = 0usize;
     for export in &pe.exports {
         if export_count >= MAX_KERNEL_EXPORT_SYMBOLS {
@@ -511,7 +495,7 @@ fn translate_kernel_symbols() -> Result<(usize, usize), &'static str> {
         }
 
         let name = store_kernel_symbol_string(export.name.unwrap_or(""))?;
-        let module = store_kernel_symbol_string(export_module)?;
+        let module = export_module;
         unsafe {
             ABI_KERNEL_EXPORT_SYMBOLS[export_count] = KernelSymbol { name, module };
         }
@@ -597,9 +581,7 @@ impl Write for Serial {
 }
 
 fn serial_println(message: &str) {
-    let mut serial = Serial;
-    let _ = serial.write_str(message);
-    let _ = serial.write_str("\r\n");
+    serial_println_fmt(format_args!("{message}"));
 }
 
 fn serial_println_fmt(args: Arguments) {

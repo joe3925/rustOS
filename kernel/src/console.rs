@@ -440,7 +440,6 @@ static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
 pub(crate) enum OutputKind {
     Console,
     Serial,
-    Metadata,
 }
 
 #[macro_export]
@@ -485,7 +484,6 @@ pub(crate) use panic_println;
 pub(crate) fn write_output(bytes: &[u8], kind: OutputKind) {
     let mut console = CONSOLE.lock();
     match kind {
-        OutputKind::Metadata => ActivePlatform::serial_write_metadata_bytes(bytes),
         OutputKind::Serial | OutputKind::Console => ActivePlatform::serial_write_bytes(bytes),
     }
     if FRAMEBUFFER_CONSOLE && matches!(kind, OutputKind::Console) {
@@ -497,8 +495,9 @@ pub(crate) fn write_output(bytes: &[u8], kind: OutputKind) {
 }
 
 #[cfg_attr(irq_check, irq::forbidden)]
-pub(crate) fn write_metadata_bytes(bytes: &[u8]) {
-    write_output(bytes, OutputKind::Metadata);
+pub(crate) fn write_metadata_bytes(bytes: &[u8]) -> bool {
+    let _console = CONSOLE.lock();
+    ActivePlatform::serial_write_metadata_bytes(bytes)
 }
 
 #[cfg_attr(irq_check, irq::forbidden)]

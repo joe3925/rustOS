@@ -3,12 +3,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::str::from_utf8;
 use crate::alloc::string::ToString;
-use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::drivers::pnp::driver_index::escape_key;
 use crate::error::error_with_message;
 use crate::file_system::file::File;
-use crate::registry::reg::{create_key, get_key, get_value, set_value};
+use crate::registry::reg::{create_key, get_value, get_values, set_value};
 use kernel_types::error::{
-    DriverErrorKind, ErrorKind, FileErrorKind, KernelError, ResultErrorContext,
+    DriverErrorKind, KernelError, ResultErrorContext,
 };
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::pnp::{BootType, DriverRole};
@@ -67,18 +67,16 @@ fn inner<T>(s: &Spanned<T>) -> &T {
 }
 
 async fn ensure_directory(path: &Path) -> Result<(), KernelError> {
-    match File::make_dir(path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::File(FileErrorKind::AlreadyExists) => Ok(()),
-        Err(error) => Err(error.with_context(format!("creating directory `{path:?}`"))),
-    }
+    File::make_dir(path).await.with_context(|| format!("creating directory `{path:?}`"))
 }
 
 pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
     let f = File::open(path, &[OpenFlags::ReadOnly, OpenFlags::Open]).await?;
     let mut bytes = vec![0u8; f.size as usize];
-    let n = f.read(&mut bytes).await?;
-    bytes.truncate(n);
+    let read = f.read_exact_at(0, &mut bytes).await;
+    let close = f.close().await;
+    read?;
+    close?;
     let src = from_utf8(&bytes).map_err(|_| {
         error_with_message(
             DriverErrorKind::InvalidParameter,
@@ -86,12 +84,16 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
         )
     })?;
 
-    let (tbl_span, _errs) = DeTable::parse_recoverable(src);
+    let (tbl_span, errors) = DeTable::parse_recoverable(src);
+    if !errors.is_empty() {
+        return Err(invalid_manifest("syntax"));
+    }
     let tbl: &DeTable = inner(&tbl_span);
 
     let image = tbl
         .get("image")
         .and_then(|v| inner(v).as_str())
+        .filter(|value| !value.is_empty())
         .map(|s| s.to_string())
         .ok_or_else(|| {
             error_with_message(
@@ -111,23 +113,19 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
             )
         })?;
 
-    let has_filter_tbl = tbl
-        .get("filter")
-        .and_then(|v| inner(v).as_table())
-        .is_some();
-
-    let explicit_role = tbl.get("role").and_then(|v| inner(v).as_str());
-    let role = if has_filter_tbl {
-        DriverRole::Filter
-    } else {
-        explicit_role
-            .and_then(DriverRole::from_str)
-            .ok_or_else(|| {
-                error_with_message(
-                    DriverErrorKind::InvalidParameter,
-                    format_args!("driver manifest has an invalid `role`"),
-                )
-            })?
+    let has_filter_tbl = match tbl.get("filter") {
+        Some(value) if inner(value).as_table().is_some() => true,
+        Some(_) => return Err(invalid_manifest("filter")),
+        None => false,
+    };
+    let explicit_role = tbl.get("role").map(|value| {
+        inner(value).as_str().and_then(DriverRole::from_str)
+            .ok_or_else(|| invalid_manifest("role"))
+    }).transpose()?;
+    let role = match (has_filter_tbl, explicit_role) {
+        (true, None | Some(DriverRole::Filter)) => DriverRole::Filter,
+        (false, Some(role)) => role,
+        _ => return Err(invalid_manifest("role/filter")),
     };
 
     let valid_start_role = matches!(
@@ -141,24 +139,22 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
     if !valid_start_role {
         return Err(error_with_message(
             DriverErrorKind::InvalidParameter,
-            format_args!("filter table requires the filter role"),
+            format_args!("driver manifest has an invalid start/role combination"),
         ));
     }
 
-    let hwids = tbl
-        .get("hwids")
-        .and_then(|v| inner(v).as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|val| inner(val).as_str().map(ToString::to_string))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-
-    let class = tbl
-        .get("class")
-        .and_then(|v| inner(v).as_str())
-        .map(ToString::to_string);
+    let hwids = match tbl.get("hwids") {
+        None => Vec::new(),
+        Some(value) => inner(value).as_array().ok_or_else(|| invalid_manifest("hwids"))?
+            .iter().map(|value| {
+                inner(value).as_str().filter(|value| !value.is_empty())
+                    .map(ToString::to_string).ok_or_else(|| invalid_manifest("hwids"))
+            }).collect::<Result<Vec<_>, _>>()?,
+    };
+    let class = tbl.get("class").map(|value| {
+        inner(value).as_str().map(ToString::to_string)
+            .ok_or_else(|| invalid_manifest("class"))
+    }).transpose()?;
 
     let filter = tbl
         .get("filter")
@@ -175,11 +171,22 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
                     )
                 })?;
 
-            let order = ftbl
-                .get("order")
-                .and_then(|v| inner(v).as_integer())
-                .and_then(deint_to_u32)
-                .unwrap_or(100);
+            let order = ftbl.get("order").map(|value| {
+                inner(value).as_integer().and_then(deint_to_u32)
+                    .ok_or_else(|| invalid_manifest("filter.order"))
+            }).transpose()?.unwrap_or(100);
+            let mut targets = 0;
+            for name in ["hwid", "class", "driver"] {
+                if let Some(value) = ftbl.get(name) {
+                    if inner(value).as_str().is_none_or(str::is_empty) {
+                        return Err(invalid_manifest("filter target"));
+                    }
+                    targets += 1;
+                }
+            }
+            if targets != 1 {
+                return Err(invalid_manifest("filter target"));
+            }
 
             let tgt = if let Some(s) = ftbl.get("hwid").and_then(|v| inner(v).as_str()) {
                 FilterTarget::Hwid(s.to_string())
@@ -209,42 +216,30 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
         ));
     }
 
-    let reg_writes: Vec<RegWrite> = tbl
-        .get("registry")
-        .and_then(|v| inner(v).as_array())
-        .map(|arr| {
-            let mut out = Vec::new();
-            for item in arr.iter() {
-                let it = match inner(item).as_table() {
-                    Some(t) => t,
-                    None => continue,
+    let mut reg_writes = Vec::new();
+    if let Some(value) = tbl.get("registry") {
+        let entries = inner(value).as_array().ok_or_else(|| invalid_manifest("registry"))?;
+        for entry in entries {
+            let table = inner(entry).as_table().ok_or_else(|| invalid_manifest("registry entry"))?;
+            let path = table.get("path").and_then(|value| inner(value).as_str())
+                .filter(|value| !value.is_empty()).ok_or_else(|| invalid_manifest("registry.path"))?;
+            let table_values = table.get("values").and_then(|value| inner(value).as_table())
+                .ok_or_else(|| invalid_manifest("registry.values"))?;
+            let mut values = Vec::with_capacity(table_values.len());
+            for (name, value) in table_values {
+                let value = inner(value);
+                let data = if let Some(value) = value.as_str() {
+                    Data::Str(value.to_string())
+                } else if let Some(value) = value.as_integer().and_then(deint_to_u32) {
+                    Data::U32(value)
+                } else {
+                    return Err(invalid_manifest("registry value"));
                 };
-
-                let path = match it.get("path").and_then(|v| inner(v).as_str()) {
-                    Some(p) if !p.is_empty() => p.to_string(),
-                    _ => continue,
-                };
-
-                let mut values: Vec<(String, Data)> = Vec::new();
-                if let Some(vtbl) = it.get("values").and_then(|v| inner(v).as_table()) {
-                    for (k, vv) in vtbl.iter() {
-                        if let Some(s) = inner(vv).as_str() {
-                            values.push((k.to_string(), Data::Str(s.to_string())));
-                        } else if let Some(di) = inner(vv).as_integer() {
-                            if let Some(u) = deint_to_u32(di) {
-                                values.push((k.to_string(), Data::U32(u)));
-                            }
-                        }
-                    }
-                }
-
-                if !values.is_empty() {
-                    out.push(RegWrite { path, values });
-                }
+                values.push((name.to_string(), data));
             }
-            out
-        })
-        .unwrap_or_default();
+            reg_writes.push(RegWrite { path: path.to_string(), values });
+        }
+    }
 
     Ok(DriverToml {
         image,
@@ -263,24 +258,14 @@ fn deint_to_u32(di: &DeInteger) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
-fn escape_key(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        out.push(match b {
-            b'\\' => '#',
-            b'/' => '#',
-            b':' => '_',
-            _ => b as char,
-        });
-    }
-    out
+fn invalid_manifest(field: &str) -> KernelError {
+    error_with_message(DriverErrorKind::InvalidParameter, format_args!("driver manifest has an invalid `{field}`"))
 }
+
 async fn ensure_class_key(cls: &str) -> Result<(), KernelError> {
     let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", cls);
 
-    if get_key(&class_key).await.is_none() {
-        create_key(class_key.clone()).await?;
-    }
+    create_key(class_key.clone()).await?;
 
     create_key(format!("{}/UpperFilters", class_key)).await?;
     create_key(format!("{}/LowerFilters", class_key)).await?;
@@ -324,64 +309,34 @@ async fn reg_append_class_filter(
     service: &str,
 ) -> Result<(), KernelError> {
     let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
-    if get_key(&class_key).await.is_none() {
-        create_key(class_key.clone()).await?;
-    }
+    create_key(class_key.clone()).await?;
 
     let list_key = match pos {
         FilterPosition::Upper => format!("{}/UpperFilters", class_key),
         FilterPosition::Lower => format!("{}/LowerFilters", class_key),
     };
 
-    if get_key(&list_key).await.is_none() {
-        create_key(list_key.clone()).await?;
-    }
-
-    let idx = get_key(&list_key)
-        .await
-        .map(|k| k.values.len())
-        .unwrap_or(0);
-
-    set_value(
-        &list_key,
-        &format!("{}", idx),
-        Data::Str(service.to_string()),
-    )
-    .await
+    reg_append_service(&list_key, service).await
 }
 
 async fn reg_append_class_member(class: &str, service: &str) -> Result<(), KernelError> {
     let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
-    if get_key(&class_key).await.is_none() {
-        create_key(class_key.clone()).await?;
-    }
+    create_key(class_key.clone()).await?;
 
     let members_key = format!("{}/Members", class_key);
-    if get_key(&members_key).await.is_none() {
-        create_key(members_key.clone()).await?;
+    reg_append_service(&members_key, service).await
+}
+
+async fn reg_append_service(key: &str, service: &str) -> Result<(), KernelError> {
+    create_key(key.to_string()).await?;
+    let values = get_values(key).unwrap_or_default();
+    if values.iter().any(|(_, value)| matches!(value, Data::Str(value) if value == service)) {
+        return Ok(());
     }
-
-    if let Some(k) = get_key(&members_key).await {
-        for name in k.values.keys() {
-            if let Some(Data::Str(s)) = get_value(&members_key, name).await {
-                if s == service {
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    let idx = get_key(&members_key)
-        .await
-        .map(|k| k.values.len())
-        .unwrap_or(0);
-
-    set_value(
-        &members_key,
-        &format!("{}", idx),
-        Data::Str(service.to_string()),
-    )
-    .await
+    let index = values.iter().filter_map(|(name, _)| name.parse::<u32>().ok()).max()
+        .map(|index| index.checked_add(1).ok_or_else(|| invalid_manifest("registry list index")))
+        .transpose()?.unwrap_or(0);
+    set_value(key, &index.to_string(), Data::Str(service.to_string())).await
 }
 
 fn service_name_from_image(image: &str) -> &str {

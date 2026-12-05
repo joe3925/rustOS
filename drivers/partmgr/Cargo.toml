@@ -17,4 +17,5 @@ configuration = "src/partmgr.toml"
 
 [dependencies]
 kernel_api = { workspace = true }
+kernel_sync = { path = "../../libs/kernel_sync", default-features = false }
 spin = { version = "0.10", default-features = false, features = ["mutex"] }

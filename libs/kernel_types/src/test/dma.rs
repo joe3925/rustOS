@@ -14,12 +14,6 @@ use std::thread::yield_now;
 const TEST_FRAME_SIZE: u64 = 512 * 8;
 const TEST_GRANULE: usize = TEST_FRAME_SIZE as usize;
 
-static UNMAP_COOKIE_SUM: AtomicUsize = AtomicUsize::new(0);
-
-extern "C" fn record_unmap(_dev: &Arc<DeviceObject>, cookie: usize) {
-    UNMAP_COOKIE_SUM.fetch_add(cookie, Ordering::AcqRel);
-}
-
 extern "C" fn count_unmap(_dev: &Arc<DeviceObject>, cookie: usize) {
     // Tests keep the counter alive until every buffer with this mapping is dropped.
     let count = unsafe { &*(cookie as *const AtomicUsize) };
@@ -112,9 +106,9 @@ fn dma_mapping_contiguous_layout_unmaps_once() {
         byte_len: buffer.len(),
     };
 
-    let before = UNMAP_COOKIE_SUM.load(Ordering::Acquire);
+    let unmaps = AtomicUsize::new(0);
     let mapped: IoBuffer<'_, '_, Bidirectional> = buffer
-        .apply_dma_mapping(layout, device(), record_unmap, 7)
+        .apply_dma_mapping(layout, device(), count_unmap, &unmaps as *const AtomicUsize as usize)
         .unwrap();
 
     assert_eq!(mapped.dma_segments().count(), 1);
@@ -129,7 +123,7 @@ fn dma_mapping_contiguous_layout_unmaps_once() {
 
     let unmapped = mapped.remove_dma_mapping().unwrap();
     assert!(unmapped.dma_segments().next().is_none());
-    assert_eq!(UNMAP_COOKIE_SUM.load(Ordering::Acquire), before + 7);
+    assert_eq!(unmaps.load(Ordering::Acquire), 1);
 }
 
 #[test]
@@ -137,7 +131,7 @@ fn dma_mapping_rejects_invalid_layout_without_unmapping() {
     let frames = [frame(0x4000)];
     let backing = backing_from_frames(0, TEST_GRANULE, &frames).unwrap();
     let buffer = backing.create_phys_from_device(0, TEST_GRANULE).unwrap();
-    let before = UNMAP_COOKIE_SUM.load(Ordering::Acquire);
+    let unmaps = AtomicUsize::new(0);
 
     let err = buffer
         .apply_dma_mapping(
@@ -147,8 +141,8 @@ fn dma_mapping_rejects_invalid_layout_without_unmapping() {
                 count: 5,
             },
             device(),
-            record_unmap,
-            11,
+            count_unmap,
+            &unmaps as *const AtomicUsize as usize,
         )
         .unwrap_err()
         .1;
@@ -160,7 +154,7 @@ fn dma_mapping_rejects_invalid_layout_without_unmapping() {
             byte_len: 0
         }
     );
-    assert_eq!(UNMAP_COOKIE_SUM.load(Ordering::Acquire), before);
+    assert_eq!(unmaps.load(Ordering::Acquire), 0);
 }
 
 #[test]

@@ -2,11 +2,10 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::any::{Any, TypeId, type_name};
+use core::any::{Any, type_name};
 use core::marker::PhantomData;
-use core::mem::size_of;
-use core::ops::{Deref, DerefMut};
-use core::ptr::{NonNull, null};
+use core::ops::Deref;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::{EvtDriverDeviceAdd, EvtDriverProbeDevice, EvtDriverUnload};
 use crate::error::DriverErrorKind;
@@ -78,27 +77,6 @@ impl DriverRuntime {
     }
 }
 
-pub struct DriverConfig<'a> {
-    driver: &'a DriverObject,
-}
-
-impl DriverConfig<'_> {
-    pub fn on_device_add(&mut self, cb: EvtDriverDeviceAdd) -> &mut Self {
-        *self.driver.evt_device_add.write() = Some(cb);
-        self
-    }
-
-    pub fn on_probe_device(&mut self, cb: EvtDriverProbeDevice) -> &mut Self {
-        *self.driver.evt_probe_device.write() = Some(cb);
-        self
-    }
-
-    pub fn on_unload(&mut self, cb: EvtDriverUnload) -> &mut Self {
-        *self.driver.evt_driver_unload.write() = Some(cb);
-        self
-    }
-}
-
 #[repr(C)]
 #[derive(Debug)]
 pub struct DriverObject {
@@ -122,11 +100,7 @@ impl DriverObject {
         })
     }
 
-    pub fn configure<F: FnOnce(&mut DriverConfig)>(this: &Arc<Self>, f: F) {
-        let mut cfg = DriverConfig { driver: this };
 
-        f(&mut cfg);
-    }
 }
 
 #[repr(C)]
@@ -136,7 +110,6 @@ pub struct StackLayer {
     pub devobj: Option<Arc<DeviceObject>>,
 }
 
-#[repr(C)]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicProtocol {
@@ -462,25 +435,10 @@ impl DeviceObject {
     }
 
     /// Note: because of `TypeId`, devext is only accessible from the driver binary that created it.
-    pub fn try_devext<'a, T: 'static>(&'a self) -> Result<DevExtRef<'a, T>, DevExtError> {
-        if !self.dev_ext.present {
-            return Err(DevExtError::NotPresent);
-        }
-
-        if self.dev_ext.ty != TypeId::of::<T>() {
-            return Err(DevExtError::TypeMismatch {
-                expected: type_name::<T>(),
-            });
-        }
-
-        let p = NonNull::new(self.dev_ext.as_const_ptr::<T>() as *mut T)
-            .ok_or(DevExtError::NotPresent)?;
-
-        Ok(DevExtRef {
-            ptr: p,
-            _lt: PhantomData,
-            _nosend: PhantomData,
-        })
+    pub fn try_devext<T: 'static>(&self) -> Result<&T, DevExtError> {
+        self.dev_ext.inner.as_ref().ok_or(DevExtError::NotPresent)?
+            .downcast_ref::<T>()
+            .ok_or(DevExtError::TypeMismatch { expected: type_name::<T>() })
     }
 
     pub fn set_lower_upper(this: &Arc<Self>, lower: Arc<DeviceObject>) {
@@ -591,8 +549,6 @@ impl DeviceObject {
 pub struct DeviceInit {
     pub ops: DeviceOps,
     pub pnp_ops: Option<PnpOps>,
-    pub(crate) dev_ext_type: Option<TypeId>,
-    pub(crate) dev_ext_size: usize,
     pub(crate) dev_ext_ready: Option<DevExtBox>,
 }
 
@@ -601,8 +557,6 @@ impl DeviceInit {
         Self {
             ops: DeviceOps::empty(),
             pnp_ops: None,
-            dev_ext_type: None,
-            dev_ext_size: 0,
             dev_ext_ready: None,
         }
     }
@@ -614,8 +568,6 @@ impl DeviceInit {
     }
 
     pub fn set_dev_ext_from<T: 'static + Send + Sync>(&mut self, value: T) {
-        self.dev_ext_size = size_of::<T>();
-        self.dev_ext_type = Some(TypeId::of::<T>());
         self.dev_ext_ready = Some(DevExtBox::from_value(value));
     }
 
@@ -638,88 +590,18 @@ pub enum DevExtError {
 }
 
 #[repr(C)]
-pub struct DevExtRef<'a, T: 'static> {
-    ptr: NonNull<T>,
-    _lt: PhantomData<&'a T>,
-    _nosend: PhantomData<*mut T>,
-}
-
-impl<'a, T: 'static> Deref for DevExtRef<'a, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        unsafe { self.ptr.as_ref() }
-    }
-}
-
-unsafe impl<'a, T: Sync> Send for DevExtRef<'a, T> {}
-unsafe impl<'a, T: Sync> Sync for DevExtRef<'a, T> {}
-
-#[repr(C)]
-pub struct DevExtRefMut<'a, T: 'static> {
-    ptr: NonNull<T>,
-    _lt: PhantomData<&'a mut T>,
-    _nosend: PhantomData<*mut T>,
-}
-
-impl<'a, T: 'static> Deref for DevExtRefMut<'a, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        unsafe { self.ptr.as_ref() }
-    }
-}
-
-impl<'a, T: 'static> DerefMut for DevExtRefMut<'a, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        unsafe { self.ptr.as_mut() }
-    }
-}
-
-#[repr(C)]
 #[derive(Debug)]
 pub(crate) struct DevExtBox {
-    inner: Once<Box<dyn Any + Send + Sync>>,
-    ty: TypeId,
-    present: bool,
+    inner: Option<Box<dyn Any + Send + Sync>>,
 }
 
 impl DevExtBox {
-    #[inline]
     pub fn none() -> Self {
-        Self {
-            inner: Once::new(),
-            ty: TypeId::of::<()>(),
-            present: false,
-        }
+        Self { inner: None }
     }
 
-    #[inline]
-    pub fn from_value<T: 'static + Send + Sync>(v: T) -> Self {
-        let b = Self {
-            inner: Once::new(),
-            ty: TypeId::of::<T>(),
-            present: true,
-        };
-
-        b.inner
-            .call_once(|| Box::new(v) as Box<dyn Any + Send + Sync>);
-
-        b
-    }
-
-    #[inline]
-    pub fn as_const_ptr<T: 'static>(&self) -> *const T {
-        match self.inner.get() {
-            Some(b) => {
-                let a: &dyn Any = &**b;
-
-                a.downcast_ref::<T>()
-                    .map(|r| r as *const T)
-                    .unwrap_or(null())
-            }
-            None => null(),
-        }
+    pub fn from_value<T: 'static + Send + Sync>(value: T) -> Self {
+        Self { inner: Some(Box::new(value)) }
     }
 }
 
@@ -747,5 +629,8 @@ pub fn publish_stack_protocol<P: Protocol>(node: &Arc<DevNode>) -> Result<(), Dr
 pub fn open_public_protocol<P: Protocol>(
     node: &Arc<DevNode>,
 ) -> Result<ProtocolHandle<P>, DriverErrorKind> {
+    if !node.stack.read().as_ref().is_some_and(|stack| stack.has_public_protocol::<P>()) {
+        return Err(DriverErrorKind::NotImplemented);
+    }
     open_protocol_at_stack_top::<P>(node)
 }

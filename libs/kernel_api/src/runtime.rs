@@ -2,17 +2,16 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
-use core::pin::{Pin, pin};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use crate::kernel_types::runtime::Stopwatch;
 use kernel_sys::{
     kernel_block_on_context, kernel_cycle_counter_frequency_hz, kernel_spawn_blocking_raw,
-    kernel_spawn_detached_abi, kernel_spawn_joinable_abi, kernel_task_cancellation_guard,
+    kernel_spawn_detached_abi, kernel_spawn_joinable_abi, kernel_task_cancellation_guard, kernel_yield_now,
 };
 use kernel_types::arch::{Platform, PlatformInfo};
-use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::async_ffi::FutureExt;
 use kernel_types::runtime::{BlockOnContext, BlockOnThreadState, TaskCancellationGuard};
 use spin::Mutex;
 
@@ -63,8 +62,7 @@ impl Drop for BlockOnActiveGuard<'_> {
     }
 }
 
-pub fn block_on<F: Future + Send>(future: F) -> F::Output {
-    let mut future = pin!(future);
+pub fn block_on<F: Future>(future: F) -> F::Output {
     let BlockOnContext { state, waker } = unsafe { kernel_block_on_context() };
 
     if !state.try_enter() {
@@ -74,66 +72,44 @@ pub fn block_on<F: Future + Send>(future: F) -> F::Output {
     let _active = BlockOnActiveGuard::new(&state);
     state.clear_ready();
 
-    let mut context = Context::from_waker(&waker);
-
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
+    kernel_executor::thread_state::drive_future(future, &waker, || {
+        if !state.take_ready() {
+            unsafe { kernel_yield_now() };
         }
-
-        if !state.take_ready() {}
-    }
+    })
 }
 
-/// Minimal blocking join handle executed on the kernel blocking pool.
 pub struct BlockingJoin<R> {
-    state: Arc<BlockingState<R>>,
+    state: Arc<Mutex<BlockingState<R>>>,
 }
 
 struct BlockingState<R> {
-    result: Mutex<Option<TaskOutcome<R>>>,
-    ready: AtomicBool,
-    waker: Mutex<Option<Waker>>,
-}
-
-impl<R> BlockingState<R> {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            ready: AtomicBool::new(false),
-            waker: Mutex::new(None),
-        }
-    }
-
-    fn store(&self, value: TaskOutcome<R>) {
-        *self.result.lock() = Some(value);
-        self.ready.store(true, Ordering::Release);
-
-        if let Some(w) = self.waker.lock().take() {
-            w.wake();
-        }
-    }
+    result: Option<TaskOutcome<R>>,
+    finished: bool,
+    waker: Option<Waker>,
 }
 
 impl<R> Future for BlockingJoin<R> {
     type Output = TaskOutcome<R>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.state.ready.load(Ordering::Acquire) {
-            if let Some(v) = self.state.result.lock().take() {
-                return Poll::Ready(v);
-            }
+        let mut state = self.state.lock();
+        if let Some(result) = state.result.take() {
+            return Poll::Ready(result);
         }
-
-        *self.state.waker.lock() = Some(cx.waker().clone());
-
-        if self.state.ready.load(Ordering::Acquire) {
-            if let Some(v) = self.state.result.lock().take() {
-                return Poll::Ready(v);
-            }
+        assert!(!state.finished, "blocking result already consumed");
+        match state.waker.as_mut() {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => state.waker = Some(cx.waker().clone()),
         }
-
         Poll::Pending
+    }
+}
+
+impl<R> Drop for BlockingJoin<R> {
+    fn drop(&mut self) {
+        let waker = self.state.lock().waker.take();
+        drop(waker);
     }
 }
 
@@ -142,16 +118,22 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let ptr = ctx as *mut (Arc<BlockingState<R>>, Option<F>);
-    let boxed = unsafe { Box::from_raw(ptr) };
-    let (state, func_opt) = *boxed;
-
-    if !run {
-        drop(func_opt);
-        state.store(TaskOutcome::Cancelled);
-    } else if let Some(f) = func_opt {
-        let res = f();
-        state.store(TaskOutcome::Completed(res));
+    let ptr = ctx as *mut (Arc<Mutex<BlockingState<R>>>, F);
+    let (state, function) = *unsafe { Box::from_raw(ptr) };
+    let result = if run {
+        TaskOutcome::Completed(function())
+    } else {
+        drop(function);
+        TaskOutcome::Cancelled
+    };
+    let waker = {
+        let mut state = state.lock();
+        state.result = Some(result);
+        state.finished = true;
+        state.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
     }
 }
 
@@ -160,14 +142,16 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let state = Arc::new(BlockingState::new());
-    let pair = Box::new((state.clone(), Some(func)));
+    let state = Arc::new(Mutex::new(BlockingState {
+        result: None,
+        finished: false,
+        waker: None,
+    }));
+    let pair = Box::new((state.clone(), func));
     let ctx = Box::into_raw(pair) as usize;
-
     unsafe {
         kernel_spawn_blocking_raw(blocking_trampoline::<F, R>, ctx);
     }
-
     BlockingJoin { state }
 }
 

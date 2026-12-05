@@ -73,175 +73,175 @@ pub type EvtDriverDeviceAdd = extern "C" fn(
     driver: &Arc<DriverObject>,
     init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError>;
-pub type EvtDriverProbeDevice = extern "C" fn(
-    driver: &Arc<DriverObject>,
-    context: &ProbeContext,
-) -> AbiFuture<ProbeOutcome>;
+pub type EvtDriverProbeDevice = for<'a> extern "C" fn(
+    driver: &'a Arc<DriverObject>,
+    context: &'a ProbeContext,
+) -> AbiFuture<'a, ProbeOutcome>;
 pub type EvtDriverUnload = extern "C" fn(
     driver: Arc<DriverObject>,
-) -> AbiFuture<Result<DriverStep, KernelError>>;
+) -> AbiFuture<'static, Result<DriverStep, KernelError>>;
 
 pub type EvtIoRead =
     for<'a, 'io> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Read<'io>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 
 pub type EvtIoWrite =
     for<'a, 'io> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Write<'io>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtIoDeviceControl =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut DeviceControl<'data>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtIoFlush = for<'a> extern "C" fn(
     &'a Arc<DeviceObject>,
     &'a mut Flush,
-) -> AbiFuture<Result<DriverStep, KernelError>>;
+) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtIoFlushDirty =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut FlushDirty,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtIoFlushOwner =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut FlushOwner,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 
 pub type EvtFsOpen =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsOpen>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsClose =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsClose>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsRead =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsRead>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsWrite =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsWrite>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsFlush =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsFlush>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsSeek =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsSeek>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsCreate =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsCreate>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsRemoveDir =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsRemoveDir>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsDelete =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsDelete>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsRename =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsRename>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsReadDir =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsReadDir>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsGetInfo =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsGetInfo>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsSetLen =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsSetLen>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsAppend =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsAppend>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtFsZeroRange =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         &'a mut Fs<'data, FsZeroRange>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 
 pub type EvtPnpInitComplete =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut InitComplete,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpStartDevice =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut StartDevice,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpQueryDeviceRelations =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut QueryDeviceRelations,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpQueryId = for<'a> extern "C" fn(
     &'a Arc<DeviceObject>,
     PnpOp,
     &'a mut QueryId,
 )
-    -> AbiFuture<Result<DriverStep, KernelError>>;
+    -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpRegisterDmaBacking =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut RegisterDmaBacking<'data>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpQueryResources =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut QueryResources,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpSurpriseRemoval =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut SurpriseRemoval,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpRemoveDevice =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut RemoveDevice,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpStopDevice =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
         PnpOp,
         &'a mut StopDevice,
-    ) -> AbiFuture<Result<DriverStep, KernelError>>;
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 
 pub type ClassEventCallback =
     extern "C" fn(node: Arc<DevNode>, event: DeviceEvent, listener_dev: &Arc<DeviceObject>);

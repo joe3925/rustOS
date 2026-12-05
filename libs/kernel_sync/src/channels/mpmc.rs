@@ -9,7 +9,7 @@ use crate::platform::contract::Platform;
 use crate::queues::bounded_mpmc::{
     BoundedMpmcPopError, BoundedMpmcPushError, MpmcQueue, wait_for_segment_writer,
 };
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendError<T>(pub T);
@@ -122,8 +122,8 @@ impl<P: Platform> Drop for ReceiverRegistration<'_, P> {
     }
 }
 
-struct MpmcInner<P: Platform, T> {
-    queue: MpmcQueue<T>,
+struct MpmcInner<P: Platform, T, const GROWABLE: bool> {
+    queue: MpmcQueue<T, GROWABLE>,
     receivers: AtomicPtr<ReceiverBlock<P>>,
     receiver_block_capacity: usize,
     sender_count: AtomicUsize,
@@ -131,7 +131,7 @@ struct MpmcInner<P: Platform, T> {
     closed: AtomicBool,
 }
 
-impl<P: Platform, T> MpmcInner<P, T> {
+impl<P: Platform, T, const GROWABLE: bool> MpmcInner<P, T, GROWABLE> {
     fn wake_receivers(&self, mut remaining: usize) {
         if remaining == 0 {
             return;
@@ -233,7 +233,7 @@ impl<P: Platform, T> MpmcInner<P, T> {
     }
 }
 
-impl<P: Platform, T> Drop for MpmcInner<P, T> {
+impl<P: Platform, T, const GROWABLE: bool> Drop for MpmcInner<P, T, GROWABLE> {
     fn drop(&mut self) {
         let mut block = *self.receivers.get_mut();
         while !block.is_null() {
@@ -245,11 +245,11 @@ impl<P: Platform, T> Drop for MpmcInner<P, T> {
 }
 
 pub struct Sender<P: Platform, T, const GROWABLE: bool = true> {
-    inner: Arc<MpmcInner<P, T>>,
+    inner: Arc<MpmcInner<P, T, GROWABLE>>,
 }
 
 pub struct Receiver<P: Platform, T, const GROWABLE: bool = true> {
-    inner: Arc<MpmcInner<P, T>>,
+    inner: Arc<MpmcInner<P, T, GROWABLE>>,
 }
 
 pub type BoundedSender<P, T> = Sender<P, T, false>;
@@ -257,9 +257,9 @@ pub type BoundedReceiver<P, T> = Receiver<P, T, false>;
 
 pub fn bounded_mpmc_channel<P: Platform, T>(
     capacity: usize,
-    max_consumers: usize,
+    receiver_block_slots: usize,
 ) -> (BoundedSender<P, T>, BoundedReceiver<P, T>) {
-    channel::<P, T, false>(capacity, max_consumers)
+    channel::<P, T, false>(capacity, receiver_block_slots)
 }
 
 pub fn mpmc_channel<P: Platform, T>() -> (Sender<P, T>, Receiver<P, T>) {
@@ -268,16 +268,16 @@ pub fn mpmc_channel<P: Platform, T>() -> (Sender<P, T>, Receiver<P, T>) {
 
 pub(crate) fn channel<P: Platform, T, const GROWABLE: bool>(
     capacity: usize,
-    max_consumers: usize,
+    receiver_block_slots: usize,
 ) -> (Sender<P, T, GROWABLE>, Receiver<P, T, GROWABLE>) {
-    assert!(max_consumers > 0);
-    let max_consumers = max_consumers.min(usize::BITS as usize);
-    let queue = MpmcQueue::with_growth(capacity, GROWABLE);
-    let receivers = Box::into_raw(Box::new(ReceiverBlock::new(max_consumers)));
+    assert!(receiver_block_slots > 0);
+    let receiver_block_slots = receiver_block_slots.min(usize::BITS as usize);
+    let queue = MpmcQueue::new(capacity);
+    let receivers = Box::into_raw(Box::new(ReceiverBlock::new(receiver_block_slots)));
     let inner = Arc::new(MpmcInner {
         queue,
         receivers: AtomicPtr::new(receivers),
-        receiver_block_capacity: max_consumers,
+        receiver_block_capacity: receiver_block_slots,
         sender_count: AtomicUsize::new(1),
         receiver_count: AtomicUsize::new(1),
         closed: AtomicBool::new(false),
@@ -309,7 +309,7 @@ impl<P: Platform, T, const GROWABLE: bool> Sender<P, T, GROWABLE> {
                     }
                     Err(BoundedMpmcPushError::Full(next)) => {
                         if !GROWABLE {
-                            break;
+                            break 'values;
                         }
                         value = next;
                         self.inner.queue.grow();
@@ -427,7 +427,23 @@ impl<P: Platform, T, const GROWABLE: bool> Receiver<P, T, GROWABLE> {
 
     #[cfg_attr(irq_check, irq::forbidden)]
     pub(crate) fn recv_with_spin(&self, spins: usize) -> Result<T, RecvError> {
+        self.recv_with_spin_until(spins, || false)
+    }
+
+    pub(crate) fn wake_all(&self) {
+        self.inner.wake_receivers(usize::MAX);
+    }
+
+    #[cfg_attr(irq_check, irq::forbidden)]
+    pub(crate) fn recv_with_spin_until(
+        &self,
+        spins: usize,
+        should_stop: impl Fn() -> bool,
+    ) -> Result<T, RecvError> {
         loop {
+            if should_stop() {
+                return Err(RecvError);
+            }
             match self.try_recv() {
                 Ok(value) => return Ok(value),
                 Err(TryRecvError::Disconnected) => return Err(RecvError),
@@ -503,6 +519,9 @@ impl<P: Platform, T, const GROWABLE: bool> Receiver<P, T, GROWABLE> {
                     .is_ok()
                 {
                     for _ in 0..spins {
+                        if should_stop() {
+                            return Err(RecvError);
+                        }
                         match self.try_recv() {
                             Ok(value) => return Ok(value),
                             Err(TryRecvError::Disconnected) => return Err(RecvError),
@@ -541,6 +560,10 @@ impl<P: Platform, T, const GROWABLE: bool> Receiver<P, T, GROWABLE> {
             registration
                 .waiting
                 .fetch_or(registration.mask, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            if should_stop() {
+                return Err(RecvError);
+            }
             match self.try_recv() {
                 Ok(value) => return Ok(value),
                 Err(TryRecvError::Disconnected) => return Err(RecvError),

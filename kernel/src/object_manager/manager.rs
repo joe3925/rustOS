@@ -22,7 +22,6 @@ use kernel_types::object_manager::{
 };
 use lazy_static::lazy_static;
 use spin::{Mutex, RwLock};
-use super::behavior::{interface_for_operation, standard_interfaces};
 
 pub use super::behavior::{
     AccessContext, AccessPolicy, CapabilityAccessPolicy, InterfaceMask, ObjectBehavior,
@@ -264,7 +263,9 @@ impl Object {
                 IoRequestOutput::success(0, 0)
             }
             ObjectPayload::File(file) => {
-                file.take().await.close();
+                if let Ok(file) = file.take().await {
+                    file.close();
+                }
                 IoRequestOutput::success(0, 0)
             }
             ObjectPayload::Program(program) => {
@@ -325,38 +326,17 @@ impl ObjectBehavior for DirectoryBody {
     fn class(&self) -> ObjectTag {
         ObjectTag::Directory
     }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::Directory)
-    }
-    fn required_interface(&self, _: ObjectOperation) -> Option<InterfaceMask> {
-        None
-    }
 }
 
 impl ObjectBehavior for SymlinkBody {
     fn class(&self) -> ObjectTag {
         ObjectTag::Symlink
     }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::Symlink)
-    }
-    fn required_interface(&self, _: ObjectOperation) -> Option<InterfaceMask> {
-        None
-    }
 }
 
 impl ObjectBehavior for ObjRef {
     fn class(&self) -> ObjectTag {
-        (ObjectTag::Generic)
-    }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces((ObjectTag::Generic))
-    }
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            (ObjectTag::Generic),
-            operation,
-        ))
+        ObjectTag::Generic
     }
 }
 
@@ -365,16 +345,7 @@ impl ObjectBehavior for ModuleHandle {
         ObjectTag::Module
     }
 
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::Module)
-    }
 
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::Module,
-            operation,
-        ))
-    }
 
     fn query(
         &self,
@@ -410,16 +381,7 @@ impl ObjectBehavior for Arc<UserExecutorDomain> {
         ObjectTag::ExecutorDomain
     }
 
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::ExecutorDomain)
-    }
 
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::ExecutorDomain,
-            operation,
-        ))
-    }
 
     fn query(
         &self,
@@ -448,16 +410,7 @@ impl ObjectBehavior for Arc<MappedIoBufferBacking> {
         ObjectTag::IoBufferBacking
     }
 
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::IoBufferBacking)
-    }
 
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::IoBufferBacking,
-            operation,
-        ))
-    }
 
     fn query(
         &self,
@@ -479,15 +432,6 @@ impl ObjectBehavior for Arc<MappedIoBufferBacking> {
 impl ObjectBehavior for TaskQueueRef {
     fn class(&self) -> ObjectTag {
         ObjectTag::Queue
-    }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::Queue)
-    }
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::Queue,
-            operation,
-        ))
     }
 
     fn query(
@@ -511,44 +455,17 @@ impl ObjectBehavior for Arc<CompletionQueue> {
     fn class(&self) -> ObjectTag {
         ObjectTag::CompletionQueue
     }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::CompletionQueue)
-    }
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::CompletionQueue,
-            operation,
-        ))
-    }
 }
 
 impl ObjectBehavior for Arc<FileObject> {
     fn class(&self) -> ObjectTag {
         ObjectTag::File
     }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::File)
-    }
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::File,
-            operation,
-        ))
-    }
 }
 
 impl ObjectBehavior for ProgramHandle {
     fn class(&self) -> ObjectTag {
         ObjectTag::Program
-    }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::Program)
-    }
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::Program,
-            operation,
-        ))
     }
 
     fn query(
@@ -575,16 +492,7 @@ impl ObjectBehavior for Arc<DeviceObject> {
         ObjectTag::Device
     }
 
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::Device)
-    }
 
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::Device,
-            operation,
-        ))
-    }
 
     fn query(
         &self,
@@ -610,30 +518,20 @@ impl ObjectBehavior for TaskHandle {
     fn class(&self) -> ObjectTag {
         ObjectTag::Thread
     }
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(ObjectTag::Thread)
-    }
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
-        Some(interface_for_operation(
-            ObjectTag::Thread,
-            operation,
-        ))
-    }
 }
 
 pub struct ObjectManager {
     root: Arc<Object>,
     next_id: AtomicU64,
-    id_index: RwLock<Vec<Option<Weak<Object>>>>,
+    id_index: RwLock<HashMap<u64, Weak<Object>, OmBuildHasher>>,
     policy: Arc<dyn AccessPolicy>,
 }
 
 impl ObjectManager {
     pub fn new() -> Self {
         let root = Object::new_directory_with_id(1);
-        let mut id_index: Vec<Option<Weak<Object>>> = Vec::new();
-        id_index.resize(2, None);
-        id_index[1] = Some(Arc::downgrade(&root));
+        let mut id_index = HashMap::with_hasher(OmBuildHasher::default());
+        id_index.insert(1, Arc::downgrade(&root));
 
         ObjectManager {
             root,
@@ -650,32 +548,21 @@ impl ObjectManager {
 
     #[inline]
     fn index_object(&self, obj: &Arc<Object>) {
-        let id = obj.id as usize;
-        let mut idx = self.id_index.write();
-        if id >= idx.len() {
-            idx.resize(id + 1, None);
-        }
-        idx[id] = Some(Arc::downgrade(obj));
+        self.id_index.write().insert(obj.id, Arc::downgrade(obj));
     }
 
     #[inline]
     fn unindex_object(&self, id: u64) {
-        let id = id as usize;
-        let mut idx = self.id_index.write();
-        if id < idx.len() {
-            idx[id] = None;
-        }
+        self.id_index.write().remove(&id);
     }
 
     pub fn open<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
         let comps = split_path_borrowed(path.as_ref())?;
-        self.walk_borrowed(&self.root, &comps, 16)
+        self.walk_borrowed(&self.root, &comps)
     }
 
     pub fn open_by_id(&self, id: u64) -> Option<Arc<Object>> {
-        let id = id as usize;
-        let idx = self.id_index.read();
-        idx.get(id).and_then(|o| o.as_ref()?.upgrade())
+        self.id_index.read().get(&id).and_then(Weak::upgrade)
     }
 
     pub fn mkdirp<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
@@ -717,8 +604,11 @@ impl ObjectManager {
         obj: ObjRef,
         auto_mkdir: bool,
     ) -> Result<Arc<Object>, OmError> {
-        let (parent, leaf) = self.parent_and_leaf(path.as_ref(), auto_mkdir)?;
-        self.insert_child_generic(parent, leaf, obj)
+        let path = path.as_ref();
+        let (parent, leaf) = self.parent_and_leaf(path, auto_mkdir)?;
+        let node = self.insert_child_generic(parent, leaf, obj)?;
+        *node.canonical_path.write() = Some(Arc::from(path));
+        Ok(node)
     }
 
     pub fn symlink<P: AsRef<str>>(
@@ -836,22 +726,13 @@ impl ObjectManager {
         let dir = Self::as_directory(&obj)?;
         let map = dir.children.read();
 
-        let mut keys: Vec<Arc<str>> = Vec::with_capacity(map.len());
-        for child in map.values() {
-            if let Some(name) = child.name.read().as_ref() {
-                keys.push(name.clone());
-            }
-        }
-        keys.sort_unstable_by(|a, b| {
-            a.to_ascii_lowercase()
-                .cmp(&b.to_ascii_lowercase())
-                .then_with(|| a.cmp(b))
+        let mut keys: Vec<(&str, Arc<str>)> = map.iter().filter_map(|(key, child)| {
+            child.name.read().as_ref().map(|name| (key.as_ref(), name.clone()))
+        }).collect();
+        keys.sort_unstable_by(|(key_a, name_a), (key_b, name_b)| {
+            key_a.cmp(key_b).then_with(|| name_a.cmp(name_b))
         });
-
-        let mut out: Vec<String> = Vec::with_capacity(keys.len());
-        for k in keys {
-            out.push(k.as_ref().to_string());
-        }
+        let out = keys.into_iter().map(|(_, name)| name.as_ref().to_string()).collect();
         Ok(out)
     }
 
@@ -877,7 +758,7 @@ impl ObjectManager {
             }
             cur
         } else {
-            self.walk_borrowed(&self.root, &comps, 16)?
+            self.walk_borrowed(&self.root, &comps)?
         };
 
         Ok((parent, leaf))
@@ -903,6 +784,9 @@ impl ObjectManager {
         let child = Object::new_directory_with_id(self.alloc_id());
         let nm: Arc<str> = Arc::<str>::from(name);
         *child.name.write() = Some(nm.clone());
+        let parent_path = dir_obj.canonical_path.read();
+        let path = alloc::format!("{}\\{}", parent_path.as_deref().unwrap_or(""), name);
+        *child.canonical_path.write() = Some(Arc::from(path));
         map.insert(Arc::<str>::from(key.into_boxed_str()), child.clone());
         drop(map);
 
@@ -964,17 +848,11 @@ impl ObjectManager {
         &self,
         start: &Arc<Object>,
         comps: &[&str],
-        mut budget: usize,
     ) -> Result<Arc<Object>, OmError> {
         let mut cur = start.clone();
         let mut idx = 0usize;
 
         while idx < comps.len() {
-            if budget == 0 {
-                return Err(OmError::LoopDetected);
-            }
-            budget -= 1;
-
             let dir = Self::as_directory(&cur)?;
             let next = {
                 let map = dir.children.read();
@@ -1028,36 +906,11 @@ fn split_path_borrowed<'a>(path: &'a str) -> Result<Vec<&'a str>, OmError> {
         return Err(OmError::InvalidPath);
     }
 
-    let b = path.as_bytes();
-    let mut i = 0usize;
-
-    if b[0] == b'/' || b[0] == b'\\' {
-        i = 1;
-    }
-
-    let mut comps: Vec<&'a str> = Vec::new();
-
-    while i < b.len() {
-        while i < b.len() && (b[i] == b'/' || b[i] == b'\\') {
-            i += 1;
-        }
-        if i >= b.len() {
-            break;
-        }
-
-        let start = i;
-        while i < b.len() && b[i] != b'/' && b[i] != b'\\' {
-            i += 1;
-        }
-        let part = &path[start..i];
-
-        if part.is_empty() || part == "." {
-            continue;
-        }
+    let mut comps = Vec::new();
+    for part in path.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".") {
         if part == ".." {
             return Err(OmError::Unsupported);
         }
-
         comps.push(part);
     }
 

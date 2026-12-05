@@ -2,7 +2,6 @@ use alloc::vec;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::transmute;
 use core::sync::atomic::{AtomicU8, Ordering};
 use kernel_types::device::{DevNode, DevNodeState, DeviceObject, DeviceStack};
 use kernel_types::pnp::DeviceIds;
@@ -66,7 +65,6 @@ impl DevNodeExt for DevNode {
             stack: RwLock::new(Some(DeviceStack::new())),
         });
 
-        parent.children.write().push(dn.clone());
         dn
     }
 
@@ -95,6 +93,6 @@ impl DevNodeExt for DevNode {
     }
 
     fn get_state(&self) -> DevNodeState {
-        unsafe { transmute(self.state.load(Ordering::Acquire) as u32) }
+        self.state()
     }
 }

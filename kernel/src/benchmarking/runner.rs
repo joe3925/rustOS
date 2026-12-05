@@ -10,7 +10,7 @@ use kernel_types::benchmark::{
 };
 use serde_json::{Value, json};
 use spin::{Mutex, Once};
-#[cfg(any(all(feature = "kernel-bench", feature = "kernel-pgo"), feature = "kernel-pgo"))]
+#[cfg(feature = "kernel-pgo")]
 use minicov::coverage_enabled;
 #[cfg(any(feature = "kernel-bench", not(feature = "kernel-correctness")))]
 use super::boot_state::host_file;
@@ -53,6 +53,7 @@ struct RunState {
     suite: String,
     case: Option<String>,
     failed: bool,
+    case_failed: bool,
     sample_index: BTreeMap<(String, String), u64>,
 }
 
@@ -141,6 +142,7 @@ pub fn bench_case_start(handle: BenchRunHandle, case: String) -> bool {
             return false;
         }
         run.case = Some(case.clone());
+        run.case_failed = false;
         run.suite.clone()
     };
     emit("case_start", json!({ "suite": suite, "case": case }));
@@ -154,6 +156,7 @@ pub fn bench_case_fail(handle: BenchRunHandle, reason: String) -> bool {
             return false;
         };
         run.failed = true;
+        run.case_failed = true;
         (run.suite.clone(), run.case.clone().unwrap_or_default())
     };
     emit(
@@ -227,7 +230,7 @@ pub fn bench_case_end(handle: BenchRunHandle) -> bool {
         active.get_mut(&handle.0).and_then(|run| {
             run.case
                 .take()
-                .map(|case| (run.suite.clone(), case, run.failed))
+                .map(|case| (run.suite.clone(), case, run.case_failed))
         })
     };
     if let Some((suite, case, failed)) = finished {

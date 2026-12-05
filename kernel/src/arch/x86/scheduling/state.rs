@@ -99,7 +99,7 @@ pub struct State {
 }
 impl State {
     #[inline(always)]
-    pub fn new(rax: u64) -> Self {
+    pub fn new() -> Self {
         State {
             rax: 0,
             rbx: 0,

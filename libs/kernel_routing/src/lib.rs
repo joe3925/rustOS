@@ -1,5 +1,5 @@
 #![no_std]
-extern crate alloc;
+pub extern crate alloc;
 
 mod routing;
 

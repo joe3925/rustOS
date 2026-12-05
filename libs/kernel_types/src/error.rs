@@ -100,11 +100,7 @@ pub struct ErrorLocation {
 #[derive(Clone, Debug)]
 pub struct ErrorContext {
     message: String,
-    module: Option<String>,
-    file: String,
-    line: u32,
-    column: u32,
-    instruction_pointer: usize,
+    location: ErrorLocation,
 }
 
 #[repr(C)]
@@ -238,6 +234,9 @@ impl KernelError {
         message: Option<Arguments<'_>>,
         backtrace: Option<ErrorBacktrace>,
     ) -> Self {
+        if message.is_none() && backtrace.is_none() {
+            return Self { kind, diagnostics: None };
+        }
         let (message, message_location) = match message {
             Some(message) => match (
                 try_format(message),
@@ -317,24 +316,15 @@ impl KernelError {
     where
         C: Display,
     {
-        let instruction_pointer = capture_instruction_pointer();
         let Some(message) = try_format(format_args!("{context}")) else {
             self.diagnostics = None;
             return self;
         };
-        let Some(file) = try_clone_str(location.file()) else {
+        let Some(location) = try_capture_error_location(location) else {
             self.diagnostics = None;
             return self;
         };
-        let module = try_resolve_context_module(instruction_pointer);
-        let context = ErrorContext {
-            message,
-            module,
-            file,
-            line: location.line(),
-            column: location.column(),
-            instruction_pointer,
-        };
+        let context = ErrorContext { message, location };
 
         let Some(diagnostics) = self.try_unique_diagnostics() else {
             return self;
@@ -406,23 +396,23 @@ impl ErrorContext {
     }
 
     pub fn module(&self) -> Option<&str> {
-        self.module.as_deref()
+        self.location.module.as_deref()
     }
 
     pub fn file(&self) -> &str {
-        &self.file
+        &self.location.file
     }
 
     pub const fn line(&self) -> u32 {
-        self.line
+        self.location.line
     }
 
     pub const fn column(&self) -> u32 {
-        self.column
+        self.location.column
     }
 
     pub const fn instruction_pointer(&self) -> usize {
-        self.instruction_pointer
+        self.location.instruction_pointer
     }
 }
 
@@ -471,7 +461,7 @@ impl Display for KernelError {
             write!(f, "\n\nContext:")?;
             for (index, context) in self.contexts().iter().rev().enumerate() {
                 write!(f, "\n  {:>2}. ", index + 1)?;
-                write_context_location(f, context)?;
+                write_error_location(f, &context.location)?;
                 write_indented(f, context.message(), "      ")?;
             }
         }
@@ -528,7 +518,7 @@ impl KernelError {
             write!(formatter, "\n{continuation_indent}Context:")?;
             for (index, context) in self.contexts().iter().rev().enumerate() {
                 write!(formatter, "\n{continuation_indent}  {:>2}. ", index + 1)?;
-                write_context_location(formatter, context)?;
+                write_error_location(formatter, &context.location)?;
                 write_indented(formatter, context.message(), continuation_indent)?;
             }
         }
@@ -604,14 +594,7 @@ fn try_clone_diagnostics(diagnostics: &ErrorDiagnostics) -> Option<ErrorDiagnost
     for context in &diagnostics.contexts {
         contexts.push(ErrorContext {
             message: try_clone_str(&context.message)?,
-            module: match context.module.as_deref() {
-                Some(module) => Some(try_clone_str(module)?),
-                None => None,
-            },
-            file: try_clone_str(&context.file)?,
-            line: context.line,
-            column: context.column,
-            instruction_pointer: context.instruction_pointer,
+            location: try_clone_error_location(&context.location)?,
         });
     }
     let mut related = Vec::new();
@@ -684,23 +667,6 @@ fn write_indented(
         formatter.write_str(line)?;
     }
     Ok(())
-}
-
-fn write_context_location(
-    formatter: &mut Formatter<'_>,
-    context: &ErrorContext,
-) -> fmt::Result {
-    formatter.write_str("[")?;
-    if let Some(module) = context.module() {
-        write!(formatter, "{module}!")?;
-    }
-    write!(
-        formatter,
-        "{}:{}:{}] ",
-        context.file(),
-        context.line(),
-        context.column()
-    )
 }
 
 fn write_error_location(

@@ -493,7 +493,7 @@ pub(super) fn validate_snapshot(
     })
 }
 
-pub(super) fn checked_slice<'a>(
+pub(super) unsafe fn checked_slice<'a>(
     ptr: *const u8,
     backing_len: usize,
     offset: usize,
@@ -506,7 +506,7 @@ pub(super) fn checked_slice<'a>(
     Some(unsafe { from_raw_parts(ptr.add(offset), len) })
 }
 
-pub(super) fn checked_slice_mut<'a>(
+pub(super) unsafe fn checked_slice_mut<'a>(
     ptr: *mut u8,
     backing_len: usize,
     offset: usize,

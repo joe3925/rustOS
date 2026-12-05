@@ -1,4 +1,4 @@
-image = "BASE.DLL"
+image = "base_driver.dll"
 start = "boot"
 role = "service"
 hwids = []

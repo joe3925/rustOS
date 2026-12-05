@@ -8,7 +8,7 @@ mod threaded {
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
     use crate::runtime::runtime::spawn_detached;
-    use crate::runtime::slab::config::SlabConfigBuilder;
+    use crate::runtime::slab::config::SlabConfig;
     use crate::runtime::slab::ptr::enqueue_slab_task;
     use crate::runtime::slab::task_slab::get_task_table;
     use crate::runtime::waker::create_slab_task_waker;
@@ -44,13 +44,13 @@ mod threaded {
     // This test exists to verify that caller-provided slab configuration is clamped
     // to supported bounds.
     #[test]
-    fn slab_config_builder_clamps_capacity() {
-        let config = SlabConfigBuilder::new().capacity(1).build();
+    fn slab_config_clamps_capacity() {
+        let config = SlabConfig::new(1);
 
-        assert!(config.slots_per_shard >= 64);
+        assert!(config.slots_per_chunk >= 64);
 
-        let config = SlabConfigBuilder::new().slots_per_shard(usize::MAX).build();
-        assert!(config.slots_per_shard <= 4096);
+        let config = SlabConfig::new(usize::MAX);
+        assert!(config.slots_per_chunk <= 4096);
     }
 
     #[test]
@@ -169,8 +169,8 @@ mod threaded {
 
 #[cfg(any(loom, feature = "loom"))]
 mod loom {
-    use core::mem::ManuallyDrop;
-    use core::task::{RawWaker, RawWakerVTable, Waker};
+    use core::task::Waker;
+    use crate::test_support::ModelWakeCounter;
     use crate::runtime::task::{
         STATE_COMPLETED, STATE_IDLE, STATE_NOTIFIED, STATE_POLLING, STATE_QUEUED,
     };
@@ -304,52 +304,6 @@ mod loom {
         });
     }
 
-    struct ModelWakeCounter {
-        wakes: AtomicUsize,
-    }
-
-    unsafe fn clone_model_waker(ptr: *const ()) -> RawWaker {
-        let arc =
-            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-        let cloned = sync::Arc::clone(&arc);
-        RawWaker::new(
-            sync::Arc::into_raw(cloned).cast::<()>(),
-            &MODEL_WAKER_VTABLE,
-        )
-    }
-
-    unsafe fn wake_model_waker(ptr: *const ()) {
-        let arc = unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) };
-        arc.wakes
-            .fetch_add(1, Ordering::AcqRel);
-    }
-
-    unsafe fn wake_model_waker_by_ref(ptr: *const ()) {
-        let arc =
-            ManuallyDrop::new(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-        arc.wakes
-            .fetch_add(1, Ordering::AcqRel);
-    }
-
-    unsafe fn drop_model_waker(ptr: *const ()) {
-        drop(unsafe { sync::Arc::from_raw(ptr.cast::<ModelWakeCounter>()) });
-    }
-
-    static MODEL_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
-        clone_model_waker,
-        wake_model_waker,
-        wake_model_waker_by_ref,
-        drop_model_waker,
-    );
-
-    fn model_waker(counter: sync::Arc<ModelWakeCounter>) -> Waker {
-        let raw = RawWaker::new(
-            sync::Arc::into_raw(counter).cast::<()>(),
-            &MODEL_WAKER_VTABLE,
-        );
-        unsafe { Waker::from_raw(raw) }
-    }
-
     // Models the exact TaskSlot lost-wakeup protocol with Loom-controlled
     // atomics. wake_join_handle must not return while another thread is between
     // WAKER_UPDATING and WAKER_SET.
@@ -360,7 +314,7 @@ mod loom {
             let counter = sync::Arc::new(ModelWakeCounter {
                 wakes: AtomicUsize::new(0),
             });
-            let waker = model_waker(counter.clone());
+            let waker = Waker::from(counter.clone());
 
             slot.waker_state
                 .store(WAKER_UPDATING, Ordering::Release);
@@ -407,7 +361,7 @@ mod loom {
             });
             let returned_pending =
                 Arc::new(AtomicBool::new(false));
-            let waker = model_waker(counter.clone());
+            let waker = Waker::from(counter.clone());
 
             let waiter_slot = slot.clone();
             let waiter_pending = returned_pending.clone();

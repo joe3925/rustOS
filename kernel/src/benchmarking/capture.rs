@@ -1,14 +1,14 @@
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cmp::min;
+use core::cmp::{min, Reverse};
 use core::f64::EPSILON;
 use core::fmt::Write;
 use core::future::Future;
 use core::hint::black_box;
-use core::mem::{replace, take};
+use core::mem::take;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
@@ -33,7 +33,7 @@ use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::State;
 use crate::scheduling::task::{Task, TaskHandle};
-use crate::structs::bench_archive::{BenchArchive, BenchArchiveRecord, bench_archive_for_path};
+use crate::structs::bench_archive::{BenchArchive, BenchArchiveRecord};
 use crate::structs::stopwatch::Stopwatch;
 use crate::util::{TOTAL_TIME, boot_info};
 use kernel_executor::runtime::runtime::{JoinAll, block_on, spawn_blocking, spawn_detached};
@@ -248,21 +248,13 @@ struct BenchMetricsEvent {
     core_switches: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BenchEventKind {
-    None,
-    Sample,
-    SpanBegin,
-    SpanEnd,
-    Metrics,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 enum BenchEventData {
     #[default]
     None,
     Sample(BenchSampleEvent),
-    Span(BenchSpanEvent),
+    SpanBegin(BenchSpanEvent),
+    SpanEnd(BenchSpanEvent),
     Metrics(BenchMetricsEvent),
 }
 
@@ -271,7 +263,6 @@ struct BenchEvent {
     seq: u64,
     timestamp_ns: u64,
     core_id: u16,
-    kind: BenchEventKind,
     data: BenchEventData,
 }
 
@@ -281,7 +272,7 @@ impl Default for BenchEvent {
             seq: 0,
             timestamp_ns: 0,
             core_id: 0,
-            kind: BenchEventKind::None,
+
             data: BenchEventData::None,
         }
     }
@@ -289,7 +280,7 @@ impl Default for BenchEvent {
 
 impl BenchEvent {
     fn is_empty(&self) -> bool {
-        self.kind == BenchEventKind::None
+        matches!(self.data, BenchEventData::None)
     }
 }
 
@@ -398,7 +389,7 @@ impl BenchRing {
             seq: 0,
             timestamp_ns: ts,
             core_id,
-            kind: BenchEventKind::Sample,
+
             data: BenchEventData::Sample(BenchSampleEvent {
                 rip,
                 task_id,
@@ -562,13 +553,16 @@ impl BenchState {
             return;
         };
 
-        let mut events = ring.lock().drain_events();
+        let mut ring = ring.lock();
+        let mut events = ring.drain_events();
         if events.is_empty() {
             return;
         }
 
         let mut spill = spill.lock();
         spill.append(&mut events);
+        drop(spill);
+        drop(ring);
         if let Some(drops) = self.drops_for_core(core) {
             drops.flush_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -581,27 +575,23 @@ impl BenchState {
     }
 
     fn drain_core_events(&self, core: usize) -> Vec<BenchEvent> {
-        let mut out = if let Some(spill) = self.drained_events.get(core) {
-            let mut spill = spill.lock();
-            let capacity = spill.capacity();
-            replace(&mut *spill, Vec::with_capacity(capacity))
-        } else {
-            Vec::new()
-        };
+        self.drain_core_to_spill(core);
+        self.drained_events.get(core).map(|events| events.lock().clone()).unwrap_or_default()
+    }
 
-        if let Some(ring) = self.rings.get(core) {
-            let mut active = ring.lock().drain_events();
-            if !active.is_empty() {
-                out.append(&mut active);
+    fn commit_export(&self, max_seq: &[u64], to_ns: u64) {
+        for (core, &sequence) in max_seq.iter().enumerate() {
+            if let Some(events) = self.drained_events.get(core) {
+                events.lock().retain(|event| event.seq > sequence || event.timestamp_ns > to_ns);
             }
         }
-
-        out
     }
+
 }
 
 static BENCH_STATE: Once<BenchState> = Once::new();
 static BENCH_READY: AtomicBool = AtomicBool::new(false);
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 static SAMPLE_REFCOUNT: AtomicU32 = AtomicU32::new(0);
 static SPAN_REFCOUNT: AtomicU32 = AtomicU32::new(0);
@@ -742,7 +732,7 @@ fn bench_metrics_event(core_id: usize, timestamp_ns: u64) -> BenchEvent {
         seq: 0,
         timestamp_ns,
         core_id: core_id as u16,
-        kind: BenchEventKind::Metrics,
+
         data: BenchEventData::Metrics(BenchMetricsEvent {
             used_bytes,
             total_bytes: total_usable_bytes(),
@@ -989,6 +979,7 @@ fn bench_log_sample_for_core(
         max_unwind_depth,
         policy,
     );
+    drop(g);
     bench_note_sample_push_outcome(state, core_id, outcome, policy);
 }
 
@@ -1025,6 +1016,7 @@ fn bench_log_sample_for_core_try(
         max_unwind_depth,
         policy,
     );
+    drop(g);
     bench_note_sample_push_outcome(state, core_id, outcome, policy);
 }
 
@@ -1114,8 +1106,8 @@ fn bench_log_span_begin(span_id: u32, tag: &'static str, object_id: u64) {
         seq: 0,
         timestamp_ns: ts,
         core_id: core_id as u16,
-        kind: BenchEventKind::SpanBegin,
-        data: BenchEventData::Span(BenchSpanEvent {
+
+        data: BenchEventData::SpanBegin(BenchSpanEvent {
             span_id,
             tag,
             object_id,
@@ -1138,8 +1130,8 @@ pub fn bench_log_span_end(span_id: u32, tag: &'static str, object_id: u64) {
         seq: 0,
         timestamp_ns: ts,
         core_id: core_id as u16,
-        kind: BenchEventKind::SpanEnd,
-        data: BenchEventData::Span(BenchSpanEvent {
+
+        data: BenchEventData::SpanEnd(BenchSpanEvent {
             span_id,
             tag,
             object_id,
@@ -1160,31 +1152,10 @@ pub struct BenchSpanGuard {
 
 impl BenchSpanGuard {
     pub fn new(tag: &'static str, object_id: u64) -> Self {
-        if !BENCH_ENABLED || !bench_spans_enabled() {
-            return BenchSpanGuard {
-                span_id: 0,
-                tag,
-                object_id,
-                enabled: false,
-            };
-        }
-        if let Some(span_id) = bench_alloc_span_id() {
-            bench_log_span_begin(span_id, tag, object_id);
-            BenchSpanGuard {
-                span_id,
-                tag,
-                object_id,
-                enabled: true,
-            }
-        } else {
-            BenchSpanGuard {
-                span_id: 0,
-                tag,
-                object_id,
-                enabled: false,
-            }
-        }
+        let span_id = bench_span_begin(tag, object_id);
+        Self { tag, object_id, span_id: span_id.unwrap_or(0), enabled: span_id.is_some() }
     }
+
 }
 
 impl Drop for BenchSpanGuard {
@@ -1193,6 +1164,15 @@ impl Drop for BenchSpanGuard {
             bench_log_span_end(self.span_id, self.tag, self.object_id);
         }
     }
+}
+
+pub fn bench_span_begin(tag: &'static str, object_id: u64) -> Option<u32> {
+    if !BENCH_ENABLED || !bench_spans_enabled() {
+        return None;
+    }
+    let span_id = bench_alloc_span_id()?;
+    bench_log_span_begin(span_id, tag, object_id);
+    Some(span_id)
 }
 
 pub fn bench_span_guard(tag: &'static str, object_id: u64) -> BenchSpanGuard {
@@ -1208,11 +1188,11 @@ struct BenchSessionInfo {
     ncores: usize,
 }
 
-static SESSION_REGISTRY: Once<Mutex<BTreeMap<String, BenchSessionInfo>>> = Once::new();
+static SESSION_REGISTRY: Once<async_lock::Mutex<BTreeMap<String, BenchSessionInfo>>> = Once::new();
 static WINDOW_DIR_REGISTRY: Once<Mutex<BTreeMap<String, u32>>> = Once::new();
 
-fn session_registry() -> &'static Mutex<BTreeMap<String, BenchSessionInfo>> {
-    SESSION_REGISTRY.call_once(|| Mutex::new(BTreeMap::new()))
+fn session_registry() -> &'static async_lock::Mutex<BTreeMap<String, BenchSessionInfo>> {
+    SESSION_REGISTRY.call_once(|| async_lock::Mutex::new(BTreeMap::new()))
 }
 
 fn window_dir_registry() -> &'static Mutex<BTreeMap<String, u32>> {
@@ -1252,11 +1232,9 @@ fn parse_session_suffix(entry: &str) -> Option<u32> {
 }
 
 async fn ensure_session_async(root: &str) -> BenchSessionInfo {
-    {
-        let reg = session_registry().lock();
-        if let Some(info) = reg.get(root) {
-            return info.clone();
-        }
+    let mut reg = session_registry().lock().await;
+    if let Some(info) = reg.get(root) {
+        return info.clone();
     }
 
     let root_path = Path::from_string(root);
@@ -1276,7 +1254,7 @@ async fn ensure_session_async(root: &str) -> BenchSessionInfo {
 
     let new_id = max_id.saturating_add(1);
     let archive_path = join_path2(root, &format!("session_{new_id}{BENCH_ARCHIVE_EXTENSION}"));
-    let archive = Arc::new(bench_archive_for_path(archive_path.clone()));
+    let archive = Arc::new(BenchArchive::new(archive_path.clone()));
 
     let ncores = bench_ncores();
 
@@ -1286,68 +1264,17 @@ async fn ensure_session_async(root: &str) -> BenchSessionInfo {
         ncores,
     };
 
-    let mut reg = session_registry().lock();
     reg.insert(root.to_string(), info.clone());
     info
 }
 
-async fn compute_next_window_suffix_async(session_dir: &str, name: &str) -> u32 {
-    let _ = session_dir;
-    let _ = name;
-    0
-}
-async fn allocate_window_name_async(session_dir: &str, name: &str) -> String {
-    let mut key = String::new();
-    key.push_str(session_dir);
-    key.push('|');
-    key.push_str(name);
-
-    let suffix_opt = {
-        let reg = window_dir_registry().lock();
-        reg.get(&key).copied()
-    };
-
-    let mut suffix = match suffix_opt {
-        Some(v) => v,
-        None => compute_next_window_suffix_async(session_dir, name).await,
-    };
-
-    {
-        let mut reg = window_dir_registry().lock();
-        if let Some(registered_suffix) = reg.get(&key).copied() {
-            suffix = registered_suffix;
-        }
-        reg.insert(key, suffix.saturating_add(1));
-    }
-
-    let window_dir = if suffix == 0 {
-        name.to_string()
-    } else {
-        format!("{name}-{suffix}")
-    };
-
-    window_dir
-}
-fn window_path_for_target(
-    session_dir: &str,
-    window_dir: &str,
-    target: usize,
-    ncores: usize,
-) -> String {
-    let window_root = join_path2(session_dir, window_dir);
-    if target == ncores {
-        join_path2(&window_root, "avg")
-    } else {
-        join_path2(&window_root, "core")
-    }
-}
-
-fn window_file_name_for_target(run_id: u32, stream: &str, target: usize, ncores: usize) -> String {
-    if target == ncores {
-        format!("run_{run_id}_{stream}.csv")
-    } else {
-        format!("core-{target}_run_{run_id}_{stream}.csv")
-    }
+fn allocate_window_name(session: &str, name: &str) -> String {
+    let key = format!("{session}|{name}");
+    let mut registry = window_dir_registry().lock();
+    let suffix = registry.entry(key).or_insert(0);
+    let result = if *suffix == 0 { name.to_string() } else { format!("{name}-{suffix}") };
+    *suffix = suffix.saturating_add(1);
+    result
 }
 
 fn archive_component(s: &str) -> String {
@@ -1496,15 +1423,6 @@ struct ExportBundle {
     sample_drops: Vec<BenchDroppedSampleCounterProto>,
 }
 
-#[derive(Clone, Copy)]
-struct SpanRowRec {
-    tag: &'static str,
-    object_id: u64,
-    start_core: u16,
-    start_ts: u64,
-    dur: u64,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct BenchPauseInterval {
     pause_start_ns: u64,
@@ -1565,35 +1483,6 @@ fn make_empty_bundle(ncores: usize) -> ExportBundle {
         mem_rows,
         max_seq_seen: vec![0u64; ncores],
         sample_drops: Vec::new(),
-    }
-}
-
-fn heap_sift_down(heap: &mut [(u64, u16, u64, usize)], mut idx: usize) {
-    let len = heap.len();
-    loop {
-        let left = 2 * idx + 1;
-        let right = 2 * idx + 2;
-        let mut smallest = idx;
-
-        if left < len && heap[left] < heap[smallest] {
-            smallest = left;
-        }
-        if right < len && heap[right] < heap[smallest] {
-            smallest = right;
-        }
-
-        if smallest == idx {
-            break;
-        }
-
-        heap.swap(idx, smallest);
-        idx = smallest;
-    }
-}
-
-fn heap_build(heap: &mut [(u64, u16, u64, usize)]) {
-    for i in (0..(heap.len() / 2)).rev() {
-        heap_sift_down(heap, i);
     }
 }
 
@@ -1758,7 +1647,7 @@ async fn build_exports_for_window(
     run_id: u32,
     start_ns: u64,
     to_ns: u64,
-    last_export_seq: &[u64],
+    _last_export_seq: &[u64],
     ncores: usize,
     open_spans: &mut BTreeMap<u32, (BenchSpanEvent, u64, u16)>,
     pause_intervals: &[BenchPauseInterval],
@@ -1778,39 +1667,13 @@ async fn build_exports_for_window(
     let per_core_enabled = !cfg.disable_per_core;
 
     struct CoreIterator {
-        events: Vec<BenchEvent>,
-        index: usize,
+        events: core::iter::Peekable<alloc::vec::IntoIter<BenchEvent>>,
         core: usize,
-    }
-
-    impl CoreIterator {
-        fn peek(&self) -> Option<&BenchEvent> {
-            self.events.get(self.index)
-        }
-
-        fn pop(&mut self) -> Option<BenchEvent> {
-            if self.index < self.events.len() {
-                let idx = self.index;
-                self.index += 1;
-                Some(take(&mut self.events[idx]))
-            } else {
-                None
-            }
-        }
-
-        fn shrink_consumed(&mut self) {
-            if self.index > 1024 && self.index > self.events.len() / 2 {
-                self.events.drain(0..self.index);
-                self.index = 0;
-                self.events.shrink_to_fit();
-            }
-        }
     }
 
     let mut gather_joins = Vec::with_capacity(ncores);
     for core in 0..ncores {
         let st = state;
-        let last_seq = *last_export_seq.get(core).unwrap_or(&0);
 
         gather_joins.push(spawn_blocking::<KernelExecutorPlatform, _, _>(
             move || -> Vec<BenchEvent> {
@@ -1819,9 +1682,6 @@ async fn build_exports_for_window(
                 let mut out = Vec::new();
                 for ev in events {
                     if ev.is_empty() {
-                        continue;
-                    }
-                    if ev.seq <= last_seq {
                         continue;
                     }
 
@@ -1853,8 +1713,7 @@ async fn build_exports_for_window(
         total_events += events.len();
         if !events.is_empty() {
             iterators.push(CoreIterator {
-                events,
-                index: 0,
+                events: events.into_iter().peekable(),
                 core,
             });
         }
@@ -1884,28 +1743,22 @@ async fn build_exports_for_window(
     }
 
     let k = iterators.len();
-    let mut heap: Vec<(u64, u16, u64, usize)> = Vec::with_capacity(k);
+    let mut heap = BinaryHeap::with_capacity(k);
 
-    for (iter_idx, iter) in iterators.iter().enumerate() {
-        if let Some(ev) = iter.peek() {
-            heap.push((ev.timestamp_ns, ev.core_id, ev.seq, iter_idx));
+    for (iter_idx, iter) in iterators.iter_mut().enumerate() {
+        if let Some(ev) = iter.events.peek() {
+            heap.push(Reverse((ev.timestamp_ns, ev.core_id, ev.seq, iter_idx)));
         }
     }
-    heap_build(&mut heap);
 
     let mut global_idx = 0usize;
-    let shrink_interval = 2048usize;
 
-    while !heap.is_empty() {
-        let (_, _, _, iter_idx) = heap[0];
+    while let Some(Reverse((_, _, _, iter_idx))) = heap.pop() {
 
         let iter = &mut iterators[iter_idx];
         let scan_core = iter.core;
-        let ev = iter.pop().unwrap();
+        let ev = iter.events.next().unwrap();
 
-        if global_idx.is_multiple_of(shrink_interval) {
-            iter.shrink_consumed();
-        }
 
         let chunk_idx = min(global_idx / chunk_size, chunks - 1);
         let bundle = &mut out[chunk_idx];
@@ -1914,69 +1767,35 @@ async fn build_exports_for_window(
             bundle.max_seq_seen[scan_core] = ev.seq;
         }
 
-        match ev.kind {
-            BenchEventKind::Sample if log_samples => {
-                if let BenchEventData::Sample(s) = ev.data {
-                    let sample = sample_proto_from_event(&ev, s, pause_intervals);
-                    if per_core_enabled && scan_core < ncores {
-                        bundle.samples[scan_core].push(sample.clone());
-                    }
-                    bundle.samples[avg].push(sample);
+        match ev.data {
+            BenchEventData::Sample(sample) if log_samples => {
+                let sample = sample_proto_from_event(&ev, sample, pause_intervals);
+                if per_core_enabled && scan_core < ncores {
+                    bundle.samples[scan_core].push(sample.clone());
                 }
+                bundle.samples[avg].push(sample);
             }
-            BenchEventKind::Metrics if want_mem_stream => {
-                if let BenchEventData::Metrics(m) = ev.data {
-                    let ts = logical_event_timestamp_ns(ev.timestamp_ns, pause_intervals);
-                    if per_core_enabled && scan_core < ncores {
-                        write_metrics_row(
-                            &mut bundle.mem_rows[scan_core],
-                            run_id,
-                            ts,
-                            ev.core_id,
-                            &m,
-                        );
-                    }
-                    write_metrics_row(&mut bundle.mem_rows[avg], run_id, ts, ev.core_id, &m);
+            BenchEventData::Metrics(metrics) if want_mem_stream => {
+                let ts = logical_event_timestamp_ns(ev.timestamp_ns, pause_intervals);
+                if per_core_enabled && scan_core < ncores {
+                    write_metrics_row(&mut bundle.mem_rows[scan_core], run_id, ts, ev.core_id, &metrics);
                 }
+                write_metrics_row(&mut bundle.mem_rows[avg], run_id, ts, ev.core_id, &metrics);
             }
-            BenchEventKind::SpanBegin if log_spans => {
-                if let BenchEventData::Span(span) = ev.data {
-                    open_spans.insert(span.span_id, (span, ev.timestamp_ns, ev.core_id));
-                }
+            BenchEventData::SpanBegin(span) if log_spans => {
+                open_spans.insert(span.span_id, (span, ev.timestamp_ns, ev.core_id));
             }
-            BenchEventKind::SpanEnd if log_spans => {
-                if let BenchEventData::Span(span) = ev.data {
-                    if let Some((start_span, start_ts, start_core)) =
-                        open_spans.remove(&span.span_id)
-                    {
-                        let logical_start_ts =
-                            logical_event_timestamp_ns(start_ts, pause_intervals);
-                        let logical_end_ts =
-                            logical_event_timestamp_ns(ev.timestamp_ns, pause_intervals);
-                        let dur = logical_end_ts.saturating_sub(logical_start_ts);
-
-                        write_span_row(
-                            &mut bundle.spans_rows[avg],
-                            run_id,
-                            start_span.tag,
-                            start_span.object_id,
-                            start_core,
-                            logical_start_ts,
-                            dur,
-                        );
-
-                        let start_idx = start_core as usize;
-                        if per_core_enabled && start_idx < ncores {
-                            write_span_row(
-                                &mut bundle.spans_rows[start_idx],
-                                run_id,
-                                start_span.tag,
-                                start_span.object_id,
-                                start_core,
-                                logical_start_ts,
-                                dur,
-                            );
-                        }
+            BenchEventData::SpanEnd(span) if log_spans => {
+                if let Some((start_span, start_ts, start_core)) = open_spans.remove(&span.span_id) {
+                    let start_ts = logical_event_timestamp_ns(start_ts, pause_intervals);
+                    let end_ts = logical_event_timestamp_ns(ev.timestamp_ns, pause_intervals);
+                    let duration = end_ts.saturating_sub(start_ts);
+                    write_span_row(&mut bundle.spans_rows[avg], run_id, start_span.tag,
+                        start_span.object_id, start_core, start_ts, duration);
+                    let start_idx = start_core as usize;
+                    if per_core_enabled && start_idx < ncores {
+                        write_span_row(&mut bundle.spans_rows[start_idx], run_id, start_span.tag,
+                            start_span.object_id, start_core, start_ts, duration);
                     }
                 }
             }
@@ -1985,18 +1804,8 @@ async fn build_exports_for_window(
 
         global_idx += 1;
 
-        if let Some(next_ev) = iterators[iter_idx].peek() {
-            heap[0] = (next_ev.timestamp_ns, next_ev.core_id, next_ev.seq, iter_idx);
-            heap_sift_down(&mut heap, 0);
-        } else {
-            let last = heap.len() - 1;
-            heap.swap(0, last);
-            heap.pop();
-            if !heap.is_empty() {
-                heap_sift_down(&mut heap, 0);
-            }
-
-            iterators[iter_idx].events = Vec::new();
+        if let Some(next_ev) = iterators[iter_idx].events.peek() {
+            heap.push(Reverse((next_ev.timestamp_ns, next_ev.core_id, next_ev.seq, iter_idx)));
         }
     }
 
@@ -2017,6 +1826,8 @@ struct BenchWindowInner {
     ncores: usize,
 
     running: bool,
+    owner_alive: bool,
+    owns_capture: bool,
     start_ns: u64,
     stop_ns: Option<u64>,
 
@@ -2030,8 +1841,6 @@ struct BenchWindowInner {
     perturbed_by_worker: bool,
     pause_intervals: Vec<BenchPauseInterval>,
 
-    spans_header_written: Vec<bool>,
-    mem_header_written: Vec<bool>,
 
     open_spans: BTreeMap<u32, (BenchSpanEvent, u64, u16)>,
 }
@@ -2053,6 +1862,8 @@ impl BenchWindowInner {
             window_dir,
             ncores,
             running: false,
+            owner_alive: true,
+            owns_capture: false,
             start_ns: 0,
             stop_ns: None,
             run_id_counter: 1,
@@ -2063,8 +1874,6 @@ impl BenchWindowInner {
             logical_time_compacted: false,
             perturbed_by_worker: false,
             pause_intervals: Vec::new(),
-            spans_header_written: vec![false; ncores + 1],
-            mem_header_written: vec![false; ncores + 1],
             open_spans: BTreeMap::new(),
         }
     }
@@ -2076,22 +1885,25 @@ impl BenchWindowInner {
         self.logical_time_compacted = false;
         self.perturbed_by_worker = false;
         self.pause_intervals.clear();
-        for v in &mut self.spans_header_written {
-            *v = false;
-        }
-        for v in &mut self.mem_header_written {
-            *v = false;
-        }
         self.open_spans.clear();
     }
 }
-const INIT_UNINIT: u32 = 0;
-const INIT_IN_PROGRESS: u32 = 1;
-const INIT_READY: u32 = 2;
-#[derive(Clone)]
 pub struct BenchWindow {
     inner: Arc<Mutex<BenchWindowInner>>,
-    init_state: Arc<AtomicU32>,
+    init_state: Arc<async_lock::Mutex<bool>>,
+    persist_lock: Arc<async_lock::Mutex<()>>,
+    owner: bool,
+}
+
+impl Clone for BenchWindow {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            init_state: self.init_state.clone(),
+            persist_lock: self.persist_lock.clone(),
+            owner: false,
+        }
+    }
 }
 
 impl BenchWindow {
@@ -2102,7 +1914,9 @@ impl BenchWindow {
                 BenchWindowInner::new(cfg, resolved_cfg, String::new(), None, String::new(), 1);
             return BenchWindow {
                 inner: Arc::new(Mutex::new(inner)),
-                init_state: Arc::new(AtomicU32::new(INIT_READY)),
+                init_state: Arc::new(async_lock::Mutex::new(true)),
+                persist_lock: Arc::new(async_lock::Mutex::new(())),
+                owner: true,
             };
         }
 
@@ -2122,34 +1936,23 @@ impl BenchWindow {
 
         BenchWindow {
             inner: Arc::new(Mutex::new(inner)),
-            init_state: Arc::new(AtomicU32::new(INIT_UNINIT)),
+            init_state: Arc::new(async_lock::Mutex::new(false)),
+            persist_lock: Arc::new(async_lock::Mutex::new(())),
+            owner: true,
         }
     }
     async fn ensure_fs_ready(&self) -> bool {
-        if self.init_state.load(Ordering::Acquire) == INIT_READY {
+        let mut initialized = self.init_state.lock().await;
+        if *initialized {
             return true;
         }
-
-        if self
-            .init_state
-            .compare_exchange(
-                INIT_UNINIT,
-                INIT_IN_PROGRESS,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return false;
-        }
-
         let (folder, name) = {
             let inner = self.inner.lock();
             (inner.cfg.folder.clone(), inner.cfg.name.clone())
         };
 
         let session = ensure_session_async(&folder).await;
-        let window_dir = allocate_window_name_async(&session.archive_path, &name).await;
+        let window_dir = allocate_window_name(&session.archive_path, &name);
 
         {
             let mut inner = self.inner.lock();
@@ -2161,7 +1964,7 @@ impl BenchWindow {
             }
         }
 
-        self.init_state.store(INIT_READY, Ordering::Release);
+        *initialized = true;
         true
     }
 
@@ -2219,9 +2022,9 @@ impl BenchWindow {
 
         ACTIVE_SAMPLING_STOPPED.store(false, Ordering::Release);
     }
-    pub fn start(&self) {
+    pub fn start(&self) -> bool {
         if !BENCH_ENABLED {
-            return;
+            return false;
         }
 
         let auto_persist_secs_opt;
@@ -2230,9 +2033,13 @@ impl BenchWindow {
 
         {
             let mut inner = self.inner.lock();
-            if inner.running {
-                return;
+            if !inner.owner_alive || inner.running || inner.owns_capture {
+                return false;
             }
+            if CAPTURE_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                return false;
+            }
+            inner.owns_capture = true;
 
             resolved_cfg = inner.resolved_cfg;
 
@@ -2298,8 +2105,9 @@ impl BenchWindow {
                 });
             }
         }
+        true
     }
-    pub async fn stop_and_persist(&self) {
+    pub async fn stop_and_persist(&self) -> bool {
         self.stop();
         let this = self.clone();
         this.persist().await
@@ -2334,19 +2142,23 @@ impl BenchWindow {
         BenchSpanGuard::new(tag, object_id)
     }
 
-    pub async fn persist(&self) {
+    pub async fn persist(&self) -> bool {
+        let _persist = self.persist_lock.lock().await;
+        if !self.inner.lock().owns_capture {
+            return false;
+        }
         if !BENCH_ENABLED {
-            return;
+            return false;
         }
         if !self.ensure_fs_ready().await {
-            return;
+            return false;
         }
 
         let session_archive = {
             let inner = self.inner.lock();
             match inner.session_archive.clone() {
                 Some(archive) => archive,
-                None => return,
+                None => return false,
             }
         };
 
@@ -2370,7 +2182,7 @@ impl BenchWindow {
         {
             let inner = self.inner.lock();
             if inner.start_ns == 0 {
-                return;
+                return false;
             }
 
             cfg = inner.cfg.clone();
@@ -2393,7 +2205,7 @@ impl BenchWindow {
         }
 
         if start_ns >= to_ns {
-            return;
+            return false;
         }
 
         let exports_vec = build_exports_for_window(
@@ -2410,7 +2222,7 @@ impl BenchWindow {
         .await;
 
         if exports_vec.is_empty() {
-            return;
+            return false;
         }
 
         let mut records: Vec<BenchArchiveRecord> = Vec::new();
@@ -2602,13 +2414,21 @@ impl BenchWindow {
             bench_now_ns(),
         ));
 
-        if archive_persist.append_records(&records).await.is_err() {
-            return;
+        if let Err(error) = archive_persist.append_records(&records).await {
+            println!("benchmark persist failed: {error}");
+            return false;
+        }
+        if let Some(state) = bench_state_get() {
+            state.commit_export(&merged_max_seq, to_ns);
         }
 
         let mut inner = self.inner.lock();
 
         inner.open_spans = open_spans;
+        if inner.stop_ns.is_some_and(|stop_ns| stop_ns <= to_ns) && inner.owns_capture {
+            inner.owns_capture = false;
+            CAPTURE_ACTIVE.store(false, Ordering::Release);
+        }
         inner.sampling_truncated = sampling_truncated;
         inner.perturbed_by_worker = perturbed_by_worker;
 
@@ -2618,22 +2438,28 @@ impl BenchWindow {
                 inner.last_export_seq[i] = max_seq;
             }
         }
+        true
     }
 }
 
 impl Drop for BenchWindow {
     fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
         if !BENCH_ENABLED {
             return;
         }
 
-        let mut do_flush = false;
+        let do_flush;
+        let release_capture;
         let mut dec_samples = false;
         let mut dec_spans = false;
-        let mut dec_metrics = false;
+        let dec_metrics;
 
         {
             let mut inner = self.inner.lock();
+            inner.owner_alive = false;
             if inner.running {
                 inner.running = false;
                 inner.stop_ns = Some(bench_now_ns());
@@ -2641,79 +2467,43 @@ impl Drop for BenchWindow {
                 inner.perturbed_by_worker |= ACTIVE_PERTURBED_BY_WORKER.load(Ordering::Acquire);
                 dec_samples = inner.cfg.log_samples;
                 dec_spans = inner.cfg.log_spans;
-                do_flush = inner.cfg.end_on_drop;
             }
-            if inner.cfg.log_mem_on_persist {
-                dec_metrics = true;
-            }
-        }
-
-        if do_flush {
-            let this = self.clone();
-            spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
-                block_on::<KernelExecutorPlatform, _>(this.persist());
-            });
+            dec_metrics = inner.cfg.log_mem_on_persist;
+            release_capture = inner.owns_capture;
+            do_flush = release_capture && inner.cfg.end_on_drop;
         }
 
         if dec_samples {
             clear_active_overflow_window(self);
             SAMPLE_REFCOUNT.fetch_sub(1, Ordering::Relaxed);
         }
-
         if dec_spans {
             SPAN_REFCOUNT.fetch_sub(1, Ordering::Relaxed);
         }
-
         if dec_metrics {
             METRICS_REFCOUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        if release_capture {
+            let this = self.clone();
+            spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
+                block_on::<KernelExecutorPlatform, _>(async {
+                    if do_flush {
+                        this.persist().await;
+                    }
+                    let _persist = this.persist_lock.lock().await;
+                    let mut inner = this.inner.lock();
+                    if inner.owns_capture {
+                        inner.owns_capture = false;
+                        CAPTURE_ACTIVE.store(false, Ordering::Release);
+                    }
+                });
+            });
         }
     }
 }
 
 // ===== File IO + heap =====
-
-pub async fn append_named_file(path: &str, file_name: &str, data: &[u8]) -> Result<(), ()> {
-    let dir_path = Path::from_string(path);
-    let _ = File::make_dir(&dir_path).await;
-
-    let file_path = Path::from_string(&format!("{path}\\{file_name}"));
-
-    let mut file = match File::open(&file_path, &[OpenFlags::Create, OpenFlags::WriteThrough]).await
-    {
-        Ok(f) => f,
-        Err(_) => File::open(&file_path, &[OpenFlags::Open, OpenFlags::WriteThrough])
-            .await
-            .map_err(|_| ())?,
-    };
-
-    if file.seek(0, FsSeekWhence::End).await.is_err() {
-        return Err(());
-    }
-
-    file.append(data).await.map_err(|_| ())?;
-    let _ = file.close().await;
-    Ok(())
-}
-
-pub async fn write_named_file(path: &str, file_name: &str, data: &[u8]) -> Result<(), ()> {
-    let dir_path = Path::from_string(path);
-    let _ = File::make_dir(&dir_path).await;
-
-    let file_path = Path::from_string(&format!("{path}\\{file_name}"));
-
-    let mut file = match File::open(&file_path, &[OpenFlags::Create, OpenFlags::WriteThrough]).await
-    {
-        Ok(f) => f,
-        Err(_) => File::open(&file_path, &[OpenFlags::Open, OpenFlags::WriteThrough])
-            .await
-            .map_err(|_| ())?,
-    };
-
-    file.set_len(0).await.map_err(|_| ())?;
-    file.write(data).await.map_err(|_| ())?;
-    let _ = file.close().await;
-    Ok(())
-}
 
 pub fn used_memory() -> usize {
     let capacity = BOOTSTRAP_HEAP_SIZE as usize
@@ -2782,20 +2572,6 @@ fn lin_regress_overhead(bytes: &[u64], ns_per_op: &[u128]) -> Option<(f64, f64)>
     let slope = (n * sum_xy - sum_x * sum_y) / denom;
     let intercept = (sum_y * sum_xx - sum_x * sum_xy) / denom;
     Some((intercept, slope))
-}
-
-#[inline(always)]
-fn disk_bench_now_ns() -> u128 {
-    TOTAL_TIME.get().unwrap().elapsed().as_nanos()
-}
-#[inline(always)]
-fn disk_bench_elapsed_ns(start_ns: u128) -> u128 {
-    TOTAL_TIME
-        .get()
-        .unwrap()
-        .elapsed()
-        .as_nanos()
-        .saturating_sub(start_ns)
 }
 
 fn fill_disk_bench_pattern(buf: &mut [u8]) {
@@ -2894,9 +2670,9 @@ pub async fn bench_c_drive_io_inner(
                 OpenFlags::Create,
                 OpenFlags::ReadWrite,
                 OpenFlags::WriteThrough,
-            ]
+            ][..]
         } else {
-            &[OpenFlags::Create, OpenFlags::ReadWrite]
+            &[OpenFlags::Create, OpenFlags::ReadWrite][..]
         },
     )
     .await

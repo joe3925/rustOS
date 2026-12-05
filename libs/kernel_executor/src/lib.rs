@@ -47,15 +47,4 @@ macro_rules! println {
 }
 
 #[cfg(feature = "executor")]
-#[macro_export]
-macro_rules! spawn_join {
-    ($platform:ty; $future:expr_2021) => {
-        $crate::runtime::runtime::spawn_join_owned::<$platform, _, _>($future)
-    };
-    ($platform:ty; in $domain:expr_2021, $future:expr_2021) => {
-        $crate::runtime::runtime::spawn_join_owned_in_executor_domain::<$platform, _, _>($domain, $future)
-    };
-}
-
-#[cfg(feature = "executor")]
 pub mod worker_pool;

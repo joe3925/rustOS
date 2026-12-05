@@ -44,7 +44,7 @@ mod task_batch;
 
 pub use capture::{
     BENCH_ENABLED, BenchSpanGuard, BenchWindow, bench_c_drive_io_inner, bench_log_span_end,
-    bench_span_guard, bench_submit_interrupt_sample_current_core, bench_submit_rip_sample,
+    bench_span_begin, bench_span_guard, bench_submit_interrupt_sample_current_core, bench_submit_rip_sample,
     bench_submit_rip_sample_current_core, used_memory,
 };
 
@@ -70,4 +70,11 @@ pub fn exit_benchmark_vm(success: bool) -> ! {
     loop {
         halt();
     }
+}
+
+#[cfg(feature = "kernel-bench")]
+fn nearest_rank(sorted: &[u64], percent: usize) -> u64 {
+    assert!(!sorted.is_empty() && (1..=100).contains(&percent));
+    let rank = (sorted.len() as u128 * percent as u128).div_ceil(100) as usize;
+    sorted[rank - 1]
 }

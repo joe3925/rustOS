@@ -149,10 +149,6 @@ fn page_error(size: MappingSize, failure: PageMapFailure) -> PageMapError {
 struct OffsetTableAccess;
 
 impl OffsetTableAccess {
-    fn new() -> Result<Self, PageMapError> {
-        Ok(Self)
-    }
-
     fn map_table(
         &self,
         location: TableAccessLocation<'_, Format, Granule>,
@@ -285,7 +281,7 @@ fn resolve_in_root(
 ) -> Option<ResolvedMapping> {
     let root = root_table(address_space_root).ok()?;
     let input = input_address(root, virtual_address.as_u64()).ok()?;
-    let access = OffsetTableAccess::new().ok()?;
+    let access = OffsetTableAccess;
     let mapper = Mapper::new_offline(root, access, NoTableFrames).ok()?;
     let mapping = mapper.translate(input).ok()??;
     let config = MapperConfig {
@@ -373,7 +369,7 @@ impl PagingPlatform for Aarch64Platform {
             };
 
             let result = {
-                let access = OffsetTableAccess::new()?;
+                let access = OffsetTableAccess;
                 let frames = Aarch64TableFrames {
                     allocator,
                     reclaims: &mut reclaims,
@@ -427,7 +423,7 @@ impl PagingPlatform for Aarch64Platform {
             let root = root_table(address_space_root)?;
             let input = input_address(root, virt.as_u64())?;
             let level = mapping_level(size)?;
-            let access = OffsetTableAccess::new()?;
+            let access = OffsetTableAccess;
             let frames = Aarch64TableFrames {
                 allocator,
                 reclaims: table_reclaims,

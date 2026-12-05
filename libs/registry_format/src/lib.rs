@@ -8,6 +8,8 @@ extern crate alloc;
 
 include!(concat!(env!("OUT_DIR"), "/rustos.registry.rs"));
 
+pub const WAL_VERSION: u32 = 2;
+pub const OWNED_SNAPSHOT_VERSION: u32 = 2;
 pub const FRAME_HEADER_LEN: usize = 20;
 pub const FRAME_CHECKSUM_LEN: usize = 4;
 

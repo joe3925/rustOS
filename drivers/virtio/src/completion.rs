@@ -10,12 +10,9 @@ pub const MAX_COMPLETION_SLOTS: usize = 1024;
 
 const INVALID_INDEX: u16 = u16::MAX;
 
-const PHASE_FREE: u8 = 0;
-const PHASE_ALLOCATED: u8 = 1;
-const PHASE_WAITING: u8 = 2;
-const PHASE_COMPLETE: u8 = 3;
-const PHASE_CANCELED: u8 = 4;
-const PHASE_ABANDONED: u8 = 5;
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Phase { Free, Allocated, Waiting, Complete, Canceled, Abandoned }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionError {
@@ -52,7 +49,7 @@ impl CompletionHeadSlot {
 
 struct CompletionCellState {
     generation: u32,
-    phase: u8,
+    phase: Phase,
     status: u8,
     waker: Option<Waker>,
 }
@@ -61,7 +58,7 @@ impl CompletionCellState {
     pub const fn new() -> Self {
         Self {
             generation: 0,
-            phase: PHASE_FREE,
+            phase: Phase::Free,
             status: 0xFF,
             waker: None,
         }
@@ -85,13 +82,13 @@ impl CompletionCell {
 
     fn prepare_allocated(&self) -> u32 {
         let mut state = self.state.lock();
-        if unlikely(state.phase != PHASE_FREE) {
+        if unlikely(state.phase != Phase::Free) {
             cold_path();
             panic!("virtio: allocated completion cell was not free");
         }
 
         state.generation = state.generation.wrapping_add(1).max(1);
-        state.phase = PHASE_ALLOCATED;
+        state.phase = Phase::Allocated;
         state.status = 0xFF;
         state.waker = None;
         self.ready.store(false, Ordering::Release);
@@ -183,11 +180,11 @@ impl CompletionTable {
 
         {
             let mut state = self.cells[token.cell_idx as usize].state.lock();
-            if unlikely(state.generation != token.generation || state.phase != PHASE_ALLOCATED) {
+            if unlikely(state.generation != token.generation || state.phase != Phase::Allocated) {
                 cold_path();
                 panic!("virtio: completion token was not attachable");
             }
-            state.phase = PHASE_WAITING;
+            state.phase = Phase::Waiting;
         }
 
         self.heads[head as usize].put(token.cell_idx);
@@ -204,84 +201,45 @@ impl CompletionTable {
             return false;
         };
 
-        self.complete_cell(cell_idx, status);
+        self.finish_cell(cell_idx, Ok(status));
         true
     }
 
     pub fn cancel_all(&self) {
         for head in 0..self.len {
             if let Some(cell_idx) = self.heads[head].take() {
-                self.cancel_cell(cell_idx);
+                self.finish_cell(cell_idx, Err(CompletionError::Canceled));
             }
         }
     }
 
-    fn complete_cell(&self, cell_idx: u16, status: u8) {
+    fn finish_cell(&self, cell_idx: u16, result: Result<u8, CompletionError>) {
         let mut wake = None;
         let mut should_free = false;
-
         {
             let cell = &self.cells[cell_idx as usize];
             let mut state = cell.state.lock();
             match state.phase {
-                PHASE_WAITING => {
-                    state.status = status;
-                    state.phase = PHASE_COMPLETE;
+                Phase::Waiting => {
+                    match result {
+                        Ok(status) => { state.status = status; state.phase = Phase::Complete; }
+                        Err(_) => state.phase = Phase::Canceled,
+                    }
                     cell.ready.store(true, Ordering::Release);
                     wake = state.waker.take();
                 }
-                PHASE_ABANDONED => {
-                    cold_path();
+                Phase::Abandoned => {
                     state.status = 0xFF;
-                    state.phase = PHASE_FREE;
+                    state.phase = Phase::Free;
                     state.waker = None;
                     should_free = true;
                 }
-                _ => {
-                    cold_path();
-                    panic!("virtio: completion cell finished in invalid state");
-                }
-            }
-        }
-
-        if unlikely(should_free) {
-            self.push_free(cell_idx);
-        }
-        if let Some(waker) = wake {
-            waker.wake();
-        }
-    }
-
-    fn cancel_cell(&self, cell_idx: u16) {
-        let mut wake = None;
-        let mut should_free = false;
-
-        {
-            let cell = &self.cells[cell_idx as usize];
-            let mut state = cell.state.lock();
-            match state.phase {
-                PHASE_WAITING => {
-                    state.phase = PHASE_CANCELED;
-                    cell.ready.store(true, Ordering::Release);
-                    wake = state.waker.take();
-                }
-                PHASE_ABANDONED => {
-                    cold_path();
-                    state.phase = PHASE_FREE;
-                    state.waker = None;
-                    should_free = true;
-                }
-                PHASE_COMPLETE | PHASE_CANCELED => {}
+                _ if result.is_ok() => panic!("virtio: completion cell finished in invalid state"),
                 _ => {}
             }
         }
-
-        if unlikely(should_free) {
-            self.push_free(cell_idx);
-        }
-        if let Some(waker) = wake {
-            waker.wake();
-        }
+        if should_free { self.push_free(cell_idx); }
+        if let Some(waker) = wake { waker.wake(); }
     }
 
     fn poll_token(
@@ -301,19 +259,13 @@ impl CompletionTable {
             }
 
             match state.phase {
-                PHASE_COMPLETE => {
-                    ready = Some(Ok(state.status));
+                Phase::Complete | Phase::Canceled => {
+                    ready = Some(if state.phase == Phase::Complete { Ok(state.status) } else { Err(CompletionError::Canceled) });
                     state.status = 0xFF;
-                    state.phase = PHASE_FREE;
+                    state.phase = Phase::Free;
                     state.waker = None;
                 }
-                PHASE_CANCELED => {
-                    ready = Some(Err(CompletionError::Canceled));
-                    state.status = 0xFF;
-                    state.phase = PHASE_FREE;
-                    state.waker = None;
-                }
-                PHASE_WAITING => {
+                Phase::Waiting => {
                     let replace = match state.waker.as_ref() {
                         Some(existing) => !existing.will_wake(cx.waker()),
                         None => true,
@@ -322,7 +274,7 @@ impl CompletionTable {
                         state.waker = Some(cx.waker().clone());
                     }
                 }
-                PHASE_ALLOCATED => {}
+                Phase::Allocated => {}
                 _ => {
                     cold_path();
                     return Poll::Ready(Err(CompletionError::Canceled));
@@ -350,14 +302,14 @@ impl CompletionTable {
             }
 
             match state.phase {
-                PHASE_ALLOCATED | PHASE_COMPLETE | PHASE_CANCELED => {
+                Phase::Allocated | Phase::Complete | Phase::Canceled => {
                     state.status = 0xFF;
-                    state.phase = PHASE_FREE;
+                    state.phase = Phase::Free;
                     state.waker = None;
                     should_free = true;
                 }
-                PHASE_WAITING => {
-                    state.phase = PHASE_ABANDONED;
+                Phase::Waiting => {
+                    state.phase = Phase::Abandoned;
                     state.waker = None;
                 }
                 _ => {}

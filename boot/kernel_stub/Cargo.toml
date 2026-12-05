@@ -23,7 +23,7 @@ x86_64 = { version = "=0.15.2", default-features = false, features = [
 ] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
-bootloader-api = { git = "https://github.com/joe3925/aarch64-bootloader.git" }
+bootloader-api = { git = "https://github.com/joe3925/aarch64-bootloader.git", rev = "86182075f029eed02a66387999121a7d5c8ee922" }
 aarch64-vmsa = { git = "https://github.com/joe3925/aarch64-vmsa.git" }
 
 [build-dependencies]

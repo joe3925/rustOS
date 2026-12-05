@@ -124,8 +124,16 @@ impl AccessPolicy for CapabilityAccessPolicy {
 
 pub trait ObjectBehavior: Send + Sync {
     fn class(&self) -> ObjectTag;
-    fn supported_interfaces(&self) -> InterfaceMask;
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask>;
+    fn supported_interfaces(&self) -> InterfaceMask {
+        standard_interfaces(self.class())
+    }
+
+    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
+        match self.class() {
+            ObjectTag::Directory | ObjectTag::Symlink => None,
+            class => Some(interface_for_operation(class, operation)),
+        }
+    }
 
     fn query(
         &self,

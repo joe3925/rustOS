@@ -57,12 +57,6 @@ pub(super) fn page_error(
 
 pub(super) struct X86TableAccess;
 
-impl X86TableAccess {
-    pub(super) fn new(_: AddressSpaceRoot) -> Result<Self, PageMapError> {
-        Ok(Self)
-    }
-}
-
 unsafe impl TableAccess<Amd64, Granule4KiB> for X86TableAccess {
     type Error = PageMapError;
 

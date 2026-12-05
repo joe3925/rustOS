@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import codecs
 import os
 import shlex
 import socket
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 
 META_PREFIX = b"\x1eRUSTOS_META "
@@ -77,33 +78,6 @@ class _PendingModule:
         self.sections: List[_Section] = []
 
 
-class _LoadedModule:
-    __slots__ = (
-        "id",
-        "name",
-        "abs_path",
-        "preferred",
-        "loaded",
-        "sections",
-    )
-
-    def __init__(
-        self,
-        module_id: int,
-        name: str,
-        abs_path: str,
-        preferred: int,
-        loaded: int,
-        sections: List[_Section],
-    ) -> None:
-        self.id = module_id
-        self.name = name
-        self.abs_path = abs_path
-        self.preferred = preferred
-        self.loaded = loaded
-        self.sections = sections
-
-
 class _MetaProtocol:
     ACK_PREFIX = "RUSTOS_META_HELLO_ACK"
 
@@ -119,10 +93,7 @@ class _MetaProtocol:
             .replace("\\", "/")
         )
 
-        self._loaded: Dict[
-            Tuple[str, int],
-            _LoadedModule,
-        ] = {}
+        self._loaded: Set[Tuple[str, int]] = set()
 
         self._pending: Dict[
             int,
@@ -380,25 +351,14 @@ class _MetaProtocol:
 
             return
 
-        module = _LoadedModule(
-            pending.id,
-            pending.name,
-            abs_path,
-            pending.preferred,
-            pending.loaded,
-            pending.sections,
-        )
-
-        if not self._synchronize_and_load(
-            module
-        ):
+        pending.path = abs_path
+        if not self._synchronize_and_load(pending):
             return
-
-        self._loaded[key] = module
+        self._loaded.add(key)
 
     def _synchronize_and_load(
         self,
-        module: _LoadedModule,
+        module: _PendingModule,
     ) -> bool:
         try:
             import lldb
@@ -523,7 +483,7 @@ class _MetaProtocol:
 
     def _load_module_in_lldb(
         self,
-        module: _LoadedModule,
+        module: _PendingModule,
     ) -> bool:
         try:
             import lldb
@@ -543,7 +503,7 @@ class _MetaProtocol:
 
             module_spec = lldb.SBModuleSpec()
             module_spec.SetFileSpec(
-                lldb.SBFileSpec(module.abs_path)
+                lldb.SBFileSpec(module.path)
             )
 
             lldb_module = target.AddModule(
@@ -554,7 +514,7 @@ class _MetaProtocol:
                 self._print(
                     "[rustos-meta] ERROR: "
                     "LLDB rejected module "
-                    f"'{module.abs_path}'"
+                    f"'{module.path}'"
                 )
                 return False
 
@@ -730,6 +690,7 @@ class _SerialConnection:
         self._mux_lock = threading.Lock()
 
         self._buf = bytearray()
+        self._console_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         self._meta: Optional[
             _MetaProtocol
@@ -750,6 +711,8 @@ class _SerialConnection:
             )
 
             self._sock = sock
+            self._console_decoder.reset()
+            self._stop.clear()
 
         except OSError as exc:
             _write_codelldb_console(
@@ -892,27 +855,20 @@ class _SerialConnection:
                 return
 
     def _reader_loop(self) -> None:
-        while not self._stop.is_set():
-            sock = self._sock
-
-            if sock is None:
-                return
-
-            try:
-                chunk = sock.recv(
-                    4096
-                )
-
-            except OSError:
-                return
-
-            if not chunk:
-                self._flush_console()
-                return
-
-            self._consume(
-                chunk
-            )
+        try:
+            while not self._stop.is_set():
+                sock = self._sock
+                if sock is None:
+                    return
+                try:
+                    chunk = sock.recv(4096)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                self._consume(chunk)
+        finally:
+            self._flush_console()
 
     def _consume(
         self,
@@ -1003,13 +959,9 @@ class _SerialConnection:
             protocol = self._meta
 
         for data in console_chunks:
-            _write_codelldb_console(
-                self._debugger,
-                data.decode(
-                    "utf-8",
-                    errors="replace",
-                ),
-            )
+            text = self._console_decoder.decode(data, final=False)
+            if text:
+                _write_codelldb_console(self._debugger, text)
 
         if protocol is not None:
             for line in metadata_lines:
@@ -1048,14 +1000,9 @@ class _SerialConnection:
 
             self._buf.clear()
 
-        if remaining:
-            _write_codelldb_console(
-                self._debugger,
-                remaining.decode(
-                    "utf-8",
-                    errors="replace",
-                ),
-            )
+        text = self._console_decoder.decode(remaining, final=True)
+        if text:
+            _write_codelldb_console(self._debugger, text)
 
 
 _active_protocol: Optional[

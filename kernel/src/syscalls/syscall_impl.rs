@@ -8,7 +8,7 @@ use core::mem::size_of;
 use core::ptr::{copy_nonoverlapping, read_unaligned, write_unaligned};
 use crate::{format, print};
 use crate::executable::program::{
-    HandleTable, Message, MessageId, MessageQueue, PROGRAM_MANAGER, ProgramHandle, RoutingAction,
+    HandleTable, MessageId, MessageQueue, PROGRAM_MANAGER, ProgramHandle, RoutingAction, UserMessage,
     RoutingRule, UserHandle,
 };
 use crate::memory::io_buffer::{MappedIoBufferBacking, UserBufferAccess};
@@ -98,23 +98,6 @@ fn ensure_thread_object(pid: u64, th: &TaskHandle) -> Arc<Object> {
     obj
 }
 
-fn print_wrapper(message_ptr: String) {
-    let message = &*message_ptr;
-    print!("{}", message);
-}
-fn u64_to_str_ptr(value: *const u8) -> Option<String> {
-    if value.is_null() {
-        return None;
-    }
-    let mut len = 0;
-    unsafe {
-        while *value.add(len) != 0 {
-            len += 1;
-        }
-        let slice = from_raw_parts(value, len);
-        String::from_utf8(Vec::from(slice)).ok()
-    }
-}
 #[inline]
 fn resolve_with_working_dir(caller: &ProgramHandle, raw: &str) -> Path {
     let base = caller.read().working_dir.clone();
@@ -128,12 +111,12 @@ fn is_user_addr(addr: u64) -> bool {
 pub fn user_ptr_ok<T>(ptr: *const T, bytes: usize) -> bool {
     let a = ptr as u64;
     is_user_addr(a)
-        && a.checked_add(bytes as u64)
-            .is_some_and(|end| is_user_addr(end - 1))
+        && ptr.is_aligned()
+        && (bytes == 0 || a.checked_add(bytes as u64 - 1).is_some_and(is_user_addr))
 }
 #[inline(always)]
 fn user_ptr<T>(ptr: *const T) -> bool {
-    is_user_addr(ptr as u64)
+    user_ptr_ok(ptr, size_of::<T>())
 }
 
 const ERR_FLAG: u64 = 1u64 << 63;
@@ -143,7 +126,7 @@ pub fn is_err(v: u64) -> bool {
 }
 #[inline]
 pub fn err_class(v: u64) -> u16 {
-    ((v >> 48) & 0xFFFF) as u16
+    ((v >> 48) & 0x7FFF) as u16
 }
 #[inline]
 pub fn err_code(v: u64) -> u16 {
@@ -214,7 +197,8 @@ pub enum RouteErr {
 
 #[repr(C)]
 pub struct UserRoutingRule {
-    pub msg_id: MessageId,
+    pub msg_kind: u32,
+    pub msg_value: u32,
     pub from_pid: u64,
     pub action_type: u32,
     pub queue_handle: UserHandle,
@@ -743,7 +727,7 @@ fn build_kernel_io_op(
         IoOpcode::MessageSendAwait => {
             let length = usize::try_from(op.length)
                 .map_err(|_| make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0))?;
-            if length < size_of::<Message>() {
+            if length < size_of::<UserMessage>() {
                 return Err(make_err(
                     ErrClass::Common,
                     CommonErr::BufferTooSmall as u16,
@@ -826,6 +810,12 @@ fn map_cq_error(err: CompletionQueueError) -> u64 {
         CompletionQueueError::DomainUnavailable => {
             make_err(ErrClass::Common, CommonErr::InvalidHandle as u16, 3)
         }
+        CompletionQueueError::InterruptContext => {
+            make_err(ErrClass::Common, CommonErr::InvalidHandle as u16, 4)
+        }
+        CompletionQueueError::AllocationFailed | CompletionQueueError::TaskTableFull => {
+            make_err(ErrClass::Common, CommonErr::BufferTooSmall as u16, 1)
+        }
     }
 }
 
@@ -837,7 +827,7 @@ pub(crate) fn sys_print(ptr: *const u8) -> u64 {
     let c_str = unsafe { CStr::from_ptr(ptr.cast()) };
 
     if let Ok(s) = c_str.to_str() {
-        print_wrapper(s.to_string());
+        print!("{}", s);
         0
     } else {
         make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 1)
@@ -1353,11 +1343,14 @@ pub(crate) fn sys_get_thread() -> UserHandle {
     caller.read().create_user_handle_for_object(obj)
 }
 
-pub(crate) fn sys_mq_request(target: UserHandle, message_ptr: *mut Message) -> u64 {
+pub(crate) fn sys_mq_request(target: UserHandle, message_ptr: *const UserMessage) -> u64 {
     if message_ptr.is_null() || !user_ptr(message_ptr) {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0);
     }
-    let msg = unsafe { &mut *message_ptr };
+    let Some(mut msg) = (unsafe { message_ptr.read() }).decode() else {
+        return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 1);
+    };
+    msg.delivery = None;
 
     let sender_pid = scheduler()
         .get_current_task(current_cpu_id())
@@ -1402,7 +1395,10 @@ pub(crate) fn sys_rule_add(rule_ptr: *const UserRoutingRule) -> u64 {
     if rule_ptr.is_null() || !user_ptr(rule_ptr) {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0);
     }
-    let rule_u = unsafe { &*rule_ptr };
+    let rule_u = unsafe { rule_ptr.read() };
+    let Some(msg_id) = MessageId::from_wire(rule_u.msg_kind, rule_u.msg_value) else {
+        return make_err(ErrClass::Route, RouteErr::InvalidPtr as u16, 1);
+    };
 
     let caller_pid = scheduler()
         .get_current_task(current_cpu_id())
@@ -1421,25 +1417,9 @@ pub(crate) fn sys_rule_add(rule_ptr: *const UserRoutingRule) -> u64 {
         }
     };
 
-    let krule = match rule_u.action_type {
-        0 => RoutingRule {
-            msg_id: rule_u.msg_id,
-            from_pid: if rule_u.from_pid == 0 {
-                None
-            } else {
-                Some(rule_u.from_pid)
-            },
-            action: RoutingAction::Block,
-        },
-        1 => RoutingRule {
-            msg_id: rule_u.msg_id,
-            from_pid: if rule_u.from_pid == 0 {
-                None
-            } else {
-                Some(rule_u.from_pid)
-            },
-            action: RoutingAction::Allow,
-        },
+    let action = match rule_u.action_type {
+        0 => RoutingAction::Block,
+        1 => RoutingAction::Allow,
         2 => {
             let obj = match caller.read().resolve_handle(rule_u.queue_handle) {
                 Some(o) => o,
@@ -1449,15 +1429,7 @@ pub(crate) fn sys_rule_add(rule_ptr: *const UserRoutingRule) -> u64 {
                 ObjectPayload::Queue(q) => q.clone(),
                 _ => return make_err(ErrClass::Route, RouteErr::UnsupportedTargetType as u16, 0),
             };
-            RoutingRule {
-                msg_id: rule_u.msg_id,
-                from_pid: if rule_u.from_pid == 0 {
-                    None
-                } else {
-                    Some(rule_u.from_pid)
-                },
-                action: RoutingAction::Reroute(qh),
-            }
+            RoutingAction::Reroute(qh)
         }
         3 => {
             let qh_opt = if rule_u.queue_handle != 0 {
@@ -1496,17 +1468,15 @@ pub(crate) fn sys_rule_add(rule_ptr: *const UserRoutingRule) -> u64 {
                 }
             };
 
-            RoutingRule {
-                msg_id: rule_u.msg_id,
-                from_pid: if rule_u.from_pid == 0 {
-                    None
-                } else {
-                    Some(rule_u.from_pid)
-                },
-                action: RoutingAction::Callback(th, qh_opt),
-            }
+            RoutingAction::Callback(th, qh_opt)
         }
         _ => return make_err(ErrClass::Route, RouteErr::InvalidPtr as u16, 1),
+    };
+
+    let krule = RoutingRule {
+        msg_id,
+        from_pid: (rule_u.from_pid != 0).then_some(rule_u.from_pid),
+        action,
     };
 
     caller.write().add_routing_rule(krule);
@@ -1517,7 +1487,10 @@ pub(crate) fn sys_rule_clear(rule_ptr: *const UserRoutingRule) -> u64 {
     if rule_ptr.is_null() || !user_ptr(rule_ptr) {
         return make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0);
     }
-    let rule_u = unsafe { &*rule_ptr };
+    let rule_u = unsafe { rule_ptr.read() };
+    let Some(msg_id) = MessageId::from_wire(rule_u.msg_kind, rule_u.msg_value) else {
+        return make_err(ErrClass::Route, RouteErr::InvalidPtr as u16, 1);
+    };
 
     let caller_pid = scheduler()
         .get_current_task(current_cpu_id())
@@ -1537,7 +1510,7 @@ pub(crate) fn sys_rule_clear(rule_ptr: *const UserRoutingRule) -> u64 {
     };
 
     caller.write().clear_routing_rule(
-        rule_u.msg_id,
+        msg_id,
         if rule_u.from_pid == 0 {
             None
         } else {
@@ -1575,12 +1548,16 @@ pub(crate) fn sys_create_mq() -> UserHandle {
     };
 
     let dir = alloc::format!("\\Process\\{}\\Resources\\Queues", caller_pid);
-    let _ = OBJECT_MANAGER.mkdirp(dir.clone());
+    if OBJECT_MANAGER.mkdirp(dir.clone()).is_err() {
+        return 0;
+    }
 
     let name = guid_to_string(&generate_guid());
     let qh: TaskQueueRef = Arc::new(MessageQueue::new());
     let obj = Object::with_name(ObjectTag::Queue, name.clone(), ObjectPayload::Queue(qh));
-    let _ = OBJECT_MANAGER.link(alloc::format!("{}\\{}", dir, name), &obj);
+    if OBJECT_MANAGER.link(alloc::format!("{}\\{}", dir, name), &obj).is_err() {
+        return 0;
+    }
     prog.read().create_user_handle_for_object(obj)
 }
 
@@ -1645,23 +1622,6 @@ pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> u64 {
     va.as_u64()
 }
 
-fn object_tag_from_raw(raw: u32) -> Option<ObjectTag> {
-    match raw {
-        0 => Some(ObjectTag::Directory),
-        1 => Some(ObjectTag::Symlink),
-        2 => Some(ObjectTag::Generic),
-        3 => Some(ObjectTag::Program),
-        4 => Some(ObjectTag::Thread),
-        5 => Some(ObjectTag::Queue),
-        6 => Some(ObjectTag::CompletionQueue),
-        7 => Some(ObjectTag::File),
-        8 => Some(ObjectTag::Module),
-        9 => Some(ObjectTag::Device),
-        10 => Some(ObjectTag::IoBufferBacking),
-        11 => Some(ObjectTag::ExecutorDomain),
-        _ => None,
-    }
-}
 
 pub(crate) fn sys_object_acquire(
     path_ptr: u64,
@@ -1709,7 +1669,7 @@ pub(crate) fn sys_object_acquire(
             }
         }
     };
-    let Some(tag) = object_tag_from_raw(expected_tag) else {
+    let Ok(tag) = ObjectTag::try_from(expected_tag) else {
         return make_err(
             ErrClass::Common,
             CommonErr::InvalidHandle as u16,

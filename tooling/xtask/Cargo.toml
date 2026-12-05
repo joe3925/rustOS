@@ -13,3 +13,4 @@ fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc
 fscommon = "0.1.1"
 gpt = "3"
 rustos_boot_image = { path = "../../boot/os" }
+kernel_abi = { path = "../../libs/kernel_abi" }

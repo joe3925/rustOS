@@ -1,8 +1,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::{ManuallyDrop, forget};
-use core::ptr::{addr_of, drop_in_place, read};
+use core::mem::forget;
 use crate::arch::VirtAddr;
 use crate::fs::Path;
 use crate::sparse_range_radix::{SparseRangeRadix, SparseRangeRadixError};
@@ -42,11 +41,9 @@ pub struct RangeManager {
 
 impl RangeManager {
     pub fn new(start: u64, end: u64, granularity: u64) -> Self {
-        let units = if granularity == 0 || end <= start {
-            1
-        } else {
-            ((end - start) / granularity).max(1)
-        };
+        assert!(granularity.is_power_of_two() && end > start, "invalid virtual range geometry");
+        let units = (end - start) / granularity;
+        assert!(units != 0, "virtual range is smaller than its granularity");
         Self {
             ranges: SparseRangeRadix::try_new(units).expect("failed to create sparse range radix"),
             start,
@@ -223,14 +220,14 @@ impl RangeReservation {
     }
     /// # Saftey:
     /// Using this method is safe iff the callers knows that there is no other KernelMapping that overlaps and knows that the created mapping repersents a valid mapping.
-    pub fn into_allocated_mapping(self, offset: u64, size: u64) -> Result<KernelMapping, Self> {
+    pub unsafe fn into_allocated_mapping(self, offset: u64, size: u64) -> Result<KernelMapping, Self> {
         KernelMapping::new(self, offset, size, true)
     }
 
     /// # Saftey:
     /// Using this method is safe iff the caller knows that there is no other KernelMapping that overlaps and knows that the created mapping repersents a valid mapping.
     /// The caller of this method must also own the physical frames backing the mapping.
-    pub fn into_borrowed_mapping(self, offset: u64, size: u64) -> Result<KernelMapping, Self> {
+    pub unsafe fn into_borrowed_mapping(self, offset: u64, size: u64) -> Result<KernelMapping, Self> {
         KernelMapping::new(self, offset, size, false)
     }
 }
@@ -314,11 +311,9 @@ impl KernelMapping {
     }
 
     pub fn into_reservation(self) -> RangeReservation {
-        let this = ManuallyDrop::new(self);
-        unsafe {
-            drop_in_place(addr_of!(this.mapped).cast_mut());
-            read(addr_of!(this.reservation))
-        }
+        let Self { mapped, reservation } = self;
+        drop(mapped);
+        reservation
     }
 }
 

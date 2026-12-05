@@ -8,7 +8,6 @@ use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, SlabCacheEntry, wit
 use crate::sync::spin_loop;
 use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-pub const DEFAULT_SLAB_SHARDS: usize = 8;
 pub(crate) const SLAB_GENERATION_BITS: u32 = 29;
 pub(crate) const SLAB_GENERATION_MASK: u32 = (1 << SLAB_GENERATION_BITS) - 1;
 // Keep the eagerly allocated per-shard chunk table bounded while allowing the
@@ -28,7 +27,7 @@ struct StableSlot<T> {
 }
 
 unsafe impl<T: Send> Send for StableSlot<T> {}
-unsafe impl<T: Send> Sync for StableSlot<T> {}
+unsafe impl<T: Send + Sync> Sync for StableSlot<T> {}
 
 impl<T> StableSlot<T> {
     fn new(value: T) -> Self {
@@ -81,7 +80,7 @@ struct SlabShard<T> {
 }
 
 unsafe impl<T: Send> Send for SlabShard<T> {}
-unsafe impl<T: Send> Sync for SlabShard<T> {}
+unsafe impl<T: Send + Sync> Sync for SlabShard<T> {}
 
 impl<T> SlabShard<T> {
     fn new(slots_per_chunk: usize, max_chunks: usize, init: fn() -> T) -> Self {
@@ -137,123 +136,127 @@ impl<T> SlabShard<T> {
     }
 
     fn try_reserve(&self, shard: u8) -> Option<SlabHandle> {
-        let published = self.published_chunks.load(Ordering::Acquire);
-        let words_per_chunk = self.slots_per_chunk.div_ceil(64);
-        let total_words = published * words_per_chunk;
-        if total_words == 0 {
-            return None;
-        }
-        let hint = self.alloc_hint.load(Ordering::Relaxed);
-        for offset in 0..total_words {
-            let global_word = (hint / 64 + offset) % total_words;
-            let chunk_index = global_word / words_per_chunk;
-            let local_word = global_word % words_per_chunk;
-            let chunk_ptr = self.chunks[chunk_index].load(Ordering::Acquire);
-            if chunk_ptr.is_null() {
-                continue;
+        loop {
+            let published = self.published_chunks.load(Ordering::Acquire);
+            let words_per_chunk = self.slots_per_chunk.div_ceil(64);
+            let total_words = published * words_per_chunk;
+            if total_words == 0 {
+                return None;
             }
-            let chunk = unsafe { &*chunk_ptr };
-            let word = &chunk.free_bitmap[local_word];
-            loop {
-                let bits = word.load(Ordering::Relaxed);
-                if bits == 0 {
-                    break;
-                }
-                let bit = bits.trailing_zeros() as usize;
-                let local_in_chunk = local_word * 64 + bit;
-                if local_in_chunk >= self.slots_per_chunk {
-                    break;
-                }
-                if word
-                    .compare_exchange_weak(
-                        bits,
-                        bits & !(1u64 << bit),
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    )
-                    .is_err()
-                {
-                    spin_loop();
+            let hint = self.alloc_hint.load(Ordering::Relaxed);
+            for offset in 0..total_words {
+                let global_word = (hint / 64 + offset) % total_words;
+                let chunk_index = global_word / words_per_chunk;
+                let local_word = global_word % words_per_chunk;
+                let chunk_ptr = self.chunks[chunk_index].load(Ordering::Acquire);
+                if chunk_ptr.is_null() {
                     continue;
                 }
-                let index = chunk_index * self.slots_per_chunk + local_in_chunk;
-                let slot = &chunk.slots[local_in_chunk];
-                let generation = ((slot.state.load(Ordering::Relaxed) >> 1) + 1) & SLAB_GENERATION_MASK;
-                slot.state.store((generation << 1) | 1, Ordering::Release);
-                self.alloc_hint.store(index + 1, Ordering::Relaxed);
-                return Some(SlabHandle {
-                    shard,
-                    local_index: index as u32,
-                    generation,
-                });
+                let chunk = unsafe { &*chunk_ptr };
+                let word = &chunk.free_bitmap[local_word];
+                loop {
+                    let bits = word.load(Ordering::Relaxed);
+                    if bits == 0 {
+                        break;
+                    }
+                    let bit = bits.trailing_zeros() as usize;
+                    let local_in_chunk = local_word * 64 + bit;
+                    if local_in_chunk >= self.slots_per_chunk {
+                        break;
+                    }
+                    if word
+                        .compare_exchange_weak(
+                            bits,
+                            bits & !(1u64 << bit),
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
+                        spin_loop();
+                        continue;
+                    }
+                    let index = chunk_index * self.slots_per_chunk + local_in_chunk;
+                    let slot = &chunk.slots[local_in_chunk];
+                    let generation = ((slot.state.load(Ordering::Relaxed) >> 1) + 1) & SLAB_GENERATION_MASK;
+                    slot.state.store((generation << 1) | 1, Ordering::Release);
+                    self.alloc_hint.store(index + 1, Ordering::Relaxed);
+                    return Some(SlabHandle {
+                        shard,
+                        local_index: index as u32,
+                        generation,
+                    });
+                }
+            }
+            if !self.grow_chunk() {
+                return None;
             }
         }
-        self.grow_chunk().then(|| self.try_reserve(shard)).flatten()
     }
 
     #[inline(never)]
     fn reserve_batch(&self, shard: u8, entries: &mut [SlabCacheEntry]) -> usize {
-        let published = self.published_chunks.load(Ordering::Acquire);
-        let words_per_chunk = self.slots_per_chunk.div_ceil(64);
-        let total_words = published * words_per_chunk;
-        let hint = self.alloc_hint.load(Ordering::Relaxed);
-        for offset in 0..total_words {
-            let global_word = (hint / 64 + offset) % total_words;
-            let chunk_index = global_word / words_per_chunk;
-            let local_word = global_word % words_per_chunk;
-            let chunk_ptr = self.chunks[chunk_index].load(Ordering::Acquire);
-            if chunk_ptr.is_null() {
-                continue;
-            }
-            let chunk = unsafe { &*chunk_ptr };
-            let word = &chunk.free_bitmap[local_word];
-            let mut bits = word.load(Ordering::Relaxed);
-            while bits != 0 {
-                let mut remaining = bits;
-                let mut selected = 0u64;
-                for _ in 0..entries.len() {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let bit = 1u64 << remaining.trailing_zeros();
-                    selected |= bit;
-                    remaining &= !bit;
+        loop {
+            let published = self.published_chunks.load(Ordering::Acquire);
+            let words_per_chunk = self.slots_per_chunk.div_ceil(64);
+            let total_words = published * words_per_chunk;
+            let hint = self.alloc_hint.load(Ordering::Relaxed);
+            for offset in 0..total_words {
+                let global_word = (hint / 64 + offset) % total_words;
+                let chunk_index = global_word / words_per_chunk;
+                let local_word = global_word % words_per_chunk;
+                let chunk_ptr = self.chunks[chunk_index].load(Ordering::Acquire);
+                if chunk_ptr.is_null() {
+                    continue;
                 }
-                match word.compare_exchange_weak(
-                    bits,
-                    remaining,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        let mut count = 0;
-                        while selected != 0 {
-                            let bit = selected.trailing_zeros() as usize;
-                            selected &= !(1u64 << bit);
-                            let local = local_word * 64 + bit;
-                            let slot = &chunk.slots[local];
-                            entries[count] = SlabCacheEntry {
-                                handle: SlabHandle {
-                                    shard,
-                                    local_index: (chunk_index * self.slots_per_chunk + local) as u32,
-                                    generation: slot.state.load(Ordering::Relaxed) >> 1,
-                                },
-                                slot: from_ref(slot).cast(),
-                            };
-                            count += 1;
+                let chunk = unsafe { &*chunk_ptr };
+                let word = &chunk.free_bitmap[local_word];
+                let mut bits = word.load(Ordering::Relaxed);
+                while bits != 0 {
+                    let mut remaining = bits;
+                    let mut selected = 0u64;
+                    for _ in 0..entries.len() {
+                        if remaining == 0 {
+                            break;
                         }
-                        self.alloc_hint
-                            .store(global_word * 64 + 64, Ordering::Relaxed);
-                        return count;
+                        let bit = 1u64 << remaining.trailing_zeros();
+                        selected |= bit;
+                        remaining &= !bit;
                     }
-                    Err(actual) => bits = actual,
+                    match word.compare_exchange_weak(
+                        bits,
+                        remaining,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            let mut count = 0;
+                            while selected != 0 {
+                                let bit = selected.trailing_zeros() as usize;
+                                selected &= !(1u64 << bit);
+                                let local = local_word * 64 + bit;
+                                let slot = &chunk.slots[local];
+                                entries[count] = SlabCacheEntry {
+                                    handle: SlabHandle {
+                                        shard,
+                                        local_index: (chunk_index * self.slots_per_chunk + local) as u32,
+                                        generation: slot.state.load(Ordering::Relaxed) >> 1,
+                                    },
+                                    slot: from_ref(slot).cast(),
+                                };
+                                count += 1;
+                            }
+                            self.alloc_hint
+                                .store(global_word * 64 + 64, Ordering::Relaxed);
+                            return count;
+                        }
+                        Err(actual) => bits = actual,
+                    }
                 }
             }
-        }
-        if self.grow_chunk() {
-            self.reserve_batch(shard, entries)
-        } else {
-            0
+            if !self.grow_chunk() {
+                return 0;
+            }
         }
     }
 
@@ -328,7 +331,7 @@ pub struct GrowableSlab<T, E: ExecutorPlatform> {
 }
 
 unsafe impl<T: Send, E: ExecutorPlatform> Send for GrowableSlab<T, E> {}
-unsafe impl<T: Send, E: ExecutorPlatform> Sync for GrowableSlab<T, E> {}
+unsafe impl<T: Send + Sync, E: ExecutorPlatform> Sync for GrowableSlab<T, E> {}
 
 impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
     pub fn new(

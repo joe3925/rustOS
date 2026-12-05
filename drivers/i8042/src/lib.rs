@@ -6,7 +6,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use spin::Once;
 use i8042::probe_i8042;
 use kernel_api::request_handler;
 use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
@@ -30,14 +30,7 @@ fn panic(info: &PanicInfo) -> ! {
 }
 #[repr(C)]
 pub struct DevExt {
-    probed: AtomicBool,
-    have_kbd: AtomicBool,
-    have_mouse: AtomicBool,
-}
-
-#[repr(C)]
-pub struct Ps2ChildExt {
-    is_kbd: bool,
+    ports: Once<(bool, bool)>,
 }
 
 #[unsafe(no_mangle)]
@@ -58,9 +51,7 @@ pub extern "C" fn ps2_device_add(
 
     dev_init.pnp_ops = Some(pnp);
     dev_init.set_dev_ext_from(DevExt {
-        probed: AtomicBool::new(false),
-        have_kbd: AtomicBool::new(false),
-        have_mouse: AtomicBool::new(false),
+        ports: Once::new(),
     });
     Ok(DriverStep::Complete)
 }
@@ -72,11 +63,7 @@ pub async fn ps2_start<'req, 'data, 'b>(
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Ok(ext) = dev.try_devext::<DevExt>() {
-        if !ext.probed.swap(true, Ordering::Release) {
-            let (have_kbd, have_mouse) = unsafe { probe_i8042() };
-            ext.have_kbd.store(have_kbd, Ordering::Release);
-            ext.have_mouse.store(have_mouse, Ordering::Release);
-        }
+        ext.ports.call_once(|| unsafe { probe_i8042() });
     } else {
         return Err(error(
             DriverErrorKind::NoSuchDevice,
@@ -116,10 +103,10 @@ pub async fn ps2_query_devrels<'req, 'data, 'b>(
         }
     };
 
-    if ext.have_kbd.load(Ordering::Acquire) {
+    let &(have_kbd, have_mouse) = ext.ports.get().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
+    if have_kbd {
         make_child_pdo(
             &devnode,
-            true,
             "I8042\\PNP0303",
             &["PS2\\Keyboard"],
             &["INPUT\\Keyboard", "INPUT\\GenericKbd"],
@@ -127,10 +114,9 @@ pub async fn ps2_query_devrels<'req, 'data, 'b>(
             "\\Device\\Ps2Keyboard",
         );
     }
-    if ext.have_mouse.load(Ordering::Acquire) {
+    if have_mouse {
         make_child_pdo(
             &devnode,
-            false,
             "I8042\\PNP0F13",
             &["PS2\\Mouse"],
             &["INPUT\\Pointer", "INPUT\\GenericMouse"],
@@ -144,7 +130,6 @@ pub async fn ps2_query_devrels<'req, 'data, 'b>(
 
 fn make_child_pdo(
     parent: &Arc<DevNode>,
-    is_kbd: bool,
     hw_primary: &str,
     hw_extra: &[&str],
     compat: &[&str],
@@ -167,8 +152,7 @@ fn make_child_pdo(
     vt.query_id.set(ps2_child_query_id);
     vt.start_device.set(ps2_child_start);
 
-    let mut child_init = DeviceInit::with_pnp(Some(vt));
-    child_init.set_dev_ext_from(Ps2ChildExt { is_kbd });
+    let child_init = DeviceInit::with_pnp(Some(vt));
 
     let (_dn, _pdo) = pnp_create_child_devnode_and_pdo_with_init(
         parent,
@@ -186,56 +170,7 @@ async fn ps2_child_query_id<'req, 'data, 'b>(
     _op: PnpOp,
     req: &'b mut QueryId,
 ) -> Result<DriverStep, KernelError> {
-    let is_kbd = match dev.try_devext::<Ps2ChildExt>() {
-        Ok(ext) => ext.is_kbd,
-        Err(_) => {
-            return Err(error(
-                DriverErrorKind::NoSuchDevice,
-            ));
-        }
-    };
-
-    match req.id_type {
-        QueryIdType::HardwareIds => {
-            if is_kbd {
-                req.ids.push("PS2\\Keyboard".into());
-                req.ids.push("ACPI\\PNP0303".into());
-            } else {
-                req.ids.push("PS2\\Mouse".into());
-                req.ids.push("ACPI\\PNP0F13".into());
-            }
-        }
-        QueryIdType::CompatibleIds => {
-            if is_kbd {
-                req.ids.push("INPUT\\Keyboard".into());
-                req.ids.push("INPUT\\GenericKbd".into());
-            } else {
-                req.ids.push("INPUT\\Pointer".into());
-                req.ids.push("INPUT\\GenericMouse".into());
-            }
-        }
-        QueryIdType::DeviceId => {
-            req.ids.push(
-                if is_kbd {
-                    "PS2\\Keyboard"
-                } else {
-                    "PS2\\Mouse"
-                }
-                .into(),
-            );
-        }
-        QueryIdType::InstanceId => {
-            req.ids.push(
-                if is_kbd {
-                    "\\I8042\\Kbd0"
-                } else {
-                    "\\I8042\\Mouse0"
-                }
-                .into(),
-            );
-        }
-    }
-    Ok(DriverStep::Complete)
+    kernel_api::pnp::query_stored_device_id(dev, req)
 }
 
 #[request_handler]

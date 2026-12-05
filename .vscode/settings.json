@@ -135,7 +135,6 @@
     "rust-analyzer.check.command": "check",
     "rust-analyzer.check.allTargets": false,
     "rust-analyzer.linkedProjects": [
-        "Cargo.toml",
-        "drivers/Cargo.toml"
+        "target/ide/rust-project.json"
     ]
 }

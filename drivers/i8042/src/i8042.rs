@@ -18,37 +18,31 @@ unsafe fn outb(p: u16, v: u8) {
 
 unsafe fn wait_ibf_clear(timeout_iters: u32) -> bool {
     unsafe {
-        let mut i = 0;
-        while i < timeout_iters {
+        for _ in 0..timeout_iters {
             if (inb(I8042_STS) & STS_IBF) == 0 {
                 return true;
             }
-            i += 1;
         }
         false
     }
 }
 unsafe fn wait_obf_set(timeout_iters: u32) -> Option<u8> {
     unsafe {
-        let mut i = 0;
-        while i < timeout_iters {
+        for _ in 0..timeout_iters {
             if (inb(I8042_STS) & STS_OBF) != 0 {
                 return Some(inb(I8042_DATA));
             }
-            i += 1;
         }
         None
     }
 }
 unsafe fn flush_ob(timeout_iters: u32) {
     unsafe {
-        let mut i = 0;
-        while i < timeout_iters {
+        for _ in 0..timeout_iters {
             if (inb(I8042_STS) & STS_OBF) == 0 {
                 break;
             }
             let _ = inb(I8042_DATA);
-            i += 1;
         }
     }
 }
@@ -114,7 +108,7 @@ pub unsafe fn probe_i8042() -> (bool, bool) {
             if matches!(a, Some(0xFA)) {
                 let b = read_data();
                 have_mouse =
-                    matches!(b, Some(0xAA)) || matches!(b, Some(0x00)) || matches!(b, Some(0xAA));
+                    matches!(b, Some(0xAA | 0x00));
             }
             let _ = cmd(0xA7);
             flush_ob(10000);

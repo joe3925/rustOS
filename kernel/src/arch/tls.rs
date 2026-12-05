@@ -1,6 +1,6 @@
 use alloc::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use core::fmt::{Debug, Formatter, Result};
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::offset_of;
 use core::ptr::copy_nonoverlapping;
 use spin::Once;
 
@@ -50,6 +50,16 @@ pub struct KernelTls {
 }
 
 impl KernelTls {
+    pub fn for_kernel_thread() -> Option<Self> {
+        let directory = crate::util::boot_info().arch_info.pe_tls_directory.as_ref().copied()?;
+        Self::new(TlsDirectory {
+            start: directory.start_address_of_raw_data,
+            end: directory.end_address_of_raw_data,
+            zero_fill: directory.size_of_zero_fill,
+            characteristics: directory.characteristics,
+        })
+    }
+
     pub fn new(directory: TlsDirectory) -> Option<Self> {
         let layout = KERNEL_TLS_LAYOUT
             .call_once(|| detect_kernel_tls_layout(directory))
@@ -125,35 +135,19 @@ fn detect_kernel_tls_layout(directory: TlsDirectory) -> Option<KernelTlsLayout> 
         panic!("kernel PE TLS has raw data but no raw data start");
     }
     let align = match (directory.characteristics >> 20) & 0xF {
-        0x0 | 0x1 => 1,
-        0x2 => 2,
-        0x3 => 4,
-        0x4 => 8,
-        0x5 => 16,
-        0x6 => 32,
-        0x7 => 64,
-        0x8 => 128,
-        0x9 => 256,
-        0xA => 512,
-        0xB => 1024,
-        0xC => 4096,
-        0xD => 2048,
-        0xE => 8192,
+        code @ 1..=14 => 1usize << (code - 1),
         _ => 1,
-    }
-    .max(align_of::<u64>());
-    let tls_block_offset = size_of::<KernelThreadSlots>()
-        .checked_add(align - 1)
-        .expect("kernel TLS layout overflow")
-        / align
-        * align;
+    };
+    let tls_layout = Layout::from_size_align(tls_block_size, align)
+        .expect("invalid kernel TLS block layout");
+    let (allocation_layout, tls_block_offset) = Layout::new::<KernelThreadSlots>()
+        .extend(tls_layout)
+        .expect("kernel TLS layout overflow");
     Some(KernelTlsLayout {
         template_start: directory.start as usize,
         raw_data_size,
         tls_block_offset,
-        alloc_align: align,
-        total_size: tls_block_offset
-            .checked_add(tls_block_size)
-            .expect("kernel TLS allocation size overflow"),
+        alloc_align: allocation_layout.align(),
+        total_size: allocation_layout.size(),
     })
 }

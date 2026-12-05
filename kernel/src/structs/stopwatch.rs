@@ -26,10 +26,7 @@ impl Stopwatch {
     }
     #[inline(always)]
     pub fn reset(&mut self) {
-        let freq = cycle_counter_frequency_hz();
-        assert!(freq != 0, "platform cycle counter not calibrated");
-
-        self.inner = runtime::Stopwatch::new(cycle_counter(), freq);
+        *self = Self::start();
     }
     #[inline(always)]
     pub fn elapsed(&self) -> Duration {

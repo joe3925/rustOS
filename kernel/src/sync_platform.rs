@@ -1,4 +1,5 @@
 use alloc::string::String;
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::platform;
 use crate::memory::paging::stack::StackSize;
 use crate::scheduling::scheduler::scheduler;
@@ -12,8 +13,16 @@ use kernel_sync::workers::thread_pool;
 
 pub enum KernelPlatform {}
 
+static NEXT_WAIT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
+
 impl Platform for KernelPlatform {
     type Task = TaskHandle;
+
+    fn allocate_wait_queue_id() -> u64 {
+        NEXT_WAIT_QUEUE_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("wait queue ID exhausted")
+    }
 
     #[inline]
     fn current_task() -> Option<Self::Task> {
@@ -77,7 +86,7 @@ impl Platform for KernelPlatform {
 }
 
 pub type WaitQueue = queues::WaitQueue<KernelPlatform>;
-pub type BoundedWaitQueue = queues::BoundedWaitQueue<KernelPlatform>;
+pub type SlotWaitQueue = queues::SlotWaitQueue<KernelPlatform>;
 pub type MpmcSender<T> = Sender<KernelPlatform, T>;
 pub type MpmcReceiver<T> = Receiver<KernelPlatform, T>;
 pub type BoundedMpmcSender<T> = BoundedSender<KernelPlatform, T>;
@@ -95,7 +104,7 @@ pub fn mpmc_channel<T>() -> (MpmcSender<T>, MpmcReceiver<T>) {
 #[inline]
 pub fn bounded_mpmc_channel<T>(
     capacity: usize,
-    max_consumers: usize,
+    receiver_block_slots: usize,
 ) -> (BoundedMpmcSender<T>, BoundedMpmcReceiver<T>) {
-    mpmc::bounded_mpmc_channel::<KernelPlatform, T>(capacity, max_consumers)
+    mpmc::bounded_mpmc_channel::<KernelPlatform, T>(capacity, receiver_block_slots)
 }

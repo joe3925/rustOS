@@ -11,7 +11,7 @@ use crate::pci::{
 };
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, KernelError, error_with_message};
-use kernel_api::memory::{PhysAddr, VirtAddr};
+use kernel_api::memory::{VirtAddr};
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
@@ -61,9 +61,20 @@ impl Virtqueue {
     pub(crate) unsafe fn new(
         queue_idx: u16,
         common_cfg: VirtAddr,
+        notify_len: u64,
+        notify_off_multiplier: u32,
         device: &Arc<DeviceObject>,
     ) -> Result<Self, KernelError> {
         unsafe { common_write_u16(common_cfg, COMMON_QUEUE_SELECT, queue_idx) };
+
+        let queue_notify_off = unsafe { common_read_u16(common_cfg, COMMON_QUEUE_NOTIFY_OFF) };
+        let notify_offset = u64::from(queue_notify_off) * u64::from(notify_off_multiplier);
+        if notify_offset.checked_add(2).is_none_or(|end| end > notify_len) || notify_offset & 1 != 0 {
+            return Err(error_with_message(
+                DriverErrorKind::InvalidParameter,
+                format_args!("virtio queue notification exceeds its capability region"),
+            ));
+        }
 
         let max_size = unsafe { common_read_u16(common_cfg, COMMON_QUEUE_SIZE) };
         if max_size == 0 {
@@ -113,8 +124,6 @@ impl Virtqueue {
             )
         })?;
 
-        let queue_notify_off =
-            unsafe { common_read_u16(common_cfg, COMMON_QUEUE_NOTIFY_OFF) };
 
         unsafe {
             common_write_u64(common_cfg, COMMON_QUEUE_DESC, desc_dma);
@@ -230,53 +239,6 @@ impl Virtqueue {
 
     fn desc_ptr(&self, idx: u16) -> *mut VirtqDesc {
         (self.desc_va().as_u64() + idx as u64 * 16) as *mut VirtqDesc
-    }
-
-    /// Push a chain of buffers into the virtqueue.
-    /// Returns the head descriptor index of the chain.
-    pub(crate) unsafe fn push_chain(&mut self, bufs: &[(PhysAddr, u32, u16)]) -> Option<u16> {
-        if unlikely(bufs.is_empty() || bufs.len() as u16 > self.num_free) {
-            cold_path();
-            return None;
-        }
-
-        let head = self.alloc_desc()?;
-        let mut prev = head;
-
-        for (i, &(paddr, len, flags)) in bufs.iter().enumerate() {
-            let idx = if i == 0 { head } else { self.alloc_desc()? };
-
-            let desc = self.desc_ptr(idx);
-            unsafe {
-                (*desc).addr = paddr.as_u64();
-                (*desc).len = len;
-                (*desc).flags = flags;
-            }
-
-            if i > 0 {
-                let prev_desc = self.desc_ptr(prev);
-                unsafe {
-                    (*prev_desc).flags |= VRING_DESC_F_NEXT;
-                    (*prev_desc).next = idx;
-                }
-            }
-            prev = idx;
-        }
-
-        let avail_base = self.avail_va().as_u64() as *mut u16;
-        let avail_idx_ptr = unsafe { avail_base.add(1) } as *const AtomicU16;
-        let avail_idx = unsafe { (*avail_idx_ptr).load(Ordering::Acquire) };
-        let ring_entry = avail_base.wrapping_add(2 + (avail_idx % self.size) as usize);
-        unsafe {
-            write_volatile(ring_entry, head);
-            let avail_idx_ptr_mut = avail_base.add(1) as *mut AtomicU16;
-            (*avail_idx_ptr_mut).store(
-                avail_idx.wrapping_add(1),
-                Ordering::Release,
-            );
-        }
-
-        Some(head)
     }
 
     /// Write to the device's notify register to kick the queue.

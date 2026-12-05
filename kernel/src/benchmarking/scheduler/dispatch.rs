@@ -20,6 +20,17 @@ use kernel_types::benchmark::{
 use super::{SAMPLES, TRIALS, clock_cost, distribution, retire, thread};
 use super::super::boot_state::current_repetition;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    CpuZero,
+    Spread,
+    Automatic,
+    Priority,
+    EqualDomains,
+    UnequalDomains,
+    Realtime,
+}
+
 struct Gate {
     end: AtomicU64,
     open: AtomicBool,
@@ -37,45 +48,38 @@ struct Result {
     migrations: usize,
 }
 
-pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         clock_cost(handle);
         let cpus = processor_count();
         let hz = cycle_counter_frequency_hz();
         let workers = (cpus * 4).min(256);
         let mut cases = vec![
-            ("yield.initial-cpu0.1", 1, true, 0),
-            ("yield.initial-cpu0.2", 2, true, 0),
-            ("yield.initial-cpu0.8", 8, true, 0),
-            ("yield.initial-cpu0.32", 32, true, 0),
-            ("yield.initial-cpu0.128", 128, true, 0),
-            ("yield.initial-cpu0.512", 512, true, 0),
-            ("yield.initial-cpu0.1024", 1024, true, 0),
-            ("yield.spread", workers, true, 1),
-            ("yield.automatic", workers, true, 2),
-            ("yield.cache-64k.2", 2, true, 0),
-            ("yield.cache-1m.2", 2, true, 0),
-            ("compute.cache-64k.single", 1, false, 1),
-            ("compute.cache-1m.single", 1, false, 1),
-            ("compute.single", 1, false, 1),
-            ("preempt.spread", workers, false, 1),
-            ("nonpreempt.realtime", workers, false, 6),
-            ("balance.initial-cpu0", workers, false, 0),
-            ("priority.normal-low", workers, false, 3),
-            ("domains.equal", workers, false, 4),
-            ("domains.unequal", workers, false, 5),
+            ("yield.initial-cpu0.1", 1, true, Placement::CpuZero, 0),
+            ("yield.initial-cpu0.2", 2, true, Placement::CpuZero, 0),
+            ("yield.initial-cpu0.8", 8, true, Placement::CpuZero, 0),
+            ("yield.initial-cpu0.32", 32, true, Placement::CpuZero, 0),
+            ("yield.initial-cpu0.128", 128, true, Placement::CpuZero, 0),
+            ("yield.initial-cpu0.512", 512, true, Placement::CpuZero, 0),
+            ("yield.initial-cpu0.1024", 1024, true, Placement::CpuZero, 0),
+            ("yield.spread", workers, true, Placement::Spread, 0),
+            ("yield.automatic", workers, true, Placement::Automatic, 0),
+            ("yield.cache-64k.2", 2, true, Placement::CpuZero, 64 * 1024),
+            ("yield.cache-1m.2", 2, true, Placement::CpuZero, 1024 * 1024),
+            ("compute.cache-64k.single", 1, false, Placement::Spread, 64 * 1024),
+            ("compute.cache-1m.single", 1, false, Placement::Spread, 1024 * 1024),
+            ("compute.single", 1, false, Placement::Spread, 0),
+            ("preempt.spread", workers, false, Placement::Spread, 0),
+            ("nonpreempt.realtime", workers, false, Placement::Realtime, 0),
+            ("balance.initial-cpu0", workers, false, Placement::CpuZero, 0),
+            ("priority.normal-low", workers, false, Placement::Priority, 0),
+            ("domains.equal", workers, false, Placement::EqualDomains, 0),
+            ("domains.unequal", workers, false, Placement::UnequalDomains, 0),
         ];
         let repetition = current_repetition().await;
         let count = cases.len();
         cases.rotate_left(repetition.saturating_sub(1) as usize % count);
-        for (name, workers, voluntary, placement) in cases {
-            let working_set_bytes = if name.contains("cache-64k") {
-                64 * 1024
-            } else if name.contains("cache-1m") {
-                1024 * 1024
-            } else {
-                0
-            };
+        for (name, workers, voluntary, placement, working_set_bytes) in cases {
             if !bench_case_start(handle, name.into()) {
                 return BenchSuiteStatus::Failed;
             }
@@ -88,9 +92,9 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 let (finished, finished_rx) = bounded_mpmc_channel(workers, 1);
                 let mut tasks = Vec::with_capacity(workers);
                 for index in 0..workers {
-                    let low = placement == 3 && index % 2 == 1;
-                    let user = (placement == 4 && index % 2 == 1)
-                        || (placement == 5 && index == workers - 1);
+                    let low = placement == Placement::Priority && index % 2 == 1;
+                    let user = (placement == Placement::EqualDomains && index % 2 == 1)
+                        || (placement == Placement::UnequalDomains && index == workers - 1);
                     let binding = TaskSchedBinding::new(
                         if user {
                             USER_DOMAIN_ID
@@ -99,7 +103,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                         },
                         FifoTaskState::new(if low {
                             FifoPriority::Low
-                        } else if placement == 6 {
+                        } else if placement == Placement::Realtime {
                             FifoPriority::Realtime
                         } else {
                             FifoPriority::Normal
@@ -199,9 +203,9 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                     scheduler().add_task_on(
                         task.clone(),
                         match placement {
-                            0 => Some(0),
-                            2 => None,
-                            3 | 4 => Some((index / 2) % cpus),
+                            Placement::CpuZero => Some(0),
+                            Placement::Automatic => None,
+                            Placement::Priority | Placement::EqualDomains => Some((index / 2) % cpus),
                             _ => Some(index % cpus),
                         },
                     );
@@ -357,11 +361,11 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 ] {
                     bench_measure(handle, metric.into(), value, unit, direction);
                 }
-                if (3..=5).contains(&placement) {
+                if matches!(placement, Placement::Priority | Placement::EqualDomains | Placement::UnequalDomains) {
                     let second_group: u64 = results
                         .iter()
                         .filter(|result| {
-                            if placement == 5 {
+                            if placement == Placement::UnequalDomains {
                                 result.index == workers - 1
                             } else {
                                 result.index % 2 == 1
@@ -369,7 +373,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                         })
                         .map(|result| result.operations)
                         .sum();
-                    for (group, count) in if placement == 3 {
+                    for (group, count) in if placement == Placement::Priority {
                         [("normal", operations - second_group), ("low", second_group)]
                     } else {
                         [

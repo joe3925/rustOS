@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 
 
 [dependencies]
+kernel_abi = { path = "../kernel_abi" }
 kernel_executor = { path = "../kernel_executor", default-features = false }
 kernel_sync = { path = "../kernel_sync", default-features = false }
 kernel_macros = { path = "../kernel_macros" }
@@ -27,7 +28,6 @@ x86_64 = { version = "0.15.2", default-features = false, features = [
 
 [features]
 default = []
-macros = []
 hosted-tests = []
 [profile.dev]
 opt-level = 3

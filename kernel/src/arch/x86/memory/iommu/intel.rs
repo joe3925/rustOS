@@ -411,7 +411,8 @@ fn attach_source_id(
     let ctx_phys = ensure_context_table(unit, bus)?;
     let qw0 = (domain.root_phys & PTE_ADDR_MASK) | 1;
     let qw1 = unit.agaw | ((domain.domain_id as u64) << 8);
-    write_table_pair(ctx_phys, (devfn as usize) * 2, qw0, qw1)
+    write_table_pair(ctx_phys, (devfn as usize) * 2, qw0, qw1);
+    Ok(())
 }
 
 fn ensure_context_table(unit: &mut VtdUnit, bus: u8) -> Result<u64, IommuError> {
@@ -427,7 +428,7 @@ fn ensure_context_table(unit: &mut VtdUnit, bus: u8) -> Result<u64, IommuError> 
         (bus as usize) * 2,
         (new_ctx & PTE_ADDR_MASK) | 1,
         0,
-    )?;
+    );
 
     Ok(new_ctx)
 }
@@ -733,11 +734,10 @@ fn write_table_pair(
     index: usize,
     first: u64,
     second: u64,
-) -> Result<(), IommuError> {
+) {
     unsafe {
         let ptr = phys_to_mut::<u64>(table_phys).add(index);
         ptr.write_volatile(first);
         ptr.add(1).write_volatile(second);
     }
-    Ok(())
 }

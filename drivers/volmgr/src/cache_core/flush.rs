@@ -1,3 +1,5 @@
+use super::notify::WritebackNotifier;
+use super::page::CachePage;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -6,8 +8,6 @@ use core::mem::take;
 use core::sync::atomic::Ordering;
 use kernel_api::request::Write;
 use spin::Mutex;
-use super::notify::WritebackNotifier;
-use super::page::CachePage;
 
 pub(super) const MAX_WRITE_CHAIN: usize = 64;
 
@@ -18,7 +18,7 @@ pub(super) enum FlushFilter {
 }
 
 impl FlushFilter {
-    pub(super) fn matches(&self, _lba: u64, page: &CachePage) -> bool {
+    pub(super) fn matches(&self, page: &CachePage) -> bool {
         self.mask(page) != 0
     }
 
@@ -57,7 +57,6 @@ pub(super) struct FlushScratch {
     pub(super) keys: Vec<u64>,
     pub(super) prepared: Vec<PreparedFlushExtent>,
     pub(super) runs: Vec<PreparedRun>,
-    pub(super) extents: Vec<PreparedRun>,
     pub(super) writes: Option<Box<[Option<Write<'static>>; MAX_WRITE_CHAIN]>>,
 }
 
@@ -68,7 +67,6 @@ impl FlushScratch {
         let mut keys = Vec::new();
         let mut prepared = Vec::new();
         let mut runs = Vec::new();
-        let mut extents = Vec::new();
 
         keys.try_reserve_exact(capacity_blocks).map_err(|_| ())?;
         prepared
@@ -76,16 +74,12 @@ impl FlushScratch {
             .map_err(|_| ())?;
         runs.try_reserve_exact(prepared_capacity.max(1))
             .map_err(|_| ())?;
-        extents
-            .try_reserve_exact(prepared_capacity.max(1))
-            .map_err(|_| ())?;
 
         Ok(Self {
             targets,
             keys,
             prepared,
             runs,
-            extents,
             writes: Some(Box::new(from_fn(|_| None))),
         })
     }

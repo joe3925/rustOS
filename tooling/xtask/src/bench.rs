@@ -318,6 +318,19 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         options.host.as_deref().unwrap_or(OS),
     )?;
 
+    crate::validate_launch(&platform, &launch, &host, &QemuOptions {
+        release: options.release,
+        debug: false,
+        detach: false,
+        dry_run: false,
+        console_serial: false,
+        gdb_port: DEFAULT_GDB_PORT,
+        lldb_meta: false,
+        platform: Some(platform.id.clone()),
+        launch: Some(launch.id.clone()),
+        host: options.host.clone(),
+    })?;
+
     let boot_image = if let Some(path) = &options.boot_image {
         resolve(root, path)
     } else if options.correctness {
@@ -530,11 +543,8 @@ fn run_topology(
         launch: Some(launch.id.clone()),
         host: None,
     };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { set_var("RUSTOS_QEMU_SMP", cpus.to_string()) };
-    // FIXME: Audit that the environment access only happens in single-threaded code.
-    unsafe { set_var("RUSTOS_QEMU_SERIAL", "stdio") };
-    let mut args = qemu_args(root, launch, firmware, boot_image, disk, &qemu_options)?;
+    let mut args = qemu_args(root, launch, firmware, boot_image, disk, &qemu_options,
+        None, Some(cpus), Some("stdio"))?;
     let output_id = format!("run-{:x}-{}-{cpus}-{repetition}",
         SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos(),
         process::id());
@@ -568,10 +578,11 @@ fn run_topology(
         .stderr(Stdio::inherit())
         .spawn()
         .map_err(|err| format!("failed to launch {}: {err}", qemu.display()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture QEMU serial output".to_string())?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("failed to capture QEMU serial output".to_string());
+    };
     let (sender, receiver) = channel();
     let reader_thread = spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -587,135 +598,123 @@ fn run_topology(
     });
 
     let started = Instant::now();
-    let mut events = Vec::new();
-    let mut serial = String::new();
-    let mut complete = false;
-    let mut status = "incomplete".to_string();
-    let mut panic_lines = Vec::new();
-    let mut panic_seen_at = None;
-    let mut benchmark_started = false;
+    let mut capture = RunCapture { status: "incomplete".to_string(), ..RunCapture::default() };
     let mut selection_error = None;
 
-    loop {
-        while let Ok(line) = receiver.try_recv() {
-            let line = line.map_err(|err| format!("failed reading QEMU serial output: {err}"))?;
-            // Profile payloads are transport data. Keep them in the serial log
-            // and event stream, but only mirror progress records to the terminal.
-            let profile_chunk = line
-                .strip_prefix(protocol_prefix)
-                .and_then(|record| record.split_once('\t'))
-                .is_some_and(|(_, record)| record.starts_with("pgo_chunk\t"));
-            if !profile_chunk {
-                print_status!("{line}");
+    let outcome = (|| -> Result<(), String> {
+        loop {
+            while let Ok(line) = receiver.try_recv() {
+                let line = line.map_err(|err| format!("failed reading QEMU serial output: {err}"))?;
+                // Profile payloads are transport data. Keep them in the serial log
+                // and event stream, but only mirror progress records to the terminal.
+                let profile_chunk = line
+                    .strip_prefix(protocol_prefix)
+                    .and_then(|record| record.split_once('\t'))
+                    .is_some_and(|(_, record)| record.starts_with("pgo_chunk\t"));
+                if !profile_chunk {
+                    print_status!("{line}");
+                }
+                capture.benchmark_started |= capture.record(&line, protocol_prefix)?;
             }
-            benchmark_started |= record_serial_line(
-                &line,
-                protocol_prefix,
-                &mut serial,
-                &mut events,
-                &mut complete,
-                &mut status,
-                &mut panic_lines,
-                &mut panic_seen_at,
-            )?;
-        }
 
-        if protocol_prefix == "RUSTOS_BENCH\t" && (!suite_names.is_empty() || !tags.is_empty()) && benchmark_started {
-            if let Some(start) = events.iter().find(|event| event.kind == "run_start") {
-                if start.payload.get("requested_suites") != Some(&json!(suite_names))
-                    || start.payload.get("requested_tags") != Some(&json!(tags))
-                {
-                    selection_error = Some("The image does not acknowledge the requested benchmark filter; rebuild it with runtime selection support".to_string());
-                    let _ = child.kill();
-                    break;
+            if protocol_prefix == "RUSTOS_BENCH\t" && (!suite_names.is_empty() || !tags.is_empty()) && capture.benchmark_started {
+                if let Some(start) = capture.events.iter().find(|event| event.kind == "run_start") {
+                    if start.payload.get("requested_suites") != Some(&json!(suite_names))
+                        || start.payload.get("requested_tags") != Some(&json!(tags))
+                    {
+                        selection_error = Some("The image does not acknowledge the requested benchmark filter; rebuild it with runtime selection support".to_string());
+                        let _ = child.kill();
+                        break;
+                    }
                 }
             }
-        }
 
-        if pgo && benchmark_started {
-            if let Some(start) = events.iter().find(|event| event.kind == "run_start") {
-                if start.payload.get("pgo") != Some(&Value::Bool(true)) {
-                    selection_error = Some("bench --pgo requires an instrumented image with runtime PGO support; omit --boot-image to build an instrumented image".to_string());
-                    let _ = child.kill();
-                    break;
+            if pgo && capture.benchmark_started {
+                if let Some(start) = capture.events.iter().find(|event| event.kind == "run_start") {
+                    if start.payload.get("pgo") != Some(&Value::Bool(true)) {
+                        selection_error = Some("bench --pgo requires an instrumented image with runtime PGO support; omit --boot-image to build an instrumented image".to_string());
+                        let _ = child.kill();
+                        break;
+                    }
                 }
             }
-        }
 
-        if panic_seen_at.is_some_and(|seen| seen.elapsed() >= Duration::from_secs(1)) {
-            if let Err(err) = child.kill() {
-                eprintln!("warning: failed to stop QEMU after kernel panic: {err}");
+            if capture.panic_seen_at.is_some_and(|seen| seen.elapsed() >= Duration::from_secs(1)) {
+                if let Err(err) = child.kill() {
+                    eprintln!("warning: failed to stop QEMU after kernel panic: {err}");
+                }
+                capture.status = "panicked".to_string();
+                break;
             }
-            status = "panicked".to_string();
-            break;
-        }
-        if !benchmark_started && started.elapsed() >= boot_timeout {
-            let _ = child.kill();
-            status = "boot_timeout".to_string();
-            break;
-        }
+            if !capture.benchmark_started && started.elapsed() >= boot_timeout {
+                let _ = child.kill();
+                capture.status = "boot_timeout".to_string();
+                break;
+            }
 
-        if child
-            .try_wait()
-            .map_err(|err| format!("failed waiting for QEMU: {err}"))?
-            .is_some()
-        {
-            break;
+            if child
+                .try_wait()
+                .map_err(|err| format!("failed waiting for QEMU: {err}"))?
+                .is_some()
+            {
+                break;
+            }
+            if started.elapsed() >= timeout {
+                let _ = child.kill();
+                capture.status = "timeout".to_string();
+                break;
+            }
+            sleep(Duration::from_millis(20));
         }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            status = "timeout".to_string();
-            break;
-        }
-        sleep(Duration::from_millis(20));
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = child.kill();
     }
-    let _ = child.wait();
-    reader_thread
-        .join()
-        .map_err(|_| "QEMU serial reader thread panicked".to_string())?;
+    let waited = child.wait().map_err(|err| format!("failed waiting for QEMU: {err}"));
+    if waited.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let joined = reader_thread.join()
+        .map_err(|_| "QEMU serial reader thread panicked".to_string());
+    outcome?;
+    waited?;
+    joined?;
     while let Ok(line) = receiver.try_recv() {
         let line = line.map_err(|err| format!("failed reading QEMU serial output: {err}"))?;
-        let _ = record_serial_line(
-            &line,
-            protocol_prefix,
-            &mut serial,
-            &mut events,
-            &mut complete,
-            &mut status,
-            &mut panic_lines,
-            &mut panic_seen_at,
-        )?;
+        let _ = capture.record(&line, protocol_prefix)?;
     }
 
     if let Some(error) = selection_error { return Err(error); }
 
-    let disk_output = events.iter().any(|event| event.kind == "run_start"
+    let disk_output = capture.events.iter().any(|event| event.kind == "run_start"
         && event.payload["output_transport"] == "disk");
-    if disk_output && panic_lines.is_empty() && !matches!(status.as_str(), "timeout" | "boot_timeout") {
-        if let Some(error) = events.iter().find(|event| event.kind == "output_error") {
+    if disk_output && capture.panic_lines.is_empty() && !matches!(capture.status.as_str(), "timeout" | "boot_timeout") {
+        if let Some(error) = capture.events.iter().find(|event| event.kind == "output_error") {
             return Err(format!("The kernel could not save benchmark output: {}", error.payload["reason"]));
         }
         let imported = read_disk_output(&disk.path, &serial_log, &output_id, cpus, repetition)?;
         let end = imported.last().ok_or_else(|| "The disk report has no events".to_string())?;
         let disk_status = end.payload["status"].as_str().unwrap_or("failed").to_string();
-        if complete && status != disk_status {
+        if capture.complete && capture.status != disk_status {
             return Err("The serial status does not match the disk report".to_string());
         }
-        events = imported;
-        complete = true;
-        status = disk_status;
+        capture.events = imported;
+        capture.complete = true;
+        capture.status = disk_status;
     }
 
-    let panic = (!panic_lines.is_empty()).then(|| panic_lines.join("\n"));
+    let panic = (!capture.panic_lines.is_empty()).then(|| capture.panic_lines.join("\n"));
     if let Some(details) = &panic {
         report_panic(cpus, details);
-        status = "panicked".to_string();
-    } else if status == "timeout" {
+        capture.status = "panicked".to_string();
+    } else if capture.status == "timeout" {
         annotate_error(
             &format!("Kernel run timed out ({cpus} vCPUs)"),
             &format!("QEMU did not finish within {} seconds", timeout.as_secs()),
         );
-    } else if status == "boot_timeout" {
+    } else if capture.status == "boot_timeout" {
         annotate_error(
             &format!("Kernel boot timed out ({cpus} vCPUs)"),
             &format!(
@@ -723,27 +722,27 @@ fn run_topology(
                 boot_timeout.as_secs()
             ),
         );
-    } else if complete && status != "passed" {
+    } else if capture.complete && capture.status != "passed" {
         annotate_error(
             &format!("Kernel run failed ({cpus} vCPUs)"),
-            &format!("The kernel runner reported status `{status}`"),
+            &format!("The kernel runner reported status `{}`", capture.status),
         );
-    } else if !complete {
+    } else if !capture.complete {
         annotate_error(
             &format!("Incomplete kernel run ({cpus} vCPUs)"),
             "QEMU exited without emitting a run_end event",
         );
     }
 
-    if pgo && !events.iter().any(|event| matches!(event.kind.as_str(), "pgo_end" | "pgo_file") && event.payload["component"] == "kernel") {
+    if pgo && !capture.events.iter().any(|event| matches!(event.kind.as_str(), "pgo_end" | "pgo_file") && event.payload["component"] == "kernel") {
         return Err("The benchmark did not finish collecting the kernel PGO profile".to_string());
     }
 
     Ok(TopologyRun {
         cpus,
-        status,
-        complete,
-        events,
+        status: capture.status,
+        complete: capture.complete,
+        events: capture.events,
         serial_log,
         panic,
     })
@@ -915,41 +914,42 @@ fn suite_boot_plan(run: &TopologyRun) -> Result<Vec<(String, usize)>, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_serial_line(
-    line: &str,
-    protocol_prefix: &str,
-    serial: &mut String,
-    events: &mut Vec<ProtocolEvent>,
-    complete: &mut bool,
-    status: &mut String,
-    panic_lines: &mut Vec<String>,
-    panic_seen_at: &mut Option<Instant>,
-) -> Result<bool, String> {
-    serial.push_str(line);
-    serial.push('\n');
+#[derive(Default)]
+struct RunCapture {
+    events: Vec<ProtocolEvent>,
+    complete: bool,
+    status: String,
+    panic_lines: Vec<String>,
+    panic_seen_at: Option<Instant>,
+    benchmark_started: bool,
+}
 
-    if is_panic_start(line) {
-        panic_seen_at.get_or_insert_with(Instant::now);
-    }
-    if panic_seen_at.is_some() {
-        panic_lines.push(line.to_string());
-    }
-
-    let mut run_started = false;
-    if let Some(event) = parse_event(line, protocol_prefix)? {
-        run_started = event.kind == "run_start";
-        if event.kind == "run_end" {
-            *complete = true;
-            *status = event
-                .payload
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("failed")
-                .to_string();
+impl RunCapture {
+    fn record(&mut self, line: &str, protocol_prefix: &str) -> Result<bool, String> {
+        let Self { events, complete, status, panic_lines, panic_seen_at, .. } = self;
+        if is_panic_start(line) {
+            panic_seen_at.get_or_insert_with(Instant::now);
         }
-        events.push(event);
+        if panic_seen_at.is_some() {
+            panic_lines.push(line.to_string());
+        }
+
+        let mut run_started = false;
+        if let Some(event) = parse_event(line, protocol_prefix)? {
+            run_started = event.kind == "run_start";
+            if event.kind == "run_end" {
+                *complete = true;
+                *status = event
+                    .payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed")
+                    .to_string();
+            }
+            events.push(event);
+        }
+        Ok(run_started)
     }
-    Ok(run_started)
 }
 
 fn is_panic_start(line: &str) -> bool {
@@ -1136,8 +1136,26 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
         return Err("bench compare only supports rustos.bench-run.v1".to_string());
     }
 
+    for report in [&base, &head] {
+        if report.protocol_version != 1 || report.runs.is_empty() {
+            return Err("benchmark report has an unsupported protocol or no runs".to_string());
+        }
+        for run in &report.runs {
+            if !run.complete || run.status != "passed" || run.panic.is_some()
+                || run.events.first().is_none_or(|event| event.kind != "run_start")
+                || run.events.last().is_none_or(|event| event.kind != "run_end" || event.payload["status"] != "passed")
+                || run.events.iter().filter(|event| event.kind == "run_start").count() != 1
+                || run.events.iter().filter(|event| event.kind == "run_end").count() != 1
+            {
+                return Err(format!("benchmark report contains an incomplete or failed run for {} CPUs", run.cpus));
+            }
+        }
+    }
     let base_metrics = collect_metrics(&base)?;
     let head_metrics = collect_metrics(&head)?;
+    if !base_metrics.keys().any(|key| head_metrics.contains_key(key)) {
+        return Err("benchmark reports have no comparable metrics".to_string());
+    }
     let mut markdown = format!(
         "## {}\n\n\
          Tolerance is the largest literal percentage slowdown considered practically unchanged. \
@@ -1151,6 +1169,7 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
     );
 
     let mut regressions = Vec::new();
+    let mut compared = 0usize;
     let mut keys = base_metrics
         .keys()
         .chain(head_metrics.keys())
@@ -1186,9 +1205,21 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
             ));
             continue;
         };
+        if base_samples.unit != head_samples.unit || base_samples.direction != head_samples.direction
+            || base_samples.tolerance_percent != head_samples.tolerance_percent
+        {
+            return Err(format!("metric metadata differs between reports: {} / {} / {} ({} CPUs)", key.suite, key.case, key.metric, key.cpus));
+        }
         let base_median = median(&base_samples.boot_medians);
         let head_median = median(&head_samples.boot_medians);
-        let relative = relative_change(base_median, head_median).unwrap_or(0.0);
+        let Some(relative) = relative_change(base_median, head_median) else {
+            markdown.push_str(&format!(
+                "| {} | `{}` | `{}` | `{}` | {:.3} | {:.3} | — | — | — | — | relative change unavailable |\n",
+                key.cpus, key.suite, key.case, key.metric, base_median, head_median,
+            ));
+            continue;
+        };
+        compared += 1;
         let tolerance = head_samples.tolerance_percent;
         let regression = match head_samples.direction {
             1 => relative,
@@ -1229,8 +1260,7 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
                 "🔴 regression"
             }
             Some(limit)
-                if (direct_single_boot && regression > limit)
-                    || regression_confidence_upper.is_some_and(|upper| upper > limit) =>
+                if regression_confidence_upper.is_some_and(|upper| upper > limit) =>
             {
                 if regression >= 0.0 {
                     "🟡 uncertain regression"
@@ -1276,6 +1306,9 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
         ));
     }
 
+    if compared == 0 {
+        return Err("benchmark reports have no metrics with a defined relative change".to_string());
+    }
     if let Some(parent) = output_path.parent() {
         create_dir_all(parent)
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
@@ -1324,13 +1357,13 @@ fn natural_cmp(left: &str, right: &str) -> cmp::Ordering {
                 .iter()
                 .take_while(|byte| byte.is_ascii_digit())
                 .count();
-            let left_number = left[..left_len].iter().fold(0u64, |value, byte| {
-                value.saturating_mul(10) + u64::from(byte - b'0')
-            });
-            let right_number = right[..right_len].iter().fold(0u64, |value, byte| {
-                value.saturating_mul(10) + u64::from(byte - b'0')
-            });
-            match left_number.cmp(&right_number) {
+            let left_digits = &left[..left_len];
+            let right_digits = &right[..right_len];
+            let left_start = left_digits.iter().position(|byte| *byte != b'0').unwrap_or(left_len);
+            let right_start = right_digits.iter().position(|byte| *byte != b'0').unwrap_or(right_len);
+            let left_number = &left_digits[left_start..];
+            let right_number = &right_digits[right_start..];
+            match left_number.len().cmp(&right_number.len()).then_with(|| left_number.cmp(right_number)) {
                 cmp::Ordering::Equal => {
                     left = &left[left_len..];
                     right = &right[right_len..];
@@ -1359,7 +1392,7 @@ fn resolve(root: &Path, path: &Path) -> PathBuf {
 }
 
 fn collect_metrics(report: &BenchReport) -> Result<BTreeMap<MetricKey, MetricSamples>, String> {
-    let mut metrics = BTreeMap::new();
+    let mut metrics = BTreeMap::<MetricKey, MetricSamples>::new();
     for run in &report.runs {
         let mut boot_values = BTreeMap::<MetricKey, Vec<f64>>::new();
         for event in &run.events {
@@ -1400,16 +1433,18 @@ fn collect_metrics(report: &BenchReport) -> Result<BTreeMap<MetricKey, MetricSam
                 .get("direction")
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "measurement missing numeric `direction`".to_string())?;
-            // Keep accepting the legacy field so an old boot image can serve as the transition
-            // baseline. New kernels emit only `tolerance_percent`.
             let tolerance_percent = event
                 .payload
                 .get("tolerance_percent")
-                .or_else(|| event.payload.get("regression_threshold_percent"))
                 .and_then(Value::as_f64);
+            if !value.is_finite() || direction > 2
+                || tolerance_percent.is_some_and(|value| !value.is_finite() || value < 0.0)
+            {
+                return Err("measurement contains invalid value, direction or tolerance".to_string());
+            }
             let samples = metrics
                 .entry(key.clone())
-                .or_insert_with(MetricSamples::default);
+                .or_default();
             if !samples.values.is_empty()
                 && (samples.unit != unit
                     || samples.direction != direction
@@ -1463,8 +1498,8 @@ fn bootstrap_change_interval(base: &MetricSamples, head: &MetricSamples) -> Opti
             head_resample.push(head.boot_medians[random.index(head.boot_medians.len())]);
         }
         changes.push(relative_change(
-            median(&base_resample),
-            median(&head_resample),
+            median_in_place(&mut base_resample),
+            median_in_place(&mut head_resample),
         )?);
     }
     changes.sort_by(f64::total_cmp);
@@ -1520,7 +1555,10 @@ fn percentile(sorted_values: &[f64], percentile: f64) -> f64 {
 }
 
 fn median(values: &[f64]) -> f64 {
-    let mut values = values.to_vec();
+    median_in_place(&mut values.to_vec())
+}
+
+fn median_in_place(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     match values.len() {
         0 => 0.0,

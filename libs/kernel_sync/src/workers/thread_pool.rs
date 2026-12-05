@@ -8,7 +8,7 @@ use crate::channels::mpmc::{
     bounded_mpmc_channel, mpmc_channel,
 };
 use crate::platform::contract::Platform;
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 pub type JobFn = extern "C" fn(usize);
 
@@ -40,7 +40,7 @@ pub enum QueueSendError {
 #[derive(Clone, Copy, Debug)]
 pub struct BoundedJobsConfig {
     pub max_jobs: usize,
-    pub max_consumers: usize,
+    pub receiver_block_slots: usize,
 }
 
 pub trait JobQueue<P: Platform>: 'static {
@@ -52,10 +52,11 @@ pub trait JobQueue<P: Platform>: 'static {
     fn send(sender: &Self::Sender, job: Job) -> Result<(), QueueSendError>;
     fn send_many(sender: &Self::Sender, jobs: &[Job]) -> usize {
         jobs.iter()
-            .filter(|&&job| Self::send(sender, job).is_ok())
+            .take_while(|&&job| Self::send(sender, job).is_ok())
             .count()
     }
-    fn recv(receiver: &Self::Receiver) -> Result<Job, RecvError>;
+    fn recv(receiver: &Self::Receiver, shutdown: &AtomicBool) -> Result<Job, RecvError>;
+    fn wake_all(receiver: &Self::Receiver);
     fn try_recv(receiver: &Self::Receiver) -> Result<Job, TryRecvError>;
 }
 
@@ -78,8 +79,12 @@ impl<P: Platform> JobQueue<P> for UnboundedJobs<P> {
         sender.send_many(jobs)
     }
 
-    fn recv(receiver: &Self::Receiver) -> Result<Job, RecvError> {
-        receiver.recv_with_spin(128)
+    fn recv(receiver: &Self::Receiver, shutdown: &AtomicBool) -> Result<Job, RecvError> {
+        receiver.recv_with_spin_until(128, || shutdown.load(Ordering::Acquire))
+    }
+
+    fn wake_all(receiver: &Self::Receiver) {
+        receiver.wake_all();
     }
 
     fn try_recv(receiver: &Self::Receiver) -> Result<Job, TryRecvError> {
@@ -96,9 +101,9 @@ impl<P: Platform> JobQueue<P> for BoundedJobs<P> {
 
     fn channel(config: Self::Config) -> (Self::Sender, Self::Receiver) {
         assert!(config.max_jobs > 0);
-        assert!(config.max_consumers > 0);
+        assert!(config.receiver_block_slots > 0);
 
-        bounded_mpmc_channel::<P, Job>(config.max_jobs, config.max_consumers)
+        bounded_mpmc_channel::<P, Job>(config.max_jobs, config.receiver_block_slots)
     }
 
     fn send(sender: &Self::Sender, job: Job) -> Result<(), QueueSendError> {
@@ -112,8 +117,12 @@ impl<P: Platform> JobQueue<P> for BoundedJobs<P> {
         sender.send_many(jobs)
     }
 
-    fn recv(receiver: &Self::Receiver) -> Result<Job, RecvError> {
-        receiver.recv_with_spin(2048)
+    fn recv(receiver: &Self::Receiver, shutdown: &AtomicBool) -> Result<Job, RecvError> {
+        receiver.recv_with_spin_until(2048, || shutdown.load(Ordering::Acquire))
+    }
+
+    fn wake_all(receiver: &Self::Receiver) {
+        receiver.wake_all();
     }
 
     fn try_recv(receiver: &Self::Receiver) -> Result<Job, TryRecvError> {
@@ -156,16 +165,13 @@ impl<P: Platform> ThreadPoolImpl<P, UnboundedJobs<P>> {
         Self::new_with_block_on(threads, true, ())
     }
 
-    pub fn submit(&self, function: JobFn, context: usize) {
-        let _ = self.try_submit(function, context);
-    }
 }
 
 impl<P: Platform> ThreadPoolImpl<P, BoundedJobs<P>> {
     pub fn new(threads: usize, max_jobs: usize) -> Self {
         let config = BoundedJobsConfig {
             max_jobs,
-            max_consumers: threads,
+            receiver_block_slots: threads,
         };
 
         Self::new_with_block_on(threads, false, config)
@@ -174,15 +180,12 @@ impl<P: Platform> ThreadPoolImpl<P, BoundedJobs<P>> {
     pub fn new_blocking(threads: usize, max_jobs: usize) -> Self {
         let config = BoundedJobsConfig {
             max_jobs,
-            max_consumers: threads,
+            receiver_block_slots: threads,
         };
 
         Self::new_with_block_on(threads, true, config)
     }
 
-    pub fn submit(&self, function: JobFn, context: usize) -> bool {
-        self.try_submit(function, context).is_ok()
-    }
 }
 
 impl<P, Q> ThreadPoolImpl<P, Q>
@@ -286,12 +289,9 @@ where
     }
 
     pub fn submit_if_runnable(&self, f: JobFn, a: usize) {
-        if self.shared.shutdown.load(Ordering::Acquire) {
+        if self.try_submit(f, a).is_err() {
             (f)(a);
-            return;
         }
-
-        let _ = self.try_submit(f, a);
     }
 
     pub fn try_execute_one(&self) -> bool {
@@ -307,6 +307,8 @@ where
 
     pub fn shutdown(&self) {
         self.shared.shutdown.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
+        Q::wake_all(&self.receiver);
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -341,22 +343,15 @@ where
     P: Platform,
     Q: JobQueue<P>,
 {
-    let ctx = unsafe { Box::from_raw(ctx as *mut WorkerCtx<P, Q>) };
-    let shared = ctx.shared.clone();
-    let receiver = ctx.receiver.clone();
-
-    drop(ctx);
+    let WorkerCtx { shared, receiver, .. } =
+        unsafe { *Box::from_raw(ctx as *mut WorkerCtx<P, Q>) };
 
     if shared.block_on_enabled {
         P::prepare_blocking_worker();
     }
 
     loop {
-        if shared.shutdown.load(Ordering::Acquire) {
-            break;
-        }
-
-        let job = match Q::recv(&receiver) {
+        let job = match Q::recv(&receiver, &shared.shutdown) {
             Ok(job) => job,
             Err(_) => break,
         };

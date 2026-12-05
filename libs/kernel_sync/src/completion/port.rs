@@ -5,8 +5,8 @@ use crate::channels::mpmc::{RecvError, TryRecvError};
 use crate::completion::{CompletionPermit, TaskCompletion};
 use crate::platform::contract::Platform;
 use crate::queues::bounded_mpmc::{BoundedMpmcPopError, BoundedMpmcPushError, MpmcRing};
-use crate::queues::bounded_wait_queue::{
-    BoundedWaitQueue, BoundedWaitQueueEnqueue, BoundedWaitQueueError,
+use crate::queues::slot_wait_queue::{
+    SlotWaitQueue, SlotWaitQueueEnqueue, SlotWaitQueueError,
 };
 use crate::sync::RwLock;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
@@ -18,12 +18,12 @@ struct PortChunk<T> {
 }
 
 impl<T> PortChunk<T> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            queue: MpmcRing::new(capacity),
+    fn try_new(capacity: usize) -> Result<Self, PortResizeError> {
+        Ok(Self {
+            queue: MpmcRing::try_new(capacity).map_err(|_| PortResizeError::AllocationFailed)?,
             available: AtomicUsize::new(capacity),
             capacity,
-        }
+        })
     }
 
     fn try_reserve(&self) -> bool {
@@ -39,7 +39,7 @@ impl<T> PortChunk<T> {
 
 pub struct CompletionPort<P: Platform, T> {
     chunks: RwLock<Vec<Arc<PortChunk<T>>>>,
-    waiters: BoundedWaitQueue<P>,
+    waiters: SlotWaitQueue<P>,
     chunk_capacity: usize,
     capacity: AtomicUsize,
     reserve_hint: AtomicUsize,
@@ -72,16 +72,17 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
     pub fn new(initial_capacity: usize, chunk_capacity: usize) -> Arc<Self> {
         assert!(initial_capacity > 0);
         assert!(chunk_capacity > 0);
+        assert!(chunk_capacity <= isize::MAX as usize);
         let mut chunks = Vec::new();
         let mut remaining = initial_capacity;
         while remaining != 0 {
             let size = remaining.min(chunk_capacity);
-            chunks.push(Arc::new(PortChunk::new(size)));
+            chunks.push(Arc::new(PortChunk::try_new(size).expect("port allocation failed")));
             remaining -= size;
         }
         Arc::new(Self {
             chunks: RwLock::new(chunks),
-            waiters: BoundedWaitQueue::new_chunked(chunk_capacity, chunk_capacity),
+            waiters: SlotWaitQueue::new_chunked(chunk_capacity, chunk_capacity),
             chunk_capacity,
             capacity: AtomicUsize::new(initial_capacity),
             reserve_hint: AtomicUsize::new(0),
@@ -128,9 +129,19 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         chunks
             .try_reserve(additional_capacity.div_ceil(self.chunk_capacity))
             .map_err(|_| PortResizeError::AllocationFailed)?;
+        let old_len = chunks.len();
         while remaining != 0 {
             let size = remaining.min(self.chunk_capacity);
-            chunks.push(Arc::new(PortChunk::new(size)));
+            let chunk = PortChunk::try_new(size).and_then(|chunk| {
+                Arc::try_new(chunk).map_err(|_| PortResizeError::AllocationFailed)
+            });
+            match chunk {
+                Ok(chunk) => chunks.push(chunk),
+                Err(error) => {
+                    chunks.truncate(old_len);
+                    return Err(error);
+                }
+            }
             remaining -= size;
         }
         self.capacity.store(new_capacity, Ordering::Release);
@@ -151,34 +162,66 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         }
 
         let required = current - target_capacity;
-        let idle_capacity = chunks
+        if let Some(index) = chunks.iter().position(|chunk| chunk.capacity == required && chunk.is_idle()) {
+            chunks.remove(index);
+            self.capacity.store(target_capacity, Ordering::Release);
+            return Ok(target_capacity);
+        }
+        let mut idle = Vec::new();
+        idle.try_reserve_exact(chunks.len())
+            .map_err(|_| PortResizeError::AllocationFailed)?;
+        for (index, chunk) in chunks.iter().enumerate() {
+            if chunk.is_idle() {
+                idle.push((index, chunk.capacity));
+            }
+        }
+        let (idle_capacity, scale) = idle
             .iter()
-            .filter(|chunk| chunk.is_idle())
-            .map(|chunk| chunk.capacity)
-            .sum::<usize>();
+            .fold((0, 0), |(total, mut divisor), &(_, mut size)| {
+                let total = total + size;
+                while size != 0 {
+                    (divisor, size) = (size, divisor % size);
+                }
+                (total, divisor)
+            });
         if idle_capacity < required {
             return Err(PortResizeError::InUse);
         }
-
-        let mut selected = Vec::new();
-        selected
-            .try_reserve(chunks.len())
-            .map_err(|_| PortResizeError::AllocationFailed)?;
-        let mut remaining = required;
-        for (index, chunk) in chunks.iter().enumerate().rev() {
-            if remaining == 0 {
-                break;
-            }
-            if chunk.capacity <= remaining && chunk.is_idle() {
-                selected.push(index);
-                remaining -= chunk.capacity;
-            }
-        }
-        if remaining != 0 {
+        if required % scale != 0 {
             return Err(PortResizeError::InvalidTarget);
         }
 
-        for index in selected {
+        let required = required / scale;
+        let mut predecessors = Vec::new();
+        predecessors
+            .try_reserve_exact(required + 1)
+            .map_err(|_| PortResizeError::AllocationFailed)?;
+        predecessors.resize(required + 1, usize::MAX);
+        predecessors[0] = chunks.len();
+        for &(index, capacity) in &idle {
+            let size = capacity / scale;
+            if size > required {
+                continue;
+            }
+            for sum in (size..=required).rev() {
+                if predecessors[sum] == usize::MAX
+                    && predecessors[sum - size] != usize::MAX
+                {
+                    predecessors[sum] = index;
+                }
+            }
+            if predecessors[required] != usize::MAX {
+                break;
+            }
+        }
+        if predecessors[required] == usize::MAX {
+            return Err(PortResizeError::InvalidTarget);
+        }
+
+        let mut remaining = required;
+        while remaining != 0 {
+            let index = predecessors[remaining];
+            remaining -= chunks[index].capacity / scale;
             chunks.remove(index);
         }
         self.capacity.store(target_capacity, Ordering::Release);
@@ -220,15 +263,15 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
                 return Err(RecvError);
             }
             match self.waiters.enqueue_current() {
-                Ok(BoundedWaitQueueEnqueue::Queued) => {}
-                Ok(BoundedWaitQueueEnqueue::Woken) | Err(BoundedWaitQueueError::AlreadyQueued) => {
+                Ok(SlotWaitQueueEnqueue::Queued) => {}
+                Ok(SlotWaitQueueEnqueue::Woken) | Err(SlotWaitQueueError::AlreadyQueued) => {
                     continue
                 }
-                Err(BoundedWaitQueueError::NoCurrentTask) => {
+                Err(SlotWaitQueueError::NoCurrentTask) => {
                     P::spin_loop();
                     continue;
                 }
-                Err(BoundedWaitQueueError::Full | BoundedWaitQueueError::AllocationFailed) => {
+                Err(SlotWaitQueueError::AllocationFailed) => {
                     P::spin_loop();
                     continue;
                 }

@@ -6,7 +6,7 @@ use crate::completion::{CompletionPermit, TaskCompletion, TaskOutcome, TaskToken
 use crate::completion::port::CompletionPort;
 use crate::platform::contract::{Platform, ThreadEntry};
 use crate::queues::async_mpmc::AsyncMpmcQueue;
-use crate::queues::bounded_wait_queue::{BoundedWaitQueue, BoundedWaitQueueEnqueue};
+use crate::queues::slot_wait_queue::{SlotWaitQueue, SlotWaitQueueEnqueue};
 use crate::queues::wait_queue::WaitQueue;
 use crate::sync::model;
 use loom::model::Builder;
@@ -67,6 +67,13 @@ struct ModelPlatform;
 impl Platform for ModelPlatform {
     type Task = ModelTask;
 
+    fn allocate_wait_queue_id() -> u64 {
+        static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        NEXT_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("wait queue ID exhausted")
+    }
+
     fn current_task() -> Option<Self::Task> {
         None
     }
@@ -117,7 +124,7 @@ impl Platform for ModelPlatform {
 #[test]
 fn bounded_wait_slot_enqueue_and_wake_do_not_lose_ownership() {
     model(|| {
-        let queue = Arc::new(BoundedWaitQueue::<ModelPlatform>::new(1));
+        let queue = Arc::new(SlotWaitQueue::<ModelPlatform>::new(1));
         let task = ModelTask::new(1);
 
         let enqueue_queue = queue.clone();
@@ -134,7 +141,7 @@ fn bounded_wait_slot_enqueue_and_wake_do_not_lose_ownership() {
         let waiting = task.inner.waiting_on.load(Ordering::Acquire);
         assert!(len <= 1);
         assert_eq!(waiting == queue.id(), len == 1);
-        if enqueue_result == BoundedWaitQueueEnqueue::Woken {
+        if enqueue_result == SlotWaitQueueEnqueue::Woken {
             assert_eq!(len, 0);
         }
     });
@@ -143,16 +150,16 @@ fn bounded_wait_slot_enqueue_and_wake_do_not_lose_ownership() {
 #[test]
 fn bounded_wait_wakers_claim_each_task_at_most_once() {
     model(|| {
-        let queue = Arc::new(BoundedWaitQueue::<ModelPlatform>::new(2));
+        let queue = Arc::new(SlotWaitQueue::<ModelPlatform>::new(2));
         let first = ModelTask::new(1);
         let second = ModelTask::new(2);
         assert_eq!(
             queue.enqueue(&first).unwrap(),
-            BoundedWaitQueueEnqueue::Queued
+            SlotWaitQueueEnqueue::Queued
         );
         assert_eq!(
             queue.enqueue(&second).unwrap(),
-            BoundedWaitQueueEnqueue::Queued
+            SlotWaitQueueEnqueue::Queued
         );
 
         let one = queue.clone();

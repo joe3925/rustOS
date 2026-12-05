@@ -15,8 +15,11 @@ use crate::runtime::task::{STATE_COMPLETED, STATE_IDLE, STATE_POLLING, STATE_QUE
 use crate::steal_queue::StealQueue;
 use crate::sync::{Arc, SchedulerMutex};
 use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence};
-#[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-use std::time::Instant;
+
+const POLL_DECAY: [u32; 128] = [0, 3865470566, 3478923510, 3131031159, 2817928043, 2536135239, 2282521715, 2054269543, 1848842589, 1663958330, 1497562497, 1347806247, 1213025623, 1091723060, 982550754, 884295679, 795866111, 716279500, 644651550, 580186395, 522167755, 469950980, 422955882, 380660294, 342594264, 308334838, 277501354, 249751219, 224776097, 202298487, 182068638, 163861775, 147475597, 132728037, 119455234, 107509710, 96758739, 87082865, 78374579, 70537121, 63483409, 57135068, 51421561, 46279405, 41651465, 37486318, 33737686, 30363918, 27327526, 24594773, 22135296, 19921766, 17929590, 16136631, 14522968, 13070671, 11763604, 10587243, 9528519, 8575667, 7718100, 6946290, 6251661, 5626495, 5063846, 4557461, 4101715, 3691544, 3322389, 2990150, 2691135, 2422022, 2179820, 1961838, 1765654, 1589088, 1430180, 1287162, 1158445, 1042601, 938341, 844507, 760056, 684050, 615645, 554081, 498673, 448806, 403925, 363532, 327179, 294461, 265015, 238514, 214662, 193196, 173876, 156489, 140840, 126756, 114080, 102672, 92405, 83165, 74848, 67363, 60627, 54564, 49108, 44197, 39777, 35800, 32220, 28998, 26098, 23488, 21139, 19025, 17123, 15411, 13870, 12483, 11234, 10111, 9100, 8190, 7371, 6634];
+
+pub(crate) const DEFAULT_GLOBAL_INTERVAL: u32 = 61;
+pub(crate) const GLOBAL_POLL_BUDGET_NS: u64 = 200_000;
 
 const INITIAL_GENERATION: u32 = 1;
 
@@ -45,48 +48,26 @@ pub(crate) struct ReadyBatch {
     pub tick: u32,
     pub random: u64,
     pub global_interval: u32,
-    #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-    pub poll_started: Option<Instant>,
-    #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
     pub poll_started: Option<u64>,
     pub poll_count: usize,
     pub elapsed_ns: u64,
-    #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-    pub poll_time_ns: f64,
-    #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
     pub poll_time_ns: u64,
 }
 
 impl ReadyBatch {
     pub(crate) fn start_poll_sample<E: ExecutorPlatform>(&mut self) {
-        #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-        { self.poll_started = Some(Instant::now()); }
-        #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
-        { self.poll_started = Some(E::scheduler_time_ns()); }
+        self.poll_started = Some(E::scheduler_time_ns());
         self.poll_count = 0;
     }
 
     pub(crate) fn finish_poll_sample<E: ExecutorPlatform>(&mut self) {
         if let Some(started) = self.poll_started.take() && self.poll_count != 0 {
-            #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-            {
-                let count = self.poll_count as f64;
-                let elapsed = started.elapsed().as_nanos() as u64;
-                self.elapsed_ns = self.elapsed_ns.saturating_add(elapsed);
-                let mean = elapsed as f64 / count;
-                let alpha = 1.0 - 0.9_f64.powf(count);
-                self.poll_time_ns = alpha * mean + (1.0 - alpha) * self.poll_time_ns;
-            }
-            #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
-            {
-                const DECAY: [u32; 128] = [0, 3865470566, 3478923510, 3131031159, 2817928043, 2536135239, 2282521715, 2054269543, 1848842589, 1663958330, 1497562497, 1347806247, 1213025623, 1091723060, 982550754, 884295679, 795866111, 716279500, 644651550, 580186395, 522167755, 469950980, 422955882, 380660294, 342594264, 308334838, 277501354, 249751219, 224776097, 202298487, 182068638, 163861775, 147475597, 132728037, 119455234, 107509710, 96758739, 87082865, 78374579, 70537121, 63483409, 57135068, 51421561, 46279405, 41651465, 37486318, 33737686, 30363918, 27327526, 24594773, 22135296, 19921766, 17929590, 16136631, 14522968, 13070671, 11763604, 10587243, 9528519, 8575667, 7718100, 6946290, 6251661, 5626495, 5063846, 4557461, 4101715, 3691544, 3322389, 2990150, 2691135, 2422022, 2179820, 1961838, 1765654, 1589088, 1430180, 1287162, 1158445, 1042601, 938341, 844507, 760056, 684050, 615645, 554081, 498673, 448806, 403925, 363532, 327179, 294461, 265015, 238514, 214662, 193196, 173876, 156489, 140840, 126756, 114080, 102672, 92405, 83165, 74848, 67363, 60627, 54564, 49108, 44197, 39777, 35800, 32220, 28998, 26098, 23488, 21139, 19025, 17123, 15411, 13870, 12483, 11234, 10111, 9100, 8190, 7371, 6634];
-                let elapsed = E::scheduler_time_ns().saturating_sub(started);
-                self.elapsed_ns = self.elapsed_ns.saturating_add(elapsed);
-                let mean = elapsed / self.poll_count as u64;
-                let weight = DECAY.get(self.poll_count).copied().unwrap_or(0) as u128;
-                self.poll_time_ns = ((((1u128 << 32) - weight) * mean as u128
-                    + weight * self.poll_time_ns as u128) >> 32) as u64;
-            }
+            let elapsed = E::scheduler_time_ns().saturating_sub(started);
+            self.elapsed_ns = self.elapsed_ns.saturating_add(elapsed);
+            let mean = elapsed / self.poll_count as u64;
+            let weight = POLL_DECAY.get(self.poll_count).copied().unwrap_or(0) as u128;
+            self.poll_time_ns = ((((1u128 << 32) - weight) * mean as u128
+                + weight * self.poll_time_ns as u128) >> 32) as u64;
         }
         self.poll_count = 0;
     }
@@ -230,21 +211,18 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
                     local_runs: 0,
                     tick: 0,
                     random: (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
-                    global_interval: 61,
+                    global_interval: DEFAULT_GLOBAL_INTERVAL,
                     poll_started: None,
                     poll_count: 0,
                     elapsed_ns: 0,
-                    #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
-                    poll_time_ns: 200_000.0 / 61.0,
-                    #[cfg(not(any(test, loom, feature = "loom", feature = "hosted")))]
-                    poll_time_ns: 200_000 / 61,
+                    poll_time_ns: GLOBAL_POLL_BUDGET_NS / u64::from(DEFAULT_GLOBAL_INTERVAL),
                 }),
                 spawned: StealQueue::new(),
             }).collect(),
             inject: SchedulerMutex::new(Injection { head: 0, tail: None, len: 0 }),
             inject_len: AtomicUsize::new(0),
             incoming: AtomicUsize::new(0),
-            poll_time_ns: AtomicU64::new(200_000 / 61),
+            poll_time_ns: AtomicU64::new(GLOBAL_POLL_BUDGET_NS / u64::from(DEFAULT_GLOBAL_INTERVAL)),
             service: AtomicU64::new(0),
             _platform: PhantomData,
             cleanup: UnsafeCell::new(DomainCleanup {

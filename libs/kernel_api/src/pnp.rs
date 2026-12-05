@@ -11,6 +11,26 @@ use kernel_types::object_manager::OmError;
 
 pub use kernel_types::pnp::*;
 
+pub fn query_stored_device_id(
+    device: &Arc<DeviceObject>,
+    request: &mut QueryId,
+) -> Result<DriverStep, KernelError> {
+    let node = device.dev_node.get().and_then(|node| node.upgrade())
+        .ok_or_else(|| crate::error::error(DriverErrorKind::NoSuchDevice))?;
+    request.ids.clear();
+    match request.id_type {
+        QueryIdType::HardwareIds => request.ids.extend(node.ids.hardware.iter().cloned()),
+        QueryIdType::CompatibleIds => request.ids.extend(node.ids.compatible.iter().cloned()),
+        QueryIdType::InstanceId => request.ids.push(node.instance_path.clone()),
+        QueryIdType::DeviceId => {
+            let id = node.ids.hardware.first()
+                .ok_or_else(|| crate::error::error(DriverErrorKind::NoSuchDevice))?;
+            request.ids.push(id.clone());
+        }
+    }
+    Ok(DriverStep::Complete)
+}
+
 pub mod io {
     pub use kernel_routing::io::{
         resolve_target, send_down_stack, send_next_lower, send_to_device, send_to_stack_top,
@@ -129,7 +149,12 @@ pub fn driver_set_evt_driver_unload(driver: &Arc<DriverObject>, callback: EvtDri
 }
 
 pub fn get_acpi_tables() -> Arc<AcpiTables<KernelAcpiHandler>> {
-    unsafe { kernel_sys::get_acpi_tables() }
+    let rsdp = get_rsdp().expect("ACPI tables were not supplied by bootloader");
+    let tables = unsafe {
+        AcpiTables::from_rsdp(KernelAcpiHandler::default(), rsdp as usize)
+            .expect("failed to parse ACPI")
+    };
+    Arc::new(tables)
 }
 
 pub fn get_rsdp() -> Option<u64> {

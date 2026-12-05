@@ -10,7 +10,7 @@ use crate::platform::{current_cpu_id, ordered_cycle_counter, processor_count, se
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use crate::structs::per_cpu::percpu_by_id;
 use crate::structs::stopwatch::Stopwatch;
-use kernel_executor::runtime::runtime::{TaskOutcome, spawn_join_owned};
+use kernel_executor::runtime::runtime::{TaskOutcome, spawn};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
@@ -66,7 +66,7 @@ extern "C" fn interrupt(
     true
 }
 
-pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteStatus> {
+pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         let cpus = processor_count();
         let targets: Vec<_> = (0..cpus)
@@ -116,7 +116,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<BenchSuiteSt
                 for _ in 0..waiters {
                     let run = run.clone();
                     let irq = binding.handle;
-                    joins.push(spawn_join_owned::<KernelExecutorPlatform, _, _>(
+                    joins.push(spawn::<KernelExecutorPlatform, _, _>(
                         async move {
                             let mut future = pin!(irq_wait_future(&irq));
                             let mut registered = false;

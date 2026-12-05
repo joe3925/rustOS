@@ -4,20 +4,10 @@ use async_lock::{Mutex, MutexGuard};
 use crate::error::error;
 use crate::file_system::file::File;
 use kernel_types::bench_archive::{
-    BENCH_ARCHIVE_FORMAT, BenchArchiveFormat, BenchArchiveRecordKind, BenchArchiveRecordMeta,
+    BENCH_ARCHIVE_FORMAT, BenchArchiveRecordKind, BenchArchiveRecordMeta,
 };
 use kernel_types::error::{FileErrorKind, KernelError};
 use kernel_types::fs::{OpenFlags, Path};
-
-pub trait BenchArchiveFormatExt {
-    fn open_append_only(&self, path: String) -> BenchArchive;
-}
-
-impl BenchArchiveFormatExt for BenchArchiveFormat {
-    fn open_append_only(&self, path: String) -> BenchArchive {
-        BenchArchive::new(path)
-    }
-}
 
 pub struct BenchArchive {
     path: String,
@@ -27,6 +17,7 @@ pub struct BenchArchive {
 struct BenchArchiveState {
     next_record_sequence: u64,
     next_persist_id: u64,
+    incomplete_append: Option<(u64, u64)>,
 }
 
 pub struct BenchArchivePersist<'a> {
@@ -72,12 +63,13 @@ impl BenchArchiveRecord {
 }
 
 impl BenchArchive {
-    fn new(path: String) -> Self {
+    pub fn new(path: String) -> Self {
         Self {
             path,
             state: Mutex::new(BenchArchiveState {
                 next_record_sequence: 1,
                 next_persist_id: 1,
+                incomplete_append: None,
             }),
         }
     }
@@ -100,7 +92,7 @@ impl BenchArchive {
 
     async fn open_file(&self) -> Result<File, KernelError> {
         let parent = File::remove_file_from_path(&self.path);
-        let _ = File::make_dir(&Path::from_string(parent)).await;
+        File::make_dir(&Path::from_string(parent)).await?;
 
         let path = Path::from_string(&self.path);
         match File::open(
@@ -144,16 +136,25 @@ impl BenchArchivePersist<'_> {
 
         let mut file = self.archive.open_file().await?;
 
-        if file.size == 0 {
-            append_exact(&mut file, &BENCH_ARCHIVE_FORMAT.file_header()).await?;
-        }
-
-        for record in records {
-            self.append_record_to_file(&mut file, record).await?;
-        }
-
-        file.flush().await?;
-        file.close().await
+        let result = async {
+            if let Some((size, sequence)) = self.state.incomplete_append {
+                file.set_len(size).await?;
+                file.flush().await?;
+                self.state.next_record_sequence = sequence;
+            }
+            self.state.incomplete_append = Some((file.size, self.state.next_record_sequence));
+            if file.size == 0 {
+                append_exact(&mut file, &BENCH_ARCHIVE_FORMAT.file_header()).await?;
+            }
+            for record in records {
+                self.append_record_to_file(&mut file, record).await?;
+            }
+            file.flush().await
+        }.await;
+        let close = file.close().await;
+        result.and(close)?;
+        self.state.incomplete_append = None;
+        Ok(())
     }
 
     async fn append_record_to_file(
@@ -194,8 +195,4 @@ async fn append_exact(file: &mut File, bytes: &[u8]) -> Result<(), KernelError> 
     } else {
         Err(error(FileErrorKind::FileTooLarge))
     }
-}
-
-pub fn bench_archive_for_path(path: String) -> BenchArchive {
-    BENCH_ARCHIVE_FORMAT.open_append_only(path)
 }

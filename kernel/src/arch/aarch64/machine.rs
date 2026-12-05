@@ -1,50 +1,43 @@
-use acpi::AcpiTables;
 use acpi::sdt::fadt::Fadt;
 use acpi::sdt::madt::{Madt, MadtEntry};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::mem::size_of;
-use core::slice::from_raw_parts;
-use crate::drivers::ACPI::ACPIImpl;
 use crate::machine::{
     CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInterruptControllerInfo,
     MachineInterruptInfo, MachineProcessorInfo, PsciConduit,
 };
 use crate::platform::MachinePlatform;
-use device_tree::{DeviceTree, Node};
-use kernel_types::fdt::FdtHeader;
+use device_tree::Node;
 use super::cpu::{current_hardware_id, normalize_mpidr};
 use super::platform::Aarch64Platform;
 
 impl MachinePlatform for Aarch64Platform {
-    fn discover_cpu_topology(
+    fn discover_machine(
         firmware: &FirmwareResources,
-    ) -> Result<MachineCpuTopology, CpuTopologyError> {
-        if let Some(topology) = discover_acpi_topology(firmware)? {
-            return Ok(topology);
-        }
-        if let Some(topology) = discover_fdt_topology(firmware)? {
-            return Ok(topology);
-        }
-        Ok(boot_cpu_topology())
-    }
-
-    fn discover_interrupt_info_from_acpi(
-        tables: &AcpiTables<ACPIImpl>,
-    ) -> Option<MachineInterruptInfo> {
-        let madt = tables.find_table::<Madt>()?;
-        let distributor = madt.get().entries().find_map(|entry| match entry {
-            MadtEntry::Gicd(gicd) => Some((gicd.gic_id, gicd.physical_base_address)),
-            _ => None,
-        })?;
-        Some(MachineInterruptInfo {
-            local_interrupt_controller_address: distributor.1,
-            interrupt_controllers: vec![MachineInterruptControllerInfo {
-                id: distributor.0.try_into().ok()?,
-                address: distributor.1,
-                global_system_interrupt_base: 0,
-            }],
-        })
+    ) -> Result<(MachineCpuTopology, Option<MachineInterruptInfo>), CpuTopologyError> {
+        let topology = if let Some(topology) = discover_acpi_topology(firmware)? {
+            topology
+        } else if let Some(topology) = discover_fdt_topology(firmware)? {
+            topology
+        } else {
+            boot_cpu_topology()
+        };
+        let interrupt_info = firmware.acpi_tables().and_then(|tables| {
+            let madt = tables.find_table::<Madt>()?;
+            let distributor = madt.get().entries().find_map(|entry| match entry {
+                MadtEntry::Gicd(gicd) => Some((gicd.gic_id, gicd.physical_base_address)),
+                _ => None,
+            })?;
+            Some(MachineInterruptInfo {
+                local_interrupt_controller_address: distributor.1,
+                interrupt_controllers: vec![MachineInterruptControllerInfo {
+                    id: distributor.0.try_into().ok()?,
+                    address: distributor.1,
+                    global_system_interrupt_base: 0,
+                }],
+            })
+        });
+        Ok((topology, interrupt_info))
     }
 }
 
@@ -121,25 +114,9 @@ fn discover_acpi_topology(
 fn discover_fdt_topology(
     firmware: &FirmwareResources,
 ) -> Result<Option<MachineCpuTopology>, CpuTopologyError> {
-    let Some(header_ptr) = firmware.fdt_header() else {
+    let Some(tree) = firmware.device_tree()? else {
         return Ok(None);
     };
-    let header = unsafe { &*header_ptr };
-    if header.magic() != FdtHeader::MAGIC {
-        return Err(CpuTopologyError {
-            reason: "FDT has an invalid magic value",
-        });
-    }
-    let length = header.total_size() as usize;
-    if length < size_of::<FdtHeader>() {
-        return Err(CpuTopologyError {
-            reason: "FDT is shorter than its header",
-        });
-    }
-    let blob = unsafe { from_raw_parts(header_ptr.cast::<u8>(), length) };
-    let tree = DeviceTree::load(blob).map_err(|_| CpuTopologyError {
-        reason: "FDT parsing failed",
-    })?;
     let cpus = tree.find("/cpus").ok_or(CpuTopologyError {
         reason: "FDT does not contain a cpus node",
     })?;
@@ -241,7 +218,7 @@ fn normalize_cpu_order(
     Ok(())
 }
 
-fn property_u32(node: &Node, name: &str) -> Option<u32> {
+pub(super) fn property_u32(node: &Node, name: &str) -> Option<u32> {
     let raw = node.prop_raw(name)?;
     let bytes: [u8; 4] = raw.get(0..4)?.try_into().ok()?;
     Some(u32::from_be_bytes(bytes))

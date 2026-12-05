@@ -3,7 +3,7 @@ use kernel_types::memory::RangeReservation;
 use kernel_types::status::PageMapError;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::layout::{align_up, base_page_size, supported_mapping_sizes};
+use super::layout::{align_up, base_page_size, largest_mapping_size_for};
 use super::map::{map_kernel_range, unmap_kernel_range_unchecked};
 use super::virt_tracker::reserve_auto_kernel_range_aligned;
 
@@ -16,6 +16,12 @@ pub struct KernelStack {
 impl KernelStack {
     pub fn top(&self) -> VirtAddr {
         self.reservation.end()
+    }
+
+    pub fn into_permanent(self) -> VirtAddr {
+        let top = self.top();
+        core::mem::forget(self);
+        top
     }
 }
 
@@ -60,17 +66,8 @@ impl StackSize {
 
     #[inline]
     pub fn required_alignment(self) -> u64 {
-        required_alignment_for_bytes(self.as_bytes())
+        largest_mapping_size_for(self.as_bytes(), None)
     }
-}
-
-fn required_alignment_for_bytes(bytes: u64) -> u64 {
-    for size in supported_mapping_sizes() {
-        if bytes >= size.bytes {
-            return size.bytes;
-        }
-    }
-    base_page_size()
 }
 
 pub fn kernel_stack_max_bytes() -> u64 {
@@ -87,22 +84,20 @@ pub fn allocate_kernel_stack(size: StackSize) -> Result<KernelStack, PageMapErro
 
     let map_bytes = {
         let bytes = align_up(size.as_bytes(), base_page_size()).ok_or(PageMapError::NoMemory())?;
-        if bytes > max_stack { max_stack } else { bytes }
+        bytes.min(max_stack)
     };
 
     let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
 
     let reservation = reserve_auto_kernel_range_aligned(
         reserve_total,
-        required_alignment_for_bytes(max_stack),
+        largest_mapping_size_for(max_stack, None),
     )
     .map_err(|_| PageMapError::NoMemory())?;
     let stack_top = reservation.end();
     let map_start = VirtAddr::new(stack_top.as_u64() - map_bytes);
 
-    if let Err(err) = unsafe { map_kernel_range(map_start, map_bytes, flags, false) } {
-        return Err(err);
-    }
+    unsafe { map_kernel_range(map_start, map_bytes, flags, false) }?;
 
     Ok(KernelStack {
         reservation,

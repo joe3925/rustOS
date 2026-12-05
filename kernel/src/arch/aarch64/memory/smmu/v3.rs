@@ -31,12 +31,11 @@ use crate::memory::device_mmu::{
     DeviceMmuDomainInfo, DeviceMmuError, DeviceMmuMapPermissions, DeviceMmuResult, DeviceMmuSystem,
 };
 use crate::memory::paging::mmio::map_physical_pages;
-use device_tree::{DeviceTree, Node};
+use device_tree::Node;
 use kernel_types::arch::PhysAddr;
 use kernel_types::dma::{
     DMA_IOMMU_VENDOR_ARM_SMMU, DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity,
 };
-use kernel_types::fdt::FdtHeader;
 use kernel_types::irq::{HardwareInterruptId, IrqBorrowedHandle, IrqFrame, IrqHandle, IrqHandler};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
@@ -387,7 +386,10 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
                                     .try_into()
                                     .unwrap(),
                             ) as usize;
-                            if output_reference == offset && mapping_index < MAX_ID_MAPPINGS {
+                            if output_reference == offset {
+                                if mapping_index == MAX_ID_MAPPINGS {
+                                    return Err(DeviceMmuDiscoveryError::Unsupported);
+                                }
                                 let flags = u32::from_le_bytes(
                                     bytes[entry + IORT_ID_MAPPING_FLAGS_OFFSET
                                         ..entry + IORT_ID_MAPPING_FLAGS_OFFSET + 4]
@@ -455,18 +457,11 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
             }
         }
     }
-    let Some(header_ptr) = machine.firmware().fdt_header() else {
+    let Some(tree) = machine.firmware().device_tree()
+        .map_err(|_| DeviceMmuDiscoveryError::MalformedFirmware)?
+    else {
         return Ok(None);
     };
-    let header = unsafe { &*header_ptr };
-    let length = header.total_size() as usize;
-    if header.magic() != FdtHeader::MAGIC
-        || length < size_of::<FdtHeader>()
-    {
-        return Err(DeviceMmuDiscoveryError::MalformedFirmware);
-    }
-    let blob = unsafe { from_raw_parts(header_ptr.cast::<u8>(), length) };
-    let tree = DeviceTree::load(blob).map_err(|_| DeviceMmuDiscoveryError::MalformedFirmware)?;
     let Some(mut description) = find_smmuv3(&tree.root, 2, 2) else {
         return Ok(None);
     };
@@ -474,7 +469,7 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
         &tree.root,
         description.firmware_node,
         &mut description.mappings,
-    );
+    )?;
     let interrupts = description.interrupts;
     let backend = Arc::new(SmmuV3::new(description)?);
     backend.bind_interrupts(&interrupts);
@@ -564,25 +559,31 @@ fn fdt_smmu_interrupts(node: &Node) -> [u32; SMMU_INTERRUPT_COUNT] {
     result
 }
 
-fn collect_fdt_mappings(node: &Node, smmu_phandle: u32, mappings: &mut [Option<IdMapping>]) {
+fn collect_fdt_mappings(
+    node: &Node,
+    smmu_phandle: u32,
+    mappings: &mut [Option<IdMapping>],
+) -> DeviceMmuDiscoveryResult<()> {
     if let Some(map) = node.prop_raw("iommu-map") {
         let mask = node
             .prop_raw("iommu-map-mask")
             .and_then(|value| value.get(0..4))
             .and_then(|value| value.try_into().ok().map(u32::from_be_bytes))
             .unwrap_or(u32::MAX);
+        if map.len() % 16 != 0 {
+            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
+        }
         for entry in map.chunks_exact(16) {
             let phandle = u32::from_be_bytes(entry[4..8].try_into().unwrap());
             if phandle != smmu_phandle {
                 continue;
             }
-            let Some(slot) = mappings.iter_mut().find(|slot| slot.is_none()) else {
-                break;
-            };
             let length = u32::from_be_bytes(entry[12..16].try_into().unwrap());
             if length == 0 {
                 continue;
             }
+            let slot = mappings.iter_mut().find(|slot| slot.is_none())
+                .ok_or(DeviceMmuDiscoveryError::Unsupported)?;
             *slot = Some(IdMapping {
                 input_base: u32::from_be_bytes(entry[0..4].try_into().unwrap()),
                 input_mask: mask,
@@ -593,8 +594,9 @@ fn collect_fdt_mappings(node: &Node, smmu_phandle: u32, mappings: &mut [Option<I
         }
     }
     for child in &node.children {
-        collect_fdt_mappings(child, smmu_phandle, mappings);
+        collect_fdt_mappings(child, smmu_phandle, mappings)?;
     }
+    Ok(())
 }
 
 impl SmmuV3 {
@@ -886,62 +888,70 @@ impl SmmuV3 {
             self.write32(GERRORN, error);
             return Err(DeviceMmuError::HardwareError);
         }
-        let event_entries = 1u32 << self.event_queue_log2size;
-        let event_pointer_mask = event_entries * 2 - 1;
-        let mut event_consumer = self.event_consumer.lock();
-        let event_producer = self.read32(EVTQ_PROD);
-        while *event_consumer & event_pointer_mask != event_producer & event_pointer_mask {
-            let index = *event_consumer & (event_entries - 1);
-            let address = self.stream_table.0.virtual_address(self.event_queue_phys)
-                + index as u64 * EVTQ_BYTES;
-            if !self.coherent {
-                clean_to_poc(address, EVTQ_BYTES as usize);
-            }
-            fence(Ordering::Acquire);
-            let word0 = unsafe { read_volatile(address as *const u64) };
-            let word1 = unsafe { read_volatile((address + 8) as *const u64) };
-            let word2 = unsafe { read_volatile((address + 16) as *const u64) };
-            let word3 = unsafe { read_volatile((address + 24) as *const u64) };
-            let event_id = word0 & EVTQ_0_ID_MASK;
-            let sid = (word0 & EVTQ_0_SID_MASK) >> EVTQ_0_SID_SHIFT;
-            println!(
-                "SMMUv3 event {event_id:#x} stream {sid:#x} words [{word0:#018x}, {word1:#018x}, {word2:#018x}, {word3:#018x}]"
-            );
-            *event_consumer = event_consumer.wrapping_add(1) & event_pointer_mask;
-        }
-        self.write32(
+        self.service_queue::<4>(
+            self.event_queue_phys,
+            self.event_queue_log2size,
+            EVTQ_PROD,
             EVTQ_CONS,
-            *event_consumer | event_producer & QUEUE_PRODUCER_OVERFLOW,
-        );
-        let Some(pri_queue_phys) = self.pri_queue_phys else {
-            return Ok(());
-        };
-        let pri_entries = 1u32 << self.pri_queue_log2size;
-        let pri_pointer_mask = pri_entries * 2 - 1;
-        let mut pri_consumer = self.pri_consumer.lock();
-        let pri_producer = self.read32(PRIQ_PROD);
-        while *pri_consumer & pri_pointer_mask != pri_producer & pri_pointer_mask {
-            let index = *pri_consumer & (pri_entries - 1);
-            let address =
-                self.stream_table.0.virtual_address(pri_queue_phys) + index as u64 * PRIQ_BYTES;
+            &self.event_consumer,
+            |[word0, word1, word2, word3]| {
+                let event_id = word0 & EVTQ_0_ID_MASK;
+                let sid = (word0 & EVTQ_0_SID_MASK) >> EVTQ_0_SID_SHIFT;
+                println!(
+                    "SMMUv3 event {event_id:#x} stream {sid:#x} words [{word0:#018x}, {word1:#018x}, {word2:#018x}, {word3:#018x}]"
+                );
+                Ok(())
+            },
+        )?;
+        if let Some(physical) = self.pri_queue_phys {
+            self.service_queue::<2>(
+                physical,
+                self.pri_queue_log2size,
+                PRIQ_PROD,
+                PRIQ_CONS,
+                &self.pri_consumer,
+                |[word0, word1]| {
+                    if word1 & PRIQ_1_LAST != 0 {
+                        self.issue_command(
+                            CMDQ_0_OP_PRI_RESP | ((word0 & PRIQ_0_SID_MASK) << CMDQ_0_SID_SHIFT),
+                            word1 & PRIQ_1_GROUP_ID_MASK | CMDQ_1_PRI_RESP_DENY,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn service_queue<const WORDS: usize>(
+        &self,
+        physical: u64,
+        log2size: u32,
+        producer_register: usize,
+        consumer_register: usize,
+        consumer: &Mutex<u32>,
+        mut handle: impl FnMut([u64; WORDS]) -> DeviceMmuResult<()>,
+    ) -> DeviceMmuResult<()> {
+        let entries = 1u32 << log2size;
+        let pointer_mask = entries * 2 - 1;
+        let mut consumer = consumer.lock();
+        let producer = self.read32(producer_register);
+        let entry_bytes = (WORDS * size_of::<u64>()) as u64;
+        while *consumer & pointer_mask != producer & pointer_mask {
+            let index = *consumer & (entries - 1);
+            let address = self.stream_table.0.virtual_address(physical) + index as u64 * entry_bytes;
             if !self.coherent {
-                clean_to_poc(address, PRIQ_BYTES as usize);
+                clean_to_poc(address, entry_bytes as usize);
             }
             fence(Ordering::Acquire);
-            let word0 = unsafe { read_volatile(address as *const u64) };
-            let word1 = unsafe { read_volatile((address + 8) as *const u64) };
-            if word1 & PRIQ_1_LAST != 0 {
-                self.issue_command(
-                    CMDQ_0_OP_PRI_RESP | ((word0 & PRIQ_0_SID_MASK) << CMDQ_0_SID_SHIFT),
-                    word1 & PRIQ_1_GROUP_ID_MASK | CMDQ_1_PRI_RESP_DENY,
-                )?;
-            }
-            *pri_consumer = pri_consumer.wrapping_add(1) & pri_pointer_mask;
+            let words = core::array::from_fn(|index| unsafe {
+                read_volatile((address as *const u64).add(index))
+            });
+            handle(words)?;
+            *consumer = consumer.wrapping_add(1) & pointer_mask;
         }
-        self.write32(
-            PRIQ_CONS,
-            *pri_consumer | pri_producer & QUEUE_PRODUCER_OVERFLOW,
-        );
+        self.write32(consumer_register, *consumer | producer & QUEUE_PRODUCER_OVERFLOW);
         Ok(())
     }
 
@@ -1058,6 +1068,9 @@ impl SmmuV3 {
         else {
             return Ok(0);
         };
+        if config_space_phys == 0 {
+            return Ok(0);
+        }
         let config_mapping = map_physical_pages(
             PhysAddr::new(config_space_phys),
             PCI_CONFIG_SPACE_SIZE,

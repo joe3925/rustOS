@@ -20,8 +20,10 @@ pub struct VirtioPciCaps {
     pub common_cfg: VirtAddr,
     pub notify_base: VirtAddr,
     pub notify_off_multiplier: u32,
+    pub notify_len: u64,
     pub isr_cfg: VirtAddr,
     pub device_cfg: VirtAddr,
+    pub device_cfg_len: u64,
 }
 
 /// Walk the PCI capability list in config space (mapped via BAR 0 or ECAM)
@@ -45,55 +47,72 @@ pub(crate) unsafe fn parse_virtio_caps(
     }
 
     let mut common_cfg = None;
-    let mut notify_base = None;
-    let mut notify_off_multiplier = 0u32;
+    let mut notify = None;
     let mut isr_cfg = None;
     let mut device_cfg = None;
-
     let mut ptr = cap_ptr as usize;
-    let mut iterations = 0u32;
+    let mut visited = [false; 64];
 
-    while ptr != 0 && iterations < 64 {
-        iterations += 1;
+    while ptr != 0 {
+        if !(0x40..=0xFC).contains(&ptr) || ptr & 3 != 0 || visited[ptr / 4] {
+            return None;
+        }
+        visited[ptr / 4] = true;
         let vndr = unsafe { read_volatile(base.add(ptr)) };
-
         if vndr == 0x09 {
-            // This is a virtio capability
+            let cap_len = unsafe { read_volatile(base.add(ptr + 2)) } as usize;
+            if cap_len < 16 || ptr.checked_add(cap_len)? > 0x100 {
+                return None;
+            }
             let cfg_type = unsafe { read_volatile(base.add(ptr + 3)) };
-            let bar = unsafe { read_volatile(base.add(ptr + 4)) };
-            let offset = unsafe { read_volatile_unaligned::<u32>(base.add(ptr + 8)) };
-            let _length = unsafe { read_volatile_unaligned::<u32>(base.add(ptr + 12)) };
-
-            // Find the mapped BAR
-            if let Some((_idx, bar_va, _sz)) =
-                mapped_bars.iter().find(|(idx, _, _)| *idx == bar as u32)
-            {
-                let region_va = VirtAddr::new(bar_va.as_u64() + offset as u64);
-                match cfg_type {
-                    1 => common_cfg = Some(region_va),
-                    2 => {
-                        notify_base = Some(region_va);
-                        // The notify_off_multiplier is at cap offset 16 (after the standard cap fields)
-                        notify_off_multiplier =
-                            unsafe { read_volatile_unaligned::<u32>(base.add(ptr + 16)) };
-                    }
-                    3 => isr_cfg = Some(region_va),
-                    4 => device_cfg = Some(region_va),
-                    _ => {}
+            let required = match cfg_type {
+                1 => 56,
+                2 => 2,
+                3 => 1,
+                4 => 8,
+                _ => {
+                    ptr = unsafe { read_volatile(base.add(ptr + 1)) } as usize;
+                    continue;
                 }
+            };
+            if cfg_type == 2 && cap_len < 20 {
+                return None;
+            }
+            let bar = unsafe { read_volatile(base.add(ptr + 4)) };
+            let offset = u64::from(unsafe { read_volatile_unaligned::<u32>(base.add(ptr + 8)) });
+            let length = u64::from(unsafe { read_volatile_unaligned::<u32>(base.add(ptr + 12)) });
+            let (_, bar_va, bar_size) = mapped_bars.iter().find(|(idx, _, _)| *idx == u32::from(bar))?;
+            if length < required || offset.checked_add(length)? > *bar_size {
+                return None;
+            }
+            let address = bar_va.as_u64().checked_add(offset)?;
+            let alignment = match cfg_type { 1 | 4 => 8, 2 => 2, _ => 1 };
+            if address % alignment != 0 {
+                return None;
+            }
+            let region_va = VirtAddr::new(address);
+            match cfg_type {
+                1 => common_cfg = Some(region_va),
+                2 => notify = Some((region_va, length, unsafe {
+                    read_volatile_unaligned::<u32>(base.add(ptr + 16))
+                })),
+                3 => isr_cfg = Some(region_va),
+                4 => device_cfg = Some((region_va, length)),
+                _ => unreachable!(),
             }
         }
-
-        // Follow the linked list
         ptr = unsafe { read_volatile(base.add(ptr + 1)) } as usize;
     }
-
+    let (notify_base, notify_len, notify_off_multiplier) = notify?;
+    let (device_cfg, device_cfg_len) = device_cfg?;
     Some(VirtioPciCaps {
         common_cfg: common_cfg?,
-        notify_base: notify_base?,
+        notify_base,
+        notify_len,
         notify_off_multiplier,
         isr_cfg: isr_cfg?,
-        device_cfg: device_cfg?,
+        device_cfg,
+        device_cfg_len,
     })
 }
 

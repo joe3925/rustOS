@@ -428,32 +428,11 @@ impl DmaRecord {
         Ok(())
     }
 
-    pub(super) fn try_retain(&self) -> Result<bool, IoBufferError> {
-        let mut control = self.control.load(Ordering::Acquire);
-        loop {
-            if control & DMA_RECORD_STATE_MASK != DMA_RECORD_ACTIVE {
-                return Ok(false);
-            }
-            let Some(next) = control.checked_add(DMA_RECORD_REF_ONE) else {
-                return Err(IoBufferError::LengthOverflow);
-            };
-            match self.control.compare_exchange_weak(
-                control,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(true),
-                Err(actual) => control = actual,
-            }
-        }
-    }
-
-    pub(super) fn try_retain_persistent(&self) -> Result<bool, IoBufferError> {
+    pub(super) fn try_retain(&self, persistent_only: bool) -> Result<bool, IoBufferError> {
         let mut control = self.control.load(Ordering::Acquire);
         loop {
             if control & DMA_RECORD_STATE_MASK != DMA_RECORD_ACTIVE
-                || control & DMA_RECORD_PERSISTENT == 0
+                || (persistent_only && control & DMA_RECORD_PERSISTENT == 0)
             {
                 return Ok(false);
             }
@@ -527,7 +506,6 @@ impl DmaRecord {
 unsafe impl Sync for DmaRecord {}
 
 #[repr(C)]
-#[derive(Clone)]
 pub struct DmaMappedBuffer {
     pub layout: IoBufferDmaMappingLayout,
     pub mapped_by: Arc<DeviceObject>,

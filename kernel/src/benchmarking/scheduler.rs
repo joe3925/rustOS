@@ -81,9 +81,9 @@ fn distribution(handle: BenchRunHandle, name: &str, cycles: &mut [u64]) {
     for (statistic, value) in [
         ("min", cycles[0] as f64),
         ("mean", sum as f64 / cycles.len() as f64),
-        ("p50", cycles[(cycles.len() * 50).div_ceil(100) - 1] as f64),
-        ("p95", cycles[(cycles.len() * 95).div_ceil(100) - 1] as f64),
-        ("p99", cycles[(cycles.len() * 99).div_ceil(100) - 1] as f64),
+        ("p50", crate::benchmarking::nearest_rank(&cycles, 50) as f64),
+        ("p95", crate::benchmarking::nearest_rank(&cycles, 95) as f64),
+        ("p99", crate::benchmarking::nearest_rank(&cycles, 99) as f64),
         ("max", cycles[cycles.len() - 1] as f64),
     ] {
         bench_measure(

@@ -11,16 +11,14 @@ use crate::platform::{
     KernelImagePermissions, KernelImagePlatform, PhysRange, Platform,
 };
 use goblin::pe::header::COFF_MACHINE_X86_64;
-use goblin::pe::tls::ImageTlsDirectory;
 use kernel_abi::{
-    BootInfo, FdtHeader, FrameBuffer, FrameBufferInfo, KernelSections, MemoryRegionKind, Optional,
-    PixelFormat, RUSTOS_BOOT_INFO_MAGIC,
+    BootInfo, FrameBuffer, FrameBufferInfo, KernelSections, MemoryRegionKind, Optional,
+    PixelFormat,
 };
 use kernel_abi::arch::{
-    KERNEL_PE_BASE, PeTlsDirectory, STUB_DYNAMIC_RANGE_END, STUB_DYNAMIC_RANGE_START,
+    KERNEL_PE_BASE, STUB_DYNAMIC_RANGE_END, STUB_DYNAMIC_RANGE_START,
     STUB_IMAGE_BASE, X86BootArchInfo,
 };
-use super::validate_tls_fields;
 use x86_64::{PhysAddr, VirtAddr};
 use x86_64::instructions::hlt;
 use x86_64::instructions::port::Port;
@@ -97,7 +95,6 @@ impl Platform for X86Platform {
 impl KernelImagePlatform for X86Platform {
     type ImageMapper = OffsetPageTable<'static>;
     type FrameAllocator = BootFrameAllocator;
-    type TlsDirectory = PeTlsDirectory;
 
     fn base_page_size() -> u64 {
         PAGE_SIZE
@@ -181,41 +178,6 @@ impl KernelImagePlatform for X86Platform {
         Ok(())
     }
 
-    fn tls_directory_from_pe(directory: ImageTlsDirectory) -> Self::TlsDirectory {
-        PeTlsDirectory {
-            start_address_of_raw_data: directory.start_address_of_raw_data,
-            end_address_of_raw_data: directory.end_address_of_raw_data,
-            address_of_index: directory.address_of_index,
-            address_of_callbacks: directory.address_of_callbacks,
-            size_of_zero_fill: directory.size_of_zero_fill,
-            characteristics: directory.characteristics,
-        }
-    }
-
-    fn validate_tls_directory(
-        image_base: u64,
-        image_size: u64,
-        directory: &Self::TlsDirectory,
-    ) -> Result<(), &'static str> {
-        validate_tls_fields(
-            image_base,
-            image_size,
-            directory.start_address_of_raw_data,
-            directory.end_address_of_raw_data,
-            directory.address_of_index,
-            directory.address_of_callbacks,
-        )
-    }
-
-    fn prepare_tls_directory(directory: &Self::TlsDirectory) -> Result<(), &'static str> {
-        if directory.address_of_index != 0 {
-            unsafe {
-                (directory.address_of_index as *mut u32).write(0);
-            }
-        }
-        Ok(())
-    }
-
     unsafe fn enter_kernel(entry: u64, boot_info: *const BootInfo<Self::BootArchInfo>) -> ! {
         unsafe {
             asm!(
@@ -245,7 +207,7 @@ impl BootloaderPlatform for X86Platform {
         Ok(unsafe { init_offset_mapper(physical_memory_offset) })
     }
 
-    fn init_frame_allocator(bootloader_info: &Self::BootloaderInfo) -> Self::FrameAllocator {
+    fn init_frame_allocator(bootloader_info: &Self::BootloaderInfo) -> Result<Self::FrameAllocator, &'static str> {
         BootFrameAllocator::new(bootloader_info)
     }
 
@@ -274,7 +236,7 @@ impl BootloaderPlatform for X86Platform {
 
     fn finalize_boot_info(
         bootloader_info: &mut Self::BootloaderInfo,
-        parts: BootInfoParts<Self::TlsDirectory>,
+        parts: BootInfoParts,
     ) -> Result<BootInfo<Self::BootArchInfo>, &'static str> {
         let arch_info = X86BootArchInfo {
             physical_memory_offset: bootloader_info
@@ -291,31 +253,18 @@ impl BootloaderPlatform for X86Platform {
         };
         let (ramdisk_addr, ramdisk_len) = ramdisk(bootloader_info);
 
-        Ok(BootInfo {
-            magic: RUSTOS_BOOT_INFO_MAGIC,
-            flags: 0,
+        Ok(parts.into_boot_info(BootInfo {
             rsdp_addr: translate_optional(bootloader_info.rsdp_addr),
             arch_info,
-            memory_regions: parts.memory_regions,
             framebuffer: framebuffer(bootloader_info),
-            fdt_header: fdt_header(bootloader_info),
-            kernel_imports: parts.kernel_imports,
-            kernel_exports: parts.kernel_exports,
+            fdt_header: Optional::None,
             ramdisk_addr,
             ramdisk_len,
-            kernel_addr: 0,
-            kernel_len: parts.loaded_kernel.image_size,
-            kernel_image_offset: 0,
-            kernel_image_base: parts.loaded_kernel.image_base,
-            kernel_image_size: parts.loaded_kernel.image_size,
-            kernel_entry: parts.loaded_kernel.entry,
-            kernel_text: parts.kernel_text,
-            kernel_sections: parts.kernel_sections,
-            boot_packages: parts.boot_packages,
-            stub_base: stub_image_base(),
+            stub_base: STUB_IMAGE_BASE,
             stub_size: stub_image_size(bootloader_info),
             stub_sections: unsafe { KernelSections::from_raw_parts(null(), 0) },
-        })
+            ..BootInfo::empty()
+        }))
     }
 }
 
@@ -342,19 +291,11 @@ fn framebuffer(bootloader_info: &mut bootloader_api::BootInfo) -> Optional<Frame
     }
 }
 
-fn fdt_header(_bootloader_info: &bootloader_api::BootInfo) -> Optional<*const FdtHeader> {
-    Optional::None
-}
-
 fn ramdisk(bootloader_info: &bootloader_api::BootInfo) -> (Optional<u64>, u64) {
     (
         translate_optional(bootloader_info.ramdisk_addr),
         bootloader_info.ramdisk_len,
     )
-}
-
-fn stub_image_base() -> u64 {
-    STUB_IMAGE_BASE
 }
 
 fn stub_image_size(bootloader_info: &bootloader_api::BootInfo) -> u64 {
@@ -367,14 +308,14 @@ fn stub_image_size(bootloader_info: &bootloader_api::BootInfo) -> u64 {
 }
 
 pub struct BootFrameAllocator {
-    source: BootFrameSource<X86Platform>,
+    source: BootFrameSource,
 }
 
 impl BootFrameAllocator {
-    fn new(boot_info: &bootloader_api::BootInfo) -> Self {
-        Self {
-            source: BootFrameSource::new(boot_info, LOW_RESERVED_END),
-        }
+    fn new(boot_info: &bootloader_api::BootInfo) -> Result<Self, &'static str> {
+        Ok(Self {
+            source: BootFrameSource::new::<X86Platform>(boot_info, LOW_RESERVED_END)?,
+        })
     }
 }
 

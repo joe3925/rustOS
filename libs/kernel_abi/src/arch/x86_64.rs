@@ -1,4 +1,4 @@
-use crate::{BootArchInfo, Optional};
+use crate::{BootArchInfo, Optional, PeTlsDirectory64};
 
 use crate::layout::x86_64::BOOT_VIRTUAL_LAYOUT;
 
@@ -13,7 +13,7 @@ pub const STUB_DYNAMIC_RANGE_END: u64 = BOOT_VIRTUAL_LAYOUT.stub_dynamic_range_e
 pub struct X86BootArchInfo {
     pub physical_memory_offset: u64,
     pub physical_memory_len: u64,
-    pub pe_tls_directory: Optional<PeTlsDirectory>,
+    pub pe_tls_directory: Optional<PeTlsDirectory64>,
 }
 
 impl X86BootArchInfo {
@@ -28,15 +28,4 @@ impl X86BootArchInfo {
 
 impl BootArchInfo for X86BootArchInfo {
     const EMPTY: Self = Self::empty();
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub struct PeTlsDirectory {
-    pub start_address_of_raw_data: u64,
-    pub end_address_of_raw_data: u64,
-    pub address_of_index: u64,
-    pub address_of_callbacks: u64,
-    pub size_of_zero_fill: u32,
-    pub characteristics: u32,
 }

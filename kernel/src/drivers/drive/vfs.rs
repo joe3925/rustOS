@@ -2,7 +2,7 @@ use alloc::format;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::hint::spin_loop;
+use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::str::from_utf8_unchecked;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +10,8 @@ use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::error::{error, error_with_message};
 use kernel_routing::IoRequest;
 use kernel_routing::io::send_down_stack;
-use kernel_sync::locks::{AsyncRwLock, AsyncRwLockReadGuard, AsyncRwLockWriteGuard};
+use kernel_sync::locks::AsyncRwLock;
+use spin::RwLock;
 use kernel_types::error::{
     DriverErrorKind, ErrorKind, FileErrorKind, KernelError, ResultErrorContext,
 };
@@ -30,7 +31,7 @@ pub struct MountedVolume {
 
 #[derive(Clone)]
 struct VfsHandle {
-    pub volume_symlink: String,
+    pub volume_symlink: Arc<str>,
     pub inner_id: u64,
     pub is_dir: bool,
     pub target: Option<IoTarget>,
@@ -39,37 +40,17 @@ struct VfsHandle {
 /// Resolves labels to mount symlinks and forwards FsOps to FS drivers.
 /// Keeps a VFS-handle -> FS-handle table.
 pub struct Vfs {
-    label_map: AsyncRwLock<BTreeMap<String, String>>,
-    target_cache: AsyncRwLock<BTreeMap<String, IoTarget>>,
+    label_map: RwLock<BTreeMap<String, String>>,
+    target_cache: RwLock<BTreeMap<String, IoTarget>>,
     next_vh: AtomicU64,
     handles: AsyncRwLock<BTreeMap<u64, VfsHandle>>,
 }
 
 impl Vfs {
-    #[inline]
-    fn blocking_read<'a, T>(&self, lock: &'a AsyncRwLock<T>) -> AsyncRwLockReadGuard<'a, T> {
-        loop {
-            if let Some(g) = lock.try_read() {
-                return g;
-            }
-            spin_loop();
-        }
-    }
-
-    #[inline]
-    fn blocking_write<'a, T>(&self, lock: &'a AsyncRwLock<T>) -> AsyncRwLockWriteGuard<'a, T> {
-        loop {
-            if let Some(g) = lock.try_write() {
-                return g;
-            }
-            spin_loop();
-        }
-    }
-
     pub fn new() -> Self {
         Self {
-            label_map: AsyncRwLock::new(BTreeMap::new()),
-            target_cache: AsyncRwLock::new(BTreeMap::new()),
+            label_map: RwLock::new(BTreeMap::new()),
+            target_cache: RwLock::new(BTreeMap::new()),
             next_vh: AtomicU64::new(1),
             handles: AsyncRwLock::new(BTreeMap::new()),
         }
@@ -77,27 +58,27 @@ impl Vfs {
 
     pub fn set_label(&self, label: String, mount_symlink: String) {
         let tgt = PNP_MANAGER.resolve_targetio_from_symlink(mount_symlink.clone());
-        let mut map = self.blocking_write(&self.label_map);
+        let mut map = self.label_map.write();
         if let Some(old) = map.insert(label, mount_symlink.clone()) {
             // drop old map entry from target cache
-            self.blocking_write(&self.target_cache).remove(&old);
+            self.target_cache.write().remove(&old);
         }
         drop(map);
         if let Some(tgt) = tgt {
             // mount_symlink is consumed here â€” no further clone needed
-            self.blocking_write(&self.target_cache)
+            self.target_cache.write()
                 .insert(mount_symlink, tgt);
         }
     }
 
     pub fn remove_label(&self, label: &str) {
-        if let Some(old) = self.blocking_write(&self.label_map).remove(label) {
-            self.blocking_write(&self.target_cache).remove(&old);
+        if let Some(old) = self.label_map.write().remove(label) {
+            self.target_cache.write().remove(&old);
         }
     }
 
     pub async fn list_mounted_volumes(&self) -> Vec<MountedVolume> {
-        let labels = self.label_map.read().await;
+        let labels = self.label_map.read();
         let mut out: Vec<MountedVolume> = Vec::with_capacity(labels.len());
 
         for (label, mount_symlink) in labels.iter() {
@@ -119,15 +100,15 @@ impl Vfs {
     }
 
     fn resolve_path(&self, user_path: Path) -> Result<(String, Path), FileErrorKind> {
-        if user_path.symlink.is_none() && user_path.components.is_empty() {
+        if user_path.symlink().is_none() && user_path.components().is_empty() {
             return Err(FileErrorKind::BadPath);
         }
 
-        if let Some(d) = user_path.symlink {
+        if let Some(d) = user_path.symlink() {
             let label_buf: [u8; 2] = [d as u8, b':'];
             // SAFETY: d is a validated ASCII drive letter, so [d, ':'] is valid UTF-8
             let label_str = unsafe { from_utf8_unchecked(&label_buf) };
-            let symlink = match self.blocking_read(&self.label_map).get(label_str) {
+            let symlink = match self.label_map.read().get(label_str) {
                 Some(s) => s.clone(),
                 None => {
                     format!("\\GLOBAL\\StorageDevices\\{}", d)
@@ -142,11 +123,11 @@ impl Vfs {
     }
 
     fn resolve_target(&self, symlink: &str) -> Option<IoTarget> {
-        if let Some(t) = self.blocking_read(&self.target_cache).get(symlink).cloned() {
+        if let Some(t) = self.target_cache.read().get(symlink).cloned() {
             return Some(t);
         }
         let tgt = PNP_MANAGER.resolve_targetio_from_symlink_ref(symlink)?;
-        self.blocking_write(&self.target_cache)
+        self.target_cache.write()
             .insert(symlink.to_string(), tgt.clone());
         Some(tgt)
     }
@@ -283,7 +264,7 @@ impl Vfs {
         self.handles.write().await.insert(
             vfs_id,
             VfsHandle {
-                volume_symlink: symlink,
+                volume_symlink: Arc::from(symlink),
                 inner_id: opened.fs_file_id,
                 is_dir: opened.is_dir,
                 target,

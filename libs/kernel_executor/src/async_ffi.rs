@@ -39,17 +39,18 @@ pub type AbiFuturePollFn<T> =
 pub type AbiFutureDropFn = unsafe extern "C" fn(*mut ());
 
 #[repr(C)]
-pub struct AbiFuture<T> {
+pub struct AbiFuture<'a, T> {
     allocation: AbiFutureAllocation,
     poll_fn: AbiFuturePollFn<T>,
     drop_fn: AbiFutureDropFn,
     live: bool,
     _output: PhantomData<fn() -> T>,
+    _borrow: PhantomData<&'a mut ()>,
 }
 
-unsafe impl<T: Send> Send for AbiFuture<T> {}
+unsafe impl<T: Send> Send for AbiFuture<'_, T> {}
 
-impl<T> AbiFuture<T> {
+impl<T> AbiFuture<'_, T> {
     pub fn is_live(&self) -> bool {
         self.live
     }
@@ -72,7 +73,7 @@ impl<T> AbiFuture<T> {
     }
 }
 
-impl<T> Future for AbiFuture<T> {
+impl<T> Future for AbiFuture<'_, T> {
     type Output = T;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
@@ -96,14 +97,16 @@ impl<T> Future for AbiFuture<T> {
     }
 }
 
-impl<T> Drop for AbiFuture<T> {
+impl<T> Drop for AbiFuture<'_, T> {
     fn drop(&mut self) {
         unsafe { self.destroy_live() };
     }
 }
 
 pub trait FutureExt: Future + Sized + Send {
-    fn into_abi(self) -> AbiFuture<Self::Output>;
+    fn into_abi<'a>(self) -> AbiFuture<'a, Self::Output>
+    where
+        Self: 'a;
 }
 
 impl<F> FutureExt for F
@@ -111,14 +114,19 @@ where
     F: Future + Send,
 {
     #[inline]
-    fn into_abi(self) -> AbiFuture<Self::Output> {
+    fn into_abi<'a>(self) -> AbiFuture<'a, Self::Output>
+    where
+        Self: 'a,
+    {
+        let capacity = u32::try_from(size_of::<F>().max(1)).expect("future too large");
+        let align = u32::try_from(align_of::<F>()).expect("future alignment too large");
         let storage = FutureAllocation::allocate(size_of::<F>(), align_of::<F>())
             .expect("AbiFuture allocation failed");
         let allocation = AbiFutureAllocation {
             ptr: storage.ptr.as_ptr().cast(),
             reserved: [0; 2],
-            capacity: storage.layout.size() as u32,
-            align: storage.layout.align() as u32,
+            capacity,
+            align,
         };
         unsafe {
             allocation.ptr.cast::<F>().write(self);
@@ -129,6 +137,7 @@ where
             drop_fn: drop_future::<F>,
             live: true,
             _output: PhantomData,
+            _borrow: PhantomData,
         }
     }
 }

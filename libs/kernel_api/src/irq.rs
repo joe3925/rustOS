@@ -19,7 +19,7 @@ pub trait IrqHandleExt {
     fn is_closed(&self) -> bool;
     fn set_user_ctx(&self, v: usize);
     fn user_ctx(&self) -> usize;
-    fn wait(&self, meta: IrqMeta) -> AbiFuture<IrqWaitResult>;
+    fn wait(&self, meta: IrqMeta) -> AbiFuture<'static, IrqWaitResult>;
 }
 
 impl IrqHandleExt for IrqHandle {
@@ -47,21 +47,21 @@ impl IrqHandleExt for IrqHandle {
     }
 
     #[inline]
-    fn wait(&self, meta: IrqMeta) -> AbiFuture<IrqWaitResult> {
+    fn wait(&self, meta: IrqMeta) -> AbiFuture<'static, IrqWaitResult> {
         unsafe { irq_handle_wait_abi(self, meta) }
     }
 }
 
 pub trait IrqBorrowedHandleExt {
-    fn signal_one(self, meta: IrqMeta);
-    fn signal_n(self, meta: IrqMeta, n: u32);
-    fn signal_all(self, meta: IrqMeta);
-    fn ensure_signal_exactly_one(self, meta: IrqMeta);
+    unsafe fn signal_one(self, meta: IrqMeta);
+    unsafe fn signal_n(self, meta: IrqMeta, n: u32);
+    unsafe fn signal_all(self, meta: IrqMeta);
+    unsafe fn ensure_signal_exactly_one(self, meta: IrqMeta);
 }
 
 impl IrqBorrowedHandleExt for IrqBorrowedHandle {
     #[inline]
-    fn signal_one(self, meta: IrqMeta) {
+    unsafe fn signal_one(self, meta: IrqMeta) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
             if let Some(inner) = self.as_ref() {
@@ -71,7 +71,7 @@ impl IrqBorrowedHandleExt for IrqBorrowedHandle {
     }
 
     #[inline]
-    fn signal_n(self, meta: IrqMeta, n: u32) {
+    unsafe fn signal_n(self, meta: IrqMeta, n: u32) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
             if let Some(inner) = self.as_ref() {
@@ -81,7 +81,7 @@ impl IrqBorrowedHandleExt for IrqBorrowedHandle {
     }
 
     #[inline]
-    fn signal_all(self, meta: IrqMeta) {
+    unsafe fn signal_all(self, meta: IrqMeta) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
             if let Some(inner) = self.as_ref() {
@@ -91,7 +91,7 @@ impl IrqBorrowedHandleExt for IrqBorrowedHandle {
     }
 
     #[inline]
-    fn ensure_signal_exactly_one(self, meta: IrqMeta) {
+    unsafe fn ensure_signal_exactly_one(self, meta: IrqMeta) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
             if let Some(inner) = self.as_ref() {

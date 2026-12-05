@@ -1,11 +1,18 @@
+use super::notify::WritebackNotifier;
+use crate::cache::DefaultIndex;
+use crate::cache_core::flush::{
+    FlushFilter, FlushRunScratchLease, FlushScratch, FlushSnapshotLease, MAX_WRITE_CHAIN,
+    PreparedFlushExtent, PreparedRun,
+};
+use crate::cache_core::page::CachePage;
+use crate::cache_traits::{CacheConfig, CacheError, VolumeCacheBackend};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem;
 use core::cmp::min;
 use core::future::{Future, poll_fn};
 use core::hint::{cold_path, likely, unlikely};
-use core::marker::PhantomData;
+use core::mem;
 use core::mem::transmute;
 use core::ops::Range;
 use core::pin::Pin;
@@ -13,24 +20,16 @@ use core::ptr::write_bytes;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
-use crate::cache::{CacheIndex, CacheIndexFactory, DefaultIndexFactory};
-use crate::cache_core::flush::{
-    FlushFilter, FlushRunScratchLease, FlushScratch, FlushSnapshotLease, MAX_WRITE_CHAIN,
-    PreparedFlushExtent, PreparedRun,
-};
-use crate::cache_core::page::CachePage;
-use crate::cache_traits::{CacheConfig, CacheError, VolumeCacheBackend, VolumeCacheOps};
-use kernel_api::println;
 use kernel_api::kernel_types::dma::{
     FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc, ToDevice,
 };
 use kernel_api::memory::{
     KernelMapping, PageTableFlags, VirtAddr, allocate_auto_contiguous_kernel_mapping,
 };
+use kernel_api::println;
 use kernel_api::request::{Read, Write};
 use kernel_api::runtime::{spawn, spawn_detached};
 use spin::Mutex;
-use super::notify::WritebackNotifier;
 
 const FLUSH_WRITE_CHAIN: usize = MAX_WRITE_CHAIN;
 const CACHE_GRANULE: usize = 1024;
@@ -76,21 +75,19 @@ enum FilteredWritebackState {
     ActiveWriteback,
 }
 
-struct WritebackProgressWait<'cache, 'filter, B, const BLOCK_SIZE: usize, F>
+struct WritebackProgressWait<'cache, 'filter, B, const BLOCK_SIZE: usize>
 where
     B: VolumeCacheBackend,
-    F: CacheIndexFactory<Arc<CachePage>>,
 {
-    cache: &'cache VolumeCache<B, BLOCK_SIZE, F>,
+    cache: &'cache VolumeCache<B, BLOCK_SIZE>,
     filter: &'filter FlushFilter,
     yielded: bool,
 }
 
-impl<'cache, 'filter, B, const BLOCK_SIZE: usize, F> Future
-    for WritebackProgressWait<'cache, 'filter, B, BLOCK_SIZE, F>
+impl<'cache, 'filter, B, const BLOCK_SIZE: usize> Future
+    for WritebackProgressWait<'cache, 'filter, B, BLOCK_SIZE>
 where
     B: VolumeCacheBackend,
-    F: CacheIndexFactory<Arc<CachePage>>,
 {
     type Output = WritebackWaitResult;
 
@@ -123,18 +120,16 @@ where
         }
     }
 }
-struct FlushSlotWait<'cache, B, const BLOCK_SIZE: usize, F>
+struct FlushSlotWait<'cache, B, const BLOCK_SIZE: usize>
 where
     B: VolumeCacheBackend,
-    F: CacheIndexFactory<Arc<CachePage>>,
 {
-    cache: &'cache VolumeCache<B, BLOCK_SIZE, F>,
+    cache: &'cache VolumeCache<B, BLOCK_SIZE>,
 }
 
-impl<'cache, B, const BLOCK_SIZE: usize, F> Future for FlushSlotWait<'cache, B, BLOCK_SIZE, F>
+impl<'cache, B, const BLOCK_SIZE: usize> Future for FlushSlotWait<'cache, B, BLOCK_SIZE>
 where
     B: VolumeCacheBackend,
-    F: CacheIndexFactory<Arc<CachePage>>,
 {
     type Output = ();
 
@@ -169,13 +164,12 @@ where
         }
     }
 }
-pub(crate) struct VolumeCache<B, const BLOCK_SIZE: usize, F = DefaultIndexFactory>
+pub(crate) struct VolumeCache<B, const BLOCK_SIZE: usize>
 where
     B: VolumeCacheBackend,
-    F: CacheIndexFactory<Arc<CachePage>>,
 {
     backend: Arc<B>,
-    shards: Vec<Mutex<Shard<F::Index>>>,
+    shards: Vec<Mutex<Shard<DefaultIndex<Arc<CachePage>>>>>,
     slot_lbas: Vec<AtomicU64>,
     dirty_slots: Vec<AtomicU64>,
     free_pages: Mutex<Vec<Arc<CachePage>>>,
@@ -191,37 +185,21 @@ where
     read_miss_next: AtomicU64,
     write_stream: Mutex<(u64, u64)>,
     cache_base: VirtAddr,
-    cache_bytes: usize,
     cache_backing: Option<IoBufferBacking<'static>>,
-    cache_mapping: Option<KernelMapping>,
+    _cache_mapping: Option<KernelMapping>,
     cfg: CacheConfig,
     dirty_pages: Arc<AtomicUsize>,
     writeback_notifier: WritebackNotifier,
     background_writeback_active: AtomicBool,
     flush_active: AtomicBool,
     closed: AtomicBool,
-    _index_factory: PhantomData<F>,
 }
 
-impl<B, const BLOCK_SIZE: usize> VolumeCache<B, BLOCK_SIZE, DefaultIndexFactory>
+impl<B, const BLOCK_SIZE: usize> VolumeCache<B, BLOCK_SIZE>
 where
     B: VolumeCacheBackend,
 {
     pub async fn new(backend: Arc<B>, cfg: CacheConfig) -> Result<Self, CacheError<B::Error>> {
-        Self::new_with_index(backend, cfg, DefaultIndexFactory).await
-    }
-}
-
-impl<B, const BLOCK_SIZE: usize, F> VolumeCache<B, BLOCK_SIZE, F>
-where
-    B: VolumeCacheBackend,
-    F: CacheIndexFactory<Arc<CachePage>>,
-{
-    pub async fn new_with_index(
-        backend: Arc<B>,
-        mut cfg: CacheConfig,
-        factory: F,
-    ) -> Result<Self, CacheError<B::Error>> {
         if unlikely(
             BLOCK_SIZE == 0
                 || cfg.capacity_blocks == 0
@@ -232,34 +210,25 @@ where
             return Err(CacheError::InvalidConfig);
         }
 
-        if unlikely(cfg.shards == 0) {
-            cold_path();
-            cfg.shards = 1;
-        }
-
-        if unlikely(cfg.flush_parallelism == 0) {
-            cold_path();
-            cfg.flush_parallelism = 1;
-        }
-
-        if cfg.dirty_high_watermark_blocks == 0
+        if cfg.shards == 0
+            || cfg.flush_parallelism == 0
+            || cfg.dirty_high_watermark_blocks == 0
             || cfg.dirty_high_watermark_blocks > cfg.capacity_blocks
+            || cfg.dirty_low_watermark_blocks > cfg.dirty_high_watermark_blocks
         {
-            cfg.dirty_high_watermark_blocks = cfg.capacity_blocks;
-        }
-
-        if cfg.dirty_low_watermark_blocks > cfg.dirty_high_watermark_blocks {
-            cfg.dirty_low_watermark_blocks = cfg.dirty_high_watermark_blocks;
+            return Err(CacheError::InvalidConfig);
         }
 
         if cfg.writeback_batch_bytes == 0 || cfg.writeback_batch_bytes % BLOCK_SIZE != 0 {
             return Err(CacheError::InvalidConfig);
         }
-        let writeback_batch_blocks = (cfg.writeback_batch_bytes / BLOCK_SIZE)
-            .min(cfg.capacity_blocks);
-        let read_ahead_blocks = (READ_AHEAD_BATCH_BYTES / BLOCK_SIZE).max(1)
+        let writeback_batch_blocks =
+            (cfg.writeback_batch_bytes / BLOCK_SIZE).min(cfg.capacity_blocks);
+        let read_ahead_blocks = (READ_AHEAD_BATCH_BYTES / BLOCK_SIZE)
+            .max(1)
             .min((cfg.capacity_blocks / 8).max(1));
-        let (write_stream_blocks, read_stream_blocks) = if let Some(bytes) = cfg.stream_reuse_bytes {
+        let (write_stream_blocks, read_stream_blocks) = if let Some(bytes) = cfg.stream_reuse_bytes
+        {
             let blocks = bytes / BLOCK_SIZE;
             if bytes % BLOCK_SIZE != 0
                 || blocks < writeback_batch_blocks.max(read_ahead_blocks)
@@ -269,11 +238,17 @@ where
             }
             (blocks, blocks)
         } else {
-            let write_batches = cfg.flush_parallelism.saturating_add(1)
+            let write_batches = cfg
+                .flush_parallelism
+                .saturating_add(1)
                 .min(cfg.capacity_blocks / writeback_batch_blocks);
-            let read_batches = READ_AHEAD_REQUESTS.saturating_add(1)
+            let read_batches = READ_AHEAD_REQUESTS
+                .saturating_add(1)
                 .min(cfg.capacity_blocks / read_ahead_blocks);
-            (write_batches * writeback_batch_blocks, read_batches * read_ahead_blocks)
+            (
+                write_batches * writeback_batch_blocks,
+                read_batches * read_ahead_blocks,
+            )
         };
 
         let backing_blocks = cfg
@@ -329,7 +304,7 @@ where
 
         let mut i = 0usize;
         while i < shard_count {
-            let mut index = factory.build(index_reserve);
+            let mut index = DefaultIndex::new();
             index.reserve_or_panic(index_reserve);
             shards.push(Mutex::new(Shard { index }));
             i += 1;
@@ -410,16 +385,14 @@ where
             read_miss_next: AtomicU64::new(u64::MAX),
             write_stream: Mutex::new((0, 0)),
             cache_base,
-            cache_bytes,
             cache_backing: Some(cache_backing),
-            cache_mapping: Some(cache_mapping),
+            _cache_mapping: Some(cache_mapping),
             cfg,
             dirty_pages: Arc::new(AtomicUsize::new(0)),
             writeback_notifier: WritebackNotifier::new(),
             background_writeback_active: AtomicBool::new(false),
             flush_active: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            _index_factory: PhantomData,
         })
     }
 
@@ -648,14 +621,14 @@ where
 
     fn recycle_or_drop_page(&self, page: Arc<CachePage>) {
         if Arc::strong_count(&page) == 1 {
-            page.reset_for_lba(0);
+            page.reset();
             self.free_pages.lock().push(page);
         }
     }
 
     fn reclaim_page_from_shard_locked(
         &self,
-        shard: &mut Shard<F::Index>,
+        shard: &mut Shard<DefaultIndex<Arc<CachePage>>>,
     ) -> Option<Arc<CachePage>> {
         let reclaim_key = shard
             .index
@@ -667,7 +640,7 @@ where
             let Some(page) = shard.index.remove(&lba) else {
                 return None;
             };
-            page.reset_for_lba(0);
+            page.reset();
             return Some(page);
         }
 
@@ -726,7 +699,7 @@ where
                         .index
                         .remove(&old_lba)
                         .expect("reclaim page disappeared");
-                    page.reset_for_lba(lba);
+                    page.reset();
                     return Some(page);
                 }
                 if page.dirty_mask.load(Ordering::Acquire) != 0
@@ -763,9 +736,9 @@ where
         shard_idx: usize,
     ) -> Option<(u64, Arc<CachePage>)> {
         let shard = self.shards[shard_idx].lock();
-        let lba = shard
-            .index
-            .oldest_matching(usize::MAX, |_, page| Self::page_can_be_flushed_for_reclaim(page))?;
+        let lba = shard.index.oldest_matching(usize::MAX, |_, page| {
+            Self::page_can_be_flushed_for_reclaim(page)
+        })?;
         let page = shard.index.peek(&lba)?;
         Some((lba, Arc::clone(page)))
     }
@@ -813,35 +786,26 @@ where
         };
 
         let prepared = [prepared];
-        let (mut runs, mut extents) = {
-            let mut scratch = self.flush_scratch.lock();
-            (
-                mem::take(&mut scratch.runs),
-                mem::take(&mut scratch.extents),
-            )
-        };
+        let mut runs = mem::take(&mut self.flush_scratch.lock().runs);
         runs.clear();
-        extents.clear();
 
         let mut lease = FlushRunScratchLease::new(&self.flush_scratch);
         let result = self
             .flush_prepared_pages_chained_with_runs(
                 &prepared,
                 &mut runs,
-                &mut extents,
-                lease.writes.as_mut().expect("flush write scratch lease used after drop"),
+                lease
+                    .writes
+                    .as_mut()
+                    .expect("flush write scratch lease used after drop"),
             )
             .await;
 
         runs.clear();
-        extents.clear();
         {
             let mut scratch = self.flush_scratch.lock();
             if scratch.runs.capacity() < runs.capacity() {
                 scratch.runs = runs;
-            }
-            if scratch.extents.capacity() < extents.capacity() {
-                scratch.extents = extents;
             }
         }
 
@@ -858,13 +822,13 @@ where
         writing: bool,
     ) -> Result<Arc<CachePage>, CacheError<B::Error>> {
         if let Some(page) = self.free_pages.lock().pop() {
-            page.reset_for_lba(lba);
+            page.reset();
             return Ok(page);
         }
 
         let preferred_idx = self.shard_index(lba);
         if let Some(page) = self.try_reclaim_cache_page(lba, None, stream_start, writing) {
-            page.reset_for_lba(lba);
+            page.reset();
             return Ok(page);
         }
 
@@ -892,7 +856,7 @@ where
             })
             .await;
             if let Some(page) = reclaimed {
-                page.reset_for_lba(lba);
+                page.reset();
                 return Ok(page);
             }
             self.flush_internal_filtered(&FlushFilter::All).await?;
@@ -900,7 +864,7 @@ where
             if let Some(page) =
                 free_page.or_else(|| self.try_reclaim_cache_page(lba, None, stream_start, writing))
             {
-                page.reset_for_lba(lba);
+                page.reset();
                 return Ok(page);
             }
         }
@@ -908,7 +872,7 @@ where
         loop {
             self.check_open()?;
             if let Some(page) = self.free_pages.lock().pop() {
-                page.reset_for_lba(lba);
+                page.reset();
                 return Ok(page);
             }
             for shard in &self.shards {
@@ -921,7 +885,7 @@ where
                         .index
                         .remove(&key)
                         .expect("cache reclaim candidate is present");
-                    page.reset_for_lba(lba);
+                    page.reset();
                     return Ok(page);
                 }
             }
@@ -987,7 +951,8 @@ where
             };
 
             let mut missing = bits & !page.valid_mask.load(Ordering::Acquire);
-            while let Some((granule_start, granule_count, run_bits)) = Self::first_mask_run(missing) {
+            while let Some((granule_start, granule_count, run_bits)) = Self::first_mask_run(missing)
+            {
                 let read_off = granule_start
                     .checked_mul(CACHE_GRANULE)
                     .ok_or(CacheError::OffsetOverflow)?;
@@ -1048,18 +1013,28 @@ where
         if self.read_ahead_active.load(Ordering::Acquire) == 0 {
             return;
         }
-        poll_fn(|cx| loop {
-            let epoch = self.writeback_notifier.epoch();
-            let pending = self.read_ahead.lock().pending.iter().flatten().any(|pending| {
-                pending.start < range.end && range.start < pending.end
-            });
-            if !pending {
-                return Poll::Ready(());
+        poll_fn(|cx| {
+            loop {
+                let epoch = self.writeback_notifier.epoch();
+                let pending = self
+                    .read_ahead
+                    .lock()
+                    .pending
+                    .iter()
+                    .flatten()
+                    .any(|pending| pending.start < range.end && range.start < pending.end);
+                if !pending {
+                    return Poll::Ready(());
+                }
+                if self
+                    .writeback_notifier
+                    .register_if_unchanged(epoch, cx.waker())
+                {
+                    return Poll::Pending;
+                }
             }
-            if self.writeback_notifier.register_if_unchanged(epoch, cx.waker()) {
-                return Poll::Pending;
-            }
-        }).await;
+        })
+        .await;
     }
 
     fn start_read_ahead(self: &Arc<Self>, lba: u64) {
@@ -1140,7 +1115,7 @@ where
                         }) else {
                             break;
                         };
-                        page.reset_for_lba(cursor);
+                        page.reset();
                         let page = cache.insert_page_or_get_existing(cursor, page);
                         pages.push((cursor, page));
                         cursor += 1;
@@ -1295,16 +1270,24 @@ where
                 stream.0 = lba;
             }
             stream.1 = lba.saturating_add(1);
-            (lba.saturating_sub(stream.0) >= self.writeback_batch_blocks as u64)
-                .then_some(stream.0)
+            (lba.saturating_sub(stream.0) >= self.writeback_batch_blocks as u64).then_some(stream.0)
         };
         let page = self.acquire_cache_page(lba, stream_start, true).await?;
         let page = self.insert_page_or_get_existing(lba, page);
-        let high_watermark = self.cfg.dirty_high_watermark_blocks
-            .min(self.writeback_batch_blocks.saturating_mul(self.cfg.flush_parallelism))
-            .min(self.write_stream_blocks.saturating_sub(self.writeback_batch_blocks)
-                .max(self.writeback_batch_blocks));
-        if stream_start.is_some() && self.dirty_pages.load(Ordering::Acquire) >= high_watermark
+        let high_watermark = self
+            .cfg
+            .dirty_high_watermark_blocks
+            .min(
+                self.writeback_batch_blocks
+                    .saturating_mul(self.cfg.flush_parallelism),
+            )
+            .min(
+                self.write_stream_blocks
+                    .saturating_sub(self.writeback_batch_blocks)
+                    .max(self.writeback_batch_blocks),
+            );
+        if stream_start.is_some()
+            && self.dirty_pages.load(Ordering::Acquire) >= high_watermark
             && self.free_pages.lock().is_empty()
         {
             Self::maybe_start_background_writeback(
@@ -1344,8 +1327,7 @@ where
                 None => page.data_lock.write().await,
             };
             unsafe {
-                from_raw_parts_mut(self.page_ptr(page), BLOCK_SIZE)[bytes_read..]
-                    .fill(0);
+                from_raw_parts_mut(self.page_ptr(page), BLOCK_SIZE)[bytes_read..].fill(0);
             }
         }
 
@@ -1373,7 +1355,7 @@ where
     }
 
     fn restore_direct_page(&self, page: Arc<CachePage>) {
-        page.reset_for_lba(0);
+        page.reset();
         *self.direct_page.lock() = Some(page);
     }
 
@@ -1403,8 +1385,13 @@ where
                 break;
             }
 
-            self.ensure_page_range_valid(lba, &page, block_off, take)
-                .await?;
+            if let Err(err) = self
+                .ensure_page_range_valid(lba, &page, block_off, take)
+                .await
+            {
+                result = Err(err);
+                break;
+            }
 
             {
                 let _guard = match page.data_lock.try_read() {
@@ -1520,11 +1507,10 @@ where
                     Some(guard) => guard,
                     None => page.data_lock.write().await,
                 };
-                let destination =
-                    unsafe {
-                        &mut from_raw_parts_mut(self.page_ptr(&page), BLOCK_SIZE)
-                            [block_off..block_off + take]
-                    };
+                let destination = unsafe {
+                    &mut from_raw_parts_mut(self.page_ptr(&page), BLOCK_SIZE)
+                        [block_off..block_off + take]
+                };
                 if let Err(err) = remaining
                     .as_ref()
                     .expect("direct write buffer disappeared")
@@ -1695,28 +1681,6 @@ where
         Ok(())
     }
 
-    fn collect_cache_slot_extents_into(
-        _pages: &[PreparedFlushExtent],
-        logical_runs: &[PreparedRun],
-        extents: &mut Vec<PreparedRun>,
-    ) -> Result<(), CacheError<B::Error>> {
-        extents.clear();
-
-        if extents.capacity() < logical_runs.len() {
-            cold_path();
-            return Err(CacheError::InsufficientResources);
-        }
-
-        for run in logical_runs {
-            extents.push(PreparedRun {
-                start: run.start,
-                end: run.end,
-            });
-        }
-
-        Ok(())
-    }
-
     fn extent_byte_len(
         pages: &[PreparedFlushExtent],
         extent: &PreparedRun,
@@ -1770,19 +1734,13 @@ where
         let first_buffer =
             self.create_cache_to_device_buffer_at(&first_page.page, first_block_off, first_len)?;
 
-        let mut req = Write::new(
-            first_offset,
-            first_len,
-            false,
-            0,
-            Some(first_buffer),
-        );
+        let mut req = Write::new(first_offset, first_len, false, 0, Some(first_buffer));
 
         let mut initialized = 0usize;
         let mut result = Ok(());
 
         {
-            let req_write = &req;
+            let mut tail = &req as *const Write<'_>;
 
             let mut chain_idx = 1usize;
             while chain_idx < extents.len() {
@@ -1829,13 +1787,7 @@ where
                     }
                 };
 
-                let write = Write::new(
-                    offset,
-                    byte_len,
-                    false,
-                    0,
-                    Some(buffer),
-                );
+                let write = Write::new(offset, byte_len, false, 0, Some(buffer));
 
                 let write_static: Write<'static> = unsafe { transmute(write) };
 
@@ -1847,7 +1799,8 @@ where
                     as *mut Write<'static> as *mut Write<'_>;
 
                 unsafe {
-                    req_write.append_next(curr_write_ptr);
+                    (*tail).append_next(curr_write_ptr);
+                    tail = curr_write_ptr;
                 }
 
                 chain_idx += 1;
@@ -1899,7 +1852,7 @@ where
         let shard = self.shards[shard_idx].lock();
         let page: &Arc<CachePage> = shard.index.peek(&lba)?;
 
-        if likely(page.dirty_mask.load(Ordering::Acquire) != 0 && filter.matches(lba, page)) {
+        if likely(page.dirty_mask.load(Ordering::Acquire) != 0 && filter.matches(page)) {
             Some(Arc::clone(page))
         } else {
             cold_path();
@@ -1927,7 +1880,8 @@ where
                 continue;
             };
 
-            if keys.len() > batch_limit && !prepared.is_empty()
+            if keys.len() > batch_limit
+                && !prepared.is_empty()
                 && page.slot % batch_limit.max(1) == 0
             {
                 return Ok(true);
@@ -1989,27 +1943,24 @@ where
         &self,
         pages: &[PreparedFlushExtent],
         logical_runs: &mut Vec<PreparedRun>,
-        extents: &mut Vec<PreparedRun>,
         writes: &mut [Option<Write<'static>>; MAX_WRITE_CHAIN],
     ) -> Result<usize, CacheError<B::Error>> {
         if pages.is_empty() {
             return Ok(0);
         }
 
-        if let Err(error) = Self::collect_prepared_runs_into(pages, logical_runs)
-            .and_then(|()| Self::collect_cache_slot_extents_into(pages, logical_runs, extents))
-        {
+        if let Err(error) = Self::collect_prepared_runs_into(pages, logical_runs) {
             self.finish_prepared_flush_extents(pages, false);
             return Err(error);
         }
 
-        if unlikely(extents.len() > FLUSH_WRITE_CHAIN) {
+        if unlikely(logical_runs.len() > FLUSH_WRITE_CHAIN) {
             cold_path();
             self.finish_prepared_flush_extents(pages, false);
             return Err(CacheError::InsufficientResources);
         }
         let status = self
-            .write_cache_extents_chain_to_backend(pages, extents, writes)
+            .write_cache_extents_chain_to_backend(pages, logical_runs, writes)
             .await;
 
         match status {
@@ -2035,27 +1986,38 @@ where
             return Ok(0);
         }
 
-        let workers: Vec<FlushScratch> = poll_fn(|cx| loop {
-            let epoch = self.writeback_notifier.epoch();
-            let mut workers = self.flush_workers.lock();
-            if !workers.is_empty() {
-                let count = keys.len()
-                    .div_ceil(self.writeback_batch_blocks)
-                    .min(workers.len());
-                return Poll::Ready(workers.drain(..count).collect());
+        let workers: Vec<FlushScratch> = poll_fn(|cx| {
+            loop {
+                let epoch = self.writeback_notifier.epoch();
+                let mut workers = self.flush_workers.lock();
+                if !workers.is_empty() {
+                    let count = keys
+                        .len()
+                        .div_ceil(self.writeback_batch_blocks)
+                        .min(workers.len());
+                    return Poll::Ready(workers.drain(..count).collect());
+                }
+                drop(workers);
+                if self
+                    .writeback_notifier
+                    .register_if_unchanged(epoch, cx.waker())
+                {
+                    return Poll::Pending;
+                }
             }
-            drop(workers);
-            if self.writeback_notifier.register_if_unchanged(epoch, cx.waker()) {
-                return Poll::Pending;
-            }
-        }).await;
+        })
+        .await;
         let mut candidates = Vec::with_capacity(if workers.len() == 1 {
             keys.len()
         } else {
             self.cfg.capacity_blocks
         });
         candidates.extend_from_slice(keys);
-        let key_cursor = Arc::new(Mutex::new((candidates, 0usize, workers.len().saturating_mul(16))));
+        let key_cursor = Arc::new(Mutex::new((
+            candidates,
+            0usize,
+            workers.len().saturating_mul(16),
+        )));
         let completed = Arc::new(Mutex::new(Vec::with_capacity(workers.len())));
         let mut joins = Vec::with_capacity(workers.len());
         for mut worker in workers {
@@ -2068,7 +2030,6 @@ where
                 let mut result = Ok(());
                 worker.prepared.clear();
                 worker.runs.clear();
-                worker.extents.clear();
                 let mut batch = 0usize;
                 loop {
                     let observed_epoch = cache.writeback_notifier.epoch();
@@ -2082,7 +2043,7 @@ where
                             keys.clear();
                             *cursor = 0;
                             cache.for_each_dirty_page(|lba, page| {
-                                if filter.matches(lba, page)
+                                if filter.matches(page)
                                     && page.writeback_mask.load(Ordering::Acquire) == 0
                                 {
                                     keys.push(lba);
@@ -2090,8 +2051,13 @@ where
                             });
                             keys.sort_unstable();
                         }
-                        if keys.is_empty() || (batch != 0 && keys.len() < cache.writeback_batch_blocks) {
-                            if matches!(cache.filtered_writeback_state(&filter), FilteredWritebackState::ActiveWriteback) {
+                        if keys.is_empty()
+                            || (batch != 0 && keys.len() < cache.writeback_batch_blocks)
+                        {
+                            if matches!(
+                                cache.filtered_writeback_state(&filter),
+                                FilteredWritebackState::ActiveWriteback
+                            ) {
                                 None
                             } else {
                                 break;
@@ -2111,12 +2077,16 @@ where
                     };
                     let Some(has_chain) = has_chain else {
                         poll_fn(|cx| {
-                            if cache.writeback_notifier.register_if_unchanged(observed_epoch, cx.waker()) {
+                            if cache
+                                .writeback_notifier
+                                .register_if_unchanged(observed_epoch, cx.waker())
+                            {
                                 Poll::Pending
                             } else {
                                 Poll::Ready(())
                             }
-                        }).await;
+                        })
+                        .await;
                         continue;
                     };
                     let has_chain = match has_chain {
@@ -2131,15 +2101,18 @@ where
                         break;
                     }
                     batch += 1;
-                    let flushed = cache.flush_prepared_pages_chained_with_runs(
-                        &worker.prepared,
-                        &mut worker.runs,
-                        &mut worker.extents,
-                        worker.writes.as_mut().expect("flush worker has no request storage"),
-                    ).await;
+                    let flushed = cache
+                        .flush_prepared_pages_chained_with_runs(
+                            &worker.prepared,
+                            &mut worker.runs,
+                            worker
+                                .writes
+                                .as_mut()
+                                .expect("flush worker has no request storage"),
+                        )
+                        .await;
                     worker.prepared.clear();
                     worker.runs.clear();
-                    worker.extents.clear();
                     cache.writeback_notifier.notify_all();
                     match flushed {
                         Ok(count) => total_flushed += count,
@@ -2151,20 +2124,19 @@ where
                 }
                 worker.prepared.clear();
                 worker.runs.clear();
-                worker.extents.clear();
                 cache.flush_workers.lock().push(worker);
                 completed.lock().push(result.map(|()| total_flushed));
                 cache.writeback_notifier.notify_all();
             };
             let mut task = Box::pin(task);
-            let ready = poll_fn(|cx| {
-                Poll::Ready(task.as_mut().poll(cx).is_ready())
-            }).await;
+            let ready = poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx).is_ready())).await;
             if !ready {
                 joins.push(spawn(task));
             }
         }
-        for join in joins { join.await; }
+        for join in joins {
+            join.await;
+        }
         let mut total_flushed = 0usize;
         let mut first_error = None;
         for result in completed.lock().drain(..) {
@@ -2191,7 +2163,7 @@ where
         keys.clear();
 
         self.for_each_dirty_page(|lba, page| {
-            if filter.matches(lba, page) {
+            if filter.matches(page) {
                 keys.push(lba);
             }
         });
@@ -2219,8 +2191,8 @@ where
     fn filtered_writeback_state(&self, filter: &FlushFilter) -> FilteredWritebackState {
         let mut has_dirty = false;
         let mut has_active_writeback = false;
-        self.for_each_dirty_page(|lba, page| {
-            if filter.matches(lba, page) {
+        self.for_each_dirty_page(|_lba, page| {
+            if filter.matches(page) {
                 has_dirty = true;
                 has_active_writeback |= page.writeback_mask.load(Ordering::Acquire) != 0;
             }
@@ -2238,7 +2210,7 @@ where
     fn wait_for_writeback_progress<'cache, 'filter>(
         &'cache self,
         filter: &'filter FlushFilter,
-    ) -> WritebackProgressWait<'cache, 'filter, B, BLOCK_SIZE, F> {
+    ) -> WritebackProgressWait<'cache, 'filter, B, BLOCK_SIZE> {
         WritebackProgressWait {
             cache: self,
             filter,
@@ -2355,7 +2327,10 @@ where
         );
     }
 
-    async fn background_writeback_loop(self: &Arc<Self>, low_watermark: usize) -> Result<(), CacheError<B::Error>> {
+    async fn background_writeback_loop(
+        self: &Arc<Self>,
+        low_watermark: usize,
+    ) -> Result<(), CacheError<B::Error>> {
         loop {
             if unlikely(self.closed.load(Ordering::Acquire)) {
                 cold_path();
@@ -2367,14 +2342,14 @@ where
                 break;
             }
 
-            let (matched, writebacks) =
-                match self.flush_internal_filtered(&FlushFilter::All).await {
-                    Ok(pass) => pass,
-                    Err(err) => {
-                        cold_path();
-                        return Err(err);
-                    }
-                };
+            let (matched, writebacks) = match self.flush_internal_filtered(&FlushFilter::All).await
+            {
+                Ok(pass) => pass,
+                Err(err) => {
+                    cold_path();
+                    return Err(err);
+                }
+            };
 
             let dirty_after = self.dirty_pages.load(Ordering::Acquire);
 
@@ -2402,7 +2377,10 @@ where
         let cache_for_task = Arc::clone(cache);
 
         spawn_detached(async move {
-            let writeback_succeeded = match cache_for_task.background_writeback_loop(low_watermark).await {
+            let writeback_succeeded = match cache_for_task
+                .background_writeback_loop(low_watermark)
+                .await
+            {
                 Ok(()) => true,
                 Err(err) => {
                     Self::report_background_writeback_error(&err);
@@ -2422,7 +2400,10 @@ where
                 let cache_for_followup = Arc::clone(&cache_for_task);
 
                 spawn_detached(async move {
-                    if let Err(err) = cache_for_followup.background_writeback_loop(low_watermark).await {
+                    if let Err(err) = cache_for_followup
+                        .background_writeback_loop(low_watermark)
+                        .await
+                    {
                         Self::report_background_writeback_error(&err);
                     }
                     cache_for_followup
@@ -2454,11 +2435,7 @@ where
         Ok(())
     }
 
-    async fn direct_write_miss_len(
-        cache: &Arc<Self>,
-        offset: u64,
-        remaining_len: usize,
-    ) -> Result<usize, CacheError<B::Error>> {
+    fn direct_write_miss_len(cache: &Arc<Self>, offset: u64, remaining_len: usize) -> usize {
         let bs_u64 = Self::block_size_u64();
         let mut len = 0usize;
         let mut cur_off = offset;
@@ -2476,7 +2453,7 @@ where
             cur_off += take as u64;
         }
 
-        Ok(len)
+        len
     }
 
     async fn write_at_inner<'buffer>(
@@ -2487,7 +2464,7 @@ where
         owner: u64,
     ) -> Result<(), CacheError<B::Error>> {
         cache.check_open()?;
-        let _ = VolumeCache::<B, BLOCK_SIZE, F>::end_offset(offset, len)?;
+        let _ = VolumeCache::<B, BLOCK_SIZE>::end_offset(offset, len)?;
 
         if unlikely(len == 0) {
             cold_path();
@@ -2502,7 +2479,7 @@ where
         let mut buffer_offset = 0usize;
         let mut written = 0usize;
         let mut cur_off = offset;
-        let bs_u64 = VolumeCache::<B, BLOCK_SIZE, F>::block_size_u64();
+        let bs_u64 = VolumeCache::<B, BLOCK_SIZE>::block_size_u64();
         let mut no_free_flush_started = false;
 
         while written < len {
@@ -2544,23 +2521,30 @@ where
                         };
                         if page.writeback_mask.load(Ordering::Acquire) & bits != 0 {
                             drop(guard);
-                            poll_fn(|cx| loop {
-                                let epoch = cache.writeback_notifier.epoch();
-                                if page.writeback_mask.load(Ordering::Acquire) & bits == 0 {
-                                    return Poll::Ready(());
+                            poll_fn(|cx| {
+                                loop {
+                                    let epoch = cache.writeback_notifier.epoch();
+                                    if page.writeback_mask.load(Ordering::Acquire) & bits == 0 {
+                                        return Poll::Ready(());
+                                    }
+                                    if cache
+                                        .writeback_notifier
+                                        .register_if_unchanged(epoch, cx.waker())
+                                    {
+                                        return Poll::Pending;
+                                    }
                                 }
-                                if cache.writeback_notifier.register_if_unchanged(epoch, cx.waker()) {
-                                    return Poll::Pending;
-                                }
-                            }).await;
+                            })
+                            .await;
                             continue;
                         }
-                        page.dirty_lock.lock().owner(owner).map_err(|_| CacheError::InsufficientResources)?;
+                        page.dirty_lock
+                            .lock()
+                            .owner(owner)
+                            .map_err(|_| CacheError::InsufficientResources)?;
                         let destination = unsafe {
-                            &mut from_raw_parts_mut(
-                                cache.page_ptr(&page),
-                                BLOCK_SIZE,
-                            )[block_off..block_off + take]
+                            &mut from_raw_parts_mut(cache.page_ptr(&page), BLOCK_SIZE)
+                                [block_off..block_off + take]
                         };
                         remaining
                             .as_ref()
@@ -2581,8 +2565,7 @@ where
                 WriteAcquire::Direct => {
                     cold_path();
 
-                    let direct_len =
-                        Self::direct_write_miss_len(cache, cur_off, len - written).await?;
+                    let direct_len = Self::direct_write_miss_len(cache, cur_off, len - written);
 
                     cache
                         .direct_write_at(
@@ -2614,7 +2597,7 @@ where
         out: &mut [u8],
     ) -> Result<(), CacheError<B::Error>> {
         self.check_open()?;
-        let _ = VolumeCache::<B, BLOCK_SIZE, F>::end_offset(offset, out.len())?;
+        let _ = VolumeCache::<B, BLOCK_SIZE>::end_offset(offset, out.len())?;
 
         if unlikely(out.is_empty()) {
             cold_path();
@@ -2623,7 +2606,7 @@ where
 
         let mut dst_pos = 0usize;
         let mut cur_off = offset;
-        let bs_u64 = VolumeCache::<B, BLOCK_SIZE, F>::block_size_u64();
+        let bs_u64 = VolumeCache::<B, BLOCK_SIZE>::block_size_u64();
         let mut no_free_flush_started = false;
 
         while dst_pos < out.len() {
@@ -2637,7 +2620,7 @@ where
                     cold_path();
 
                     if !no_free_flush_started {
-                        VolumeCache::<B, BLOCK_SIZE, F>::maybe_start_background_writeback(self, None);
+                        VolumeCache::<B, BLOCK_SIZE>::maybe_start_background_writeback(self, None);
                         no_free_flush_started = true;
                     }
 
@@ -2680,27 +2663,14 @@ where
     }
 }
 
-impl<B, const BLOCK_SIZE: usize, F> Drop for VolumeCache<B, BLOCK_SIZE, F>
+impl<B, const BLOCK_SIZE: usize> VolumeCache<B, BLOCK_SIZE>
 where
     B: VolumeCacheBackend,
-    F: CacheIndexFactory<Arc<CachePage>>,
 {
-    fn drop(&mut self) {
-        drop(self.cache_backing.take());
-
-        drop(self.cache_mapping.take());
-        self.cache_bytes = 0;
-    }
-}
-
-impl<B, const BLOCK_SIZE: usize, F> VolumeCacheOps for Arc<VolumeCache<B, BLOCK_SIZE, F>>
-where
-    B: VolumeCacheBackend,
-    B::Error: Clone,
-    F: CacheIndexFactory<Arc<CachePage>>,
-{
-    type Error = CacheError<B::Error>;
-    async fn read_request<'req, 'data>(&self, req: &mut Read<'data>) -> Result<(), Self::Error> {
+    pub async fn read_request<'req, 'data>(
+        self: &Arc<Self>,
+        req: &mut Read<'data>,
+    ) -> Result<(), CacheError<B::Error>> {
         self.check_open()?;
 
         for entry in req.iter_mut() {
@@ -2729,7 +2699,7 @@ where
                 };
 
                 req.len = len;
-                let _ = VolumeCache::<B, BLOCK_SIZE, F>::end_offset(offset, len)?;
+                let _ = VolumeCache::<B, BLOCK_SIZE>::end_offset(offset, len)?;
 
                 if unlikely(len == 0) {
                     cold_path();
@@ -2754,7 +2724,7 @@ where
                     && len % BLOCK_SIZE == 0
                 {
                     let block_range =
-                        VolumeCache::<B, BLOCK_SIZE, F>::block_range_from_bytes(offset, len)?;
+                        VolumeCache::<B, BLOCK_SIZE>::block_range_from_bytes(offset, len)?;
                     let mut has_cached_page = false;
                     let mut lba = block_range.start;
 
@@ -2779,27 +2749,27 @@ where
                     }
                 }
 
-                let contiguous_dst = req
-                    .buffer
-                    .as_mut()
-                    .and_then(|buffer| buffer.try_as_mut_slice())
-                    .map(|slice| slice.as_mut_ptr() as usize);
-                if let Some(dst) = contiguous_dst {
-                    let dst = unsafe { from_raw_parts_mut(dst as *mut u8, len) };
-                    return self.read_at(offset, dst).await;
+                let buffer = req.buffer.as_mut().ok_or(CacheError::InvalidConfig)?;
+                if let Some(dst) = buffer.try_as_mut_slice() {
+                    return self.read_at(offset, &mut dst[..len]).await;
                 }
 
                 let mut bytes = Vec::new();
                 bytes
-                    .try_reserve_exact(len)
+                    .try_reserve_exact(len.min(BLOCK_SIZE))
                     .map_err(|_| CacheError::InsufficientResources)?;
-                bytes.resize(len, 0);
-                self.read_at(offset, &mut bytes).await?;
-
-                let buffer = req.buffer.as_mut().ok_or(CacheError::InvalidConfig)?;
-                buffer
-                    .copy_from_slice(0, &bytes)
-                    .map_err(CacheError::InvalidIoBuffer)
+                bytes.resize(len.min(BLOCK_SIZE), 0);
+                let mut copied = 0;
+                while copied < len {
+                    let take = bytes.len().min(len - copied);
+                    self.read_at(offset + copied as u64, &mut bytes[..take])
+                        .await?;
+                    buffer
+                        .copy_from_slice(copied, &bytes[..take])
+                        .map_err(CacheError::InvalidIoBuffer)?;
+                    copied += take;
+                }
+                Ok(())
             }
             .await;
             entry.len = single.len;
@@ -2809,7 +2779,10 @@ where
         Ok(())
     }
 
-    async fn write_request<'req, 'data>(&self, req: &mut Write<'data>) -> Result<(), Self::Error> {
+    pub async fn write_request<'req, 'data>(
+        self: &Arc<Self>,
+        req: &mut Write<'data>,
+    ) -> Result<(), CacheError<B::Error>> {
         self.check_open()?;
 
         for entry in req.iter_mut() {
@@ -2840,14 +2813,14 @@ where
                 };
 
                 req.len = len;
-                let _ = VolumeCache::<B, BLOCK_SIZE, F>::end_offset(offset, len)?;
+                let _ = VolumeCache::<B, BLOCK_SIZE>::end_offset(offset, len)?;
 
                 if unlikely(len == 0) {
                     cold_path();
                     return Ok(());
                 }
 
-                let range = VolumeCache::<B, BLOCK_SIZE, F>::block_range_from_bytes(offset, len)?;
+                let range = VolumeCache::<B, BLOCK_SIZE>::block_range_from_bytes(offset, len)?;
                 self.wait_for_read_ahead(range).await;
 
                 if no_buffer {
@@ -2868,7 +2841,7 @@ where
                     && len % BLOCK_SIZE == 0
                 {
                     let block_range =
-                        VolumeCache::<B, BLOCK_SIZE, F>::block_range_from_bytes(offset, len)?;
+                        VolumeCache::<B, BLOCK_SIZE>::block_range_from_bytes(offset, len)?;
                     let mut has_cached_page = false;
                     let mut lba = block_range.start;
 
@@ -2889,18 +2862,16 @@ where
                             .await
                             .map_err(CacheError::Backend)?;
 
-                        VolumeCache::<B, BLOCK_SIZE, F>::maybe_start_background_writeback(
-                            self, None,
-                        );
+                        VolumeCache::<B, BLOCK_SIZE>::maybe_start_background_writeback(self, None);
                         return Ok(());
                     }
                 }
 
                 let buffer = req.buffer.take().ok_or(CacheError::InvalidConfig)?;
 
-                VolumeCache::<B, BLOCK_SIZE, F>::write_at_inner(self, offset, buffer, len, owner)
+                VolumeCache::<B, BLOCK_SIZE>::write_at_inner(self, offset, buffer, len, owner)
                     .await?;
-                VolumeCache::<B, BLOCK_SIZE, F>::maybe_start_background_writeback(self, None);
+                VolumeCache::<B, BLOCK_SIZE>::maybe_start_background_writeback(self, None);
                 Ok(())
             }
             .await;
@@ -2910,15 +2881,15 @@ where
         }
         Ok(())
     }
-    async fn flush(&self) -> Result<(), Self::Error> {
+    pub async fn flush(self: &Arc<Self>) -> Result<(), CacheError<B::Error>> {
         self.flush_internal_all().await
     }
 
-    async fn flush_owner(&self, owner: u64) -> Result<(), Self::Error> {
+    pub async fn flush_owner(self: &Arc<Self>, owner: u64) -> Result<(), CacheError<B::Error>> {
         self.flush_internal_owner_to_backend(owner).await
     }
 
-    fn flush_background_pass(&self) {
+    pub fn flush_background_pass(self: &Arc<Self>) {
         if unlikely(self.closed.load(Ordering::Acquire)) {
             cold_path();
             return;
@@ -2928,7 +2899,7 @@ where
 
         spawn_detached(async move {
             if let Err(err) = cache.flush_internal_all().await {
-                VolumeCache::<B, BLOCK_SIZE, F>::report_background_writeback_error(&err);
+                VolumeCache::<B, BLOCK_SIZE>::report_background_writeback_error(&err);
             }
         });
     }

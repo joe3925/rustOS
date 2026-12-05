@@ -168,17 +168,24 @@ impl ExecutorPlatform for KernelExecutorPlatform {
     }
 
     fn submit_blocking(job: Job) {
-        BLOCKING_POOL
+        if BLOCKING_POOL
             .get()
             .expect("blocking executor pool not initialized")
-            .submit(job.f, job.a);
+            .try_submit(job.f, job.a)
+            .is_err()
+        {
+            (job.f)(job.a);
+        }
     }
 
     fn submit_blocking_many(jobs: &[Job]) {
         let pool = BLOCKING_POOL
             .get()
             .expect("blocking executor pool not initialized");
-        pool.submit_many(jobs);
+        let accepted = pool.submit_many(jobs);
+        for job in &jobs[accepted..] {
+            (job.f)(job.a);
+        }
     }
 
     fn try_steal_blocking_one() -> bool {

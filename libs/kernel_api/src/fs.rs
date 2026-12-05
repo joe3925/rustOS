@@ -5,11 +5,11 @@ use kernel_sys::{
     vfs_notify_label_unpublished,
 };
 use kernel_types::error::KernelError;
-use kernel_types::fs::{File, OpenFlags, Path};
+use kernel_types::fs::{File, OpenFlagsMask, Path};
 
 pub use kernel_types::fs::*;
-pub async fn open(path: &Path, flags: &[OpenFlags]) -> Result<File, KernelError> {
-    unsafe { file_open(path, flags).await }
+pub async fn open(path: &Path, flags: impl Into<OpenFlagsMask>) -> Result<File, KernelError> {
+    unsafe { file_open(path, flags.into()).await }
 }
 
 pub async fn list_dir(path: &Path) -> Result<Vec<String>, KernelError> {

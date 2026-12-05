@@ -2,17 +2,18 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem::take;
 use crate::{error, println};
-use crate::benchmarking::{bench_c_drive_io_inner, used_memory};
+use crate::benchmarking::used_memory;
 use crate::file_system::file_provider;
 use crate::file_system::file_provider::Provider;
 use crate::memory::paging::frame_alloc::used_bytes;
 use crate::registry::rebind_and_persist_after_provider_switch;
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use crate::util::TOTAL_TIME;
-use kernel_executor::runtime::runtime::{block_on, spawn_detached};
+use kernel_executor::runtime::runtime::{spawn, spawn_detached};
+use kernel_executor::runtime::runtime::TaskOutcome;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{ErrorKind, FileErrorKind, KernelError};
-use kernel_types::fs::{FsSeekWhence, OpenFlags, Path};
+use kernel_types::fs::{FsSeekWhence, OpenFlags, OpenFlagsMask, Path};
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
 
@@ -83,16 +84,17 @@ impl File {
         self.write_through = enable;
     }
 
-    pub async fn open(path: &Path, flags: &[OpenFlags]) -> Result<Self, KernelError> {
+    pub async fn open(path: &Path, flags: impl Into<OpenFlagsMask>) -> Result<Self, KernelError> {
         Self::open_on(file_provider::provider(), path, flags).await
     }
 
     pub(crate) async fn open_on(
         provider: Provider,
         path: &Path,
-        flags: &[OpenFlags],
+        flags: impl Into<OpenFlagsMask>,
     ) -> Result<Self, KernelError> {
-        let write_through = flags.contains(&OpenFlags::WriteThrough);
+        let flags = flags.into();
+        let write_through = flags.contains(OpenFlags::WriteThrough);
         let res = provider.open_path(path, flags, write_through).await?;
         if let Some(e) = res.error {
             return Err(e);
@@ -117,10 +119,10 @@ impl File {
 
     pub async fn list_dir(path: &Path) -> Result<Vec<String>, KernelError> {
         let r = file_provider::provider().list_dir_path(path).await?;
-        match &r.names {
-            Some(names) => Ok(names.clone()),
-            None => Err(r.error.expect("Names is none but there is no error")),
+        if let Some(error) = r.error {
+            return Err(error);
         }
+        r.names.ok_or_else(|| error::error(FileErrorKind::FilesystemError))
     }
 
     pub async fn remove_dir(path: &Path) -> Result<(), KernelError> {
@@ -132,19 +134,19 @@ impl File {
     }
 
     pub async fn make_dir(path: &Path) -> Result<(), KernelError> {
-        let drive = match path.symlink {
+        let drive = match path.symlink() {
             Some(d) => d,
             None => return Err(error::error(FileErrorKind::BadPath)),
         };
 
-        if path.components.is_empty() {
+        if path.components().is_empty() {
             return Ok(());
         }
 
         let mut cur_path = Path::from_symlink(drive);
         let raw = path.as_str();
 
-        for sp in &path.components {
+        for sp in path.components() {
             let comp = &raw[sp.start..sp.end];
             cur_path.push(comp);
 
@@ -227,7 +229,29 @@ impl File {
     }
 
     pub async fn write(&mut self, data: &[u8]) -> Result<(), KernelError> {
-        self.write_at(0, data).await.map(|_| ())
+        let mut written = 0;
+        while written < data.len() {
+            let count = self.write_at(written as u64, &data[written..]).await?;
+            if count == 0 || count > data.len() - written {
+                return Err(error::error(FileErrorKind::FilesystemError));
+            }
+            written += count;
+        }
+        Ok(())
+    }
+
+    pub async fn read_exact_at(&self, offset: u64, data: &mut [u8]) -> Result<(), KernelError> {
+        let mut read = 0;
+        while read < data.len() {
+            let position = offset.checked_add(read as u64)
+                .ok_or_else(|| error::error(FileErrorKind::BadPath))?;
+            let count = self.read_at(position, &mut data[read..]).await?;
+            if count == 0 || count > data.len() - read {
+                return Err(error::error(FileErrorKind::FilesystemError));
+            }
+            read += count;
+        }
+        Ok(())
     }
 
     pub async fn move_no_copy(&self, dst: &Path) -> Result<(), KernelError> {
@@ -266,7 +290,16 @@ impl File {
             return Ok(());
         }
 
-        let res = self.provider.close_handle(id).await?;
+        let provider = self.provider;
+        let res = match provider {
+            Provider::Bootstrap => file_provider::BOOTSTRAP_PROVIDER.close_handle_sync(id),
+            Provider::Vfs => match spawn::<KernelExecutorPlatform, _, _>(async move {
+                provider.close_handle(id).await
+            }).await {
+                TaskOutcome::Completed(result) => result?,
+                _ => return Err(error::error(FileErrorKind::FilesystemError)),
+            },
+        };
         match res.error {
             None => Ok(()),
             Some(e) => Err(e),
@@ -338,9 +371,19 @@ impl Drop for File {
         if id == 0 {
             return;
         }
-        // TODO: find a way so this doesnt block
-        if let Err(error) = block_on::<KernelExecutorPlatform, _>(self.provider.close_handle(id)) {
-            println!("failed to close dropped file handle {id}: {error}");
+        let provider = self.provider;
+        if matches!(provider, Provider::Bootstrap) {
+            if let Some(error) = file_provider::BOOTSTRAP_PROVIDER.close_handle_sync(id).error {
+                println!("failed to close dropped file handle {id}: {error}");
+            }
+        } else {
+            spawn_detached::<KernelExecutorPlatform, _>(async move {
+                match provider.close_handle(id).await {
+                    Ok(result) if result.error.is_none() => {}
+                    Ok(result) => println!("failed to close dropped file handle {id}: {}", result.error.unwrap()),
+                    Err(error) => println!("failed to close dropped file handle {id}: {error}"),
+                }
+            });
         }
     }
 }
@@ -370,13 +413,6 @@ pub async fn switch_to_vfs() -> Result<(), KernelError> {
         });
         return Ok(());
     }
-    spawn_detached::<KernelExecutorPlatform, _>(async {
-        loop {
-            let bytes_per_pass = 50 * 1024 * 1024;
-            let total_bytes = bytes_per_pass;
-            bench_c_drive_io_inner(true, false, None, bytes_per_pass, total_bytes).await;
-            bench_c_drive_io_inner(false, false, None, bytes_per_pass, total_bytes).await;
-        }
-    });
+
     Ok(())
 }

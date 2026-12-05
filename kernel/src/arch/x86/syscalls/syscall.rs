@@ -1,6 +1,6 @@
 use core::arch::naked_asm;
 use core::mem::size_of;
-use crate::executable::program::{Message, UserHandle};
+use crate::executable::program::{UserHandle, UserMessage};
 use crate::structs::io_request::request::{RequestId, UserIoCompletion, UserIoOp};
 use crate::syscalls::syscall_impl::*;
 use kernel_types::executor::{UserExecutorDomainCreate, UserExecutorDomainUpdate};
@@ -167,7 +167,7 @@ make_wrapper!(
 );
 make_wrapper!(wrap_io_cancel, sys_io_cancel, UserHandle, RequestId);
 make_wrapper!(wrap_get_thread, sys_get_thread,);
-make_wrapper!(wrap_mq_request, sys_mq_request, UserHandle, *mut Message);
+make_wrapper!(wrap_mq_request, sys_mq_request, UserHandle, *const UserMessage);
 make_wrapper!(wrap_mq_route_add, sys_rule_add, *const UserRoutingRule);
 make_wrapper!(wrap_mq_route_clear, sys_rule_clear, *const UserRoutingRule);
 make_wrapper!(wrap_get_default_mq_handle, sys_get_default_mq_handle,);

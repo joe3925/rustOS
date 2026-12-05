@@ -8,6 +8,15 @@ pub struct BootVirtualLayout {
     pub stub_dynamic_range_end: u64,
 }
 
+impl BootVirtualLayout {
+    const fn checked(self) -> Self {
+        assert!(self.kernel_image_base < self.stub_image_base);
+        assert!(self.stub_image_base < self.stub_dynamic_range_start);
+        assert!(self.stub_dynamic_range_start < self.stub_dynamic_range_end);
+        self
+    }
+}
+
 pub mod x86_64 {
     use super::BootVirtualLayout;
 
@@ -16,15 +25,9 @@ pub mod x86_64 {
         stub_image_base: 0xFFFF_8200_0000_0000,
         stub_dynamic_range_start: 0xFFFF_8300_0000_0000,
         stub_dynamic_range_end: 0xFFFF_9000_0000_0000,
-    };
+    }.checked();
 
-    const _: () =
-        assert!(BOOT_VIRTUAL_LAYOUT.kernel_image_base < BOOT_VIRTUAL_LAYOUT.stub_image_base);
-    const _: () =
-        assert!(BOOT_VIRTUAL_LAYOUT.stub_image_base < BOOT_VIRTUAL_LAYOUT.stub_dynamic_range_start);
-    const _: () = assert!(
-        BOOT_VIRTUAL_LAYOUT.stub_dynamic_range_start < BOOT_VIRTUAL_LAYOUT.stub_dynamic_range_end
-    );
+
 }
 
 pub mod aarch64 {
@@ -35,7 +38,7 @@ pub mod aarch64 {
         stub_image_base: 0xFFFF_8200_0000_0000,
         stub_dynamic_range_start: 0xFFFF_8300_0000_0000,
         stub_dynamic_range_end: 0xFFFF_9000_0000_0000,
-    };
+    }.checked();
 }
 
 pub fn boot_virtual_layout(target_arch: &str) -> Option<BootVirtualLayout> {

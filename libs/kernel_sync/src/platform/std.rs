@@ -7,6 +7,7 @@ use std::{thread, thread_local};
 use std::thread::{Builder, Thread, park, yield_now};
 
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_WAIT_QUEUE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct StdTask {
     id: u64,
@@ -32,6 +33,12 @@ pub enum StdPlatform {}
 
 impl Platform for StdPlatform {
     type Task = Arc<StdTask>;
+
+    fn allocate_wait_queue_id() -> u64 {
+        NEXT_WAIT_QUEUE_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("wait queue ID exhausted")
+    }
 
     #[inline]
     fn current_task() -> Option<Self::Task> {

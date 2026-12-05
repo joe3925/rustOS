@@ -17,7 +17,7 @@ use super::mapper::{
     NoTableFrames, X86TableAccess, X86TableFrames, input_address, mapping_level, page_error,
     root_table,
 };
-use super::super::super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC, LocalApic};
+use super::super::super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC};
 use super::super::super::interrupts::vectors::TLB_FLUSH_VECTOR;
 use super::super::super::platform::X86Platform;
 use super::tables::paging_properties;
@@ -92,7 +92,7 @@ impl PagingPlatform for X86Platform {
                 | PageTableFlags::WRITABLE
                 | (leaf_flags & PageTableFlags::USER_ACCESSIBLE);
             let result = {
-                let access = X86TableAccess::new(root)?;
+                let access = X86TableAccess;
                 let frames = X86TableFrames {
                     allocator,
                     reclaims: &mut reclaims,
@@ -139,7 +139,7 @@ impl PagingPlatform for X86Platform {
         table_reclaims: &mut Vec<PhysAddr>,
     ) -> Result<Option<PhysAddr>, PageMapError> {
         with_interrupts_disabled(|| {
-            let access = X86TableAccess::new(root)?;
+            let access = X86TableAccess;
             let frames = X86TableFrames {
                 allocator,
                 reclaims: table_reclaims,
@@ -165,7 +165,7 @@ impl PagingPlatform for X86Platform {
 
     fn resolve_mapping(root: AddressSpaceRoot, virt: VirtAddr) -> Option<ResolvedMapping> {
         with_interrupts_disabled(|| {
-            let access = X86TableAccess::new(root).ok()?;
+            let access = X86TableAccess;
             let page_mapper =
                 Mapper::new_offline(root_table(root).ok()?, access, NoTableFrames).ok()?;
             let mapping = page_mapper.translate(input_address(virt).ok()?).ok()??;

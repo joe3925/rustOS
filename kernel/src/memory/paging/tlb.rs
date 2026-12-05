@@ -190,7 +190,7 @@ fn flush_tlb_ranges_or_all(ranges: &[TlbShootdownRange], include_global: bool) {
         <ActivePlatform as PagingPlatform>::local_flush_tlb_range(
             range.start,
             range.size,
-            range.stride,
+            base_page_size(),
         );
     }
 }
@@ -220,15 +220,11 @@ fn tlb_ranges_page_count(ranges: &[TlbShootdownRange]) -> Option<u64> {
 
 fn tlb_range_page_count(range: TlbShootdownRange) -> Option<u64> {
     let (start, end) = tlb_range_bounds(range)?;
-    Some((end - start) / range.stride)
+    Some((end - start) / base_page_size())
 }
 
 fn tlb_range_bounds(range: TlbShootdownRange) -> Option<(u64, u64)> {
-    let stride = if range.stride == 0 {
-        base_page_size()
-    } else {
-        range.stride
-    };
+    let stride = base_page_size();
     if !stride.is_power_of_two() {
         return None;
     }

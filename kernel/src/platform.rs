@@ -1,11 +1,9 @@
-use acpi::AcpiTables;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::ops::RangeInclusive;
 use core::time::Duration;
 use crate::arch::unwind::PeUnwindModule;
-use crate::drivers::ACPI::ACPIImpl;
 use crate::machine::{
     CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInfo, MachineInterruptInfo,
 };
@@ -71,7 +69,7 @@ pub trait ConsolePlatform: Platform {
     }
 
     fn serial_write_bytes(bytes: &[u8]);
-    fn serial_write_metadata_bytes(bytes: &[u8]);
+    fn serial_write_metadata_bytes(bytes: &[u8]) -> bool;
 }
 
 pub trait DebugTransportPlatform: Platform {
@@ -203,13 +201,9 @@ pub trait DeviceMmuPlatform: Platform {
 }
 
 pub trait MachinePlatform: Platform {
-    fn discover_cpu_topology(
+    fn discover_machine(
         firmware: &FirmwareResources,
-    ) -> Result<MachineCpuTopology, CpuTopologyError>;
-
-    fn discover_interrupt_info_from_acpi(
-        tables: &AcpiTables<ACPIImpl>,
-    ) -> Option<MachineInterruptInfo>;
+    ) -> Result<(MachineCpuTopology, Option<MachineInterruptInfo>), CpuTopologyError>;
 }
 
 pub trait TaskPlatform: CpuPlatform {
@@ -468,16 +462,10 @@ pub fn discover_device_mmu(
     <ActivePlatform as DeviceMmuPlatform>::discover_device_mmu(machine)
 }
 
-pub fn discover_interrupt_info_from_acpi(
-    tables: &AcpiTables<ACPIImpl>,
-) -> Option<MachineInterruptInfo> {
-    <ActivePlatform as MachinePlatform>::discover_interrupt_info_from_acpi(tables)
-}
-
-pub fn discover_cpu_topology(
+pub fn discover_machine(
     firmware: &FirmwareResources,
-) -> Result<MachineCpuTopology, CpuTopologyError> {
-    <ActivePlatform as MachinePlatform>::discover_cpu_topology(firmware)
+) -> Result<(MachineCpuTopology, Option<MachineInterruptInfo>), CpuTopologyError> {
+    <ActivePlatform as MachinePlatform>::discover_machine(firmware)
 }
 
 pub fn discover_required_device_mmu(machine: &MachineInfo) -> DeviceMmuSystem {

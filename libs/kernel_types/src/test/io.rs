@@ -16,7 +16,7 @@ extern "C" fn read_handler(
     _dev: &Arc<DeviceObject>,
     _request: &mut Read<'_>,
     len: usize,
-) -> AbiFuture<Result<DriverStep, KernelError>> {
+) -> AbiFuture<'static, Result<DriverStep, KernelError>> {
     async move {
         if len == 4 {
             Ok(DriverStep::Complete)
@@ -35,21 +35,21 @@ extern "C" fn write_handler(
     _dev: &Arc<DeviceObject>,
     _request: &mut Write<'_>,
     _len: usize,
-) -> AbiFuture<Result<DriverStep, KernelError>> {
+) -> AbiFuture<'static, Result<DriverStep, KernelError>> {
     async { Ok(DriverStep::Continue) }.into_abi()
 }
 
 extern "C" fn device_control_handler(
     _dev: &Arc<DeviceObject>,
     _request: &mut DeviceControl<'_>,
-) -> AbiFuture<Result<DriverStep, KernelError>> {
+) -> AbiFuture<'static, Result<DriverStep, KernelError>> {
     async { Ok(DriverStep::Complete) }.into_abi()
 }
 
 extern "C" fn flush_handler(
     _dev: &Arc<DeviceObject>,
     _request: &mut Flush,
-) -> AbiFuture<Result<DriverStep, KernelError>> {
+) -> AbiFuture<'static, Result<DriverStep, KernelError>> {
     async { Ok(DriverStep::Complete) }.into_abi()
 }
 
@@ -61,7 +61,7 @@ impl DeviceRead for TestRead {
     extern "C" fn handler<'a, 'data>(
         dev: &'a Arc<DeviceObject>,
         request: &'a mut Read<'data>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>> {
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         let len = request.len;
         read_handler(dev, request, len)
     }
@@ -73,7 +73,7 @@ impl DeviceWrite for TestWrite {
     extern "C" fn handler<'a, 'data>(
         dev: &'a Arc<DeviceObject>,
         request: &'a mut Write<'data>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>> {
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         let len = request.len;
         write_handler(dev, request, len)
     }
@@ -85,7 +85,7 @@ impl DeviceFlush for TestFlush {
     extern "C" fn handler<'a>(
         dev: &'a Arc<DeviceObject>,
         request: &'a mut Flush,
-    ) -> AbiFuture<Result<DriverStep, KernelError>> {
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         flush_handler(dev, request)
     }
 }
@@ -96,7 +96,7 @@ impl DeviceControlHandler for TestDeviceControl {
     extern "C" fn handler<'a, 'data>(
         dev: &'a Arc<DeviceObject>,
         request: &'a mut DeviceControl<'data>,
-    ) -> AbiFuture<Result<DriverStep, KernelError>> {
+    ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         device_control_handler(dev, request)
     }
 }

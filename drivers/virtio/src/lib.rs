@@ -18,7 +18,7 @@ use core::ptr::read_volatile;
 use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
 use core::task::Poll;
 use core::time::Duration;
-use dev_ext::{ChildExt, DevExt, DevExtInner, QueueSelectionStrategy, QueueState};
+use dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
 use io::VirtioPdoIo;
 use kernel_api::{println, request_handler};
 use kernel_api::device::{
@@ -47,7 +47,7 @@ use kernel_api::kernel_types::protocol::pci::PciProtocol;
 use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
-    QueryIdType, QueryResources, RegisterDmaBacking, RemoveDevice, StartDevice,
+    QueryResources, RegisterDmaBacking, RemoveDevice, StartDevice,
     driver_set_evt_device_add, pnp_create_child_devnode_and_pdo_with_init,
 };
 use kernel_api::request::DeviceControl;
@@ -264,9 +264,7 @@ pub(crate) async fn wait_completion_hybrid(
     result
 }
 #[inline(always)]
-fn continue_req<K>(_req: &mut K) -> Result<DriverStep, KernelError> {
-    Ok(DriverStep::Continue)
-}
+
 
 pub(crate) fn check_blk_status(operation: &str, status: u8) -> Result<(), KernelError> {
     match status {
@@ -358,10 +356,10 @@ extern "C" fn virtio_signal_interrupt(
     handle: IrqBorrowedHandle,
     _ctx: usize,
 ) {
-    handle.signal_n(IrqMeta::new(), count);
+    unsafe { handle.signal_n(IrqMeta::new(), count) };
 }
 
-async fn setup_msix_via_pci(
+fn setup_msix_via_pci(
     dev: &Arc<DeviceObject>,
     request: MsiRequest,
     table_index: u16,
@@ -471,7 +469,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
     drop(cfg_base);
 
-    let init_result = match unsafe { init_device(caps.common_cfg, caps.device_cfg) } {
+    let init_result = match unsafe { init_device(caps.common_cfg, caps.device_cfg, caps.device_cfg_len) } {
         Ok(r) => r,
         Err(message) => {
             println!(
@@ -491,7 +489,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
     let mut virtqueues: Vec<Virtqueue> = Vec::with_capacity(target_queue_count);
     for queue_idx in 0..target_queue_count {
-        match unsafe { Virtqueue::new(queue_idx as u16, caps.common_cfg, &dev) } {
+        match unsafe { Virtqueue::new(queue_idx as u16, caps.common_cfg, caps.notify_len, caps.notify_off_multiplier, &dev) } {
             Ok(vq) => virtqueues.push(vq),
             Err(e) => {
                 println!(
@@ -522,7 +520,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
             let request = MsiRequest::pci_msix(MsiTarget::platform_cpu(target_cpu), table_index);
 
-            match setup_msix_via_pci(&dev, request, table_index).await {
+            match setup_msix_via_pci(&dev, request, table_index) {
                 Ok(handle) => {
                     unsafe {
                         common_write_u16(
@@ -809,10 +807,9 @@ async fn virtio_init_complete<'req, 'data, 'b>(
             notify_base: caps.notify_base,
             notify_off_multiplier: caps.notify_off_multiplier,
             queues: queue_states,
-            queue_count: final_queue_count,
-            queue_strategy: QueueSelectionStrategy::RoundRobin,
             rr_counter: AtomicUsize::new(0),
             capacity: init_result.capacity,
+            flush_supported: init_result.flush_supported,
             mapped_bars: Mutex::new(mapped_bars),
         })
     });
@@ -821,7 +818,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
     // when pnp_remove unregisters the handle the wait returns IRQ_WAIT_CLOSED
     // and the task exits cleanly.
     if let Some(inner) = dx.inner.get().cloned() {
-        for queue_idx in 0..inner.queue_count {
+        for queue_idx in 0..inner.queues.len() {
             let irq = inner.queues[queue_idx].irq_handle.get().cloned();
             if let Some(handle) = irq {
                 let inner_clone = inner.clone();
@@ -880,7 +877,7 @@ async fn virtio_pnp_query_devrels<'req, 'data, 'b>(
         create_child_pdo(&dev);
         return Ok(DriverStep::Complete);
     }
-    continue_req(req)
+    Ok(DriverStep::Continue)
 }
 
 fn create_child_pdo(parent: &Arc<DeviceObject>) {
@@ -888,6 +885,10 @@ fn create_child_pdo(parent: &Arc<DeviceObject>) {
         Ok(x) => x,
         Err(_) => return,
     };
+
+    let Some(inner) = dx.inner.get() else { return; };
+    let capacity = inner.capacity;
+    let Some(total_bytes) = capacity.checked_mul(512) else { return; };
 
     if dx.enumerated.swap(true, Ordering::AcqRel) {
         return;
@@ -905,8 +906,6 @@ fn create_child_pdo(parent: &Arc<DeviceObject>) {
     pnp_vt
         .register_dma_backing
         .set(virtio_pdo_register_dma_backing);
-    let capacity = dx.inner.get().map(|i| i.capacity).unwrap_or(0);
-    let total_bytes = capacity * 512;
 
     let disk_info = DiskInfo {
         logical_block_size: 512,
@@ -988,7 +987,7 @@ async fn queue_drain_loop(inner: Arc<DevExtInner>, queue_idx: usize, irq_handle:
         }
         if unlikely(result.code == IRQ_RESCUE_WAKEUP) {
             cold_path();
-            panic!("WHYYYYYYY");
+            panic!("virtio: rescue IRQ wakeup on queue {queue_idx}");
         }
 
         drain_queue_completions(qs);
@@ -1020,27 +1019,7 @@ pub async fn virtio_pdo_query_id<'req, 'data, 'b>(
     _op: PnpOp,
     req: &'b mut QueryId,
 ) -> Result<DriverStep, KernelError> {
-    match req.id_type {
-        QueryIdType::HardwareIds | QueryIdType::CompatibleIds => {
-            req.ids.push("VirtIO\\Disk".into());
-            req.ids.push("GenDisk".into());
-        }
-        QueryIdType::DeviceId => {
-            req.ids.push("VirtIO\\Disk".into());
-        }
-        QueryIdType::InstanceId => {
-            req.ids.push(
-                pdo.dev_node
-                    .get()
-                    .unwrap()
-                    .upgrade()
-                    .unwrap()
-                    .instance_path
-                    .clone(),
-            );
-        }
-    }
-    Ok(DriverStep::Complete)
+    kernel_api::pnp::query_stored_device_id(pdo, req)
 }
 
 #[request_handler]

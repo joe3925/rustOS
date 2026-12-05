@@ -5,15 +5,33 @@ use crate::dev_ext::PciPdoExt;
 use kernel_api::device::DeviceObject;
 use kernel_api::dma::open_device_handle;
 use kernel_api::error::error_with_message;
-use kernel_api::irq::{IrqHandleExt, MsiRequest, bind_msi_interrupt_raw};
+use kernel_api::irq::{MsiRequest, bind_msi_interrupt_raw};
 use kernel_api::kernel_types::irq::{
     IrqHandle, IrqHandlerDescriptor, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
     MsiBindingRequest, MsiRequester,
 };
 use kernel_api::kernel_types::pci::BarKind;
-use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
+use kernel_api::memory::{KernelMapping, PageMapError, PhysAddr, VirtAddr, base_page_size, map_mmio_region};
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use core::arch::asm;
+
+fn map_mmio_window(physical: u64, length: u64) -> Result<(KernelMapping, VirtAddr), PageMapError> {
+    let page_size = base_page_size();
+    if length == 0 || !page_size.is_power_of_two() || physical.checked_add(length).is_none() {
+        return Err(PageMapError::TranslationFailed());
+    }
+    let offset = physical & (page_size - 1);
+    let mapped_length = offset.checked_add(length)
+        .and_then(|length| length.checked_add(page_size - 1))
+        .map(|length| length & !(page_size - 1))
+        .ok_or(PageMapError::TranslationFailed())?;
+    let mapped_base = physical - offset;
+    mapped_base.checked_add(mapped_length).ok_or(PageMapError::TranslationFailed())?;
+    let mapping = map_mmio_region(PhysAddr::new(mapped_base), mapped_length)?;
+    let address = mapping.address().as_u64().checked_add(offset)
+        .ok_or(PageMapError::TranslationFailed())?;
+    Ok((mapping, VirtAddr::new(address)))
+}
 
 #[inline]
 unsafe fn write_mmio_u32(address: u64, value: u32) {
@@ -134,7 +152,7 @@ pub extern "C" fn pci_setup_msix(
         )
     })?;
 
-    if table_bar.kind == BarKind::None {
+    if !matches!(table_bar.kind, BarKind::Mem32 | BarKind::Mem64) {
         return Err(error_with_message(
             DriverErrorKind::DeviceError,
             format_args!(
@@ -145,20 +163,16 @@ pub extern "C" fn pci_setup_msix(
         ));
     }
 
-    let table_region_size = (msix.table_size as u64)
-        .checked_mul(16)
-        .and_then(|size| size.checked_add(0xFFF))
-        .map(|size| size & !0xFFF)
-        .ok_or_else(|| {
-            error_with_message(
-                DriverErrorKind::InvalidParameter,
-                format_args!(
-                    "MSI-X table size overflow for PCI device \
-                     {:04x}:{:02x}:{:02x}.{} with {} entries",
-                    ext.seg, ext.bus, ext.dev, ext.func, msix.table_size,
-                ),
-            )
-        })?;
+    let table_bytes = u64::from(msix.table_size) * 16;
+    if u64::from(msix.table_offset).checked_add(table_bytes)
+        .is_none_or(|end| end > table_bar.size)
+        || ext.cfg_phys == 0
+    {
+        return Err(error_with_message(
+            DriverErrorKind::InvalidParameter,
+            format_args!("MSI-X table exceeds its memory BAR or ECAM is unavailable"),
+        ));
+    }
 
     let table_phys = table_bar
         .base
@@ -174,20 +188,47 @@ pub extern "C" fn pci_setup_msix(
             )
         })?;
 
-    let table_mapping =
-        map_mmio_region(PhysAddr::new(table_phys), table_region_size).map_err(|err| {
+    let (_table_mapping, table_va) =
+        map_mmio_window(table_phys, table_bytes).map_err(|err| {
             error_with_message(
                 DriverErrorKind::InsufficientResources,
                 format_args!(
                     "failed to map MSI-X table for PCI device \
                  {:04x}:{:02x}:{:02x}.{} at physical address {:#x}, \
-                 size {:#x}: {err:?}",
-                    ext.seg, ext.bus, ext.dev, ext.func, table_phys, table_region_size,
+                 table bytes {:#x}: {err:?}",
+                    ext.seg, ext.bus, ext.dev, ext.func, table_phys, table_bytes,
                 ),
             )
         })?;
-    let table_va = table_mapping.address();
+    let entry_offset = (request.table_index as u64)
+        .checked_mul(16)
+        .ok_or_else(|| {
+            error_with_message(
+                DriverErrorKind::InvalidParameter,
+                format_args!(
+                    "MSI-X table entry offset overflow for table index {}",
+                    request.table_index,
+                ),
+            )
+        })?;
 
+    let entry_va = table_va.as_u64().checked_add(entry_offset).ok_or_else(|| {
+        error_with_message(
+            DriverErrorKind::InvalidParameter,
+            format_args!(
+                "MSI-X table virtual address overflow: table VA {:#x}, entry offset {:#x}",
+                table_va.as_u64(),
+                entry_offset,
+            ),
+        )
+    })?;
+
+    let (_config_mapping, cfg_va) = map_mmio_window(ext.cfg_phys, 4096).map_err(|err| {
+        error_with_message(
+            DriverErrorKind::InsufficientResources,
+            format_args!("failed to map PCI configuration space for MSI-X: {err:?}"),
+        )
+    })?;
     let binding = match bind_msi_interrupt_raw(&request, handler, context) {
         Some(binding) => binding,
 
@@ -209,31 +250,6 @@ pub extern "C" fn pci_setup_msix(
         }
     };
 
-    let entry_offset = (request.table_index as u64)
-        .checked_mul(16)
-        .ok_or_else(|| {
-            binding.handle.unregister();
-            error_with_message(
-                DriverErrorKind::InvalidParameter,
-                format_args!(
-                    "MSI-X table entry offset overflow for table index {}",
-                    request.table_index,
-                ),
-            )
-        })?;
-
-    let entry_va = table_va.as_u64().checked_add(entry_offset).ok_or_else(|| {
-        binding.handle.unregister();
-        error_with_message(
-            DriverErrorKind::InvalidParameter,
-            format_args!(
-                "MSI-X table virtual address overflow: table VA {:#x}, entry offset {:#x}",
-                table_va.as_u64(),
-                entry_offset,
-            ),
-        )
-    })?;
-
     const VECTOR_CTRL_MASKED: u32 = 1;
     const VECTOR_CTRL_UNMASKED: u32 = 0;
 
@@ -249,26 +265,7 @@ pub extern "C" fn pci_setup_msix(
         write_mmio_u32(entry_va + 12, VECTOR_CTRL_UNMASKED);
     }
 
-    let config_mapping = match map_mmio_region(PhysAddr::new(ext.cfg_phys), 4096) {
-        Ok(mapping) => mapping,
 
-        Err(map_err) => {
-            unsafe {
-                write_mmio_u32(entry_va + 12, VECTOR_CTRL_MASKED);
-            }
-
-            binding.handle.unregister();
-            return Err(error_with_message(
-                DriverErrorKind::InsufficientResources,
-                format_args!(
-                    "failed to map PCI configuration space while enabling MSI-X for \
-                     {:04x}:{:02x}:{:02x}.{} at physical address {:#x}: {map_err:?}",
-                    ext.seg, ext.bus, ext.dev, ext.func, ext.cfg_phys,
-                ),
-            ));
-        }
-    };
-    let cfg_va = config_mapping.address();
 
     let cmd = unsafe { cfg_read16(cfg_va, 0x04) };
 

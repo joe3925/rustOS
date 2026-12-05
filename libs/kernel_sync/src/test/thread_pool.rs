@@ -27,7 +27,7 @@ fn unbounded_pool_runs_submitted_jobs() {
     let counter = AtomicUsize::new(0);
 
     for _ in 0..64 {
-        pool.submit(increment, &counter as *const AtomicUsize as usize);
+        pool.try_submit(increment, &counter as *const AtomicUsize as usize).unwrap();
     }
 
     wait_until(|| counter.load(Ordering::SeqCst) == 64);

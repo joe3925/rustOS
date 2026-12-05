@@ -1,4 +1,3 @@
-use acpi::AcpiTables;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -11,9 +10,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use crate::platform;
 use crate::benchmarking::{
-    BenchSpanGuard, BenchWindow, bench_log_span_end, bench_span_guard, bench_submit_rip_sample,
+    BenchWindow, bench_log_span_end, bench_span_begin, bench_submit_rip_sample,
 };
-use crate::drivers::ACPI::ACPIImpl;
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::drivers::pnp::request::DpcFn;
 use crate::error::error;
@@ -41,11 +39,11 @@ use crate::registry::reg::{
 };
 use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::task::{Task, TaskError};
+use crate::scheduling::task::Task;
 use crate::scheduling::tls::current_block_on_thread_state;
 use crate::util::boot_info;
 use kernel_executor::runtime::runtime::{
-    block_on_waker, spawn_blocking, spawn_detached, spawn_join_owned, task_cancellation_guard,
+    block_on_waker, spawn_blocking, spawn_detached, spawn, task_cancellation_guard,
 };
 use kernel_sync::completion::TaskOutcome;
 use kernel_types::ClassEventCallback;
@@ -62,7 +60,7 @@ use kernel_types::dma::{
 };
 use kernel_types::error::{DriverErrorKind, KernelError};
 use kernel_types::fdt::FdtHeader;
-use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::fs::{OpenFlagsMask, Path};
 use kernel_types::io::IoTarget;
 use kernel_types::irq::{
     HardwareInterruptId, IrqHandle, IrqHandlerDescriptor, MsiBinding, MsiBindingRequest,
@@ -73,7 +71,7 @@ use kernel_types::object_manager::OmError;
 use kernel_types::pci::PciConfigAddress;
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
 use kernel_types::runtime::{BlockOnContext, TaskCancellationGuard};
-use kernel_types::status::{Data, PageMapError};
+use kernel_types::status::{Data, PageMapError, TaskError};
 use spin::{Mutex, Once};
 #[cfg(feature = "kernel-bench")]
 use crate::benchmarking::{
@@ -193,7 +191,7 @@ pub extern "C" fn kernel_dma_query_device_state(
     query_device_state(device)
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_dma_map_buffer<'regions, 'frames>(
+pub extern "C" fn kernel_dma_map_buffer<'regions>(
     device: &Arc<DeviceObject>,
     buffer: &DmaBufferView<'regions>,
     strategy: DmaMappingStrategy,
@@ -230,37 +228,40 @@ pub extern "C" fn kernel_cycle_counter_frequency_hz() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn file_open(
     path: &Path,
-    flags: &[OpenFlags],
-) -> AbiFuture<Result<File, KernelError>> {
+    flags: OpenFlagsMask,
+) -> AbiFuture<'static, Result<kernel_types::fs::File, KernelError>> {
     let path = path.clone();
-    let flags_vec: Vec<OpenFlags> = flags.to_vec();
 
-    async move { File::open(&path, &flags_vec).await }.into_abi()
+    async move {
+        let file = File::open(&path, flags).await?;
+        let inner = core::ptr::NonNull::from(alloc::boxed::Box::leak(alloc::boxed::Box::new(file))).cast();
+        Ok(unsafe { kernel_types::fs::File::from_raw(inner, drop_exported_file) })
+    }.into_abi()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fs_list_dir(path: &Path) -> AbiFuture<Result<Vec<String>, KernelError>> {
+pub extern "C" fn fs_list_dir(path: &Path) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
     let path = path.clone();
 
     async move { File::list_dir(&path).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fs_remove_dir(path: &Path) -> AbiFuture<Result<(), KernelError>> {
+pub extern "C" fn fs_remove_dir(path: &Path) -> AbiFuture<'static, Result<(), KernelError>> {
     let path = path.clone();
 
     async move { File::remove_dir(&path).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fs_make_dir(path: &Path) -> AbiFuture<Result<(), KernelError>> {
+pub extern "C" fn fs_make_dir(path: &Path) -> AbiFuture<'static, Result<(), KernelError>> {
     let path = path.clone();
 
     async move { File::make_dir(&path).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_get_value(key_path: &str, name: &str) -> AbiFuture<Option<Data>> {
+pub extern "C" fn reg_get_value(key_path: &str, name: &str) -> AbiFuture<'static, Option<Data>> {
     let key_path = key_path.to_string();
     let name = name.to_string();
 
@@ -272,7 +273,7 @@ pub extern "C" fn reg_set_value(
     key_path: &str,
     name: &str,
     data: Data,
-) -> AbiFuture<Result<(), KernelError>> {
+) -> AbiFuture<'static, Result<(), KernelError>> {
     let key_path = key_path.to_string();
     let name = name.to_string();
 
@@ -280,14 +281,14 @@ pub extern "C" fn reg_set_value(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_create_key(path: &str) -> AbiFuture<Result<(), KernelError>> {
+pub extern "C" fn reg_create_key(path: &str) -> AbiFuture<'static, Result<(), KernelError>> {
     let path = path.to_string();
 
     async move { create_key(path).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_delete_key(path: &str) -> AbiFuture<Result<bool, KernelError>> {
+pub extern "C" fn reg_delete_key(path: &str) -> AbiFuture<'static, Result<bool, KernelError>> {
     let path = path.to_string();
 
     async move { delete_key(path.as_str()).await }.into_abi()
@@ -297,7 +298,7 @@ pub extern "C" fn reg_delete_key(path: &str) -> AbiFuture<Result<bool, KernelErr
 pub extern "C" fn reg_delete_value(
     key_path: &str,
     name: &str,
-) -> AbiFuture<Result<bool, KernelError>> {
+) -> AbiFuture<'static, Result<bool, KernelError>> {
     let key_path = key_path.to_string();
     let name = name.to_string();
 
@@ -305,24 +306,17 @@ pub extern "C" fn reg_delete_value(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_list_keys(base_path: &str) -> AbiFuture<Result<Vec<String>, KernelError>> {
+pub extern "C" fn reg_list_keys(base_path: &str) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
     let base_path = base_path.to_string();
 
     async move { list_keys(base_path.as_str()).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_list_values(base_path: &str) -> AbiFuture<Result<Vec<String>, KernelError>> {
+pub extern "C" fn reg_list_values(base_path: &str) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
     let base_path = base_path.to_string();
 
     async move { list_values(base_path.as_str()).await }.into_abi()
-}
-
-pub extern "C" fn get_acpi_tables() -> Arc<AcpiTables<ACPIImpl>> {
-    machine_info()
-        .firmware()
-        .acpi_tables()
-        .expect("ACPI tables were not supplied by bootloader")
 }
 
 pub extern "C" fn get_device_tree_blob() -> Option<*const FdtHeader> {
@@ -339,7 +333,7 @@ pub extern "C" fn pnp_create_pdo(
     PNP_MANAGER.create_child_devnode_and_pdo(parent_devnode, name, instance_path, ids, class)
 }
 
-pub extern "C" fn pnp_bind_and_start(dn: &Arc<DevNode>) -> AbiFuture<Result<(), KernelError>> {
+pub extern "C" fn pnp_bind_and_start(dn: &Arc<DevNode>) -> AbiFuture<'static, Result<(), KernelError>> {
     let dn = dn.clone();
 
     async move { PNP_MANAGER.bind_and_start(&dn).await }.into_abi()
@@ -352,7 +346,7 @@ pub extern "C" fn pnp_get_device_target(instance_path: &str) -> Option<IoTarget>
 pub extern "C" fn pnp_set_preferred_function_driver(
     instance_path: &str,
     driver_name: &str,
-) -> AbiFuture<Result<(), KernelError>> {
+) -> AbiFuture<'static, Result<(), KernelError>> {
     let instance_path = instance_path.to_string();
     let driver_name = driver_name.to_string();
     async move {
@@ -393,7 +387,7 @@ pub extern "C" fn pnp_create_child_devnode_and_pdo_with_init(
 pub extern "C" fn pnp_invalidate_device_relations(
     device: &Arc<DeviceObject>,
     relation: DeviceRelationType,
-) -> AbiFuture<Result<(), KernelError>> {
+) -> AbiFuture<'static, Result<(), KernelError>> {
     let device = device.clone();
     async move {
         let Some(dn) = device.dev_node.get() else {
@@ -467,9 +461,8 @@ pub extern "C" fn pnp_add_class_listener(
     PNP_MANAGER.add_class_listener(class, dev_obj.clone(), callback);
 }
 
-static BLOCKING_INIT: Once = Once::new();
 
-pub unsafe extern "C" fn switch_to_vfs_async() -> AbiFuture<Result<(), KernelError>> {
+pub unsafe extern "C" fn switch_to_vfs_async() -> AbiFuture<'static, Result<(), KernelError>> {
     switch_to_vfs().into_abi()
 }
 
@@ -515,8 +508,8 @@ pub extern "C" fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<()>) -> AbiFuture<bool> {
-    let handle = spawn_join_owned::<KernelExecutorPlatform, _, _>(fut);
+pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<'static, ()>) -> AbiFuture<'static, bool> {
+    let handle = spawn::<KernelExecutorPlatform, _, _>(fut);
     async move {
         matches!(
             handle.await,
@@ -527,7 +520,7 @@ pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<()>) -> AbiFuture<boo
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_spawn_detached_abi(fut: AbiFuture<()>) {
+pub extern "C" fn kernel_spawn_detached_abi(fut: AbiFuture<'static, ()>) {
     spawn_detached::<KernelExecutorPlatform, _>(fut);
 }
 
@@ -588,8 +581,7 @@ pub extern "C" fn bench_kernel_window_destroy(handle: BenchWindowHandle) -> bool
 pub extern "C" fn bench_kernel_window_start(handle: BenchWindowHandle) -> bool {
     let w = bench_windows().lock().get(&handle.0).cloned();
     if let Some(w) = w {
-        w.start();
-        true
+        w.start()
     } else {
         false
     }
@@ -607,12 +599,11 @@ pub extern "C" fn bench_kernel_window_stop(handle: BenchWindowHandle) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_window_persist(handle: BenchWindowHandle) -> AbiFuture<bool> {
+pub extern "C" fn bench_kernel_window_persist(handle: BenchWindowHandle) -> AbiFuture<'static, bool> {
     let w = bench_windows().lock().get(&handle.0).cloned();
     async move {
         if let Some(w) = w {
-            w.persist().await;
-            true
+            w.persist().await
         } else {
             false
         }
@@ -715,8 +706,8 @@ pub extern "C" fn bench_kernel_submit_rip_sample(
 pub extern "C" fn bench_kernel_span_begin(
     tag: BenchTag,
     object_id: BenchObjectId,
-) -> BenchSpanGuard {
-    bench_span_guard(tag, object_id.0)
+) -> Option<BenchSpanId> {
+    bench_span_begin(tag, object_id.0).map(BenchSpanId)
 }
 
 #[unsafe(no_mangle)]
@@ -747,6 +738,11 @@ pub extern "C" fn allocate_auto_contiguous_kernel_mapping(
     flags: PageFlags,
 ) -> Result<KernelMapping, PageMapError> {
     map::allocate_auto_contiguous_kernel_mapping(size, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kernel_base_page_size() -> u64 {
+    crate::memory::paging::layout::base_page_size()
 }
 
 #[unsafe(no_mangle)]
@@ -787,4 +783,12 @@ pub extern "C" fn kernel_address_space_root() -> AddressSpaceRoot {
 #[unsafe(no_mangle)]
 pub extern "C" fn routing_resolve_path_to_device(path: &str) -> Option<IoTarget> {
     PNP_MANAGER.resolve_targetio_from_symlink(path.to_string())
+}
+
+unsafe extern "C" fn drop_exported_file(inner: core::ptr::NonNull<()>) {
+    drop(unsafe { alloc::boxed::Box::from_raw(inner.cast::<File>().as_ptr()) });
+}
+
+pub extern "C" fn kernel_yield_now() {
+    crate::scheduling::runtime::runtime::yield_now();
 }

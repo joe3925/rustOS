@@ -5,25 +5,23 @@
 #![feature(likely_unlikely)]
 #![allow(async_fn_in_trait)]
 
-use alloc::{format, vec};
+use crate::cache_core::core::VolumeCache;
+use crate::cache_traits::{CacheConfig, CacheError, VolumeCacheBackend};
 use alloc::sync::Arc;
+use alloc::{format, vec};
 use core::cmp::min;
+use core::future::Future;
 use core::hint::{cold_path, unlikely};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
-use crate::cache_core::core::VolumeCache;
-use crate::cache_traits::{CacheConfig, CacheError, VolumeCacheBackend, VolumeCacheOps};
-use kernel_api::{println, request_handler};
-use kernel_api::async_ffi::{AbiFuture, FutureExt};
 use kernel_api::device::{
-    DevExtRef, DeviceInit, DeviceObject, DriverObject, open_public_protocol, publish_stack_protocol,
+    DeviceInit, DeviceObject, DriverObject, open_public_protocol, publish_stack_protocol,
     register_protocol,
 };
 use kernel_api::error::{
-    DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error, error_with_message,
+    DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
-use kernel_api::kernel_types::guid_to_string;
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferBacking};
+use kernel_api::kernel_types::guid_to_string;
 use kernel_api::kernel_types::io::{
     DeviceFlush, DeviceFlushDirty, DeviceFlushDirtyOp, DeviceFlushOp, DeviceFlushOwner,
     DeviceFlushOwnerOp, DeviceRead, DeviceReadOp, DeviceWrite, DeviceWriteOp, IoTarget,
@@ -32,16 +30,18 @@ use kernel_api::kernel_types::io::{
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::protocol::disk::PartitionInfoProtocol;
 use kernel_api::kernel_types::protocol::volmgr::{VolumeProtocol, VolumeProtocolVTable};
-use kernel_api::pnp::{
-    DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, RegisterDmaBacking, RemoveDevice,
-    StartDevice, driver_set_evt_device_add, pnp, pnp_create_child_devnode_and_pdo_with_init,
-    pnp_get_device_target,
-};
 use kernel_api::pnp::io::send_down_stack;
+use kernel_api::pnp::{
+    DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, RegisterDmaBacking,
+    RemoveDevice, StartDevice, driver_set_evt_device_add, pnp,
+    pnp_create_child_devnode_and_pdo_with_init, pnp_get_device_target,
+};
 use kernel_api::request::{Flush, FlushDirty, FlushOwner, Read, Write};
-use spin::Once;
 #[cfg(not(test))]
 use kernel_api::util::panic_common;
+use kernel_api::{println, request_handler};
+use kernel_sync::locks::AsyncMutex;
+use spin::Once;
 
 extern crate alloc;
 mod cache;
@@ -60,7 +60,31 @@ impl DeviceRead for VolPdoIo {
         dev: &Arc<DeviceObject>,
         req: &'b mut Read<'data>,
     ) -> Result<DriverStep, KernelError> {
-        vol_pdo_read_impl(dev, req).await
+        let dx = ext::<VolPdoExt>(dev);
+
+        let vol_len = dx.len_bytes;
+
+        for read in req.iter_mut() {
+            read.len = volume_request_len(
+                vol_len,
+                read.offset,
+                read.len,
+                read.no_buffer,
+                read.buffer.as_ref().map_or(0, |buffer| buffer.len()),
+                "read",
+            )?
+            .unwrap_or(0);
+        }
+
+        let cache = &dx.cache;
+
+        match cache.read_request(req).await {
+            Ok(()) => Ok(DriverStep::Complete),
+            Err(err) => {
+                cold_path();
+                Err(cache_error("servicing a cached volume read", err))
+            }
+        }
     }
 }
 
@@ -70,28 +94,62 @@ impl DeviceWrite for VolPdoIo {
         dev: &Arc<DeviceObject>,
         req: &'b mut Write<'data>,
     ) -> Result<DriverStep, KernelError> {
-        vol_pdo_write_impl(dev, req).await
+        let dx = ext::<VolPdoExt>(dev);
+
+        let vol_len = dx.len_bytes;
+
+        for write in req.iter_mut() {
+            write.len = volume_request_len(
+                vol_len,
+                write.offset,
+                write.len,
+                write.no_buffer,
+                write.buffer.as_ref().map_or(0, |buffer| buffer.len()),
+                "write",
+            )?
+            .unwrap_or(0);
+        }
+
+        let cache = &dx.cache;
+
+        match cache.write_request(req).await {
+            Ok(()) => Ok(DriverStep::Complete),
+            Err(err) => {
+                cold_path();
+                Err(cache_error("servicing a cached volume write", err))
+            }
+        }
     }
 }
 
 impl DeviceFlush for VolPdoIo {
     #[request_handler]
-    async fn handler<'req, 'b>(dev: &Arc<DeviceObject>, req: &'b mut Flush) -> Result<DriverStep, KernelError> {
-        vol_pdo_flush_impl(dev, req).await
+    async fn handler<'req, 'b>(
+        dev: &Arc<DeviceObject>,
+        req: &'b mut Flush,
+    ) -> Result<DriverStep, KernelError> {
+        vol_pdo_flush_common(dev, req.should_block, None).await
     }
 }
 
 impl DeviceFlushDirty for VolPdoIo {
     #[request_handler]
-    async fn handler<'req, 'b>(dev: &Arc<DeviceObject>, req: &'b mut FlushDirty) -> Result<DriverStep, KernelError> {
-        vol_pdo_flush_dirty_impl(dev, req).await
+    async fn handler<'req, 'b>(
+        dev: &Arc<DeviceObject>,
+        req: &'b mut FlushDirty,
+    ) -> Result<DriverStep, KernelError> {
+        vol_pdo_flush_common(dev, req.should_block, None).await
     }
 }
 
 impl DeviceFlushOwner for VolPdoIo {
     #[request_handler]
-    async fn handler<'req, 'b>(dev: &Arc<DeviceObject>, req: &'b mut FlushOwner) -> Result<DriverStep, KernelError> {
-        vol_pdo_flush_owner_impl(dev, req).await
+    async fn handler<'req, 'b>(
+        dev: &Arc<DeviceObject>,
+        req: &'b mut FlushOwner,
+    ) -> Result<DriverStep, KernelError> {
+        let body = req;
+        vol_pdo_flush_common(dev, body.should_block, Some(body.owner)).await
     }
 }
 
@@ -152,9 +210,7 @@ impl VolumeCacheBackend for CacheBackend {
         let Some(offset) = lba.checked_mul(BLOCK_SIZE as u64) else {
             cold_path();
             return Err(error(DriverErrorKind::InvalidParameter)).with_context(|| {
-                format!(
-                    "calculating volmgr cache read offset for LBA {lba}, block count {blocks}"
-                )
+                format!("calculating volmgr cache read offset for LBA {lba}, block count {blocks}")
             });
         };
 
@@ -188,9 +244,7 @@ impl VolumeCacheBackend for CacheBackend {
             let Some(next_total_len) = total_len.checked_add(block_len) else {
                 cold_path();
                 return Err(error(DriverErrorKind::InvalidParameter)).with_context(|| {
-                    format!(
-                        "accumulating cache read length at block index {block_idx}"
-                    )
+                    format!("accumulating cache read length at block index {block_idx}")
                 });
             };
             total_len = next_total_len;
@@ -207,10 +261,7 @@ impl VolumeCacheBackend for CacheBackend {
             });
         }
 
-        let mut req =  Read::new(
-            offset,
-             total_len,
-             false,Some(buffer),);
+        let mut req = Read::new(offset, total_len, false, Some(buffer));
         send_down_stack(self.target.clone(), &mut req)
             .await
             .map(|_| ())
@@ -222,31 +273,29 @@ impl VolumeCacheBackend for CacheBackend {
 
         Ok(total_len)
     }
-    fn read_request<'a, 'req, 'data>(
-        &'a self,
-        req: &'a mut Read<'data>,
-    ) -> AbiFuture<Result<(), Self::Error>> {
+    fn read_request<'data>(
+        &self,
+        req: &mut Read<'data>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async move {
             let (first_offset, first_len) = {
                 let r = &mut *req;
                 let mut first_offset = 0u64;
                 let mut first_len = 0usize;
                 let mut first = true;
-                    for body in &mut r.iter_mut() {
-                        let offset = body.offset;
-                        let len = body.len;
+                for body in &mut r.iter_mut() {
+                    let offset = body.offset;
+                    let len = body.len;
 
-                        let max_len = match self.request_len_from_offset(offset, len) {
-                            Some(max_len) => max_len,
-                            None => {
-                                cold_path();
-                                println!(
-                                    "volmgr: CacheBackend::read_request invalid read offset {} len {} for volume length {}",
-                                    offset,
-                                    len,
-                                    self.volume_bytes
-                                );
-                                return Err(error(DriverErrorKind::InvalidParameter)).with_context(
+                    let max_len = match self.request_len_from_offset(offset, len) {
+                        Some(max_len) => max_len,
+                        None => {
+                            cold_path();
+                            println!(
+                                "volmgr: CacheBackend::read_request invalid read offset {} len {} for volume length {}",
+                                offset, len, self.volume_bytes
+                            );
+                            return Err(error(DriverErrorKind::InvalidParameter)).with_context(
                                     || {
                                         format!(
                                             "reading volume at offset {offset} with length {len} beyond volume length {}",
@@ -254,27 +303,24 @@ impl VolumeCacheBackend for CacheBackend {
                                         )
                                     },
                                 );
-                            }
-                        };
+                        }
+                    };
 
-                        if unlikely(max_len == 0 || max_len != len) {
-                            cold_path();
-                            println!(
-                                "volmgr: CacheBackend::read_request read exceeds volume offset {} len {} max_len {} volume length {}",
-                                offset,
-                                len,
-                                max_len,
-                                self.volume_bytes
-                            );
-                            return Err(error(DriverErrorKind::InvalidParameter)).with_context(|| {
+                    if unlikely(max_len == 0 || max_len != len) {
+                        cold_path();
+                        println!(
+                            "volmgr: CacheBackend::read_request read exceeds volume offset {} len {} max_len {} volume length {}",
+                            offset, len, max_len, self.volume_bytes
+                        );
+                        return Err(error(DriverErrorKind::InvalidParameter)).with_context(|| {
                                 format!(
                                     "volume read at offset {offset} with length {len} exceeds remaining length {max_len}"
                                 )
                             });
-                        }
+                    }
 
-                        if !body.no_buffer {
-                            let buffer = body
+                    if !body.no_buffer {
+                        let buffer = body
                                 .buffer
                                 .as_mut()
                                 .ok_or_else(|| error(DriverErrorKind::InvalidParameter))
@@ -284,7 +330,7 @@ impl VolumeCacheBackend for CacheBackend {
                                     )
                                 })?;
 
-                            buffer
+                        buffer
                                 .ensure_phys_described()
                                 .map_err(|_| error(DriverErrorKind::InsufficientResources))
                                 .with_context(|| {
@@ -292,14 +338,14 @@ impl VolumeCacheBackend for CacheBackend {
                                         "describing the physical buffer for volume read at offset {offset} with length {len}"
                                     )
                                 })?;
-                        }
-
-                        if first {
-                            first_offset = offset;
-                            first_len = len;
-                            first = false;
-                        }
                     }
+
+                    if first {
+                        first_offset = offset;
+                        first_len = len;
+                        first = false;
+                    }
+                }
 
                 (first_offset, first_len)
             };
@@ -315,12 +361,11 @@ impl VolumeCacheBackend for CacheBackend {
 
             Ok(())
         }
-        .into_abi()
     }
-    fn write_request<'a, 'req, 'data>(
-        &'a self,
-        req: &'a mut Write<'data>,
-    ) -> AbiFuture<Result<(), Self::Error>> {
+    fn write_request<'data>(
+        &self,
+        req: &mut Write<'data>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async move {
             let (first_offset, first_len) = {
                 let w = &mut *req;
@@ -355,10 +400,7 @@ impl VolumeCacheBackend for CacheBackend {
                         cold_path();
                         println!(
                             "volmgr: CacheBackend::write_request write exceeds volume offset {} len {} max_len {} volume length {}",
-                            offset,
-                            len,
-                            max_len,
-                            self.volume_bytes
+                            offset, len, max_len, self.volume_bytes
                         );
                         return Err(error(DriverErrorKind::InvalidParameter)).with_context(|| {
                             format!(
@@ -409,24 +451,19 @@ impl VolumeCacheBackend for CacheBackend {
 
             Ok(())
         }
-        .into_abi()
     }
 
     async fn flush_device<'a>(&'a self) -> Result<(), Self::Error> {
         let mut req = Flush { should_block: true };
-        match send_down_stack(self.target.clone(), &mut req).await {
-            Ok(_) => {}
-            Err(err)
-                if err.kind()
-                    == ErrorKind::Driver(DriverErrorKind::NotImplemented) => {}
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| "flushing the lower device for the volume cache")
-            }
-        }
-        Ok(())
+        send_down_stack(self.target.clone(), &mut req)
+            .await
+            .map(|_| ())
+            .with_context(|| "flushing the lower device for the volume cache")
     }
-    fn dma_map_cache(&self, backing: &mut IoBufferBacking) -> AbiFuture<Result<(), Self::Error>> {
+    fn dma_map_cache(
+        &self,
+        backing: &mut IoBufferBacking<'_>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async move {
             let mut req = RegisterDmaBacking { backing: &*backing };
 
@@ -437,7 +474,6 @@ impl VolumeCacheBackend for CacheBackend {
 
             Ok(())
         }
-        .into_abi()
     }
 }
 
@@ -448,14 +484,22 @@ fn panic(info: &PanicInfo) -> ! {
 }
 
 #[repr(C)]
-#[derive(Default)]
 struct VolExt {
     part: Once<PartitionInfo>,
-    enumerated: AtomicBool,
+    enumerated: AsyncMutex<bool>,
+}
+
+impl Default for VolExt {
+    fn default() -> Self {
+        Self {
+            part: Once::new(),
+            enumerated: AsyncMutex::new(false),
+        }
+    }
 }
 
 #[inline]
-pub fn ext<'a, T>(dev: &'a Arc<DeviceObject>) -> DevExtRef<'a, T> {
+pub fn ext<'a, T: 'static>(dev: &'a Arc<DeviceObject>) -> &'a T {
     dev.try_devext().expect("Failed to get volmgr dev ext")
 }
 
@@ -463,21 +507,9 @@ type VolCache = VolumeCache<CacheBackend, BLOCK_SIZE>;
 
 #[repr(C)]
 struct VolPdoExt {
-    backing: Once<IoTarget>,
-    part: Once<PartitionInfo>,
-    cache: Once<Arc<VolCache>>,
-    len_bytes: Once<u64>,
-}
-
-impl Default for VolPdoExt {
-    fn default() -> Self {
-        Self {
-            backing: Once::new(),
-            part: Once::new(),
-            cache: Once::new(),
-            len_bytes: Once::new(),
-        }
-    }
+    part: PartitionInfo,
+    cache: Arc<VolCache>,
+    len_bytes: u64,
 }
 
 #[inline]
@@ -490,7 +522,7 @@ fn partition_len_bytes(pi: &PartitionInfo) -> Option<u64> {
         return None;
     }
 
-    let sectors = ent.last_lba.checked_sub(ent.first_lba)?.saturating_add(1);
+    let sectors = ent.last_lba.checked_sub(ent.first_lba)?.checked_add(1)?;
 
     sectors.checked_mul(sector_sz)
 }
@@ -582,24 +614,15 @@ pub async fn vol_enumerate_devices<'a, 'b>(
 ) -> Result<DriverStep, KernelError> {
     let dx = ext::<VolExt>(&device);
 
-    let binding = dx.part.get();
-    let pi = if let Some(ref pi) = binding {
-        pi
-    } else {
+    let Some(pi) = dx.part.get() else {
+        return Ok(DriverStep::Continue);
+    };
+    let (Some(_), Some(ent)) = (pi.gpt_header, pi.gpt_entry) else {
         return Ok(DriverStep::Continue);
     };
 
-    let binding = (pi.gpt_header, pi.gpt_entry);
-    let (_hdr, ent) = if let (Some(ref hdr), Some(ref ent)) = binding {
-        (hdr, ent)
-    } else {
-        return Ok(DriverStep::Continue);
-    };
-
-    if dx
-        .enumerated
-        .swap(true, Ordering::AcqRel)
-    {
+    let mut enumerated = dx.enumerated.lock().await;
+    if *enumerated {
         return Ok(DriverStep::Continue);
     }
 
@@ -651,9 +674,30 @@ pub async fn vol_enumerate_devices<'a, 'b>(
     init.ops.register::<DeviceFlushOp, VolPdoIo>();
     init.ops.register::<DeviceFlushDirtyOp, VolPdoIo>();
     init.ops.register::<DeviceFlushOwnerOp, VolPdoIo>();
-    init.set_dev_ext_default::<VolPdoExt>();
+    let tgt = pnp_get_device_target(&parent_dn.instance_path).ok_or_else(|| {
+        error(DriverErrorKind::NoSuchDevice).with_context(format!(
+            "resolving the lower I/O target for volume parent {}",
+            parent_dn.instance_path
+        ))
+    })?;
+    let part_info = dx.part.get().unwrap().clone();
+    let vol_len = partition_len_bytes(&part_info).ok_or_else(|| {
+        error(DriverErrorKind::InvalidParameter)
+            .with_context("calculating volume length from GPT partition information")
+    })?;
 
-    let (_, pdo) = pnp_create_child_devnode_and_pdo_with_init(
+    let backend = Arc::new(CacheBackend::new(tgt, vol_len));
+    // TODO: set this based on system memory and maybe volume size
+    let cfg = CacheConfig::new(CACHE_CAPACITY_BYTES / BLOCK_SIZE, 50, 25);
+    let cache = VolCache::new(backend, cfg)
+        .await
+        .map_err(|err| cache_error("initializing the volume cache", err))?;
+    init.set_dev_ext_from(VolPdoExt {
+        part: part_info,
+        cache: Arc::new(cache),
+        len_bytes: vol_len,
+    });
+    pnp_create_child_devnode_and_pdo_with_init(
         &parent_dn,
         name,
         inst,
@@ -661,124 +705,9 @@ pub async fn vol_enumerate_devices<'a, 'b>(
         Some("Volume".into()),
         init,
     );
-
-    let tgt = pnp_get_device_target(&parent_dn.instance_path).ok_or_else(|| {
-        error(DriverErrorKind::NoSuchDevice).with_context(format!(
-            "resolving the lower I/O target for volume parent {}",
-            parent_dn.instance_path
-        ))
-    })?;
-    let pdx = ext::<VolPdoExt>(&pdo);
-    let tgt_clone = tgt.clone();
-    let part_info = dx.part.get().unwrap().clone();
-    let vol_len = partition_len_bytes(&part_info).ok_or_else(|| {
-        error(DriverErrorKind::InvalidParameter)
-            .with_context("calculating volume length from GPT partition information")
-    })?;
-
-    pdx.backing.call_once(|| tgt);
-    pdx.part.call_once(|| part_info);
-    pdx.len_bytes.call_once(|| vol_len);
-
-    let backend = Arc::new(CacheBackend::new(tgt_clone, vol_len));
-    // TODO: set this based on system memory and maybe volume size
-    let cfg = CacheConfig::new(CACHE_CAPACITY_BYTES / BLOCK_SIZE, 50, 25);
-    let cache = VolCache::new(backend, cfg)
-        .await
-        .map_err(|err| cache_error("initializing the volume cache", err))?;
-    pdx.cache.call_once(|| Arc::new(cache));
+    *enumerated = true;
 
     Ok(DriverStep::Continue)
-}
-
-async fn vol_pdo_read_impl<'req, 'data, 'b>(
-    dev: &Arc<DeviceObject>,
-    req: &'b mut Read<'data>,
-) -> Result<DriverStep, KernelError> {
-    let dx = ext::<VolPdoExt>(dev);
-
-    let vol_len = match dx.len_bytes.get() {
-        Some(v) => *v,
-        None => {
-            cold_path();
-            return Err(error(DriverErrorKind::NoSuchDevice))
-                .with_context(|| "reading a volume before its length was initialized");
-        }
-    };
-
-    for read in req.iter_mut() {
-        read.len = volume_request_len(
-            vol_len,
-            read.offset,
-            read.len,
-            read.no_buffer,
-            read.buffer.as_ref().map_or(0, |buffer| buffer.len()),
-            "read",
-        )?
-        .unwrap_or(0);
-    }
-
-    let cache = match dx.cache.get() {
-        Some(c) => c,
-        None => {
-            cold_path();
-            return Err(error(DriverErrorKind::DeviceNotReady))
-                .with_context(|| "reading a volume before its cache was initialized");
-        }
-    };
-
-    match cache.read_request(req).await {
-        Ok(()) => Ok(DriverStep::Complete),
-        Err(err) => {
-            cold_path();
-            Err(cache_error("servicing a cached volume read", err))
-        }
-    }
-}
-
-async fn vol_pdo_write_impl<'req, 'data, 'b>(
-    dev: &Arc<DeviceObject>,
-    req: &'b mut Write<'data>,
-) -> Result<DriverStep, KernelError> {
-    let dx = ext::<VolPdoExt>(dev);
-
-    let vol_len = match dx.len_bytes.get() {
-        Some(v) => *v,
-        None => {
-            cold_path();
-            return Err(error(DriverErrorKind::NoSuchDevice))
-                .with_context(|| "writing a volume before its length was initialized");
-        }
-    };
-
-    for write in req.iter_mut() {
-        write.len = volume_request_len(
-            vol_len,
-            write.offset,
-            write.len,
-            write.no_buffer,
-            write.buffer.as_ref().map_or(0, |buffer| buffer.len()),
-            "write",
-        )?
-        .unwrap_or(0);
-    }
-
-    let cache = match dx.cache.get() {
-        Some(c) => c,
-        None => {
-            cold_path();
-            return Err(error(DriverErrorKind::DeviceNotReady))
-                .with_context(|| "writing a volume before its cache was initialized");
-        }
-    };
-
-    match cache.write_request(req).await {
-        Ok(()) => Ok(DriverStep::Complete),
-        Err(err) => {
-            cold_path();
-            Err(cache_error("servicing a cached volume write", err))
-        }
-    }
 }
 
 fn volume_request_len(
@@ -796,9 +725,7 @@ fn volume_request_len(
     if unlikely(offset >= volume_len) {
         cold_path();
         return Err(error(DriverErrorKind::InvalidParameter)).with_context(|| {
-            format!(
-                "volume {operation} offset {offset} is outside volume length {volume_len}"
-            )
+            format!("volume {operation} offset {offset} is outside volume length {volume_len}")
         });
     }
     if unlikely(
@@ -821,25 +748,6 @@ fn volume_request_len(
     Ok((len != 0).then_some(len))
 }
 
-async fn vol_pdo_flush_impl<'req, 'b>(dev: &Arc<DeviceObject>, req: &'b mut Flush) -> Result<DriverStep, KernelError> {
-    vol_pdo_flush_common(dev, req.should_block, None).await
-}
-
-async fn vol_pdo_flush_dirty_impl<'req, 'b>(
-    dev: &Arc<DeviceObject>,
-    req: &'b mut FlushDirty,
-) -> Result<DriverStep, KernelError> {
-    vol_pdo_flush_common(dev, req.should_block, None).await
-}
-
-async fn vol_pdo_flush_owner_impl<'req, 'b>(
-    dev: &Arc<DeviceObject>,
-    req: &'b mut FlushOwner,
-) -> Result<DriverStep, KernelError> {
-    let body = req;
-    vol_pdo_flush_common(dev, body.should_block, Some(body.owner)).await
-}
-
 async fn vol_pdo_flush_common(
     dev: &Arc<DeviceObject>,
     should_block: bool,
@@ -847,14 +755,7 @@ async fn vol_pdo_flush_common(
 ) -> Result<DriverStep, KernelError> {
     let dx = ext::<VolPdoExt>(dev);
 
-    let cache = match dx.cache.get() {
-        Some(c) => c,
-        None => {
-            cold_path();
-            return Err(error(DriverErrorKind::DeviceNotReady))
-                .with_context(|| "flushing a volume before its cache was initialized");
-        }
-    };
+    let cache = &dx.cache;
 
     if let Some(owner) = flush_owner {
         if should_block {
@@ -896,15 +797,13 @@ async fn vol_pdo_start<'req, 'data, 'b>(
     _op: PnpOp,
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
-    if let Some(dn) = dev.dev_node.get() {
-        if let Some(dn) = dn.upgrade() {
-            register_protocol::<VolumeProtocol>(dev, &VOLMGR_INFO_VTABLE)
-                .map_err(error)
-                .with_context(|| "registering the volmgr volume protocol")?;
-            publish_stack_protocol::<VolumeProtocol>(&dn)
-                .map_err(error)
-                .with_context(|| "publishing the volmgr volume protocol")?;
-        }
+    if let Some(dn) = dev.dev_node.get().and_then(|node| node.upgrade()) {
+        register_protocol::<VolumeProtocol>(dev, &VOLMGR_INFO_VTABLE)
+            .map_err(error)
+            .with_context(|| "registering the volmgr volume protocol")?;
+        publish_stack_protocol::<VolumeProtocol>(&dn)
+            .map_err(error)
+            .with_context(|| "publishing the volmgr volume protocol")?;
     }
     Ok(DriverStep::Continue)
 }
@@ -917,14 +816,12 @@ pub async fn vol_pdo_remove_device<'req, 'data, 'b>(
 ) -> Result<DriverStep, KernelError> {
     let dx = ext::<VolPdoExt>(dev);
 
-    if let Some(cache) = dx.cache.get() {
-        if let Err(err) = cache.close_and_flush().await {
-            return Err(cache_error(
-                "closing and flushing the volume cache during device removal",
-                err,
-            ));
-        }
-    }
+    dx.cache.close_and_flush().await.map_err(|err| {
+        cache_error(
+            "closing and flushing the volume cache during device removal",
+            err,
+        )
+    })?;
 
     Ok(DriverStep::Complete)
 }
@@ -938,16 +835,9 @@ async fn vol_pdo_register_dma_backing<'req, 'data, 'b>(
     Ok(DriverStep::Complete)
 }
 
-extern "C" fn vol_partition_info(
-    device: &Arc<DeviceObject>,
-) -> Result<PartitionInfo, KernelError> {
+extern "C" fn vol_partition_info(device: &Arc<DeviceObject>) -> Result<PartitionInfo, KernelError> {
     let dx = ext::<VolPdoExt>(device);
-    if let Some(pi) = dx.part.get() {
-        Ok(pi.clone())
-    } else {
-        Err(error(DriverErrorKind::DeviceNotReady))
-            .with_context(|| "querying partition information before volmgr initialized it")
-    }
+    Ok(dx.part.clone())
 }
 const VOLMGR_INFO_VTABLE: VolumeProtocolVTable = VolumeProtocolVTable {
     partition_info: vol_partition_info,

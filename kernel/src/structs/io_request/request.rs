@@ -1,19 +1,16 @@
 use alloc::format;
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::{fmt, mem};
 use core::fmt::{Debug, Formatter};
 use core::future::Future;
-use core::mem::{MaybeUninit, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::copy_nonoverlapping;
-use core::slice::from_raw_parts_mut;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use crate::executable::program::{Message, ProgramHandle, QueueHandle, UserHandle};
+use crate::executable::program::{Program, ProgramHandle, QueueHandle, UserHandle, UserMessage};
 use crate::file_system::file::File;
 use crate::memory::io_buffer::OwnedIoBuffer;
 use crate::memory::paging::layout::{base_page_size, kernel_space_base};
@@ -173,7 +170,9 @@ impl IoRequestOutput {
 
 struct FileObjectState {
     file: Option<File>,
-    waiters: Vec<Waker>,
+    closed: bool,
+    next_waiter: u64,
+    waiters: Vec<(u64, Waker)>,
 }
 
 pub struct FileObject {
@@ -191,6 +190,8 @@ impl FileObject {
         Self {
             state: Mutex::new(FileObjectState {
                 file: Some(file),
+                closed: false,
+                next_waiter: 0,
                 waiters: Vec::new(),
             }),
         }
@@ -199,6 +200,7 @@ impl FileObject {
     pub fn take(self: &Arc<Self>) -> TakeFileFuture {
         TakeFileFuture {
             object: self.clone(),
+            waiter: None,
         }
     }
 
@@ -209,7 +211,7 @@ impl FileObject {
             mem::take(&mut state.waiters)
         };
 
-        for waiter in waiters {
+        for (_, waiter) in waiters {
             waiter.wake();
         }
     }
@@ -232,6 +234,14 @@ impl FileLease {
     }
 
     pub fn close(mut self) {
+        let waiters = {
+            let mut state = self.object.state.lock();
+            state.closed = true;
+            mem::take(&mut state.waiters)
+        };
+        for (_, waiter) in waiters {
+            waiter.wake();
+        }
         self.file.take();
     }
 }
@@ -246,29 +256,53 @@ impl Drop for FileLease {
 
 pub struct TakeFileFuture {
     object: Arc<FileObject>,
+    waiter: Option<u64>,
 }
 
+#[derive(Debug)]
+pub struct FileObjectClosed;
+
 impl Future for TakeFileFuture {
-    type Output = FileLease;
+    type Output = Result<FileLease, FileObjectClosed>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.object.state.lock();
+        let this = self.get_mut();
+        let mut state = this.object.state.lock();
+        if state.closed || state.file.is_some() {
+            if let Some(id) = this.waiter.take() {
+                state.waiters.retain(|(waiter, _)| *waiter != id);
+            }
+        }
+        if state.closed {
+            return Poll::Ready(Err(FileObjectClosed));
+        }
         if let Some(file) = state.file.take() {
-            return Poll::Ready(FileLease {
-                object: self.object.clone(),
+            return Poll::Ready(Ok(FileLease {
+                object: this.object.clone(),
                 file: Some(file),
-            });
+            }));
         }
 
-        if state
-            .waiters
-            .iter()
-            .all(|waiter| !waiter.will_wake(cx.waker()))
-        {
-            state.waiters.push(cx.waker().clone());
+        if let Some(waiter) = this.waiter.and_then(|id| {
+            state.waiters.iter_mut().find(|(waiter, _)| *waiter == id)
+        }) {
+            waiter.1.clone_from(cx.waker());
+        } else {
+            let id = state.next_waiter;
+            state.next_waiter = id.checked_add(1).expect("file waiter ID exhausted");
+            state.waiters.push((id, cx.waker().clone()));
+            this.waiter = Some(id);
         }
 
         Poll::Pending
+    }
+}
+
+impl Drop for TakeFileFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter.take() {
+            self.object.state.lock().waiters.retain(|(waiter, _)| *waiter != id);
+        }
     }
 }
 
@@ -415,19 +449,14 @@ impl KernelIoOp {
                 sender,
                 ..
             } => {
-                let buffer = buffer;
-                let mut message = MaybeUninit::<Message>::uninit();
-                let bytes = unsafe {
-                    from_raw_parts_mut(
-                        message.as_mut_ptr() as *mut u8,
-                        size_of::<Message>(),
-                    )
-                };
-                let result = buffer.copy_to_slice(bytes);
+                let mut wire = UserMessage([0; 48]);
+                let result = buffer.copy_to_slice(&mut wire.0);
                 drop(buffer);
                 match result {
                     Ok(()) => {
-                        let mut message = unsafe { message.assume_init() };
+                        let Some(mut message) = wire.decode() else {
+                            return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
+                        };
                         message.sender = Some(sender);
                         message.delivery = None;
                         MessageSendFuture::new(target, message).await
@@ -446,7 +475,6 @@ impl KernelIoOp {
 }
 
 pub struct IoRequestSlot {
-    pub generation: AtomicU32,
     pub request_id: AtomicU64,
     pub state: AtomicU8,
     pub task: AtomicUsize,
@@ -456,7 +484,6 @@ impl IoRequestSlot {
     pub fn new() -> Self {
         Self {
             request_id: AtomicU64::new(0),
-            generation: AtomicU32::new(0),
             state: AtomicU8::new(IoRequestState::Free as u8),
             task: AtomicUsize::new(0),
         }
@@ -504,6 +531,7 @@ pub enum CompleteTransition {
 
 impl IoRequestTable {
     pub fn new(capacity: usize) -> Self {
+        assert!(capacity <= u32::MAX as usize);
         let mut slots = Vec::with_capacity(capacity);
         for _ in 0..capacity {
             slots.push(Arc::new(IoRequestSlot::new()));
@@ -524,9 +552,15 @@ impl IoRequestTable {
         self.capacity.load(Ordering::Acquire)
     }
 
-    fn allocate_from(&self, slots: &[Arc<IoRequestSlot>], base: usize) -> Option<RequestId> {
+    fn allocate_from(&self, slots: &[Arc<IoRequestSlot>], base: usize) -> Result<Option<RequestId>, RequestTableError> {
 
         for (index, slot) in slots.iter().enumerate() {
+            if slot.state.load(Ordering::Acquire) != IoRequestState::Free as u8 {
+                continue;
+            }
+            let generation = self.next_generation
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1))
+                .map_err(|_| RequestTableError::Full)?;
             if slot
                 .state
                 .compare_exchange(
@@ -540,42 +574,56 @@ impl IoRequestTable {
                 continue;
             }
 
-            let generation = self.next_generation.fetch_add(1, Ordering::AcqRel).max(1);
-            slot.generation.store(generation, Ordering::Release);
             let request_id = ((generation as u64) << 32) | ((base + index) as u64 + 1);
             slot.request_id.store(request_id, Ordering::Release);
             slot.task.store(0, Ordering::Release);
             self.live.fetch_add(1, Ordering::AcqRel);
-            return Some(request_id);
+            return Ok(Some(request_id));
         }
-        None
+        Ok(None)
     }
 
     pub fn allocate(&self) -> Result<RequestId, RequestTableError> {
 
         loop {
-            if let Some(request_id) = self.allocate_from(&self.initial_slots, 0) {
+            if self.next_generation.load(Ordering::Acquire) == u32::MAX {
+                return Err(RequestTableError::Full);
+            }
+            if let Some(request_id) = self.allocate_from(&self.initial_slots, 0)? {
                 return Ok(request_id);
             }
             let slots = self.slots.read();
             if let Some(request_id) = self.allocate_from(
                 &slots[self.initial_capacity..],
                 self.initial_capacity,
-            ) {
+            )? {
                 return Ok(request_id);
             }
             let current = slots.len();
             drop(slots);
             let add = current.div_ceil(2).max(1);
+            if current.checked_add(add).is_none_or(|next| next > u32::MAX as usize) {
+                return Err(RequestTableError::Full);
+            }
             let mut slots = self.slots.write();
+            if self.next_generation.load(Ordering::Acquire) == u32::MAX {
+                return Err(RequestTableError::Full);
+            }
             if slots.len() != current {
                 continue;
             }
             if slots.try_reserve(add).is_err() {
                 return Err(RequestTableError::Full);
             }
+            let old_len = slots.len();
             for _ in 0..add {
-                slots.push(Arc::new(IoRequestSlot::new()));
+                match Arc::try_new(IoRequestSlot::new()) {
+                    Ok(slot) => slots.push(slot),
+                    Err(_) => {
+                        slots.truncate(old_len);
+                        return Err(RequestTableError::Full);
+                    }
+                }
             }
             self.capacity.store(slots.len(), Ordering::Release);
         }
@@ -938,7 +986,10 @@ pub(crate) async fn run_file_read(
         return IoRequestOutput::success(0, 0);
     }
 
-    let lease = file.take().await;
+    let lease = match file.take().await {
+        Ok(lease) => lease,
+        Err(_) => return IoRequestOutput::error(IO_STATUS_INVALID_HANDLE),
+    };
     let mut buffer = buffer;
     let io_buffer = buffer.take();
     let n = match lease.file().read_iobuffer_at(offset, io_buffer).await {
@@ -959,7 +1010,10 @@ pub(crate) async fn run_file_write(
         return IoRequestOutput::success(0, 0);
     }
 
-    let mut lease = file.take().await;
+    let mut lease = match file.take().await {
+        Ok(lease) => lease,
+        Err(_) => return IoRequestOutput::error(IO_STATUS_INVALID_HANDLE),
+    };
     let mut buffer = buffer;
     let io_buffer = buffer.take();
     let output = match lease.file_mut().write_iobuffer_at(offset, io_buffer).await {
@@ -971,7 +1025,10 @@ pub(crate) async fn run_file_write(
 }
 
 async fn run_file_delete_handle(file: Arc<FileObject>) -> IoRequestOutput {
-    let mut lease = file.take().await;
+    let mut lease = match file.take().await {
+        Ok(lease) => lease,
+        Err(_) => return IoRequestOutput::error(IO_STATUS_INVALID_HANDLE),
+    };
     match lease.file_mut().delete().await {
         Ok(()) => IoRequestOutput::success(0, 0),
         Err(error) => IoRequestOutput::error(kernel_error_status(error)),
@@ -996,11 +1053,7 @@ async fn run_list_dir(owner: ProgramHandle, path: Path) -> IoRequestOutput {
         Err(error) => return IoRequestOutput::error(kernel_error_status(error)),
     };
 
-    let joined = if entries.is_empty() {
-        String::new()
-    } else {
-        entries.join("\n")
-    };
+    let joined = entries.join("\n");
     let mut bytes = joined.into_bytes();
     bytes.push(0);
 
@@ -1024,15 +1077,9 @@ async fn run_module_load(
     path: Path,
     search_dirs: Vec<Path>,
 ) -> IoRequestOutput {
-    let module = {
-        let mut program = owner.write();
-        match program
-            .load_module_with_search_dirs(path, search_dirs)
-            .await
-        {
-            Ok(module) => module,
-            Err(_) => return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
-        }
+    let module = match Program::load_module_for(&owner, path, search_dirs).await {
+        Ok(module) => module,
+        Err(_) => return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
     };
     let object = Object::new(ObjectTag::Module, ObjectPayload::Module(module));
     let handle = owner.read().create_user_handle_for_object(object);
