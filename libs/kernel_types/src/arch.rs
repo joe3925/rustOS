@@ -1,4 +1,5 @@
-use core::ops::{Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, Not, Sub};
+use bitflags::bitflags;
+use core::ops::{Add, AddAssign, Sub};
 
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64.rs"]
@@ -114,72 +115,21 @@ impl AddressSpaceRoot {
     }
 }
 
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PageFlags(u64);
-
-impl PageFlags {
-    pub const PRESENT: Self = Self(1 << 0);
-    pub const WRITABLE: Self = Self(1 << 1);
-    pub const USER_ACCESSIBLE: Self = Self(1 << 2);
-    pub const WRITE_THROUGH: Self = Self(1 << 3);
-    pub const NO_CACHE: Self = Self(1 << 4);
-    pub const ACCESSED: Self = Self(1 << 5);
-    pub const DIRTY: Self = Self(1 << 6);
-    pub const HUGE_PAGE: Self = Self(1 << 7);
-    pub const GLOBAL: Self = Self(1 << 8);
-    pub const NO_EXECUTE: Self = Self(1 << 63);
-
-    pub const fn empty() -> Self {
-        Self(0)
-    }
-
-    pub const fn from_bits_retain(bits: u64) -> Self {
-        Self(bits)
-    }
-
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-}
-
-impl BitOr for PageFlags {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl BitOrAssign for PageFlags {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-impl BitAnd for PageFlags {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        Self(self.0 & rhs.0)
-    }
-}
-
-impl BitAndAssign for PageFlags {
-    fn bitand_assign(&mut self, rhs: Self) {
-        self.0 &= rhs.0;
-    }
-}
-
-impl Not for PageFlags {
-    type Output = Self;
-
-    fn not(self) -> Self::Output {
-        Self(!self.0)
+bitflags! {
+    #[repr(transparent)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PageFlags: u64 {
+        const PRESENT = 1 << 0;
+        const WRITABLE = 1 << 1;
+        const USER_ACCESSIBLE = 1 << 2;
+        const WRITE_THROUGH = 1 << 3;
+        const NO_CACHE = 1 << 4;
+        const ACCESSED = 1 << 5;
+        const DIRTY = 1 << 6;
+        const HUGE_PAGE = 1 << 7;
+        const GLOBAL = 1 << 8;
+        const NO_EXECUTE = 1 << 63;
+        const _ = !0;
     }
 }
 

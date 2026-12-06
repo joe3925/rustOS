@@ -12,12 +12,13 @@ crate-type = ["rlib"]
 
 [dependencies]
 kernel_abi = { path = "../kernel_abi" }
-kernel_executor = { path = "../kernel_executor", default-features = false }
+kernel_executor = { path = "../kernel_executor", default-features = false, features = ["blocking"] }
 kernel_sync = { path = "../kernel_sync", default-features = false }
 kernel_macros = { path = "../kernel_macros" }
 
 acpi = { git = "https://github.com/rust-osdev/acpi", rev = "09d5c67" }
 spin = "0.10.0"
+bitflags = "2.6.0"
 portable-atomic = "1"
 prost = { version = "0.14.3", default-features = false, features = ["derive"] }
 

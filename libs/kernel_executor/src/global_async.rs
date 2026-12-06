@@ -1,33 +1,92 @@
+use crate::domain::{
+    BATCH_EMPTY, BATCH_OWNED, DEFAULT_GLOBAL_INTERVAL, GLOBAL_POLL_BUDGET_NS, Injection,
+};
+use crate::platform::{
+    ExecutorBatchGuard, ExecutorPlatform, ExecutorThreadLocal, Job, SlabCache, with_executor_local,
+};
+use crate::runtime::blocking::BlockingRegistry;
+use crate::runtime::operations::{
+    SpawnToPortError, drain_retired_block_on_states, has_retired_block_on_states,
+};
+use crate::runtime::slab::config::SlabConfig;
+use crate::runtime::slab::ptr::{decode_slab_task_ptr, poll_slab_task};
+use crate::runtime::slab::queued::QueuedTask;
+use crate::runtime::slab::slot::TaskSlot;
+use crate::runtime::slab::task_slab::{TaskTable, get_task_table, init_task_table};
+use crate::steal_queue::StealQueue;
+use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use crate::sync::{Arc, Mutex};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hint::spin_loop;
 use core::iter::once;
 use core::marker::PhantomData;
-use core::mem::{replace, take};
+use core::mem::replace;
 use core::ptr::{eq, from_ref, null};
 use core::sync::atomic;
-use crate::domain::{BATCH_EMPTY, BATCH_OWNED, DEFAULT_GLOBAL_INTERVAL, GLOBAL_POLL_BUDGET_NS, Injection};
-use crate::platform::{
-    ExecutorBatchGuard, ExecutorPlatform, ExecutorThreadLocal, Job, SlabCache, with_executor_local,
-};
-use crate::runtime::blocking::BlockingEntry;
-use crate::runtime::runtime::{drain_retired_block_on_states, has_retired_block_on_states};
-use crate::runtime::slab::ptr::{decode_slab_task_ptr, poll_slab_task};
-use crate::runtime::slab::slot::TaskSlot;
-use crate::runtime::slab::task_slab::{TaskTable, get_task_table, init_task_table};
-use crate::steal_queue::StealQueue;
-use crate::sync::{Arc, Mutex};
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use kernel_sync::completion::TaskToken;
 use spin::Once;
 
 pub use crate::domain::{
-    DestroyExecutorDomainError, DestroyExecutorDomainResult, ExecutorDomain,
-    ExecutorDomainConfig, ExecutorDomainId, ExecutorDomainInfo, ExecutorDomainState,
-    ExecutorDomainTable,
+    DestroyExecutorDomainError, DestroyExecutorDomainResult, ExecutorDomain, ExecutorDomainConfig,
+    ExecutorDomainId, ExecutorDomainInfo, ExecutorDomainState, ExecutorDomainTable,
 };
 
 #[repr(align(64))]
 pub(crate) struct CacheAligned(pub(crate) AtomicUsize);
+
+pub(crate) trait EnqueuePolicy {
+    const SPAWN: bool;
+    const PREFER_SHARED_QUEUE: bool;
+    const YIELD: bool;
+}
+
+pub(crate) struct SpawnLocal;
+pub(crate) struct SpawnShared;
+pub(crate) struct Wake;
+pub(crate) struct Yield;
+
+impl EnqueuePolicy for SpawnLocal {
+    const SPAWN: bool = true;
+    const PREFER_SHARED_QUEUE: bool = false;
+    const YIELD: bool = false;
+}
+impl EnqueuePolicy for SpawnShared {
+    const SPAWN: bool = true;
+    const PREFER_SHARED_QUEUE: bool = true;
+    const YIELD: bool = false;
+}
+impl EnqueuePolicy for Wake {
+    const SPAWN: bool = false;
+    const PREFER_SHARED_QUEUE: bool = false;
+    const YIELD: bool = false;
+}
+impl EnqueuePolicy for Yield {
+    const SPAWN: bool = false;
+    const PREFER_SHARED_QUEUE: bool = false;
+    const YIELD: bool = true;
+}
+
+pub(crate) trait ReleasePolicy {
+    const CHECK_IRQ: bool;
+    const NOTIFY: bool;
+}
+pub(crate) struct WorkerExit;
+pub(crate) struct BatchExit;
+pub(crate) struct Suspend;
+
+impl ReleasePolicy for WorkerExit {
+    const CHECK_IRQ: bool = false;
+    const NOTIFY: bool = true;
+}
+impl ReleasePolicy for BatchExit {
+    const CHECK_IRQ: bool = false;
+    const NOTIFY: bool = false;
+}
+impl ReleasePolicy for Suspend {
+    const CHECK_IRQ: bool = true;
+    const NOTIFY: bool = true;
+}
 
 const MAX_SHARDS: usize = 32;
 const MAX_LOCAL_RUNS: u8 = 3;
@@ -46,7 +105,7 @@ struct WorkerGuard<'a, E: ExecutorPlatform> {
 
 impl<E: ExecutorPlatform> Drop for WorkerGuard<'_, E> {
     fn drop(&mut self) {
-        GlobalAsyncExecutor::<E>::global().release_local_batch::<false>(true);
+        GlobalAsyncExecutor::<E>::global().release_local_batch::<WorkerExit>();
         with_executor_local::<E, _>(|tls| {
             let mut caches = tls.caches.borrow_mut();
             for cache in &mut *caches {
@@ -77,7 +136,9 @@ impl<E: ExecutorPlatform> ExecutorRuntime<E> {
         Self {
             domains: ExecutorDomainTable::<E>::new(cpu_count),
             workers: (0..cpu_count)
-                .map(|_| WorkerShared { claimed: AtomicBool::new(false) })
+                .map(|_| WorkerShared {
+                    claimed: AtomicBool::new(false),
+                })
                 .collect(),
         }
     }
@@ -87,8 +148,7 @@ pub struct GlobalAsyncExecutor<E: ExecutorPlatform> {
     runtime: Once<ExecutorRuntime<E>>,
     pub(crate) task_table: Once<TaskTable<E>>,
     pub(crate) retired_block_on_states: atomic::AtomicUsize,
-    pub(crate) blocking_tasks:
-        Mutex<Vec<Option<BlockingEntry>>>,
+    pub(crate) blocking_tasks: Mutex<BlockingRegistry>,
     active_pumps: CacheAligned,
     max_pumps: CacheAligned,
 }
@@ -101,7 +161,10 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             max_pumps: CacheAligned(AtomicUsize::new(0)),
             task_table: Once::new(),
             retired_block_on_states: atomic::AtomicUsize::new(0),
-            blocking_tasks: Mutex::new(Vec::new()),
+            blocking_tasks: Mutex::new(BlockingRegistry {
+                entries: Vec::new(),
+                next_free: 0,
+            }),
         }
     }
 
@@ -112,7 +175,9 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     pub fn init(&self, shards: usize, initial_task_capacity: usize) {
         let shards = shards.clamp(1, MAX_SHARDS);
 
-        init_task_table::<E>(crate::runtime::slab::config::SlabConfig::new(initial_task_capacity));
+        init_task_table::<E>(SlabConfig::new(
+            initial_task_capacity,
+        ));
 
         self.runtime.call_once(|| ExecutorRuntime::<E>::new(shards));
 
@@ -124,9 +189,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
 
         if self.has_runnable_tasks(None) {
             self.try_schedule::<false>();
-        } else if get_task_table::<E>().has_retired()
-            || has_retired_block_on_states::<E>()
-        {
+        } else if get_task_table::<E>().has_retired() || has_retired_block_on_states::<E>() {
             self.try_schedule::<true>();
         }
     }
@@ -139,54 +202,58 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     }
 
     #[inline(never)]
-    pub(crate) fn enqueue_task_to_executor_domain<const YIELD: bool>(
+    pub(crate) fn enqueue_task_to_executor_domain<P: EnqueuePolicy>(
         &self,
         domain_id: ExecutorDomainId,
-        task_id: usize,
+        task_id: TaskToken,
         slot: &'static TaskSlot,
     ) {
         let accepted = self
-            .with_executor_domain(domain_id, #[inline(always)] |domain, tls| {
-                self.enqueue_task::<false, false, YIELD>(domain, tls, task_id, slot);
-                true
-            })
+            .with_executor_domain(
+                domain_id,
+                #[inline(always)]
+                |domain, tls| {
+                    self.enqueue_task::<P>(domain, tls, slot);
+                    true
+                },
+            )
             .unwrap_or(false);
         if !accepted {
-            if let Some((shard, local, generation)) =
-                decode_slab_task_ptr(task_id)
-            {
-                get_task_table::<E>()
-                    .decrement_ref::<false>(shard, local, generation);
+            if let Some((shard, local, generation)) = decode_slab_task_ptr(task_id.raw()) {
+                get_task_table::<E>().decrement_ref::<false>(shard, local, generation);
             }
         }
     }
 
     #[inline(always)]
-    pub(crate) fn enqueue_task<const SPAWN: bool, const PREFER_SHARED_QUEUE: bool, const YIELD: bool>(
+    pub(crate) fn enqueue_task<P: EnqueuePolicy>(
         &self,
         domain: &ExecutorDomain<E>,
         tls: &ExecutorThreadLocal<E>,
-        task_id: usize,
         slot: &'static TaskSlot,
     ) {
-        let mut queued_slot = from_ref(slot) as usize;
-        let local = if task_id != 0 && (SPAWN || !E::in_interrupt_context())
+        let mut queued_slot = unsafe { QueuedTask::from_slot(slot) };
+        let local = if (P::SPAWN || !E::in_interrupt_context())
             && eq(tls.active_domain.get(), domain)
             && let Some(owned) = unsafe { tls.batch.get().as_ref() }
         {
             let batch = unsafe { &mut *owned.batch.get() };
-            if !YIELD && batch.local_runs < MAX_LOCAL_RUNS
-                && (!SPAWN || !PREFER_SHARED_QUEUE || domain.batches.len() == 1
+            if !P::YIELD
+                && batch.local_runs < MAX_LOCAL_RUNS
+                && (!P::SPAWN
+                    || !P::PREFER_SHARED_QUEUE
+                    || domain.batches.len() == 1
                     || batch.global_interval >= DEFAULT_GLOBAL_INTERVAL)
             {
-                let displaced = replace(&mut batch.local_task, queued_slot);
-                if displaced == 0 {
+                let Some(displaced) = batch.local_task.replace(queued_slot) else {
                     return;
-                }
+                };
                 queued_slot = displaced;
             }
             unsafe {
-                owned.spawned.push_or_overflow(queued_slot, |tasks| self.inject_tasks(domain, tasks));
+                owned
+                    .spawned
+                    .push_or_overflow(queued_slot, |tasks| self.inject_tasks(domain, tasks));
             }
             Some(self.worker_count() > 1)
         } else {
@@ -225,8 +292,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         &self,
         domain_id: ExecutorDomainId,
         f: impl FnOnce(&ExecutorDomain<E>, &ExecutorThreadLocal<E>) -> R,
-    ) -> Result<R, crate::runtime::runtime::SpawnToPortError> {
-        use crate::runtime::runtime::SpawnToPortError;
+    ) -> Result<R, SpawnToPortError> {
         self.with_executor_domain(domain_id, |domain, local| {
             if domain.state() != ExecutorDomainState::Active {
                 return Err(SpawnToPortError::DomainClosing);
@@ -236,8 +302,8 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         .ok_or(SpawnToPortError::InvalidDomain)?
     }
 
-    pub(crate) fn release_local_batch<const CHECK_IRQ: bool>(&self, notify: bool) {
-        if CHECK_IRQ && E::in_interrupt_context() {
+    pub(crate) fn release_local_batch<P: ReleasePolicy>(&self) {
+        if P::CHECK_IRQ && E::in_interrupt_context() {
             return;
         }
         let owned = with_executor_local::<E, _>(|tls| {
@@ -245,58 +311,70 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             let slot = tls.batch.replace(null());
             unsafe { slot.as_ref().zip(domain.as_ref()) }
         });
-        let Some((owned, domain)) = owned else { return; };
+        let Some((owned, domain)) = owned else {
+            return;
+        };
         let batch = unsafe { &mut *owned.batch.get() };
-        if batch.local_task != 0 {
-            let task = take(&mut batch.local_task);
+        if let Some(task) = batch.local_task.take() {
             self.inject_task(domain, task);
         }
         batch.local_runs = 0;
         owned.state.store(BATCH_EMPTY, Ordering::Release);
-        if notify && self.has_runnable_tasks(None) {
+        if P::NOTIFY && self.has_runnable_tasks(None) {
             self.try_schedule::<false>();
         }
     }
 
     #[inline(always)]
-    fn inject_tasks<I: Iterator<Item = usize>>(&self, domain: &ExecutorDomain<E>, tasks: &mut I) {
-        let Some(first) = tasks.next() else { return; };
+    fn inject_tasks<I: Iterator<Item = QueuedTask>>(
+        &self,
+        domain: &ExecutorDomain<E>,
+        tasks: &mut I,
+    ) {
+        let Some(first) = tasks.next() else {
+            return;
+        };
         if !E::in_interrupt_context() {
-            let mut tail = unsafe { &*(first as *const TaskSlot) };
+            let mut tail = unsafe { first.slot() };
             let mut count = 1;
             for task in tasks {
-                tail.ready_next.store(task, Ordering::Relaxed);
-                tail = unsafe { &*(task as *const TaskSlot) };
+                tail.ready_next.store(Some(task), Ordering::Relaxed);
+                tail = unsafe { task.slot() };
                 count += 1;
             }
-            tail.ready_next.store(0, Ordering::Relaxed);
+            tail.ready_next.store(None, Ordering::Relaxed);
             {
                 let mut inject = domain.inject.lock();
                 self.import_incoming(domain, &mut inject);
                 if let Some(previous) = inject.tail {
-                    previous.ready_next.store(first, Ordering::Relaxed);
+                    unsafe { previous.slot() }
+                        .ready_next
+                        .store(Some(first), Ordering::Relaxed);
                 } else {
-                    inject.head = first;
+                    inject.head = Some(first);
                 }
-                inject.tail = Some(tail);
+                inject.tail = Some(unsafe { QueuedTask::from_slot(tail) });
                 inject.len += count;
                 domain.inject_len.store(inject.len, Ordering::Release);
             }
             self.runtime().domains.mark_ready(domain.id());
             return;
         }
-        let tail = unsafe { &*(first as *const TaskSlot) };
-        let mut reversed = first;
+        let tail = unsafe { first.slot() };
+        let mut reversed = Some(first);
         for task in tasks {
-            let slot = unsafe { &*(task as *const TaskSlot) };
+            let slot = unsafe { task.slot() };
             slot.ready_next.store(reversed, Ordering::Relaxed);
-            reversed = task;
+            reversed = Some(task);
         }
         let mut head = domain.incoming.load(Ordering::Relaxed);
         loop {
             tail.ready_next.store(head, Ordering::Relaxed);
             match domain.incoming.compare_exchange(
-                head, reversed, Ordering::Release, Ordering::Relaxed,
+                head,
+                reversed,
+                Ordering::Release,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => break,
                 Err(actual) => head = actual,
@@ -307,37 +385,41 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
 
     #[inline(always)]
     fn import_incoming(&self, domain: &ExecutorDomain<E>, inject: &mut Injection) {
-        let mut current = if domain.incoming.load(Ordering::Relaxed) != 0 {
-            domain.incoming.swap(0, Ordering::Acquire)
+        let mut current = if domain.incoming.load(Ordering::Relaxed).is_some() {
+            domain.incoming.swap(None, Ordering::Acquire)
         } else {
-            0
+            None
         };
         let tail = current;
-        let mut reversed = 0;
-        while current != 0 {
-            let slot = unsafe { &*(current as *const TaskSlot) };
+        let mut reversed = None;
+        while let Some(queued) = current {
+            let slot = unsafe { queued.slot() };
             let next = slot.ready_next.load(Ordering::Relaxed);
             slot.ready_next.store(reversed, Ordering::Relaxed);
             reversed = current;
             current = next;
             inject.len += 1;
         }
-        if tail != 0 {
+        if let Some(tail) = tail {
             if let Some(previous) = inject.tail {
-                previous.ready_next.store(reversed, Ordering::Relaxed);
+                unsafe { previous.slot() }
+                    .ready_next
+                    .store(reversed, Ordering::Relaxed);
             } else {
                 inject.head = reversed;
             }
-            inject.tail = Some(unsafe { &*(tail as *const TaskSlot) });
+            inject.tail = Some(tail);
         }
     }
 
     #[inline(never)]
-    fn inject_task(&self, domain: &ExecutorDomain<E>, task: usize) {
+    fn inject_task(&self, domain: &ExecutorDomain<E>, task: QueuedTask) {
         let interrupt = E::in_interrupt_context();
         let inject = if interrupt {
-            domain.inject.try_lock()
-                .filter(|_| domain.incoming.load(Ordering::Acquire) == 0)
+            domain
+                .inject
+                .try_lock()
+                .filter(|_| domain.incoming.load(Ordering::Acquire).is_none())
         } else {
             Some(domain.inject.lock())
         };
@@ -345,14 +427,16 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             if !interrupt {
                 self.import_incoming(domain, &mut inject);
             }
-            let slot = unsafe { &*(task as *const TaskSlot) };
-            slot.ready_next.store(0, Ordering::Relaxed);
+            let slot = unsafe { task.slot() };
+            slot.ready_next.store(None, Ordering::Relaxed);
             if let Some(tail) = inject.tail {
-                tail.ready_next.store(task, Ordering::Relaxed);
+                unsafe { tail.slot() }
+                    .ready_next
+                    .store(Some(task), Ordering::Relaxed);
             } else {
-                inject.head = task;
+                inject.head = Some(task);
             }
-            inject.tail = Some(slot);
+            inject.tail = Some(task);
             inject.len += 1;
             domain.inject_len.store(inject.len, Ordering::Release);
         } else {
@@ -368,30 +452,36 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         domain: &ExecutorDomain<E>,
         local: &StealQueue<256>,
         limit: usize,
-    ) -> Option<(usize, &'static TaskSlot)> {
+    ) -> Option<QueuedTask> {
         if domain.inject_len.load(Ordering::Acquire) == 0
-            && domain.incoming.load(Ordering::Acquire) == 0 {
+            && domain.incoming.load(Ordering::Acquire).is_none()
+        {
             return None;
         }
         {
             let mut inject = domain.inject.lock();
             self.import_incoming(domain, &mut inject);
             let count = if limit > 1 {
-                (inject.len / domain.batches.len() + 1).min(limit).min(inject.len)
+                (inject.len / domain.batches.len() + 1)
+                    .min(limit)
+                    .min(inject.len)
             } else {
                 limit.min(inject.len)
             };
             let mut first = None;
             for index in 0..count {
-                let task = inject.head;
-                let slot = unsafe { &*(task as *const TaskSlot) };
+                let task = inject.head.expect("missing injected task");
+                let slot = unsafe { task.slot() };
                 inject.head = slot.ready_next.load(Ordering::Relaxed);
-                slot.ready_next.store(0, Ordering::Relaxed);
+                slot.ready_next.store(None, Ordering::Relaxed);
                 inject.len -= 1;
                 if index == 0 {
-                    first = Some((slot.task_id.load(Ordering::Relaxed) as usize, slot));
+                    first = Some(task);
                 } else {
-                    assert!(unsafe { local.push(task) }, "injection batch exceeded local capacity");
+                    assert!(
+                        unsafe { local.push(task) },
+                        "injection batch exceeded local capacity"
+                    );
                 }
             }
             if inject.len == 0 {
@@ -429,11 +519,18 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             if let Some(domain) = cached
                 && domain.state() == ExecutorDomainState::Active
             {
-                if domain.has_queued_work() { return true; }
-                if !runtime.domains.has_competition(domain.id()) { return false; }
+                if domain.has_queued_work() {
+                    return true;
+                }
+                if !runtime.domains.has_competition(domain.id()) {
+                    return false;
+                }
             }
             let mut ready = false;
-            runtime.domains.visit_ready(|_| { ready = true; false });
+            runtime.domains.visit_ready(|_| {
+                ready = true;
+                false
+            });
             ready
         })
     }
@@ -480,7 +577,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     }
 
     fn pump(&self) {
-        self.release_local_batch::<false>(true);
+        self.release_local_batch::<WorkerExit>();
         let task_table = get_task_table::<E>();
         let worker = self
             .runtime()
@@ -525,7 +622,10 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         loop {
             let mut ran = 0;
             if let Some((domain, reservation, weight)) = selected.take() {
-                if cached.as_deref().is_none_or(|previous| previous.id() != domain.id()) {
+                if cached
+                    .as_deref()
+                    .is_none_or(|previous| previous.id() != domain.id())
+                {
                     cached = domains.get_executor_domain(domain.id());
                 }
                 let budget = if reservation == 0 { usize::MAX } else { 61 };
@@ -533,32 +633,44 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 ran = polls;
                 if reservation != 0 {
                     let charged = elapsed.saturating_mul(1024) / weight;
-                    let _ = domain.service.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-                        |service| Some(service.saturating_sub(reservation).saturating_add(charged)));
+                    let _ = domain.service.fetch_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |service| Some(service.saturating_sub(reservation).saturating_add(charged)),
+                    );
                 }
                 drop(domain);
             }
             task_table.drain_retired();
             drain_retired_block_on_states::<E>();
             domains.drain_retired();
-            if cached.as_deref().is_some_and(|domain| domain.state() != ExecutorDomainState::Active) {
+            if cached
+                .as_deref()
+                .is_some_and(|domain| domain.state() != ExecutorDomainState::Active)
+            {
                 cached = None;
             }
             if ran != 0 && self.has_runnable_tasks(cached.as_deref()) {
                 selected = domains.select_domain(cached.as_deref());
-                if selected.is_some() { continue; }
+                if selected.is_some() {
+                    continue;
+                }
             }
-            if E::PERSISTENT_RUNTIME_WORKERS && E::wait_for_runtime_work(|| {
-                self.has_runnable_tasks(cached.as_deref())
-                    || task_table.has_retired()
-                    || domains.has_retired()
-                    || has_retired_block_on_states::<E>()
-            }) {
+            if E::PERSISTENT_RUNTIME_WORKERS
+                && E::wait_for_runtime_work(|| {
+                    self.has_runnable_tasks(cached.as_deref())
+                        || task_table.has_retired()
+                        || domains.has_retired()
+                        || has_retired_block_on_states::<E>()
+                })
+            {
                 searching = E::runtime_search::<true>();
                 selected = domains.select_domain(cached.as_deref());
                 continue;
             }
-            if searching { E::runtime_search::<false>(); }
+            if searching {
+                E::runtime_search::<false>();
+            }
             break;
         }
         task_table.drain_retired();
@@ -568,7 +680,10 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         fence(Ordering::SeqCst);
         if self.has_runnable_tasks(cached.as_deref()) {
             self.try_schedule::<false>();
-        } else if task_table.has_retired() || domains.has_retired() || has_retired_block_on_states::<E>() {
+        } else if task_table.has_retired()
+            || domains.has_retired()
+            || has_retired_block_on_states::<E>()
+        {
             self.try_schedule::<true>();
         }
     }
@@ -579,15 +694,26 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         budget: usize,
         searching: &mut bool,
     ) -> (usize, u64) {
-        if domain.state() != ExecutorDomainState::Active { return (0, 0); }
-        let start = with_executor_local::<E, _>(|tls| tls.ready_cursor.get() % domain.batches.len());
+        if domain.state() != ExecutorDomainState::Active {
+            return (0, 0);
+        }
+        let start =
+            with_executor_local::<E, _>(|tls| tls.ready_cursor.get() % domain.batches.len());
         let owned = (0..domain.batches.len()).find_map(|offset| {
             let slot = &domain.batches[(start + offset) % domain.batches.len()];
-            slot.state.compare_exchange(
-                BATCH_EMPTY, BATCH_OWNED, Ordering::Acquire, Ordering::Relaxed,
-            ).is_ok().then_some(slot)
+            slot.state
+                .compare_exchange(
+                    BATCH_EMPTY,
+                    BATCH_OWNED,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+                .then_some(slot)
         });
-        let Some(owned) = owned else { return (0, 0); };
+        let Some(owned) = owned else {
+            return (0, 0);
+        };
         let (previous_batch, previous_domain) = with_executor_local::<E, _>(|tls| {
             (tls.batch.replace(owned), tls.active_domain.replace(domain))
         });
@@ -605,9 +731,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         let mut empty_searches = 0;
         let mut lifo_chain = false;
         while ran < budget {
-            let continued_lifo = unsafe {
-                lifo_chain && (*owned.batch.get()).local_task != 0
-            };
+            let continued_lifo = unsafe { lifo_chain && (*owned.batch.get()).local_task.is_some() };
             if !continued_lifo {
                 let batch = unsafe { &mut *owned.batch.get() };
                 batch.local_runs = 0;
@@ -620,39 +744,30 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             let batch = unsafe { &mut *owned.batch.get() };
             let mut selected = if continued_lifo {
                 batch.local_runs += 1;
-                Some(unsafe {
-                    TaskSlot::from_queued_pointer(
-                        take(&mut batch.local_task),
-                    )
-                })
+                batch.local_task.take()
             } else {
                 let injected = if batch.tick % batch.global_interval == 0 {
-                    let next = ((GLOBAL_POLL_BUDGET_NS / batch.poll_time_ns.max(1)) as u32).clamp(2, 127);
+                    let next =
+                        ((GLOBAL_POLL_BUDGET_NS / batch.poll_time_ns.max(1)) as u32).clamp(2, 127);
                     if u32::abs_diff(batch.global_interval, next) > 2 {
                         batch.global_interval = next;
                     }
-                    self.take_injected(domain, &owned.spawned, 1).map(|(task, slot)| (task, Some(slot)))
+                    self.take_injected(domain, &owned.spawned, 1)
                 } else {
                     None
                 };
                 injected.or_else(|| {
-                    if batch.local_task != 0 {
-                        Some(unsafe {
-                    TaskSlot::from_queued_pointer(
-                        take(&mut batch.local_task),
-                    )
-                })
+                    if batch.local_task.is_some() {
+                        batch.local_task.take()
                     } else {
-                        unsafe { owned.spawned.pop() }.map(|task| unsafe {
-                            TaskSlot::from_queued_pointer(task)
-                        })
+                        unsafe { owned.spawned.pop() }
                     }
                 })
             };
             if selected.is_none() {
                 let cap = owned.spawned.remaining_slots().min(128);
                 let count = cap.max(1);
-                selected = self.take_injected(domain, &owned.spawned, count).map(|(task, slot)| (task, Some(slot)));
+                selected = self.take_injected(domain, &owned.spawned, count);
             }
             if selected.is_none() {
                 batch.finish_poll_sample::<E>();
@@ -663,27 +778,24 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                     one ^= one << 17;
                     one = one ^ two ^ (one >> 7) ^ (two >> 16);
                     batch.random = (u64::from(two) << 32) | u64::from(one);
-                    let victim_start = ((u64::from(two.wrapping_add(one)) * domain.batches.len() as u64) >> 32) as usize;
+                    let victim_start = ((u64::from(two.wrapping_add(one))
+                        * domain.batches.len() as u64)
+                        >> 32) as usize;
                     selected = (0..domain.batches.len()).find_map(|offset| {
-                        let victim = &domain.batches[(victim_start + offset) % domain.batches.len()];
+                        let victim =
+                            &domain.batches[(victim_start + offset) % domain.batches.len()];
                         if eq(owned, victim) {
                             return None;
                         }
                         unsafe { victim.spawned.steal::<false>(Some(&owned.spawned)) }
-                            .map(|task| unsafe {
-                            TaskSlot::from_queued_pointer(task)
-                        })
                     });
                     if selected.is_none() {
-                        selected = self.take_injected(domain, &owned.spawned, 1).map(|(task, slot)| (task, Some(slot)));
+                        selected = self.take_injected(domain, &owned.spawned, 1);
                     }
                 }
             }
-            let Some((task, slot)) = selected else {
-                if E::PERSISTENT_RUNTIME_WORKERS
-                    && *searching
-                    && empty_searches < 32
-                {
+            let Some(task) = selected else {
+                if E::PERSISTENT_RUNTIME_WORKERS && *searching && empty_searches < 32 {
                     empty_searches += 1;
                     spin_loop();
                     continue;
@@ -704,7 +816,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                     self.try_schedule::<false>();
                 }
             }
-            poll_slab_task::<E>(table, task, slot);
+            poll_slab_task::<E>(table, task);
             ran += 1;
             if with_executor_local::<E, _>(|tls| tls.batch.get() != from_ref(owned)) {
                 return (ran, 0);
@@ -718,7 +830,9 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                     || self.runtime().domains.has_competition(domain.id())
                 {
                     let poll_time_ns = unsafe { (*owned.batch.get()).poll_time_ns };
-                    domain.poll_time_ns.store(poll_time_ns.max(1), Ordering::Relaxed);
+                    domain
+                        .poll_time_ns
+                        .store(poll_time_ns.max(1), Ordering::Relaxed);
                     break;
                 }
             }
@@ -726,11 +840,12 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         let batch = unsafe { &mut *owned.batch.get() };
         batch.finish_poll_sample::<E>();
         if budget != usize::MAX {
-            domain.poll_time_ns.store(batch.poll_time_ns.max(1), Ordering::Relaxed);
+            domain
+                .poll_time_ns
+                .store(batch.poll_time_ns.max(1), Ordering::Relaxed);
         }
         (ran, batch.elapsed_ns)
     }
-
 }
 
 #[inline(never)]

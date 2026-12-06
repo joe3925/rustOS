@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::Poll;
-use crate::runtime::runtime::{
+use crate::runtime::operations::{
     JoinAll, TaskOutcome, block_on, spawn_blocking, spawn_blocking_many, spawn,
 };
 use crate::test_support::{

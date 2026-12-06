@@ -1,4 +1,4 @@
-use crate::{artifact_root, assert_exists, build_platform, find_tool_in_augmented_path};
+use crate::{BuildContext, artifact_root, assert_exists, build_platform, find_tool_in_augmented_path};
 use crate::bench::print_status;
 use crate::config::BuildPlan;
 use dunce::canonicalize;
@@ -6,22 +6,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, json, to_vec_pretty};
 use std::str;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env::{remove_var, set_var, var_os};
-use std::env::consts::EXE_SUFFIX;
+use rustos_build_support::CompilerInfo;
 use std::fs::{File, copy, create_dir, create_dir_all, metadata, read, read_dir, rename, write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-static GENERATE: AtomicBool = AtomicBool::new(false);
-
-pub fn enable_generation() {
-    GENERATE.store(true, Ordering::Relaxed);
+#[derive(Default)]
+pub enum PgoMode {
+    #[default]
+    Disabled,
+    Generate,
+    Use(BTreeMap<String, PathBuf>),
 }
-
-static APPLY: OnceLock<BTreeMap<String, PathBuf>> = OnceLock::new();
 
 #[derive(Deserialize, Serialize)]
 struct ProfileSet {
@@ -41,15 +38,16 @@ struct Capture {
 
 pub fn configure(
     command: &mut Command,
+    mode: &PgoMode,
     component: &str,
     target: &Path,
 ) -> Result<bool, String> {
     let kernel = component == "kernel";
-    let generate = GENERATE.load(Ordering::Relaxed);
-    let profile = APPLY
-        .get()
-        .and_then(|profiles| profiles.get(&component.to_ascii_lowercase()))
-        .cloned();
+    let generate = matches!(mode, PgoMode::Generate);
+    let profile = match mode {
+        PgoMode::Use(profiles) => profiles.get(&component.to_ascii_lowercase()),
+        _ => None,
+    };
     if !generate && profile.is_none() {
         return Ok(false);
     }
@@ -152,41 +150,16 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn compiler_version() -> Result<String, String> {
-    let output = Command::new("rustc")
-        .arg("-vV")
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err("rustc -vV failed".to_string());
-    }
-    String::from_utf8(output.stdout).map_err(|error| error.to_string())
+    Ok(CompilerInfo::read()?.version.clone())
 }
 
 fn profile_tool(compiler: &str) -> Result<PathBuf, String> {
-    let host = compiler
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .ok_or_else(|| "Compiler did not report its host".to_string())?;
-    let output = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !output.status.success() {
-        return Err("rustc --print sysroot failed".to_string());
+    let info = CompilerInfo::read()?;
+    if info.version != compiler {
+        return Err("The profile compiler does not match the selected compiler".into());
     }
-    let sysroot = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-    let path = Path::new(sysroot.trim())
-        .join("lib/rustlib")
-        .join(host)
-        .join("bin")
-        .join(format!("llvm-profdata{}", EXE_SUFFIX));
-    if !path.is_file() {
-        return Err(
-            "Install the matching profile tool: rustup component add llvm-tools-preview"
-                .to_string(),
-        );
-    }
-    Ok(path)
+    info.tool("llvm-profdata").ok_or_else(||
+        "Install the matching profile tool: rustup component add llvm-tools-preview".into())
 }
 
 pub fn check_merge_tool() -> Result<(), String> {
@@ -436,7 +409,7 @@ pub fn execute(
     let directory = if let Some(directory) = profiles_dir {
         directory.to_path_buf()
     } else {
-        let parent = artifact_root(root, plan, release).join("pgo");
+        let parent = artifact_root(root, plan, release, &BuildContext::default()).join("pgo");
         let mut candidates = Vec::new();
         if parent.is_dir() {
             for entry in read_dir(&parent).map_err(|error| error.to_string())? {
@@ -494,24 +467,15 @@ pub fn execute(
     {
         return Err("PGO application does not support kernel-correctness builds".to_string());
     }
-    APPLY
-        .set(state.profiles.clone())
-        .map_err(|_| "PGO profiles already configured".to_string())?;
     let stamp = stamp()?;
     let output = root.join("target/pgo-build").join(format!("run-{stamp}"));
     let staging = output.join("staging");
-    let previous_root = var_os("RUSTOS_PGO_ARTIFACT_ROOT");
-    unsafe {
-        set_var("RUSTOS_PGO_ARTIFACT_ROOT", &staging);
-    }
-    let result = build_platform(root, &plan, release, offline, &features);
-    unsafe {
-        match previous_root {
-            Some(value) => set_var("RUSTOS_PGO_ARTIFACT_ROOT", value),
-            None => remove_var("RUSTOS_PGO_ARTIFACT_ROOT"),
-        }
-    }
-    result?;
+    let context = BuildContext {
+        pgo: PgoMode::Use(state.profiles.clone()),
+        artifact_base: Some(staging.clone()),
+        ..BuildContext::default()
+    };
+    build_platform(root, plan, &context, release, offline, features)?;
     let stage = staging.join(&plan.id).join(crate::profile(release));
     write(
         stage.join("pgo.json"),

@@ -1,5 +1,6 @@
-use core::iter::FusedIterator;
 use super::*;
+use core::iter::FusedIterator;
+use core::mem::take;
 
 pub struct IoBufferRegion<'a> {
     virtual_addr: Option<usize>,
@@ -101,31 +102,65 @@ impl<'a> Iterator for IoBufferRegionIter<'a> {
 
 #[derive(Clone)]
 pub struct IoBufferDmaSegmentIter<'a> {
-    layout: IoBufferDmaMappingLayout,
-    extents: &'a [IoBufferExtent],
-    frames: &'a [PhysicalFrameExtent],
-    mapped_start: usize,
-    mapped_end: usize,
+    cursor: SegmentCursor<'a>,
     skip: usize,
     remaining: usize,
-    index: usize,
-    initialized: bool,
-    page_offset: usize,
-    page_size: usize,
-    iova_cursor: u64,
-    page_index: usize,
-    page_count: usize,
-    extent_index: usize,
-    logical_cursor: usize,
-    frame_index: usize,
-    frame_end: usize,
-    frame_offset: usize,
-    identity_remaining: usize,
+}
+
+#[derive(Clone)]
+enum SegmentCursor<'a> {
+    Empty,
+    Contiguous {
+        dma_addr: u64,
+        byte_len: usize,
+    },
+    FixedChunks {
+        dma_addr: u64,
+        chunk_len: u32,
+        count: usize,
+        index: usize,
+    },
+    PageChunks {
+        iova_base: u64,
+        page_offset: usize,
+        page_size: usize,
+        index: usize,
+        remaining: usize,
+    },
+    ScatterGather {
+        extents: &'a [IoBufferExtent],
+        mapped_start: usize,
+        mapped_end: usize,
+        page_size: usize,
+        extent_index: usize,
+        logical_cursor: usize,
+        iova_cursor: u64,
+        page_index: usize,
+        page_count: usize,
+        page_offset: usize,
+        remaining: usize,
+    },
+    Identity {
+        extents: &'a [IoBufferExtent],
+        frames: &'a [PhysicalFrameExtent],
+        mapped_start: usize,
+        mapped_end: usize,
+        extent_index: usize,
+        logical_cursor: usize,
+        frame_index: usize,
+        frame_end: usize,
+        frame_offset: usize,
+        remaining: usize,
+    },
 }
 
 impl<'a> IoBufferDmaSegmentIter<'a> {
-    pub(super) fn empty(extents: &'a [IoBufferExtent], frames: &'a [PhysicalFrameExtent]) -> Self {
-        Self::new(IoBufferDmaMappingLayout::None, 0, 0, 0, 0, extents, frames)
+    pub(super) const fn empty() -> Self {
+        Self {
+            cursor: SegmentCursor::Empty,
+            skip: 0,
+            remaining: 0,
+        }
     }
 
     pub(super) fn new(
@@ -137,27 +172,67 @@ impl<'a> IoBufferDmaSegmentIter<'a> {
         extents: &'a [IoBufferExtent],
         frames: &'a [PhysicalFrameExtent],
     ) -> Self {
+        let mapped_end = mapped_start.saturating_add(mapped_len);
+        let cursor = match layout {
+            IoBufferDmaMappingLayout::None => SegmentCursor::Empty,
+            IoBufferDmaMappingLayout::Contiguous { dma_addr, byte_len } => {
+                SegmentCursor::Contiguous { dma_addr, byte_len }
+            }
+            IoBufferDmaMappingLayout::FixedChunks {
+                dma_addr,
+                chunk_len,
+                count,
+            } => SegmentCursor::FixedChunks {
+                dma_addr,
+                chunk_len,
+                count,
+                index: 0,
+            },
+            IoBufferDmaMappingLayout::PageChunks {
+                iova_base,
+                page_offset,
+                byte_len,
+                page_size,
+            } => SegmentCursor::PageChunks {
+                iova_base,
+                page_offset,
+                page_size,
+                index: 0,
+                remaining: byte_len,
+            },
+            IoBufferDmaMappingLayout::ScatterGather {
+                iova_base,
+                page_size,
+            } => SegmentCursor::ScatterGather {
+                extents,
+                mapped_start,
+                mapped_end,
+                page_size,
+                extent_index: 0,
+                logical_cursor: 0,
+                iova_cursor: iova_base,
+                page_index: 0,
+                page_count: 0,
+                page_offset: 0,
+                remaining: 0,
+            },
+            IoBufferDmaMappingLayout::IdentityExtents => SegmentCursor::Identity {
+                extents,
+                frames,
+                mapped_start,
+                mapped_end,
+                extent_index: 0,
+                logical_cursor: 0,
+                frame_index: 0,
+                frame_end: 0,
+                frame_offset: 0,
+                remaining: 0,
+            },
+        };
         Self {
-            layout,
-            extents,
-            frames,
-            mapped_start,
-            mapped_end: mapped_start.saturating_add(mapped_len),
+            cursor,
             skip: lease_start.saturating_sub(mapped_start),
             remaining: lease_len,
-            index: 0,
-            initialized: false,
-            page_offset: 0,
-            page_size: 0,
-            iova_cursor: 0,
-            page_index: 0,
-            page_count: 0,
-            extent_index: 0,
-            logical_cursor: 0,
-            frame_index: 0,
-            frame_end: 0,
-            frame_offset: 0,
-            identity_remaining: 0,
         }
     }
 }
@@ -195,12 +270,10 @@ impl<'a> Iterator for IoBufferDmaSegmentIter<'a> {
             return (0, Some(0));
         }
 
-        let upper = match self.layout {
-            IoBufferDmaMappingLayout::None => Some(0),
-            IoBufferDmaMappingLayout::Contiguous { .. } => Some(1),
-            IoBufferDmaMappingLayout::FixedChunks { count, .. } => {
-                Some(count.saturating_sub(self.index))
-            }
+        let upper = match &self.cursor {
+            SegmentCursor::Empty => Some(0),
+            SegmentCursor::Contiguous { .. } => Some(1),
+            SegmentCursor::FixedChunks { count, index, .. } => Some(count.saturating_sub(*index)),
             _ => None,
         };
 
@@ -212,90 +285,89 @@ impl FusedIterator for IoBufferDmaSegmentIter<'_> {}
 
 impl<'a> IoBufferDmaSegmentIter<'a> {
     fn next_uncropped(&mut self) -> Option<IoBufferDmaSegment> {
-        match self.layout {
-            IoBufferDmaMappingLayout::None => None,
-            IoBufferDmaMappingLayout::Contiguous { dma_addr, byte_len } => {
-                if self.index != 0 || byte_len == 0 {
+        match &mut self.cursor {
+            SegmentCursor::Empty => None,
+            SegmentCursor::Contiguous { dma_addr, byte_len } => {
+                if *byte_len == 0 {
                     return None;
                 }
-                self.index = 1;
                 Some(IoBufferDmaSegment {
-                    dma_addr,
-                    byte_len: byte_len as u32,
+                    dma_addr: *dma_addr,
+                    byte_len: take(byte_len) as u32,
                     reserved: 0,
                 })
             }
-            IoBufferDmaMappingLayout::PageChunks {
+            SegmentCursor::PageChunks {
                 iova_base,
                 page_offset,
-                byte_len,
                 page_size,
-            } => {
-                if !self.initialized {
-                    self.page_offset = page_offset;
-                    self.page_size = page_size;
-                    self.iova_cursor = iova_base;
-                    self.identity_remaining = byte_len;
-                    self.initialized = true;
-                }
-                next_page_chunk_segment(
-                    self.iova_cursor,
-                    self.page_offset,
-                    self.page_size,
-                    &mut self.index,
-                    &mut self.identity_remaining,
-                )
-            }
-            IoBufferDmaMappingLayout::ScatterGather {
-                iova_base,
+                index,
+                remaining,
+            } => next_page_chunk_segment(*iova_base, *page_offset, *page_size, index, remaining),
+            SegmentCursor::ScatterGather {
+                extents,
+                mapped_start,
+                mapped_end,
                 page_size,
-            } => {
-                if !self.initialized {
-                    self.iova_cursor = iova_base;
-                    self.page_size = page_size;
-                    self.initialized = true;
-                }
-                next_scatter_gather_segment(
-                    self.extents,
-                    self.mapped_start,
-                    self.mapped_end,
-                    self.page_size,
-                    &mut self.extent_index,
-                    &mut self.logical_cursor,
-                    &mut self.iova_cursor,
-                    &mut self.page_index,
-                    &mut self.page_count,
-                    &mut self.page_offset,
-                    &mut self.identity_remaining,
-                )
-            }
-            IoBufferDmaMappingLayout::FixedChunks {
+                extent_index,
+                logical_cursor,
+                iova_cursor,
+                page_index,
+                page_count,
+                page_offset,
+                remaining,
+            } => next_scatter_gather_segment(
+                extents,
+                *mapped_start,
+                *mapped_end,
+                *page_size,
+                extent_index,
+                logical_cursor,
+                iova_cursor,
+                page_index,
+                page_count,
+                page_offset,
+                remaining,
+            ),
+            SegmentCursor::FixedChunks {
                 dma_addr,
                 chunk_len,
                 count,
+                index,
             } => {
-                if self.index >= count {
+                if *index >= *count {
                     return None;
                 }
                 let segment = IoBufferDmaSegment {
-                    dma_addr: dma_addr.checked_add(self.index as u64 * chunk_len as u64)?,
-                    byte_len: chunk_len,
+                    dma_addr: dma_addr.checked_add(*index as u64 * *chunk_len as u64)?,
+                    byte_len: *chunk_len,
                     reserved: 0,
                 };
-                self.index += 1;
+                *index += 1;
                 Some(segment)
             }
-            IoBufferDmaMappingLayout::IdentityExtents => next_identity_extent_segment_view(
-                self.extents,
-                self.frames,
-                self.mapped_start,
-                self.mapped_end,
-                &mut self.extent_index,
-                &mut self.logical_cursor,
-                &mut self.frame_index,
-                &mut self.frame_end,
-                &mut self.frame_offset,
-                &mut self.identity_remaining,
+            SegmentCursor::Identity {
+                extents,
+                frames,
+                mapped_start,
+                mapped_end,
+                extent_index,
+                logical_cursor,
+                frame_index,
+                frame_end,
+                frame_offset,
+                remaining,
+            } => next_identity_extent_segment_view(
+                extents,
+                frames,
+                *mapped_start,
+                *mapped_end,
+                extent_index,
+                logical_cursor,
+                frame_index,
+                frame_end,
+                frame_offset,
+                remaining,
             ),
         }
     }

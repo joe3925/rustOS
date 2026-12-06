@@ -1,3 +1,12 @@
+use crate::global_async::{GlobalAsyncExecutor, Yield};
+use crate::platform::{ExecutorPlatform, with_executor_local};
+use crate::runtime::slab::ptr::{decode_slab_task_ptr, encode_slab_task_ptr};
+use crate::runtime::slab::queued::{QueuedLink, QueuedTask};
+use crate::runtime::slab::task_slab::get_task_table;
+use crate::runtime::task::{STATE_COMPLETED, STATE_IDLE, STATE_POLLING, STATE_QUEUED};
+use crate::steal_queue::StealQueue;
+use crate::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
+use crate::sync::{Arc, SchedulerMutex};
 use alloc::boxed::Box;
 use core::array::from_fn;
 use core::cell::UnsafeCell;
@@ -6,17 +15,22 @@ use core::mem::take;
 use core::ops::Deref;
 use core::ptr::{from_ref, null_mut};
 use core::sync::atomic::AtomicPtr;
-use crate::global_async::GlobalAsyncExecutor;
-use crate::platform::{ExecutorPlatform, with_executor_local};
-use crate::runtime::slab::ptr::{decode_slab_task_ptr, encode_slab_task_ptr};
-use crate::runtime::slab::slot::TaskSlot;
-use crate::runtime::slab::task_slab::get_task_table;
-use crate::runtime::task::{STATE_COMPLETED, STATE_IDLE, STATE_POLLING, STATE_QUEUED};
-use crate::steal_queue::StealQueue;
-use crate::sync::{Arc, SchedulerMutex};
-use crate::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence};
 
-const POLL_DECAY: [u32; 128] = [0, 3865470566, 3478923510, 3131031159, 2817928043, 2536135239, 2282521715, 2054269543, 1848842589, 1663958330, 1497562497, 1347806247, 1213025623, 1091723060, 982550754, 884295679, 795866111, 716279500, 644651550, 580186395, 522167755, 469950980, 422955882, 380660294, 342594264, 308334838, 277501354, 249751219, 224776097, 202298487, 182068638, 163861775, 147475597, 132728037, 119455234, 107509710, 96758739, 87082865, 78374579, 70537121, 63483409, 57135068, 51421561, 46279405, 41651465, 37486318, 33737686, 30363918, 27327526, 24594773, 22135296, 19921766, 17929590, 16136631, 14522968, 13070671, 11763604, 10587243, 9528519, 8575667, 7718100, 6946290, 6251661, 5626495, 5063846, 4557461, 4101715, 3691544, 3322389, 2990150, 2691135, 2422022, 2179820, 1961838, 1765654, 1589088, 1430180, 1287162, 1158445, 1042601, 938341, 844507, 760056, 684050, 615645, 554081, 498673, 448806, 403925, 363532, 327179, 294461, 265015, 238514, 214662, 193196, 173876, 156489, 140840, 126756, 114080, 102672, 92405, 83165, 74848, 67363, 60627, 54564, 49108, 44197, 39777, 35800, 32220, 28998, 26098, 23488, 21139, 19025, 17123, 15411, 13870, 12483, 11234, 10111, 9100, 8190, 7371, 6634];
+const POLL_DECAY: [u32; 128] = [
+    0, 3865470566, 3478923510, 3131031159, 2817928043, 2536135239, 2282521715, 2054269543,
+    1848842589, 1663958330, 1497562497, 1347806247, 1213025623, 1091723060, 982550754, 884295679,
+    795866111, 716279500, 644651550, 580186395, 522167755, 469950980, 422955882, 380660294,
+    342594264, 308334838, 277501354, 249751219, 224776097, 202298487, 182068638, 163861775,
+    147475597, 132728037, 119455234, 107509710, 96758739, 87082865, 78374579, 70537121, 63483409,
+    57135068, 51421561, 46279405, 41651465, 37486318, 33737686, 30363918, 27327526, 24594773,
+    22135296, 19921766, 17929590, 16136631, 14522968, 13070671, 11763604, 10587243, 9528519,
+    8575667, 7718100, 6946290, 6251661, 5626495, 5063846, 4557461, 4101715, 3691544, 3322389,
+    2990150, 2691135, 2422022, 2179820, 1961838, 1765654, 1589088, 1430180, 1287162, 1158445,
+    1042601, 938341, 844507, 760056, 684050, 615645, 554081, 498673, 448806, 403925, 363532,
+    327179, 294461, 265015, 238514, 214662, 193196, 173876, 156489, 140840, 126756, 114080, 102672,
+    92405, 83165, 74848, 67363, 60627, 54564, 49108, 44197, 39777, 35800, 32220, 28998, 26098,
+    23488, 21139, 19025, 17123, 15411, 13870, 12483, 11234, 10111, 9100, 8190, 7371, 6634,
+];
 
 pub(crate) const DEFAULT_GLOBAL_INTERVAL: u32 = 61;
 pub(crate) const GLOBAL_POLL_BUDGET_NS: u64 = 200_000;
@@ -43,7 +57,7 @@ pub(crate) const BATCH_OWNED: u8 = 2;
 
 #[repr(align(64))]
 pub(crate) struct ReadyBatch {
-    pub local_task: usize,
+    pub local_task: Option<QueuedTask>,
     pub local_runs: u8,
     pub tick: u32,
     pub random: u64,
@@ -61,13 +75,16 @@ impl ReadyBatch {
     }
 
     pub(crate) fn finish_poll_sample<E: ExecutorPlatform>(&mut self) {
-        if let Some(started) = self.poll_started.take() && self.poll_count != 0 {
+        if let Some(started) = self.poll_started.take()
+            && self.poll_count != 0
+        {
             let elapsed = E::scheduler_time_ns().saturating_sub(started);
             self.elapsed_ns = self.elapsed_ns.saturating_add(elapsed);
             let mean = elapsed / self.poll_count as u64;
             let weight = POLL_DECAY.get(self.poll_count).copied().unwrap_or(0) as u128;
             self.poll_time_ns = ((((1u128 << 32) - weight) * mean as u128
-                + weight * self.poll_time_ns as u128) >> 32) as u64;
+                + weight * self.poll_time_ns as u128)
+                >> 32) as u64;
         }
         self.poll_count = 0;
     }
@@ -83,14 +100,14 @@ pub(crate) struct BatchSlot {
 unsafe impl Sync for BatchSlot {}
 
 pub(crate) struct Injection {
-    pub head: usize,
-    pub tail: Option<&'static TaskSlot>,
+    pub head: Option<QueuedTask>,
+    pub tail: Option<QueuedTask>,
     pub len: usize,
 }
 
 struct DomainCleanup {
     queue_index: usize,
-    queue_head: usize,
+    queue_head: Option<QueuedTask>,
     task_cursor: [usize; 3],
     tasks_done: bool,
 }
@@ -150,7 +167,9 @@ pub struct ExecutorDomainConfig {
 
 impl ExecutorDomainConfig {
     fn normalized(self) -> Self {
-        Self { weight: self.weight.clamp(1, u16::MAX as usize) }
+        Self {
+            weight: self.weight.clamp(1, u16::MAX as usize),
+        }
     }
 }
 
@@ -184,7 +203,7 @@ pub struct ExecutorDomain<E: ExecutorPlatform> {
     pub(crate) batches: Box<[BatchSlot]>,
     pub(crate) inject: SchedulerMutex<Injection>,
     pub(crate) inject_len: AtomicUsize,
-    pub(crate) incoming: AtomicUsize,
+    pub(crate) incoming: QueuedLink,
     pub(crate) poll_time_ns: AtomicU64,
     pub(crate) service: AtomicU64,
     _platform: PhantomData<fn() -> E>,
@@ -196,38 +215,42 @@ pub struct ExecutorDomain<E: ExecutorPlatform> {
 unsafe impl<E: ExecutorPlatform> Sync for ExecutorDomain<E> {}
 
 impl<E: ExecutorPlatform> ExecutorDomain<E> {
-    fn new(
-        id: ExecutorDomainId,
-        config: ExecutorDomainConfig,
-        workers: usize,
-    ) -> Self {
+    fn new(id: ExecutorDomainId, config: ExecutorDomainConfig, workers: usize) -> Self {
         let config = config.normalized();
         Self {
             id,
-            batches: (0..workers.max(1)).map(|index| BatchSlot {
-                state: AtomicU8::new(BATCH_EMPTY),
-                batch: UnsafeCell::new(ReadyBatch {
-                    local_task: 0,
-                    local_runs: 0,
-                    tick: 0,
-                    random: (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
-                    global_interval: DEFAULT_GLOBAL_INTERVAL,
-                    poll_started: None,
-                    poll_count: 0,
-                    elapsed_ns: 0,
-                    poll_time_ns: GLOBAL_POLL_BUDGET_NS / u64::from(DEFAULT_GLOBAL_INTERVAL),
-                }),
-                spawned: StealQueue::new(),
-            }).collect(),
-            inject: SchedulerMutex::new(Injection { head: 0, tail: None, len: 0 }),
+            batches: (0..workers.max(1))
+                .map(|index| BatchSlot {
+                    state: AtomicU8::new(BATCH_EMPTY),
+                    batch: UnsafeCell::new(ReadyBatch {
+                        local_task: None,
+                        local_runs: 0,
+                        tick: 0,
+                        random: (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
+                        global_interval: DEFAULT_GLOBAL_INTERVAL,
+                        poll_started: None,
+                        poll_count: 0,
+                        elapsed_ns: 0,
+                        poll_time_ns: GLOBAL_POLL_BUDGET_NS / u64::from(DEFAULT_GLOBAL_INTERVAL),
+                    }),
+                    spawned: StealQueue::new(),
+                })
+                .collect(),
+            inject: SchedulerMutex::new(Injection {
+                head: None,
+                tail: None,
+                len: 0,
+            }),
             inject_len: AtomicUsize::new(0),
-            incoming: AtomicUsize::new(0),
-            poll_time_ns: AtomicU64::new(GLOBAL_POLL_BUDGET_NS / u64::from(DEFAULT_GLOBAL_INTERVAL)),
+            incoming: QueuedLink::new(),
+            poll_time_ns: AtomicU64::new(
+                GLOBAL_POLL_BUDGET_NS / u64::from(DEFAULT_GLOBAL_INTERVAL),
+            ),
             service: AtomicU64::new(0),
             _platform: PhantomData,
             cleanup: UnsafeCell::new(DomainCleanup {
                 queue_index: 0,
-                queue_head: 0,
+                queue_head: None,
                 task_cursor: [0; 3],
                 tasks_done: false,
             }),
@@ -236,20 +259,25 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
         }
     }
 
-    pub fn id(&self) -> ExecutorDomainId { self.id }
+    pub fn id(&self) -> ExecutorDomainId {
+        self.id
+    }
 
     pub fn state(&self) -> ExecutorDomainState {
         ExecutorDomainState::from_u8(self.state.load(Ordering::Acquire))
     }
 
-    pub fn weight(&self) -> usize { self.weight.load(Ordering::Relaxed) }
+    pub fn weight(&self) -> usize {
+        self.weight.load(Ordering::Relaxed)
+    }
 
     pub fn set_weight(&self, weight: usize) {
-        self.weight.store(weight.clamp(1, u16::MAX as usize), Ordering::Relaxed);
+        self.weight
+            .store(weight.clamp(1, u16::MAX as usize), Ordering::Relaxed);
     }
 
     pub(crate) fn has_queued_work(&self) -> bool {
-        self.incoming.load(Ordering::Acquire) != 0
+        self.incoming.load(Ordering::Acquire).is_some()
             || self.inject_len.load(Ordering::Acquire) != 0
             || self.batches.iter().any(|batch| batch.spawned.has_work())
     }
@@ -258,16 +286,21 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
         let _ = self.state.compare_exchange(
             ExecutorDomainState::Active as u8,
             ExecutorDomainState::Draining as u8,
-            Ordering::AcqRel, Ordering::Acquire,
+            Ordering::AcqRel,
+            Ordering::Acquire,
         );
     }
 
     fn move_to_dead(&self) {
-        self.state.store(ExecutorDomainState::Dead as u8, Ordering::Release);
+        self.state
+            .store(ExecutorDomainState::Dead as u8, Ordering::Release);
     }
 
     pub fn info(&self) -> ExecutorDomainInfo {
-        ExecutorDomainInfo { state: self.state(), weight: self.weight() }
+        ExecutorDomainInfo {
+            state: self.state(),
+            weight: self.weight(),
+        }
     }
 }
 
@@ -523,11 +556,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
         let generation = slot.generation.load(Ordering::Acquire).max(1) as u32;
         let id = ExecutorDomainId::from_parts(idx as u32, generation);
 
-        let domain = Arc::new(ExecutorDomain::<E>::new(
-            id,
-            config,
-            self.workers,
-        ));
+        let domain = Arc::new(ExecutorDomain::<E>::new(id, config, self.workers));
         let raw = Arc::into_raw(domain.clone()) as *mut ExecutorDomain<E>;
 
         slot.domain.store(raw, Ordering::Release);
@@ -642,19 +671,34 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                 let bit = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let index = word_index * usize::BITS as usize + bit;
-                let Some(slot) = self.get_existing_slot(index) else { continue; };
+                let Some(slot) = self.get_existing_slot(index) else {
+                    continue;
+                };
                 let id = ExecutorDomainId::from_parts(index as u32, slot.generation());
-                let Some(domain) = self.borrow_executor_domain(id) else { continue; };
-                if domain.state() != ExecutorDomainState::Active { continue; }
+                let Some(domain) = self.borrow_executor_domain(id) else {
+                    continue;
+                };
+                if domain.state() != ExecutorDomainState::Active {
+                    continue;
+                }
                 if !domain.has_queued_work() {
-                    if domain.batches.iter().all(|batch| batch.state.load(Ordering::Acquire) == BATCH_EMPTY) {
+                    if domain
+                        .batches
+                        .iter()
+                        .all(|batch| batch.state.load(Ordering::Acquire) == BATCH_EMPTY)
+                    {
                         self.ready[word_index].fetch_and(!(1usize << bit), Ordering::AcqRel);
                         fence(Ordering::SeqCst);
                         if domain.has_queued_work()
-                            || domain.batches.iter().any(|batch| batch.state.load(Ordering::Acquire) != BATCH_EMPTY)
+                            || domain
+                                .batches
+                                .iter()
+                                .any(|batch| batch.state.load(Ordering::Acquire) != BATCH_EMPTY)
                         {
                             self.mark_ready(id);
-                            if !domain.has_queued_work() { continue; }
+                            if !domain.has_queued_work() {
+                                continue;
+                            }
                         } else {
                             continue;
                         }
@@ -662,7 +706,9 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                         continue;
                     }
                 }
-                if !visit(domain) { return; }
+                if !visit(domain) {
+                    return;
+                }
             }
         }
     }
@@ -676,7 +722,9 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
             && !self.has_competition(domain.id())
         {
             let domain = self.borrow_executor_domain(domain.id())?;
-            if domain.state() != ExecutorDomainState::Active { return None; }
+            if domain.state() != ExecutorDomainState::Active {
+                return None;
+            }
             let weight = domain.weight() as u64;
             return Some((domain, 0, weight));
         }
@@ -684,10 +732,14 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
         let mut found = false;
         self.visit_ready(|domain| {
             found = true;
-            if !self.has_competition(domain.id()) { sole = Some(domain); }
+            if !self.has_competition(domain.id()) {
+                sole = Some(domain);
+            }
             false
         });
-        if !found { return None; }
+        if !found {
+            return None;
+        }
         if let Some(domain) = sole {
             let weight = domain.weight() as u64;
             return Some((domain, 0, weight));
@@ -706,8 +758,11 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
             });
             let domain = selected?;
             let weight = domain.weight() as u64;
-            let reservation = domain.poll_time_ns.load(Ordering::Relaxed)
-                .saturating_mul(61 * 1024) / weight;
+            let reservation = domain
+                .poll_time_ns
+                .load(Ordering::Relaxed)
+                .saturating_mul(61 * 1024)
+                / weight;
             *floor = minimum;
             domain.service.fetch_max(minimum, Ordering::Relaxed);
             domain.service.fetch_add(reservation, Ordering::Relaxed);
@@ -723,8 +778,12 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
             groups &= groups - 1;
             let own = if word == index / usize::BITS as usize {
                 1usize << (index % usize::BITS as usize)
-            } else { 0 };
-            if self.ready[word].load(Ordering::Acquire) & !own != 0 { return true; }
+            } else {
+                0
+            };
+            if self.ready[word].load(Ordering::Acquire) & !own != 0 {
+                return true;
+            }
         }
         false
     }
@@ -748,8 +807,13 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                     let id = ExecutorDomainId::from_parts(index as u32, slot.generation());
                     if let Some(mut domain) = self.borrow_executor_domain(id) {
                         if domain.state() == ExecutorDomainState::Draining
-                            && GlobalAsyncExecutor::<E>::global().blocking_tasks.lock()
-                                .iter().flatten().any(|task| task.domain_id == domain.id())
+                            && GlobalAsyncExecutor::<E>::global()
+                                .blocking_tasks
+                                .lock()
+                                .entries
+                                .iter()
+                                .flatten()
+                                .any(|task| task.domain_id == domain.id())
                         {
                             domain.notify = false;
                             continue;
@@ -785,8 +849,10 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                     let table = get_task_table::<E>();
                     let mut remaining = 256usize;
                     let queues = 2 + domain.batches.len() * 2;
-                    while remaining != 0 && (cleanup.queue_head != 0 || cleanup.queue_index < queues) {
-                        if cleanup.queue_head == 0 {
+                    while remaining != 0
+                        && (cleanup.queue_head.is_some() || cleanup.queue_index < queues)
+                    {
+                        if cleanup.queue_head.is_none() {
                             let queue = cleanup.queue_index;
                             cleanup.queue_index += 1;
                             if queue == 0 {
@@ -796,29 +862,32 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                 inject.len = 0;
                                 domain.inject_len.store(0, Ordering::Release);
                             } else if queue == 1 {
-                                cleanup.queue_head = domain.incoming.swap(0, Ordering::Acquire);
+                                cleanup.queue_head = domain.incoming.swap(None, Ordering::Acquire);
                             } else {
                                 let queue = queue - 2;
                                 let owned = &domain.batches[queue / 2];
                                 cleanup.queue_head = if queue % 2 == 0 {
                                     unsafe { take(&mut (*owned.batch.get()).local_task) }
                                 } else {
-                                    let task = unsafe { owned.spawned.pop() }.unwrap_or(0);
-                                    if task != 0 { cleanup.queue_index -= 1; }
+                                    let task = unsafe { owned.spawned.pop() };
+                                    if task.is_some() {
+                                        cleanup.queue_index -= 1;
+                                    }
                                     task
                                 };
                             }
                             continue;
                         }
-                        let task = unsafe { &*(cleanup.queue_head as *const TaskSlot) };
-                        let (shard, local, generation) = decode_slab_task_ptr(
-                            task.task_id.load(Ordering::Relaxed) as usize,
-                        ).expect("invalid cleanup task");
-                        cleanup.queue_head = task.ready_next.swap(0, Ordering::Relaxed);
+                        let task =
+                            unsafe { cleanup.queue_head.expect("missing cleanup task").slot() };
+                        let (shard, local, generation) =
+                            decode_slab_task_ptr(task.task_id.load(Ordering::Relaxed) as usize)
+                                .expect("invalid cleanup task");
+                        cleanup.queue_head = task.ready_next.swap(None, Ordering::Relaxed);
                         table.decrement_ref::<true>(shard, local, generation);
                         remaining -= 1;
                     }
-                    if cleanup.queue_head == 0
+                    if cleanup.queue_head.is_none()
                         && cleanup.queue_index == queues
                         && !cleanup.tasks_done
                     {
@@ -856,9 +925,8 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                                     let queued = table.get_slot(shard, local, generation)
                                                         .expect("protected task slot missing");
                                                     with_executor_local::<E, _>(|tls| {
-                                                        executor.enqueue_task::<false, false, true>(
+                                                        executor.enqueue_task::<Yield>(
                                                             target, tls,
-                                                            task.task_id.load(Ordering::Relaxed) as usize,
                                                             queued,
                                                         );
                                                     });
@@ -889,7 +957,8 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                     let finished = cleanup.tasks_done;
                     if finished {
                         self.ready[index / usize::BITS as usize].fetch_and(
-                            !(1usize << (index % usize::BITS as usize)), Ordering::AcqRel,
+                            !(1usize << (index % usize::BITS as usize)),
+                            Ordering::AcqRel,
                         );
                         domain.move_to_dead();
                         slot.state.store(DOMAIN_SLOT_RETIRED, Ordering::SeqCst);

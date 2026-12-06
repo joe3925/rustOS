@@ -1,27 +1,22 @@
+use crate::profiling::backtrace::StackBounds;
+use crate::util::boot_info;
 use core::cmp::{max, min};
+use core::marker::PhantomData;
 use core::ptr::read_unaligned;
 use core::slice::from_raw_parts;
-use crate::profiling::backtrace::{BacktraceStatus, StackBounds};
-use crate::util::boot_info;
 use kernel_types::memory::Module;
 
-pub const STATUS_BAD_STACK_READ: u32 = 1 << 0;
-pub const STATUS_BAD_UNWIND_INFO: u32 = 1 << 1;
-pub const STATUS_LEAF_FALLBACK: u32 = 1 << 2;
-pub const STATUS_NO_UNWIND_INFO: u32 = 1 << 3;
-pub const STATUS_PE_UNWIND: u32 = 1 << 4;
-pub const STATUS_UNKNOWN_FRAME: u32 = 1 << 5;
-pub const STATUS_UNSUPPORTED_OPCODE: u32 = 1 << 6;
 #[derive(Copy, Clone)]
-pub struct PeUnwindModule {
-    pub image_base: u64,
-    pub image_end: u64,
-    pub pdata_base: u64,
-    pub pdata_len: usize,
+pub struct PeUnwindModule<'a> {
+    image_base: u64,
+    image_end: u64,
+    pdata_base: u64,
+    pdata_len: usize,
+    image_lifetime: PhantomData<&'a [u8]>,
 }
 
-impl PeUnwindModule {
-    pub fn from_module(module: &Module) -> Option<Self> {
+impl<'a> PeUnwindModule<'a> {
+    pub unsafe fn from_loaded_module(module: &'a Module) -> Option<Self> {
         let pe = module.pe_info.as_ref()?;
         let pdata = pe
             .sections
@@ -39,6 +34,7 @@ impl PeUnwindModule {
             image_end,
             pdata_base,
             pdata_len,
+            image_lifetime: PhantomData,
         })
     }
     pub fn kernel() -> Option<Self> {
@@ -71,39 +67,36 @@ impl PeUnwindModule {
             image_end,
             pdata_base,
             pdata_len,
+            image_lifetime: PhantomData,
         })
+    }
+    pub fn image_base(&self) -> u64 {
+        self.image_base
+    }
+    pub fn image_end(&self) -> u64 {
+        self.image_end
+    }
+    pub fn pdata_base(&self) -> u64 {
+        self.pdata_base
+    }
+    pub fn pdata_len(&self) -> usize {
+        self.pdata_len
     }
     #[inline]
     pub fn contains(&self, address: u64) -> bool {
         address >= self.image_base && address < self.image_end
     }
 }
-pub fn backtrace_status(status: u32) -> BacktraceStatus {
-    let mut result = BacktraceStatus::empty();
-    for (flag, mapped) in [
-        (STATUS_BAD_STACK_READ, BacktraceStatus::BAD_STACK_READ),
-        (STATUS_BAD_UNWIND_INFO, BacktraceStatus::BAD_UNWIND_INFO),
-        (STATUS_LEAF_FALLBACK, BacktraceStatus::LEAF_FALLBACK),
-        (STATUS_NO_UNWIND_INFO, BacktraceStatus::NO_UNWIND_INFO),
-        (STATUS_PE_UNWIND, BacktraceStatus::PE_UNWIND),
-        (STATUS_UNKNOWN_FRAME, BacktraceStatus::UNKNOWN_FRAME),
-        (
-            STATUS_UNSUPPORTED_OPCODE,
-            BacktraceStatus::UNSUPPORTED_OPERATION,
-        ),
-    ] {
-        if status & flag != 0 {
-            result |= mapped;
-        }
-    }
-    result
-}
 pub fn read_image_u32(module: &PeUnwindModule, addr: u64) -> Option<u32> {
     let bytes = read_image_bytes(module, addr, 4)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-pub fn read_image_bytes(module: &PeUnwindModule, addr: u64, len: usize) -> Option<&'static [u8]> {
+pub fn read_image_bytes<'a>(
+    module: &'a PeUnwindModule<'_>,
+    addr: u64,
+    len: usize,
+) -> Option<&'a [u8]> {
     let end = addr.checked_add(len as u64)?;
     if addr < module.image_base || end > module.image_end {
         return None;

@@ -2,21 +2,22 @@ use dunce::canonicalize;
 use rustos_boot_image::BootloaderSpec;
 use serde::Deserialize;
 use std::fs::read_to_string;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 use toml::from_str;
 
 #[derive(Debug, Deserialize)]
 pub struct PlatformFile {
     pub schema: u32,
     pub id: String,
-    pub kernel: KernelFile,
+    pub kernel: KernelSpec,
     pub drivers: DriversFile,
-    pub stub: StubFile,
-    pub bootloader: BootloaderFile,
+    pub stub: StubSpec,
+    pub bootloader: BootloaderConfig,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct KernelFile {
+pub struct KernelSpec {
     pub manifest: PathBuf,
     pub package: String,
     pub binary: String,
@@ -33,6 +34,9 @@ pub struct DriversFile {
     pub target: PathBuf,
     #[serde(default)]
     pub boot_packages: Vec<BootPackageFile>,
+    pub package_catalog: Option<PathBuf>,
+    #[serde(default)]
+    pub boot_package_selection: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,7 +62,7 @@ pub enum BootPackageSourceFile {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct StubFile {
+pub struct StubSpec {
     pub manifest: PathBuf,
     pub package: String,
     pub binary: String,
@@ -67,7 +71,7 @@ pub struct StubFile {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct BootloaderFile {
+pub struct BootloaderConfig {
     pub output: PathBuf,
     #[serde(flatten)]
     pub spec: BootloaderSpec,
@@ -76,21 +80,10 @@ pub struct BootloaderFile {
 #[derive(Debug)]
 pub struct BuildPlan {
     pub id: String,
-    pub kernel: KernelPlan,
+    pub kernel: KernelSpec,
     pub drivers: DriversPlan,
-    pub stub: StubPlan,
-    pub bootloader: BootloaderPlan,
-}
-
-#[derive(Debug)]
-pub struct KernelPlan {
-    pub manifest: PathBuf,
-    pub package: String,
-    pub binary: String,
-    pub target: PathBuf,
-    pub import_library_machine: String,
-    pub no_default_features: bool,
-    pub features: Vec<String>,
+    pub stub: StubSpec,
+    pub bootloader: BootloaderConfig,
 }
 
 #[derive(Debug)]
@@ -115,20 +108,6 @@ pub enum BootPackageSource {
     },
 }
 
-#[derive(Debug)]
-pub struct StubPlan {
-    pub manifest: PathBuf,
-    pub package: String,
-    pub binary: String,
-    pub target: String,
-    pub rustflags: String,
-}
-
-#[derive(Debug)]
-pub struct BootloaderPlan {
-    pub output: PathBuf,
-    pub spec: BootloaderSpec,
-}
 
 #[derive(Debug, Deserialize)]
 struct LaunchFile {
@@ -202,17 +181,29 @@ pub struct HostPlan {
 pub fn load_platform(root: &Path, selector: &str) -> Result<BuildPlan, String> {
     let platform_file = resolve_manifest(root, "platforms", selector)?;
     let base = manifest_parent(&platform_file)?;
-    let parsed: PlatformFile = parse_manifest(&platform_file)?;
+    let mut parsed: PlatformFile = parse_manifest(&platform_file)?;
 
     require_schema(parsed.schema, &platform_file)?;
     require_id(&parsed.id, &platform_file)?;
-    let kernel_manifest = canonical_file(&base.join(parsed.kernel.manifest), "kernel manifest")?;
-    let kernel_target = canonical_file(&base.join(parsed.kernel.target), "kernel target")?;
-    let driver_target = canonical_file(&base.join(parsed.drivers.target), "driver target")?;
-    let stub_manifest = canonical_file(&base.join(parsed.stub.manifest), "stub manifest")?;
+    parsed.kernel.manifest = canonical_file(&base.join(&parsed.kernel.manifest), "kernel manifest")?;
+    parsed.kernel.target = canonical_file(&base.join(&parsed.kernel.target), "kernel target")?;
+    let driver_target = canonical_file(&base.join(&parsed.drivers.target), "driver target")?;
+    parsed.stub.manifest = canonical_file(&base.join(&parsed.stub.manifest), "stub manifest")?;
+    let catalog = if let Some(path) = &parsed.drivers.package_catalog {
+        let path = canonical_file(&base.join(path), "boot package catalog")?;
+        let entries: BTreeMap<String, BootPackageFile> = parse_manifest(&path)?;
+        Some((path, entries))
+    } else { None };
+    let mut sources = Vec::new();
+    for name in &parsed.drivers.boot_package_selection {
+        let (path, entries) = catalog.as_ref().ok_or("boot_package_selection requires package_catalog")?;
+        let package = entries.get(name).ok_or_else(|| format!("Unknown boot package `{name}`"))?;
+        sources.push((manifest_parent(path)?, &package.source));
+    }
+    sources.extend(parsed.drivers.boot_packages.iter().map(|package| (base, &package.source)));
     let mut boot_packages = Vec::with_capacity(parsed.drivers.boot_packages.len());
-    for package in parsed.drivers.boot_packages {
-        boot_packages.push(match package.source {
+    for (base, source) in sources {
+        boot_packages.push(match source {
             BootPackageSourceFile::LocalCargo { manifest } => BootPackageSource::LocalCargo {
                 manifest: canonical_file(&base.join(manifest), "driver Cargo manifest")?,
             },
@@ -228,21 +219,21 @@ pub fn load_platform(root: &Path, selector: &str) -> Result<BuildPlan, String> {
                 revision,
                 manifest,
             } => {
-                if revision.trim().is_empty() {
+                if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(format!(
-                        "git driver `{repository}` requires a pinned revision"
+                        "git driver `{repository}` requires a full 40-digit commit ID"
                     ));
                 }
-                if manifest.is_absolute() {
+                if manifest.as_os_str().is_empty() || manifest.is_absolute() || !manifest.components().all(|part| matches!(part, Component::Normal(_))) {
                     return Err(format!(
                         "git driver manifest must be repository-relative: {}",
                         manifest.display()
                     ));
                 }
                 BootPackageSource::GitCargo {
-                    repository,
-                    revision,
-                    manifest,
+                    repository: repository.clone(),
+                    revision: revision.to_ascii_lowercase(),
+                    manifest: manifest.clone(),
                 }
             }
         });
@@ -250,30 +241,13 @@ pub fn load_platform(root: &Path, selector: &str) -> Result<BuildPlan, String> {
 
     Ok(BuildPlan {
         id: parsed.id,
-        kernel: KernelPlan {
-            manifest: kernel_manifest,
-            package: parsed.kernel.package,
-            binary: parsed.kernel.binary,
-            target: kernel_target,
-            import_library_machine: parsed.kernel.import_library_machine,
-            no_default_features: parsed.kernel.no_default_features,
-            features: parsed.kernel.features,
-        },
+        kernel: parsed.kernel,
         drivers: DriversPlan {
             target: driver_target,
             boot_packages,
         },
-        stub: StubPlan {
-            manifest: stub_manifest,
-            package: parsed.stub.package,
-            binary: parsed.stub.binary,
-            target: parsed.stub.target,
-            rustflags: parsed.stub.rustflags,
-        },
-        bootloader: BootloaderPlan {
-            output: parsed.bootloader.output,
-            spec: parsed.bootloader.spec,
-        },
+        stub: parsed.stub,
+        bootloader: parsed.bootloader,
     })
 }
 

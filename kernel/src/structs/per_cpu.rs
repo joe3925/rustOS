@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
 use core::ptr::from_ref;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use crate::arch::tls::{PERCPU_MIMALLOC_HEAP_OFFSET, PERCPU_TLS_ARRAY_POINTER_OFFSET};
 use crate::idt::interrupt_impl::{SOFT_IRQ_QUEUE_HEAD_OFF, SoftIrqQueue};
 use kernel_types::irq::PlatformCpuId;
 use spin::{Mutex, Once};
@@ -59,9 +60,9 @@ pub const PERCPU_YIELD_RESCHEDULE_PENDING_OFF: usize = offset_of!(PerCpu, yield_
 
 const _: () = {
     assert!(PERCPU_IS_IN_INTERRUPT_OFF == 0);
-    assert!(PERCPU_MIMALLOC_HEAP_OFF == 0x10);
+    assert!(PERCPU_MIMALLOC_HEAP_OFF == PERCPU_MIMALLOC_HEAP_OFFSET);
     assert!(PERCPU_SOFT_IRQ_STACK_TOP_OFF + size_of::<usize>() <= 64);
-    assert!(PERCPU_TLS_ARRAY_POINTER_OFF == 0x58);
+    assert!(PERCPU_TLS_ARRAY_POINTER_OFF == PERCPU_TLS_ARRAY_POINTER_OFFSET);
     assert!(PERCPU_EXCEPTION_STACK_TOP_OFF == 0x60);
     assert!(PERCPU_ACTIVE_EXCEPTION_FPU_OFF == 0x68);
 };

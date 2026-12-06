@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use core::fmt::{Debug, Formatter, Result};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use kernel_executor::global_async::{
     ExecutorDomain, ExecutorDomainId, ExecutorDomainInfo,
     GlobalAsyncExecutor,

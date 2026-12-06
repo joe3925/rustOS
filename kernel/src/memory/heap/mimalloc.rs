@@ -1,3 +1,18 @@
+#[cfg(feature = "kernel-bench")]
+use super::heap::mimalloc_upfront_heap_size;
+use crate::memory::heap::heap::{
+    heap_capacity_bytes, mimalloc_arena_start, mimalloc_heap_start, mimalloc_os_heap_size,
+};
+use crate::memory::paging::layout::{
+    align_up_to_base_page, base_page_size, heap_range_end, heap_range_start, paging_capabilities,
+};
+use crate::memory::paging::map::{commit_heap_range, decommit_heap_range};
+use crate::platform::{
+    cycle_counter, cycle_counter_frequency_hz, enable_interrupts_and_halt, interrupts_enabled,
+};
+use crate::println;
+use crate::structs::linked_list::{LinkedList, ListNode};
+use crate::util::boot_info;
 use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::ffi::{CStr, c_char, c_void};
@@ -5,27 +20,12 @@ use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
 use core::slice::from_raw_parts_mut;
+#[cfg(debug_assertions)]
+use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use crate::println;
-use crate::memory::heap::heap::{
-    heap_capacity_bytes, mimalloc_arena_start, mimalloc_heap_start, mimalloc_os_heap_size,
-};
-use crate::memory::paging::layout::{
-    align_up_to_base_page, base_page_size, heap_range_end, heap_range_start,
-};
-use crate::memory::paging::map::{commit_heap_range, decommit_heap_range};
-use crate::platform::{
-    cycle_counter, cycle_counter_frequency_hz, enable_interrupts_and_halt, interrupts_enabled,
-};
-use crate::structs::linked_list::{LinkedList, ListNode};
-use crate::util::boot_info;
 use kernel_abi::MemoryRegionKind;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use spin::Mutex;
-#[cfg(debug_assertions)]
-use core::sync::atomic::AtomicU64;
-#[cfg(feature = "kernel-bench")]
-use super::heap::mimalloc_upfront_heap_size;
 
 const MIMALLOC_COMMIT_GRANULARITY: usize = 2 * 1024 * 1024;
 const MIMALLOC_COMMIT_BITMAP_BITS: usize = usize::BITS as usize;
@@ -36,35 +36,50 @@ static MIMALLOC_ARENA_END: AtomicUsize = AtomicUsize::new(0);
 pub static MIMALLOC_INITIAL_COMMITTED: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(debug_assertions)]
-static MIMALLOC_COMMIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+struct CommitCounters {
+    calls: AtomicUsize,
+    map_calls: AtomicUsize,
+    requested: AtomicUsize,
+    mapped: AtomicUsize,
+    cycles: AtomicU64,
+}
+
 #[cfg(debug_assertions)]
-static MIMALLOC_COMMIT_MAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+static COMMIT_STATS: CommitCounters = CommitCounters {
+    calls: AtomicUsize::new(0),
+    map_calls: AtomicUsize::new(0),
+    requested: AtomicUsize::new(0),
+    mapped: AtomicUsize::new(0),
+    cycles: AtomicU64::new(0),
+};
+
 #[cfg(debug_assertions)]
-static MIMALLOC_COMMIT_REQUESTED: AtomicUsize = AtomicUsize::new(0);
+struct AllocCounters {
+    alloc_calls: AtomicUsize,
+    alloc_bytes: AtomicUsize,
+    alloc_cycles: AtomicU64,
+    realloc_calls: AtomicUsize,
+    realloc_old_bytes: AtomicUsize,
+    realloc_new_bytes: AtomicUsize,
+    realloc_cycles: AtomicU64,
+    dealloc_calls: AtomicUsize,
+    dealloc_bytes: AtomicUsize,
+    dealloc_cycles: AtomicU64,
+}
+
 #[cfg(debug_assertions)]
-static MIMALLOC_COMMIT_MAPPED: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_COMMIT_CYCLES: AtomicU64 = AtomicU64::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_ALLOC_CYCLES: AtomicU64 = AtomicU64::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_REALLOC_OLD_BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_REALLOC_NEW_BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_REALLOC_CYCLES: AtomicU64 = AtomicU64::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_DEALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_DEALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(debug_assertions)]
-static MIMALLOC_DEALLOC_CYCLES: AtomicU64 = AtomicU64::new(0);
+static ALLOC_STATS: AllocCounters = AllocCounters {
+    alloc_calls: AtomicUsize::new(0),
+    alloc_bytes: AtomicUsize::new(0),
+    alloc_cycles: AtomicU64::new(0),
+    realloc_calls: AtomicUsize::new(0),
+    realloc_old_bytes: AtomicUsize::new(0),
+    realloc_new_bytes: AtomicUsize::new(0),
+    realloc_cycles: AtomicU64::new(0),
+    dealloc_calls: AtomicUsize::new(0),
+    dealloc_bytes: AtomicUsize::new(0),
+    dealloc_cycles: AtomicU64::new(0),
+};
 
 struct MimallocCommitTracker {
     track_start: usize,
@@ -148,7 +163,6 @@ impl MimallocCommitTracker {
             }
         }
     }
-
 }
 
 static MIMALLOC_COMMIT_TRACKER: Mutex<MimallocCommitTracker> =
@@ -256,27 +270,27 @@ pub fn mimalloc_collect(force: bool) {
 pub fn mimalloc_commit_stats_reset() {
     #[cfg(debug_assertions)]
     {
-        MIMALLOC_COMMIT_CALLS.store(0, Ordering::Relaxed);
-        MIMALLOC_COMMIT_MAP_CALLS.store(0, Ordering::Relaxed);
-        MIMALLOC_COMMIT_REQUESTED.store(0, Ordering::Relaxed);
-        MIMALLOC_COMMIT_MAPPED.store(0, Ordering::Relaxed);
-        MIMALLOC_COMMIT_CYCLES.store(0, Ordering::Relaxed);
+        COMMIT_STATS.calls.store(0, Ordering::Relaxed);
+        COMMIT_STATS.map_calls.store(0, Ordering::Relaxed);
+        COMMIT_STATS.requested.store(0, Ordering::Relaxed);
+        COMMIT_STATS.mapped.store(0, Ordering::Relaxed);
+        COMMIT_STATS.cycles.store(0, Ordering::Relaxed);
     }
 }
 
 pub fn mimalloc_alloc_stats_reset() {
     #[cfg(debug_assertions)]
     {
-        MIMALLOC_ALLOC_CALLS.store(0, Ordering::Relaxed);
-        MIMALLOC_ALLOC_BYTES.store(0, Ordering::Relaxed);
-        MIMALLOC_ALLOC_CYCLES.store(0, Ordering::Relaxed);
-        MIMALLOC_REALLOC_CALLS.store(0, Ordering::Relaxed);
-        MIMALLOC_REALLOC_OLD_BYTES.store(0, Ordering::Relaxed);
-        MIMALLOC_REALLOC_NEW_BYTES.store(0, Ordering::Relaxed);
-        MIMALLOC_REALLOC_CYCLES.store(0, Ordering::Relaxed);
-        MIMALLOC_DEALLOC_CALLS.store(0, Ordering::Relaxed);
-        MIMALLOC_DEALLOC_BYTES.store(0, Ordering::Relaxed);
-        MIMALLOC_DEALLOC_CYCLES.store(0, Ordering::Relaxed);
+        ALLOC_STATS.alloc_calls.store(0, Ordering::Relaxed);
+        ALLOC_STATS.alloc_bytes.store(0, Ordering::Relaxed);
+        ALLOC_STATS.alloc_cycles.store(0, Ordering::Relaxed);
+        ALLOC_STATS.realloc_calls.store(0, Ordering::Relaxed);
+        ALLOC_STATS.realloc_old_bytes.store(0, Ordering::Relaxed);
+        ALLOC_STATS.realloc_new_bytes.store(0, Ordering::Relaxed);
+        ALLOC_STATS.realloc_cycles.store(0, Ordering::Relaxed);
+        ALLOC_STATS.dealloc_calls.store(0, Ordering::Relaxed);
+        ALLOC_STATS.dealloc_bytes.store(0, Ordering::Relaxed);
+        ALLOC_STATS.dealloc_cycles.store(0, Ordering::Relaxed);
     }
 }
 
@@ -284,11 +298,11 @@ pub fn mimalloc_commit_stats() -> MimallocCommitStats {
     #[cfg(debug_assertions)]
     {
         MimallocCommitStats {
-            calls: MIMALLOC_COMMIT_CALLS.load(Ordering::Relaxed),
-            map_calls: MIMALLOC_COMMIT_MAP_CALLS.load(Ordering::Relaxed),
-            requested: MIMALLOC_COMMIT_REQUESTED.load(Ordering::Relaxed),
-            mapped: MIMALLOC_COMMIT_MAPPED.load(Ordering::Relaxed),
-            cycles: MIMALLOC_COMMIT_CYCLES.load(Ordering::Relaxed),
+            calls: COMMIT_STATS.calls.load(Ordering::Relaxed),
+            map_calls: COMMIT_STATS.map_calls.load(Ordering::Relaxed),
+            requested: COMMIT_STATS.requested.load(Ordering::Relaxed),
+            mapped: COMMIT_STATS.mapped.load(Ordering::Relaxed),
+            cycles: COMMIT_STATS.cycles.load(Ordering::Relaxed),
         }
     }
     #[cfg(not(debug_assertions))]
@@ -301,16 +315,16 @@ pub fn mimalloc_alloc_stats() -> MimallocAllocStats {
     #[cfg(debug_assertions)]
     {
         MimallocAllocStats {
-            alloc_calls: MIMALLOC_ALLOC_CALLS.load(Ordering::Relaxed),
-            alloc_bytes: MIMALLOC_ALLOC_BYTES.load(Ordering::Relaxed),
-            alloc_cycles: MIMALLOC_ALLOC_CYCLES.load(Ordering::Relaxed),
-            realloc_calls: MIMALLOC_REALLOC_CALLS.load(Ordering::Relaxed),
-            realloc_old_bytes: MIMALLOC_REALLOC_OLD_BYTES.load(Ordering::Relaxed),
-            realloc_new_bytes: MIMALLOC_REALLOC_NEW_BYTES.load(Ordering::Relaxed),
-            realloc_cycles: MIMALLOC_REALLOC_CYCLES.load(Ordering::Relaxed),
-            dealloc_calls: MIMALLOC_DEALLOC_CALLS.load(Ordering::Relaxed),
-            dealloc_bytes: MIMALLOC_DEALLOC_BYTES.load(Ordering::Relaxed),
-            dealloc_cycles: MIMALLOC_DEALLOC_CYCLES.load(Ordering::Relaxed),
+            alloc_calls: ALLOC_STATS.alloc_calls.load(Ordering::Relaxed),
+            alloc_bytes: ALLOC_STATS.alloc_bytes.load(Ordering::Relaxed),
+            alloc_cycles: ALLOC_STATS.alloc_cycles.load(Ordering::Relaxed),
+            realloc_calls: ALLOC_STATS.realloc_calls.load(Ordering::Relaxed),
+            realloc_old_bytes: ALLOC_STATS.realloc_old_bytes.load(Ordering::Relaxed),
+            realloc_new_bytes: ALLOC_STATS.realloc_new_bytes.load(Ordering::Relaxed),
+            realloc_cycles: ALLOC_STATS.realloc_cycles.load(Ordering::Relaxed),
+            dealloc_calls: ALLOC_STATS.dealloc_calls.load(Ordering::Relaxed),
+            dealloc_bytes: ALLOC_STATS.dealloc_bytes.load(Ordering::Relaxed),
+            dealloc_cycles: ALLOC_STATS.dealloc_cycles.load(Ordering::Relaxed),
         }
     }
     #[cfg(not(debug_assertions))]
@@ -321,8 +335,7 @@ pub fn mimalloc_alloc_stats() -> MimallocAllocStats {
 
 #[cfg(feature = "kernel-bench")]
 pub fn committed_heap_bytes() -> usize {
-    mimalloc_upfront_heap_size() as usize
-        + MIMALLOC_ARENA_COMMITTED.load(Ordering::Relaxed)
+    mimalloc_upfront_heap_size() as usize + MIMALLOC_ARENA_COMMITTED.load(Ordering::Relaxed)
 }
 
 pub fn get_mimalloc_free_memory() -> usize {
@@ -397,28 +410,38 @@ fn mimalloc_stats_start() -> u64 {
 #[cfg(debug_assertions)]
 fn mimalloc_record_alloc(size: usize, start: u64) {
     let elapsed = cycle_counter().wrapping_sub(start);
-    MIMALLOC_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-    MIMALLOC_ALLOC_BYTES.fetch_add(size, Ordering::Relaxed);
-    MIMALLOC_ALLOC_CYCLES.fetch_add(elapsed, Ordering::Relaxed);
+    ALLOC_STATS.alloc_calls.fetch_add(1, Ordering::Relaxed);
+    ALLOC_STATS.alloc_bytes.fetch_add(size, Ordering::Relaxed);
+    ALLOC_STATS
+        .alloc_cycles
+        .fetch_add(elapsed, Ordering::Relaxed);
 }
 
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_dealloc(size: usize, start: u64) {
     let elapsed = cycle_counter().wrapping_sub(start);
-    MIMALLOC_DEALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-    MIMALLOC_DEALLOC_BYTES.fetch_add(size, Ordering::Relaxed);
-    MIMALLOC_DEALLOC_CYCLES.fetch_add(elapsed, Ordering::Relaxed);
+    ALLOC_STATS.dealloc_calls.fetch_add(1, Ordering::Relaxed);
+    ALLOC_STATS.dealloc_bytes.fetch_add(size, Ordering::Relaxed);
+    ALLOC_STATS
+        .dealloc_cycles
+        .fetch_add(elapsed, Ordering::Relaxed);
 }
 
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_realloc(old_size: usize, new_size: usize, start: u64) {
     let elapsed = cycle_counter().wrapping_sub(start);
-    MIMALLOC_REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-    MIMALLOC_REALLOC_OLD_BYTES.fetch_add(old_size, Ordering::Relaxed);
-    MIMALLOC_REALLOC_NEW_BYTES.fetch_add(new_size, Ordering::Relaxed);
-    MIMALLOC_REALLOC_CYCLES.fetch_add(elapsed, Ordering::Relaxed);
+    ALLOC_STATS.realloc_calls.fetch_add(1, Ordering::Relaxed);
+    ALLOC_STATS
+        .realloc_old_bytes
+        .fetch_add(old_size, Ordering::Relaxed);
+    ALLOC_STATS
+        .realloc_new_bytes
+        .fetch_add(new_size, Ordering::Relaxed);
+    ALLOC_STATS
+        .realloc_cycles
+        .fetch_add(elapsed, Ordering::Relaxed);
 }
 
 static MIMALLOC_OS_FREE_BYTES: AtomicUsize = AtomicUsize::new(0);
@@ -653,8 +676,7 @@ extern "C" fn mimalloc_error_cb(err: i32, _arg: *mut c_void) {
     }
 }
 
-static MIMALLOC_DIAGNOSTICS_INIT: AtomicBool =
-    AtomicBool::new(false);
+static MIMALLOC_DIAGNOSTICS_INIT: AtomicBool = AtomicBool::new(false);
 
 pub fn init_mimalloc_diagnostics() {
     if !MIMALLOC_DIAGNOSTICS_INIT.swap(true, Ordering::SeqCst) {
@@ -676,23 +698,20 @@ pub extern "C" fn rustos_mi_is_precommitted(addr: *mut c_void, size: usize) -> b
 pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> bool {
     unsafe {
         #[cfg(debug_assertions)]
-        let start_cycles = mimalloc_stats_start();
+        let _duration = CommitDuration(mimalloc_stats_start());
 
         #[cfg(debug_assertions)]
         {
-            MIMALLOC_COMMIT_CALLS.fetch_add(1, Ordering::Relaxed);
-            MIMALLOC_COMMIT_REQUESTED.fetch_add(size, Ordering::Relaxed);
+            COMMIT_STATS.calls.fetch_add(1, Ordering::Relaxed);
+            COMMIT_STATS.requested.fetch_add(size, Ordering::Relaxed);
         }
 
         let addr_usize = addr as usize;
         let Some(end_usize) = addr_usize.checked_add(size) else {
             println!(
                 "MIMALLOC COMMIT FAILED: address={:p}, size={}, reason=Address overflow",
-                addr,
-                size
+                addr, size
             );
-            #[cfg(debug_assertions)]
-            mimalloc_record_commit_cycles(start_cycles);
             return false;
         };
 
@@ -702,11 +721,8 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
         if addr_usize < arena_start || end_usize > arena_end {
             println!(
                 "MIMALLOC COMMIT FAILED: address={:p}, size={}, reason=Address out of arena bounds",
-                addr,
-                size
+                addr, size
             );
-            #[cfg(debug_assertions)]
-            mimalloc_record_commit_cycles(start_cycles);
             return false;
         }
 
@@ -721,11 +737,8 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
         let Some((first_chunk, last_chunk)) = tracker.chunk_range(commit_start, commit_end) else {
             println!(
                 "MIMALLOC COMMIT FAILED: address={:p}, size={}, reason=Commit tracker not initialized",
-                addr,
-                size
+                addr, size
             );
-            #[cfg(debug_assertions)]
-            mimalloc_record_commit_cycles(start_cycles);
             return false;
         };
 
@@ -740,15 +753,8 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
             if let Err(e) = res {
                 println!(
                     "MIMALLOC COMMIT FAILED: address={:p}, size={}, commit_start={:#x}, commit_size={}, flags={:?}, reason=Page mapping failed ({:?})",
-                    addr,
-                    size,
-                    run_addr,
-                    run_size,
-                    flags,
-                    e
+                    addr, size, run_addr, run_size, flags, e
                 );
-                #[cfg(debug_assertions)]
-                mimalloc_record_commit_cycles(start_cycles);
                 return false;
             }
 
@@ -756,13 +762,10 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
             MIMALLOC_ARENA_COMMITTED.fetch_add(run_size, Ordering::Relaxed);
             #[cfg(debug_assertions)]
             {
-                MIMALLOC_COMMIT_MAP_CALLS.fetch_add(1, Ordering::Relaxed);
-                MIMALLOC_COMMIT_MAPPED.fetch_add(run_size, Ordering::Relaxed);
+                COMMIT_STATS.map_calls.fetch_add(1, Ordering::Relaxed);
+                COMMIT_STATS.mapped.fetch_add(run_size, Ordering::Relaxed);
             }
         }
-
-        #[cfg(debug_assertions)]
-        mimalloc_record_commit_cycles(start_cycles);
         true
     }
 }
@@ -777,8 +780,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
     let Some(end_usize) = addr_usize.checked_add(size) else {
         println!(
             "MIMALLOC DECOMMIT FAILED: address={:p}, size={}, reason=Address overflow",
-            addr,
-            size
+            addr, size
         );
         return false;
     };
@@ -789,8 +791,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
     if addr_usize < arena_start || end_usize > arena_end {
         println!(
             "MIMALLOC DECOMMIT FAILED: address={:p}, size={}, reason=Address out of arena bounds",
-            addr,
-            size
+            addr, size
         );
         return false;
     }
@@ -805,8 +806,7 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
     let Some((first_chunk, last_chunk)) = tracker.chunk_range(decommit_start, decommit_end) else {
         println!(
             "MIMALLOC DECOMMIT FAILED: address={:p}, size={}, reason=Commit tracker not initialized",
-            addr,
-            size
+            addr, size
         );
         return false;
     };
@@ -828,25 +828,43 @@ pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -
     true
 }
 
-#[inline(always)]
 #[cfg(debug_assertions)]
-fn mimalloc_record_commit_cycles(start: u64) {
-    MIMALLOC_COMMIT_CYCLES.fetch_add(
-        cycle_counter().wrapping_sub(start),
-        Ordering::Relaxed,
-    );
+struct CommitDuration(u64);
+
+#[cfg(debug_assertions)]
+impl Drop for CommitDuration {
+    #[inline(always)]
+    fn drop(&mut self) {
+        COMMIT_STATS
+            .cycles
+            .fetch_add(cycle_counter().wrapping_sub(self.0), Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rustos_mi_memory_geometry(
+    page_size: *mut usize,
+    address_bits: *mut usize,
+) {
+    let capabilities = paging_capabilities();
+    unsafe {
+        page_size.write(capabilities.base_page_size as usize);
+        address_bits.write(capabilities.virtual_address_bits as usize);
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *mut c_void {
     unsafe {
-        let ptr = MIMALLOC_OS_ALLOCATOR.lock().alloc(size, alignment).cast::<c_void>();
+        let ptr = MIMALLOC_OS_ALLOCATOR
+            .lock()
+            .alloc(size, alignment)
+            .cast::<c_void>();
 
         if ptr.is_null() {
             println!(
                 "MIMALLOC ALLOC FAILED: size={}, alignment={}, reason=Out of OS allocator memory",
-                size,
-                alignment
+                size, alignment
             );
         }
 

@@ -50,4 +50,4 @@ jobs:
           rustup target add $targets
 
       - name: Build ${{ matrix.platform }}
-        run: cargo run --release -p xtask -- build --release --platform "platforms/${{ matrix.platform }}"
+        run: cargo run --locked --release -p xtask -- build --release --platform "platforms/${{ matrix.platform }}"

@@ -8,7 +8,7 @@ use core::mem::size_of;
 use core::ptr::{copy_nonoverlapping, read_unaligned, write_unaligned};
 use crate::{format, print};
 use crate::executable::program::{
-    HandleTable, MessageId, MessageQueue, PROGRAM_MANAGER, ProgramHandle, RoutingAction, UserMessage,
+    HandleTable, HandleLookupError, MessageId, MessageQueue, PROGRAM_MANAGER, ProgramHandle, RoutingAction, UserMessage,
     RoutingRule, UserHandle,
 };
 use crate::memory::io_buffer::{MappedIoBufferBacking, UserBufferAccess};
@@ -20,7 +20,7 @@ use crate::object_manager::manager::{
     ObjectQueryBuffer, ObjectQueryContext, ObjectQueryError, TaskQueueRef,
 };
 use crate::platform::current_cpu_id;
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
 use crate::scheduling::tls::CURRENT_PROCESS_ID;
@@ -39,7 +39,7 @@ use kernel_types::dma::{IoBufferError, PhysicalFrameExtent};
 use kernel_types::executor::{
     USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
 };
-use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::fs::{OpenFlagsMask, Path};
 use kernel_types::object_manager::{ObjectInformationClass, ObjectTag, UserObjectBasicInfo};
 
 fn ensure_process_object(pid: u64, prog: &ProgramHandle) -> Arc<Object> {
@@ -49,9 +49,7 @@ fn ensure_process_object(pid: u64, prog: &ProgramHandle) -> Arc<Object> {
         return o.clone();
     }
     let _ = OBJECT_MANAGER.mkdir_p(process_dir);
-    let obj = Object::with_name(
-        ObjectTag::Program,
-        "Program".to_string(),
+    let obj = Object::with_name("Program".to_string(),
         ObjectPayload::Program(prog.clone()),
     );
     let _ = OBJECT_MANAGER.link(path.clone(), &obj);
@@ -72,9 +70,7 @@ fn ensure_default_queue_object(
     let queue_dir = alloc::format!("\\Process\\{}\\Resources\\Queues", pid);
     let _ = OBJECT_MANAGER.mkdir_p(queue_dir);
     let q = prog.read().default_queue.clone();
-    let obj = Object::with_name(
-        ObjectTag::Queue,
-        "DefaultQueue".to_string(),
+    let obj = Object::with_name("DefaultQueue".to_string(),
         ObjectPayload::Queue(q.clone()),
     );
     let _ = OBJECT_MANAGER.link(path.clone(), &obj);
@@ -89,9 +85,7 @@ fn ensure_thread_object(pid: u64, th: &TaskHandle) -> Arc<Object> {
         return o.clone();
     }
     let _ = OBJECT_MANAGER.mkdir_p(dir.clone());
-    let obj = Object::with_name(
-        ObjectTag::Thread,
-        tid.to_string(),
+    let obj = Object::with_name(tid.to_string(),
         ObjectPayload::Thread(th.clone()),
     );
     let _ = OBJECT_MANAGER.link(path.clone(), &obj);
@@ -99,9 +93,9 @@ fn ensure_thread_object(pid: u64, th: &TaskHandle) -> Arc<Object> {
 }
 
 #[inline]
-fn resolve_with_working_dir(caller: &ProgramHandle, raw: &str) -> Path {
+fn resolve_with_working_dir(caller: &ProgramHandle, raw: &str) -> Result<Path, u64> {
     let base = caller.read().working_dir.clone();
-    Path::parse(raw, Some(&base))
+    Path::parse(raw, Some(&base)).map_err(|_| make_err(ErrClass::File, FileErr::PathInvalid as u16, 0))
 }
 #[inline(always)]
 fn is_user_addr(addr: u64) -> bool {
@@ -218,6 +212,14 @@ fn invalid_handle(handle: UserHandle) -> u64 {
     )
 }
 
+fn handle_lookup_error(error: HandleLookupError, handle: UserHandle) -> u64 {
+    let code = match error {
+        HandleLookupError::Invalid => CommonErr::InvalidHandle,
+        HandleLookupError::AccessDenied => CommonErr::AccessDenied,
+    };
+    make_err(ErrClass::Common, code as u16, handle as u32)
+}
+
 fn current_process() -> Result<(u64, ProgramHandle), u64> {
     let caller_pid = CURRENT_PROCESS_ID.get();
 
@@ -277,20 +279,8 @@ fn resolve_io_buffer_backing(
 ) -> Result<Arc<MappedIoBufferBacking>, u64> {
     let program = caller.read();
     let handles = program.handle_table.read();
-    let entry = handles
-        .resolve_entry(handle)
-        .ok_or_else(|| invalid_handle(handle))?;
-    if !entry
-        .object
-        .behavior()
-        .matches(entry.interface, ObjectOperation::Submit)
-    {
-        return Err(make_err(
-            ErrClass::Common,
-            CommonErr::AccessDenied as u16,
-            handle as u32,
-        ));
-    }
+    let entry = handles.resolve_for(handle, ObjectOperation::Submit)
+        .map_err(|error| handle_lookup_error(error, handle))?;
     match &entry.object.payload {
         ObjectPayload::IoBufferBacking(backing) => Ok(backing.clone()),
         _ => Err(invalid_handle(handle)),
@@ -368,17 +358,8 @@ fn resolve_executor_domain(
     caller: &ProgramHandle,
     operation: ObjectOperation,
 ) -> Result<Arc<UserExecutorDomain>, u64> {
-    let entry = caller
-        .read()
-        .resolve_handle_entry(handle)
-        .ok_or_else(|| invalid_handle(handle))?;
-    if !entry.object.behavior().matches(entry.interface, operation) {
-        return Err(make_err(
-            ErrClass::Common,
-            CommonErr::AccessDenied as u16,
-            handle as u32,
-        ));
-    }
+    let entry = caller.read().resolve_handle_for(handle, operation)
+        .map_err(|error| handle_lookup_error(error, handle))?;
     let domain = match &entry.object.payload {
         ObjectPayload::ExecutorDomain(domain) => domain.clone(),
         _ => {
@@ -405,9 +386,7 @@ fn publish_io_buffer_backing(
         return make_err(ErrClass::Memory, MemErr::AllocFailed as u16, 0);
     }
     let name = guid_to_string(&generate_guid());
-    let object = Object::with_name(
-        ObjectTag::IoBufferBacking,
-        name.clone(),
+    let object = Object::with_name(name.clone(),
         ObjectPayload::IoBufferBacking(backing),
     );
     if OBJECT_MANAGER
@@ -470,27 +449,6 @@ fn copy_user_string(addr: u64, len: usize) -> Result<String, u64> {
         .map_err(|_| make_err(ErrClass::File, FileErr::PathInvalid as u16, 0))
 }
 
-fn open_flags_from_bits(bits: u32) -> Vec<OpenFlags> {
-    let mut out = Vec::new();
-    let flags = [
-        OpenFlags::ReadOnly,
-        OpenFlags::WriteOnly,
-        OpenFlags::ReadWrite,
-        OpenFlags::Create,
-        OpenFlags::CreateNew,
-        OpenFlags::Open,
-        OpenFlags::WriteThrough,
-    ];
-
-    for flag in flags {
-        if bits & flag as u32 != 0 {
-            out.push(flag);
-        }
-    }
-
-    out
-}
-
 fn validate_user_buffer(addr: u64, len: usize) -> Result<(), u64> {
     if len == 0 {
         return Ok(());
@@ -540,19 +498,8 @@ fn build_file_io_op(
     let length = usize::try_from(op.length)
         .map_err(|_| make_err(ErrClass::Common, CommonErr::InvalidPtr as u16, 0))?;
     let (file, backing) = {
-        let backing_entry = handles
-            .resolve_entry(op.buffer)
-            .ok_or_else(|| invalid_handle(op.buffer))?;
-        if !backing_entry.object.behavior().matches(
-            backing_entry.interface,
-            ObjectOperation::Submit,
-        ) {
-            return Err(make_err(
-                ErrClass::Common,
-                CommonErr::AccessDenied as u16,
-                op.buffer as u32,
-            ));
-        }
+        let backing_entry = handles.resolve_for(op.buffer, ObjectOperation::Submit)
+            .map_err(|error| handle_lookup_error(error, op.buffer))?;
         let backing = match &backing_entry.object.payload {
             ObjectPayload::IoBufferBacking(backing) => backing.clone(),
             _ => return Err(invalid_handle(op.buffer)),
@@ -610,8 +557,8 @@ fn build_kernel_io_op(
             Ok(KernelIoOp::FileOpen {
                 owner_pid: caller_pid,
                 owner: caller.clone(),
-                path: resolve_with_working_dir(caller, &path),
-                flags: open_flags_from_bits(op.flags),
+                path: resolve_with_working_dir(caller, &path)?,
+                flags: OpenFlagsMask::from_bits(op.flags),
                 user_token: op.user_token,
             })
         }
@@ -629,10 +576,10 @@ fn build_kernel_io_op(
             let search_dirs = dirs
                 .iter()
                 .map(|dir| resolve_with_working_dir(caller, dir))
-                .collect();
+                .collect::<Result<_, _>>()?;
             Ok(KernelIoOp::ModuleLoad {
                 owner: caller.clone(),
-                path: resolve_with_working_dir(caller, &path),
+                path: resolve_with_working_dir(caller, &path)?,
                 search_dirs,
                 user_token: op.user_token,
             })
@@ -656,7 +603,7 @@ fn build_kernel_io_op(
             }
 
             Ok(KernelIoOp::FileDeletePath {
-                path: resolve_with_working_dir(caller, &path),
+                path: resolve_with_working_dir(caller, &path)?,
                 user_token: op.user_token,
             })
         }
@@ -668,7 +615,7 @@ fn build_kernel_io_op(
 
             Ok(KernelIoOp::ListDir {
                 owner: caller.clone(),
-                path: resolve_with_working_dir(caller, &path),
+                path: resolve_with_working_dir(caller, &path)?,
                 user_token: op.user_token,
             })
         }
@@ -680,7 +627,7 @@ fn build_kernel_io_op(
 
             Ok(KernelIoOp::ChangeDirectory {
                 owner: caller.clone(),
-                path: resolve_with_working_dir(caller, &path),
+                path: resolve_with_working_dir(caller, &path)?,
                 user_token: op.user_token,
             })
         }
@@ -698,27 +645,8 @@ fn build_kernel_io_op(
             })
         }
         IoOpcode::ObjectDestroy => {
-            let entry = caller
-                .read()
-                .resolve_handle_entry(op.target_handle)
-                .ok_or_else(|| {
-                    make_err(
-                        ErrClass::Common,
-                        CommonErr::InvalidHandle as u16,
-                        op.target_handle as u32,
-                    )
-                })?;
-            if !entry
-                .object
-                .behavior()
-                .matches(entry.interface, ObjectOperation::Destroy)
-            {
-                return Err(make_err(
-                    ErrClass::Common,
-                    CommonErr::AccessDenied as u16,
-                    op.target_handle as u32,
-                ));
-            }
+            let entry = caller.read().resolve_handle_for(op.target_handle, ObjectOperation::Destroy)
+                .map_err(|error| handle_lookup_error(error, op.target_handle))?;
             Ok(KernelIoOp::ObjectDestroy {
                 object: entry.object,
                 user_token: op.user_token,
@@ -738,27 +666,11 @@ fn build_kernel_io_op(
             let buffer = backing
                 .create_to_device(op.extra0 as usize, length)
                 .map_err(map_io_buffer_error)?;
-            let entry = caller
-                .read()
-                .resolve_handle_entry(op.target_handle)
-                .ok_or_else(|| {
-                    make_err(
-                        ErrClass::Message,
-                        MsgErr::TargetHandleInvalid as u16,
-                        op.target_handle as u32,
-                    )
+            let entry = caller.read().resolve_handle_for(op.target_handle, ObjectOperation::Message)
+                .map_err(|error| match error {
+                    HandleLookupError::Invalid => make_err(ErrClass::Message, MsgErr::TargetHandleInvalid as u16, op.target_handle as u32),
+                    error => handle_lookup_error(error, op.target_handle),
                 })?;
-            if !entry
-                .object
-                .behavior()
-                .matches(entry.interface, ObjectOperation::Message)
-            {
-                return Err(make_err(
-                    ErrClass::Common,
-                    CommonErr::AccessDenied as u16,
-                    op.target_handle as u32,
-                ));
-            }
             let target = match &entry.object.payload {
                 ObjectPayload::Program(program) => program.clone(),
                 _ => {
@@ -834,22 +746,9 @@ pub(crate) fn sys_print(ptr: *const u8) -> u64 {
     }
 }
 pub(crate) fn sys_destroy_task(task_handle: UserHandle) -> u64 {
-    let caller_pid = scheduler()
-        .get_current_task(current_cpu_id())
-        .unwrap()
-        .inner
-        .read()
-        .parent_pid;
-
-    let caller = match PROGRAM_MANAGER.get(caller_pid) {
-        Some(program) => program,
-        None => {
-            return make_err(
-                ErrClass::Program,
-                ProgErr::NotFound as u16,
-                caller_pid as u32,
-            );
-        }
+    let (caller_pid, caller) = match current_process() {
+        Ok(current) => current,
+        Err(error) => return error,
     };
 
     let obj = match caller.read().resolve_handle(task_handle) {
@@ -946,9 +845,7 @@ pub(crate) fn sys_executor_domain_create(
         },
     });
     let user_domain = UserExecutorDomain::new(caller_pid, domain);
-    let object = Object::new(
-        ObjectTag::ExecutorDomain,
-        ObjectPayload::ExecutorDomain(user_domain),
+    let object = Object::new(ObjectPayload::ExecutorDomain(user_domain),
     );
     caller.read().create_user_handle_for_object(object)
 }
@@ -1018,32 +915,15 @@ pub(crate) fn sys_object_query(
         Ok(current) => current,
         Err(err) => return err,
     };
-    let entry = match caller.read().resolve_handle_entry(handle) {
-        Some(entry) => entry,
-        None => {
-            return make_err(
-                ErrClass::Common,
-                CommonErr::InvalidHandle as u16,
-                handle as u32,
-            );
-        }
+    let entry = match caller.read().resolve_handle_for(handle, ObjectOperation::Observe) {
+        Ok(entry) => entry,
+        Err(error) => return handle_lookup_error(error, handle),
     };
-    if !entry
-        .object
-        .behavior()
-        .matches(entry.interface, ObjectOperation::Observe)
-    {
-        return make_err(
-            ErrClass::Common,
-            CommonErr::AccessDenied as u16,
-            handle as u32,
-        );
-    }
 
     let mut query = ObjectQueryBuffer::new();
     let result = if information_class == ObjectInformationClass::Basic as u32 {
         query.write(&UserObjectBasicInfo {
-            object_type: entry.object.tag as u32,
+            object_type: entry.object.tag() as u32,
             reserved: 0,
             granted_interfaces: entry.interface.bits(),
             supported_interfaces: entry.object.behavior().supported_interfaces().bits(),
@@ -1121,9 +1001,7 @@ pub(crate) fn sys_completion_queue_create(
     }
 
     let name = guid_to_string(&generate_guid());
-    let object = Object::with_name(
-        ObjectTag::CompletionQueue,
-        name.clone(),
+    let object = Object::with_name(name.clone(),
         ObjectPayload::CompletionQueue(queue),
     );
     if OBJECT_MANAGER
@@ -1335,10 +1213,7 @@ pub(crate) fn sys_get_thread() -> UserHandle {
     let task = scheduler()
         .get_current_task(current_cpu_id())
         .unwrap();
-    let caller_pid = task.inner.read().parent_pid;
-    let Some(caller) = PROGRAM_MANAGER.get(caller_pid) else {
-        return 0;
-    };
+    let Ok((caller_pid, caller)) = current_process() else { return 0 };
     let obj = ensure_thread_object(caller_pid, &task);
     caller.read().create_user_handle_for_object(obj)
 }
@@ -1352,21 +1227,9 @@ pub(crate) fn sys_mq_request(target: UserHandle, message_ptr: *const UserMessage
     };
     msg.delivery = None;
 
-    let sender_pid = scheduler()
-        .get_current_task(current_cpu_id())
-        .unwrap()
-        .inner
-        .read()
-        .parent_pid;
-    let sender_prog = match PROGRAM_MANAGER.get(sender_pid) {
-        Some(p) => p,
-        None => {
-            return make_err(
-                ErrClass::Program,
-                ProgErr::NotFound as u16,
-                sender_pid as u32,
-            );
-        }
+    let (sender_pid, sender_prog) = match current_process() {
+        Ok(current) => current,
+        Err(error) => return error,
     };
     let tgt = match sender_prog.read().resolve_handle(target) {
         Some(o) => o,
@@ -1400,21 +1263,9 @@ pub(crate) fn sys_rule_add(rule_ptr: *const UserRoutingRule) -> u64 {
         return make_err(ErrClass::Route, RouteErr::InvalidPtr as u16, 1);
     };
 
-    let caller_pid = scheduler()
-        .get_current_task(current_cpu_id())
-        .unwrap()
-        .inner
-        .read()
-        .parent_pid;
-    let caller = match PROGRAM_MANAGER.get(caller_pid) {
-        Some(p) => p,
-        None => {
-            return make_err(
-                ErrClass::Program,
-                ProgErr::NotFound as u16,
-                caller_pid as u32,
-            );
-        }
+    let (_, caller) = match current_process() {
+        Ok(current) => current,
+        Err(error) => return error,
     };
 
     let action = match rule_u.action_type {
@@ -1492,21 +1343,9 @@ pub(crate) fn sys_rule_clear(rule_ptr: *const UserRoutingRule) -> u64 {
         return make_err(ErrClass::Route, RouteErr::InvalidPtr as u16, 1);
     };
 
-    let caller_pid = scheduler()
-        .get_current_task(current_cpu_id())
-        .unwrap()
-        .inner
-        .read()
-        .parent_pid;
-    let caller = match PROGRAM_MANAGER.get(caller_pid) {
-        Some(p) => p,
-        None => {
-            return make_err(
-                ErrClass::Program,
-                ProgErr::NotFound as u16,
-                caller_pid as u32,
-            );
-        }
+    let (_, caller) = match current_process() {
+        Ok(current) => current,
+        Err(error) => return error,
     };
 
     caller.write().clear_routing_rule(
@@ -1521,40 +1360,28 @@ pub(crate) fn sys_rule_clear(rule_ptr: *const UserRoutingRule) -> u64 {
 }
 
 pub(crate) fn sys_get_default_mq_handle() -> UserHandle {
-    let caller_pid = scheduler()
-        .get_current_task(current_cpu_id())
-        .unwrap()
-        .inner
-        .read()
-        .parent_pid;
-    let prog = match PROGRAM_MANAGER.get(caller_pid) {
-        Some(p) => p,
-        None => return 0,
+    let (caller_pid, prog) = match current_process() {
+        Ok(current) => current,
+        Err(_) => return 0,
     };
     let (obj, _q) = ensure_default_queue_object(caller_pid, &prog);
     prog.read().create_user_handle_for_object(obj)
 }
 
 pub(crate) fn sys_create_mq() -> UserHandle {
-    let caller_pid = scheduler()
-        .get_current_task(current_cpu_id())
-        .unwrap()
-        .inner
-        .read()
-        .parent_pid;
-    let prog = match PROGRAM_MANAGER.get(caller_pid) {
-        Some(p) => p,
-        None => return 0,
+    let (caller_pid, prog) = match current_process() {
+        Ok(current) => current,
+        Err(_) => return 0,
     };
 
     let dir = alloc::format!("\\Process\\{}\\Resources\\Queues", caller_pid);
-    if OBJECT_MANAGER.mkdirp(dir.clone()).is_err() {
+    if OBJECT_MANAGER.mkdir_p(dir.clone()).is_err() {
         return 0;
     }
 
     let name = guid_to_string(&generate_guid());
     let qh: TaskQueueRef = Arc::new(MessageQueue::new());
-    let obj = Object::with_name(ObjectTag::Queue, name.clone(), ObjectPayload::Queue(qh));
+    let obj = Object::with_name(name.clone(), ObjectPayload::Queue(qh));
     if OBJECT_MANAGER.link(alloc::format!("{}\\{}", dir, name), &obj).is_err() {
         return 0;
     }
@@ -1562,21 +1389,9 @@ pub(crate) fn sys_create_mq() -> UserHandle {
 }
 
 pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> u64 {
-    let caller_pid = scheduler()
-        .get_current_task(current_cpu_id())
-        .unwrap()
-        .inner
-        .read()
-        .parent_pid;
-    let caller = match PROGRAM_MANAGER.get(caller_pid) {
-        Some(p) => p,
-        None => {
-            return make_err(
-                ErrClass::Program,
-                ProgErr::NotFound as u16,
-                caller_pid as u32,
-            );
-        }
+    let (_, caller) = match current_process() {
+        Ok(current) => current,
+        Err(error) => return error,
     };
 
     let target_arc = if target_prog == 0 {
@@ -1676,7 +1491,7 @@ pub(crate) fn sys_object_acquire(
             expected_tag,
         );
     };
-    if object.tag != tag || !object.is_alive() {
+    if object.tag() != tag || !object.is_alive() {
         return make_err(
             ErrClass::Common,
             CommonErr::InvalidHandle as u16,
@@ -1685,12 +1500,12 @@ pub(crate) fn sys_object_acquire(
     }
     if normalized.starts_with("\\process\\") {
         let owner_prefix = alloc::format!("\\process\\{}\\", caller_pid);
-        if !normalized.starts_with(&owner_prefix) && object.tag != ObjectTag::Program {
+        if !normalized.starts_with(&owner_prefix) && object.tag() != ObjectTag::Program {
             return make_err(ErrClass::Common, CommonErr::AccessDenied as u16, 0);
         }
     }
 
-    let requested = InterfaceMask::from_raw(tag, interface_bits);
+    let requested = InterfaceMask::new(tag, interface_bits);
     if interface_bits == 0 || !available.contains(requested) {
         return make_err(ErrClass::Common, CommonErr::AccessDenied as u16, 0);
     }
@@ -1732,7 +1547,7 @@ pub(crate) fn sys_object_duplicate(handle: UserHandle, interface_bits: u64) -> U
         Err(err) => return err,
     };
     let tag = match caller.read().resolve_handle(handle) {
-        Some(object) => object.tag,
+        Some(object) => object.tag(),
         None => {
             return make_err(
                 ErrClass::Common,
@@ -1743,7 +1558,7 @@ pub(crate) fn sys_object_duplicate(handle: UserHandle, interface_bits: u64) -> U
     };
     let duplicated = caller
         .read()
-        .duplicate_user_handle(handle, InterfaceMask::from_raw(tag, interface_bits));
+        .duplicate_user_handle(handle, InterfaceMask::new(tag, interface_bits));
     if duplicated == 0 {
         make_err(
             ErrClass::Common,
@@ -1788,7 +1603,7 @@ pub(crate) fn sys_symlink_create(
             );
         }
     };
-    let exposed = InterfaceMask::from_raw(entry.object.tag, exposed_bits);
+    let exposed = InterfaceMask::new(entry.object.tag(), exposed_bits);
     if exposed_bits == 0 || !entry.interface.contains(exposed) {
         return make_err(ErrClass::Common, CommonErr::AccessDenied as u16, 0);
     }
@@ -1800,7 +1615,7 @@ pub(crate) fn sys_symlink_create(
     };
     caller.read().create_user_handle_with_interface(
         control,
-        InterfaceMask::from_raw(
+        InterfaceMask::new(
             ObjectTag::Symlink,
             DESTROY_BIT,
         ),
@@ -1822,11 +1637,11 @@ pub(crate) fn sys_symlink_withdraw(control_handle: UserHandle) -> u64 {
             );
         }
     };
-    let required = InterfaceMask::from_raw(
+    let required = InterfaceMask::new(
         ObjectTag::Symlink,
         DESTROY_BIT,
     );
-    if entry.object.tag != ObjectTag::Symlink || !entry.interface.contains(required) {
+    if entry.object.tag() != ObjectTag::Symlink || !entry.interface.contains(required) {
         return make_err(ErrClass::Common, CommonErr::AccessDenied as u16, 0);
     }
     match OBJECT_MANAGER.unlink_object(&entry.object) {
@@ -1846,20 +1661,11 @@ pub(crate) fn sys_message_complete(delivery_handle: UserHandle, status: u64, res
     };
     let delivery = {
         let program = caller.read();
-        let Some(entry) = program.resolve_handle_entry(delivery_handle) else {
-            return make_err(
-                ErrClass::Common,
-                CommonErr::InvalidHandle as u16,
-                delivery_handle as u32,
-            );
+        let entry = match program.resolve_handle_for(delivery_handle, ObjectOperation::Configure) {
+            Ok(entry) => entry,
+            Err(HandleLookupError::Invalid) => return invalid_handle(delivery_handle),
+            Err(HandleLookupError::AccessDenied) => return make_err(ErrClass::Common, CommonErr::AccessDenied as u16, 0),
         };
-        if !entry
-            .object
-            .behavior()
-            .matches(entry.interface, ObjectOperation::Configure)
-        {
-            return make_err(ErrClass::Common, CommonErr::AccessDenied as u16, 0);
-        }
         let Some(delivery) = entry.object.downcast_arc::<MessageDelivery>() else {
             return make_err(ErrClass::Message, MsgErr::UnsupportedTargetType as u16, 0);
         };

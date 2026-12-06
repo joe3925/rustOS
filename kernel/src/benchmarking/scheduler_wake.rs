@@ -1,3 +1,18 @@
+use super::boot_state::current_repetition;
+use super::task_batch::yield_once;
+use super::{bench_case_end, bench_case_start, bench_measure};
+use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
+use crate::memory::paging::stack::StackSize;
+use crate::platform::{
+    MAX_CPUS, current_cpu_id, cycle_counter_frequency_hz, enable_interrupts, ordered_cycle_counter,
+    processor_count, send_ipi,
+};
+use crate::scheduling::runtime::KernelExecutorPlatform;
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::state::SchedState;
+use crate::scheduling::task::{Task, TaskHandle};
+use crate::structs::per_cpu::percpu_by_id;
+use crate::structs::stopwatch::Stopwatch;
 use alloc::format;
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -7,31 +22,16 @@ use core::hint::spin_loop;
 use core::pin::pin;
 use core::ptr::{from_ref, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
-use crate::memory::paging::stack::StackSize;
-use crate::platform::{
-    MAX_CPUS, current_cpu_id, cycle_counter_frequency_hz, enable_interrupts, ordered_cycle_counter,
-    processor_count, send_ipi,
-};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::state::SchedState;
-use crate::scheduling::task::{Task, TaskHandle};
-use crate::structs::per_cpu::percpu_by_id;
-use crate::structs::stopwatch::Stopwatch;
-use kernel_executor::runtime::runtime::{TaskOutcome, spawn};
+use kernel_executor::runtime::{TaskOutcome, spawn};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
 };
 use kernel_types::irq::{
-    IrqBorrowedHandle, IrqFrame, IrqHandler, IrqMeta, MSI_KIND_MSI, MsiBindingRequest, MsiRequest,
+    IrqFrame, IrqHandleRef, IrqHandler, IrqMeta, MSI_KIND_MSI, MsiBindingRequest, MsiRequest,
     MsiRequester, MsiTarget,
 };
 use spin::Once;
-use super::{bench_case_end, bench_case_start, bench_measure};
-use super::boot_state::current_repetition;
-use super::task_batch::yield_once;
 
 const WARMUP: usize = 32;
 const SAMPLES: usize = 256;
@@ -80,7 +80,7 @@ extern "C" fn interrupt(
     _: u32,
     cpu: u32,
     _: &mut IrqFrame,
-    handle: IrqBorrowedHandle,
+    handle: IrqHandleRef<'_>,
     context: usize,
 ) -> bool {
     let started = ordered_cycle_counter();
@@ -101,7 +101,7 @@ extern "C" fn interrupt(
     let signaled = ordered_cycle_counter();
     if sample.mode != 0 {
         ACTIVE_SIGNAL[cpu as usize].store(from_ref(sample).cast_mut(), Ordering::Relaxed);
-        unsafe { &*handle }.signal_one(IrqMeta::with_tag(index as u64));
+        handle.signal_one(IrqMeta::with_tag(index as u64));
         ACTIVE_SIGNAL[cpu as usize].store(null_mut(), Ordering::Relaxed);
     }
     if sample.mode == 6 {

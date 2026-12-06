@@ -109,37 +109,40 @@ impl<A: BootArchInfo> BootInfo<A> {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct BootByteSlice {
-    ptr: *const u8,
+pub struct BootSlice<T> {
+    ptr: *const T,
     len: usize,
 }
 
-unsafe impl Sync for BootByteSlice {}
+unsafe impl<T: Sync> Sync for BootSlice<T> {}
 
-impl BootByteSlice {
-    pub const fn from_static(bytes: &'static [u8]) -> Self {
-        Self {
-            ptr: bytes.as_ptr(),
-            len: bytes.len(),
-        }
+impl<T> BootSlice<T> {
+    pub const fn empty() -> Self { Self { ptr: null(), len: 0 } }
+
+    pub const fn from_static(values: &'static [T]) -> Self {
+        Self { ptr: values.as_ptr(), len: values.len() }
     }
 
-    pub const fn as_ptr(&self) -> *const u8 {
-        self.ptr
+    pub const unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
+        Self { ptr, len }
     }
 
-    pub const fn len(&self) -> usize {
-        self.len
-    }
+    pub const fn as_ptr(&self) -> *const T { self.ptr }
+    pub const fn len(&self) -> usize { self.len }
+    pub const fn is_empty(&self) -> bool { self.len == 0 }
 
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub unsafe fn as_slice<'a>(&self) -> &'a [u8] {
+    pub fn as_slice(&self) -> &[T] {
+        if self.len == 0 { return &[]; }
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 }
+
+impl<T> Deref for BootSlice<T> {
+    type Target = [T];
+    fn deref(&self) -> &Self::Target { self.as_slice() }
+}
+
+pub type BootByteSlice = BootSlice<u8>;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -163,46 +166,7 @@ impl BootPackage {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct BootPackages {
-    ptr: *const BootPackage,
-    len: usize,
-}
-
-impl BootPackages {
-    pub const fn empty() -> Self {
-        Self {
-            ptr: null(),
-            len: 0,
-        }
-    }
-
-    pub const fn from_static(packages: &'static [BootPackage]) -> Self {
-        Self {
-            ptr: packages.as_ptr(),
-            len: packages.len(),
-        }
-    }
-
-    pub const fn as_ptr(&self) -> *const BootPackage {
-        self.ptr
-    }
-
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    pub unsafe fn as_slice<'a>(&self) -> &'a [BootPackage] {
-        if self.len == 0 {
-            return &[];
-        }
-        unsafe { slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
+pub type BootPackages = BootSlice<BootPackage>;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -488,45 +452,7 @@ impl KernelSymbol {
     }
 }
 
-#[derive(Debug)]
-#[repr(C)]
-pub struct KernelSymbols {
-    ptr: *const KernelSymbol,
-    len: usize,
-}
-
-impl KernelSymbols {
-    pub const unsafe fn from_raw_parts(ptr: *const KernelSymbol, len: usize) -> Self {
-        Self { ptr, len }
-    }
-
-    pub const fn as_ptr(&self) -> *const KernelSymbol {
-        self.ptr
-    }
-
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_slice(&self) -> &[KernelSymbol] {
-        if self.len == 0 {
-            return &[];
-        }
-        unsafe { slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Deref for KernelSymbols {
-    type Target = [KernelSymbol];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
+pub type KernelSymbols = BootSlice<KernelSymbol>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
@@ -535,45 +461,7 @@ pub struct KernelTextSection {
     pub size: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub struct KernelSections {
-    ptr: *const KernelSection,
-    len: usize,
-}
-
-impl KernelSections {
-    pub const unsafe fn from_raw_parts(ptr: *const KernelSection, len: usize) -> Self {
-        Self { ptr, len }
-    }
-
-    pub const fn as_ptr(&self) -> *const KernelSection {
-        self.ptr
-    }
-
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn as_slice(&self) -> &[KernelSection] {
-        if self.len == 0 {
-            return &[];
-        }
-        unsafe { slice::from_raw_parts(self.ptr, self.len) }
-    }
-}
-
-impl Deref for KernelSections {
-    type Target = [KernelSection];
-
-    fn deref(&self) -> &Self::Target {
-        self.as_slice()
-    }
-}
+pub type KernelSections = BootSlice<KernelSection>;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]

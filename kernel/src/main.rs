@@ -1,14 +1,9 @@
 #![no_std]
 #![no_main]
-#![allow(unused_parens)]
-#![allow(dead_code)]
-#![allow(unused_variables)]
 #![feature(custom_test_frameworks)]
 #![feature(allocator_api)]
 #![feature(core_intrinsics)]
 #![test_runner(crate::test_runner)]
-#![allow(static_mut_refs)]
-#![allow(improper_ctypes_definitions)]
 #![feature(const_trait_impl)]
 #![feature(const_option_ops)]
 #![feature(adt_const_params)]
@@ -57,6 +52,8 @@ mod structs;
 mod sync_platform;
 mod syscalls;
 mod util;
+#[cfg(feature = "kernel-self-tests")]
+mod self_checks;
 
 pub type ActiveBootInfo = BootInfo<<ActivePlatform as Platform>::BootArchInfo>;
 

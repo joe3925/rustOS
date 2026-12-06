@@ -8,9 +8,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::println;
 use crate::file_system::file::File;
 use crate::platform::{current_cpu_id, cycle_counter};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::structs::stopwatch::Stopwatch;
-use kernel_executor::runtime::runtime::spawn;
+use kernel_executor::runtime::spawn;
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
@@ -236,7 +236,7 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<'
             return BenchSuiteStatus::Failed;
         }
         let setup: Result<Vec<WorkerInput>, String> = async {
-            File::make_dir(&Path::from_string("C:\\bench\\multi-file")).await
+            File::make_dir(&Path::from_string("C:\\bench\\multi-file").expect("valid built-in path")).await
                 .map_err(|error| format!("directory: {error:?}"))?;
             let mut buffer = vec![0xa5; BUFFER_BYTES];
             let backing = IoBufferBacking::new(
@@ -248,7 +248,7 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<'
                 let mut files = Vec::with_capacity(FILES_PER_WORKER);
                 for local_file in 0..FILES_PER_WORKER {
                     let file_id = worker * FILES_PER_WORKER + local_file + 1;
-                    let path = Path::from_string(&format!("C:\\bench\\multi-file\\file-{file_id}.bin"));
+                    let path = Path::from_string(&format!("C:\\bench\\multi-file\\file-{file_id}.bin")).map_err(|error| format!("file path: {error:?}"))?;
                     let mut file = File::open(&path, &[OpenFlags::Create, OpenFlags::ReadWrite]).await
                         .map_err(|error| format!("open {file_id}: {error:?}"))?;
                     if file.size != FILE_BYTES as u64 {

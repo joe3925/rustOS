@@ -1,27 +1,27 @@
-use alloc::{format, vec};
+use super::boot_state::current_repetition;
+use super::task_batch::yield_once;
+use super::{bench_case_end, bench_case_start, bench_measure};
+use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
+use crate::platform::{current_cpu_id, ordered_cycle_counter, processor_count, send_ipi};
+use crate::scheduling::runtime::KernelExecutorPlatform;
+use crate::structs::per_cpu::percpu_by_id;
+use crate::structs::stopwatch::Stopwatch;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use alloc::{format, vec};
 use core::future::{Future, poll_fn};
 use core::pin::pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
-use crate::platform::{current_cpu_id, ordered_cycle_counter, processor_count, send_ipi};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use crate::structs::per_cpu::percpu_by_id;
-use crate::structs::stopwatch::Stopwatch;
-use kernel_executor::runtime::runtime::{TaskOutcome, spawn};
+use kernel_executor::runtime::{TaskOutcome, spawn};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
 };
 use kernel_types::irq::{
-    IrqBorrowedHandle, IrqFrame, IrqHandler, IrqMeta, MSI_KIND_MSI, MsiBindingRequest, MsiRequest,
+    IrqFrame, IrqHandleRef, IrqHandler, IrqMeta, MSI_KIND_MSI, MsiBindingRequest, MsiRequest,
     MsiRequester, MsiTarget,
 };
-use super::{bench_case_end, bench_case_start, bench_measure};
-use super::boot_state::current_repetition;
-use super::task_batch::yield_once;
 
 const WARMUP: usize = 128;
 const SAMPLES: usize = 1_024;
@@ -48,7 +48,7 @@ extern "C" fn interrupt(
     _: u32,
     cpu: u32,
     _: &mut IrqFrame,
-    handle: IrqBorrowedHandle,
+    handle: IrqHandleRef<'_>,
     ctx: usize,
 ) -> bool {
     let started = ordered_cycle_counter();
@@ -57,9 +57,8 @@ extern "C" fn interrupt(
     let sample = &run.samples[index];
     sample.started.store(started, Ordering::Relaxed);
     sample.irq_cpu.store(cpu as usize, Ordering::Relaxed);
-    let inner = unsafe { &*handle };
     let signaled = ordered_cycle_counter();
-    inner.signal_one(IrqMeta::with_tag(index as u64));
+    handle.signal_one(IrqMeta::with_tag(index as u64));
     let finished = ordered_cycle_counter();
     sample.signaled.store(signaled, Ordering::Relaxed);
     sample.finished.store(finished, Ordering::Release);
@@ -116,29 +115,25 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 for _ in 0..waiters {
                     let run = run.clone();
                     let irq = binding.handle;
-                    joins.push(spawn::<KernelExecutorPlatform, _, _>(
-                        async move {
-                            let mut future = pin!(irq_wait_future(&irq));
-                            let mut registered = false;
-                            let result = poll_fn(|cx| {
-                                let result = future.as_mut().poll(cx);
-                                if result.is_pending() && !registered {
-                                    registered = true;
-                                    run.ready.fetch_add(1, Ordering::Release);
-                                }
-                                result
-                            })
-                            .await;
-                            let resumed = ordered_cycle_counter();
-                            assert!(registered && result.is_ok() && result.count == 1);
-                            assert!((base..base + waiters).contains(&(result.meta.tag as usize)));
-                            let sample = &run.samples[result.meta.tag as usize];
-                            assert_eq!(sample.resumed.swap(resumed, Ordering::Relaxed), 0);
-                            sample
-                                .waiter_cpu
-                                .store(current_cpu_id(), Ordering::Relaxed);
-                        },
-                    ));
+                    joins.push(spawn::<KernelExecutorPlatform, _, _>(async move {
+                        let mut future = pin!(irq_wait_future(&irq));
+                        let mut registered = false;
+                        let result = poll_fn(|cx| {
+                            let result = future.as_mut().poll(cx);
+                            if result.is_pending() && !registered {
+                                registered = true;
+                                run.ready.fetch_add(1, Ordering::Release);
+                            }
+                            result
+                        })
+                        .await;
+                        let resumed = ordered_cycle_counter();
+                        assert!(registered && result.is_ok() && result.count == 1);
+                        assert!((base..base + waiters).contains(&(result.meta.tag as usize)));
+                        let sample = &run.samples[result.meta.tag as usize];
+                        assert_eq!(sample.resumed.swap(resumed, Ordering::Relaxed), 0);
+                        sample.waiter_cpu.store(current_cpu_id(), Ordering::Relaxed);
+                    }));
                 }
                 while run.ready.load(Ordering::Acquire) != waiters {
                     yield_once().await;

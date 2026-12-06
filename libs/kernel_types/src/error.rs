@@ -65,6 +65,28 @@ pub enum FileErrorKind {
     FileTooLarge,
 }
 
+impl FileErrorKind {
+    pub const fn abi_code(self) -> u64 {
+        match self {
+            Self::AlreadyExists => 1,
+            Self::PathNotFound => 2,
+            Self::UnknownFailure => 3,
+            Self::NoBuffer => 4,
+            Self::BufferError(_) => 5,
+            Self::FilesystemError => 6,
+            Self::NotFat => 8,
+            Self::DriveNotFound => 9,
+            Self::IncompatibleFlags => 10,
+            Self::CorruptFilesystem => 11,
+            Self::InternalError => 12,
+            Self::BadPath => 13,
+            Self::AccessDenied => 14,
+            Self::NoSpace => 15,
+            Self::FileTooLarge => 16,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistryErrorKind {

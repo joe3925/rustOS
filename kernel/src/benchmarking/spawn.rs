@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::platform::ordered_cycle_counter;
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::structs::stopwatch::Stopwatch;
-use kernel_executor::runtime::runtime::{
+use kernel_executor::runtime::{
     TaskOutcome, spawn, spawn_blocking, spawn_blocking_many, spawn_detached,
 };
 use kernel_types::async_ffi::{AbiFuture, FutureExt};

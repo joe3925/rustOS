@@ -1,5 +1,5 @@
-use alloc::vec::Vec;
 use crate::println;
+use alloc::vec::Vec;
 use kernel_sys::{
     irq_handle_get_user_ctx, irq_handle_is_closed, irq_handle_set_user_ctx, irq_handle_unregister,
     irq_handle_wait_abi, kernel_interrupt_bind_msi, kernel_interrupt_bind_wired,
@@ -9,9 +9,9 @@ use kernel_types::async_ffi::AbiFuture;
 use kernel_types::irq::{IRQ_RESCUE_WAKEUP, PlatformCpuId};
 
 pub use kernel_types::irq::{
-    HardwareInterruptId, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqBorrowedHandle,
-    IrqHandle, IrqHandler, IrqHandlerDescriptor, IrqIsrFn, IrqMeta, IrqSoftFn, IrqTopFn, IrqWaitResult,
-    MsiBinding, MsiBindingRequest, MsiMessage, MsiRequest, MsiRequester, MsiTarget,
+    HardwareInterruptId, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqHandle,
+    IrqHandleRef, IrqHandler, IrqHandlerDescriptor, IrqIsrFn, IrqMeta, IrqSoftFn, IrqTopFn,
+    IrqWaitResult, MsiBinding, MsiBindingRequest, MsiMessage, MsiRequest, MsiRequester, MsiTarget,
 };
 
 pub trait IrqHandleExt {
@@ -31,73 +31,30 @@ impl IrqHandleExt for IrqHandle {
     #[inline]
     fn is_closed(&self) -> bool {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe { irq_handle_is_closed(self) }
+        unsafe {
+            irq_handle_is_closed(self)
+        }
     }
 
     #[inline]
     fn set_user_ctx(&self, v: usize) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe { irq_handle_set_user_ctx(self, v) };
+        unsafe {
+            irq_handle_set_user_ctx(self, v)
+        };
     }
 
     #[inline]
     fn user_ctx(&self) -> usize {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe { irq_handle_get_user_ctx(self) }
+        unsafe {
+            irq_handle_get_user_ctx(self)
+        }
     }
 
     #[inline]
     fn wait(&self, meta: IrqMeta) -> AbiFuture<'static, IrqWaitResult> {
         unsafe { irq_handle_wait_abi(self, meta) }
-    }
-}
-
-pub trait IrqBorrowedHandleExt {
-    unsafe fn signal_one(self, meta: IrqMeta);
-    unsafe fn signal_n(self, meta: IrqMeta, n: u32);
-    unsafe fn signal_all(self, meta: IrqMeta);
-    unsafe fn ensure_signal_exactly_one(self, meta: IrqMeta);
-}
-
-impl IrqBorrowedHandleExt for IrqBorrowedHandle {
-    #[inline]
-    unsafe fn signal_one(self, meta: IrqMeta) {
-        #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe {
-            if let Some(inner) = self.as_ref() {
-                inner.signal_one(meta);
-            }
-        }
-    }
-
-    #[inline]
-    unsafe fn signal_n(self, meta: IrqMeta, n: u32) {
-        #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe {
-            if let Some(inner) = self.as_ref() {
-                inner.signal_n(meta, n as usize);
-            }
-        }
-    }
-
-    #[inline]
-    unsafe fn signal_all(self, meta: IrqMeta) {
-        #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe {
-            if let Some(inner) = self.as_ref() {
-                inner.signal_all(meta);
-            }
-        }
-    }
-
-    #[inline]
-    unsafe fn ensure_signal_exactly_one(self, meta: IrqMeta) {
-        #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe {
-            if let Some(inner) = self.as_ref() {
-                inner.ensure_signal_exactly_one(meta);
-            }
-        }
     }
 }
 

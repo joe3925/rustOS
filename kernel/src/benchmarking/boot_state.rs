@@ -31,7 +31,7 @@ pub async fn current_repetition() -> usize {
         }
     }
     let Ok(file) = File::open(
-        &Path::from_string(STATE_PATH),
+        &Path::from_string(STATE_PATH).expect("valid built-in path"),
         &[OpenFlags::Open, OpenFlags::ReadOnly],
     )
     .await
@@ -50,14 +50,14 @@ pub async fn current_repetition() -> usize {
 }
 
 pub async fn persist_next_repetition(current: usize) -> bool {
-    if File::make_dir(&Path::from_string(STATE_DIRECTORY))
+    if File::make_dir(&Path::from_string(STATE_DIRECTORY).expect("valid built-in path"))
         .await
         .is_err()
     {
         return false;
     }
 
-    let path = Path::from_string(STATE_PATH);
+    let path = Path::from_string(STATE_PATH).expect("valid built-in path");
     let mut file = match File::open(&path, &[OpenFlags::Create, OpenFlags::WriteThrough]).await {
         Ok(file) => file,
         Err(_) => {

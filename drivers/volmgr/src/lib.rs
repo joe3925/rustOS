@@ -33,8 +33,8 @@ use kernel_api::kernel_types::protocol::volmgr::{VolumeProtocol, VolumeProtocolV
 use kernel_api::pnp::io::send_down_stack;
 use kernel_api::pnp::{
     DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, RegisterDmaBacking,
-    RemoveDevice, StartDevice, driver_set_evt_device_add, pnp,
-    pnp_create_child_devnode_and_pdo_with_init, pnp_get_device_target,
+    RemoveDevice, StartDevice, pnp,
+    create_child_with_init, get_device_target,
 };
 use kernel_api::request::{Flush, FlushDirty, FlushOwner, Read, Write};
 #[cfg(not(test))]
@@ -44,6 +44,8 @@ use kernel_sync::locks::AsyncMutex;
 use spin::Once;
 
 extern crate alloc;
+use core::num::NonZeroU32;
+use kernel_api::kernel_types::storage::{BIOS_BOOT, EFI_SYSTEM, PartitionGeometry};
 mod cache;
 mod cache_core;
 mod cache_traits;
@@ -514,17 +516,13 @@ struct VolPdoExt {
 
 #[inline]
 fn partition_len_bytes(pi: &PartitionInfo) -> Option<u64> {
-    let sector_sz = pi.disk.logical_block_size as u64;
-    let ent = pi.gpt_entry?;
-
-    if unlikely(sector_sz == 0) {
-        cold_path();
-        return None;
-    }
-
-    let sectors = ent.last_lba.checked_sub(ent.first_lba)?.checked_add(1)?;
-
-    sectors.checked_mul(sector_sz)
+    let entry = pi.gpt_entry?;
+    PartitionGeometry::from_lbas(
+        entry.first_lba,
+        entry.last_lba,
+        NonZeroU32::new(pi.disk.logical_block_size)?,
+    )
+    .map(PartitionGeometry::len_bytes)
 }
 
 #[inline]
@@ -560,7 +558,7 @@ fn cache_error(context: &str, err: CacheError<KernelError>) -> KernelError {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, vol_device_add);
+    driver.set_device_add(vol_device_add);
     Ok(())
 }
 
@@ -634,14 +632,6 @@ pub async fn vol_enumerate_devices<'a, 'b>(
     };
 
     let zero = [0u8; 16];
-    const EFI_SYSTEM: [u8; 16] = [
-        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
-        0x3B,
-    ];
-    const BIOS_BOOT: [u8; 16] = [
-        0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x4E, 0x65, 0x66, 0x64, 0x45, 0x46,
-        0x49,
-    ];
     const MICROSOFT_RESERVED: [u8; 16] = [
         0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15,
         0xAE,
@@ -674,7 +664,7 @@ pub async fn vol_enumerate_devices<'a, 'b>(
     init.ops.register::<DeviceFlushOp, VolPdoIo>();
     init.ops.register::<DeviceFlushDirtyOp, VolPdoIo>();
     init.ops.register::<DeviceFlushOwnerOp, VolPdoIo>();
-    let tgt = pnp_get_device_target(&parent_dn.instance_path).ok_or_else(|| {
+    let tgt = get_device_target(&parent_dn.instance_path).ok_or_else(|| {
         error(DriverErrorKind::NoSuchDevice).with_context(format!(
             "resolving the lower I/O target for volume parent {}",
             parent_dn.instance_path
@@ -697,7 +687,7 @@ pub async fn vol_enumerate_devices<'a, 'b>(
         cache: Arc::new(cache),
         len_bytes: vol_len,
     });
-    pnp_create_child_devnode_and_pdo_with_init(
+    create_child_with_init(
         &parent_dn,
         name,
         inst,

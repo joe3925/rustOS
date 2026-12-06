@@ -1,6 +1,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::str::FromStr;
 use crate::{
     EvtPnpInitComplete, EvtPnpQueryDeviceRelations, EvtPnpQueryId, EvtPnpQueryResources,
     EvtPnpRegisterDmaBacking, EvtPnpRemoveDevice, EvtPnpStartDevice, EvtPnpStopDevice,
@@ -316,19 +317,23 @@ pub enum BootType {
     Disabled = 2,
 }
 
-impl BootType {
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "boot" => Some(BootType::Boot),
-            "demand" => Some(BootType::Demand),
-            "disabled" => Some(BootType::Disabled),
-            _ => None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidBootType;
+
+impl FromStr for BootType {
+    type Err = InvalidBootType;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "boot" => Ok(Self::Boot),
+            "demand" => Ok(Self::Demand),
+            "disabled" => Ok(Self::Disabled),
+            _ => Err(InvalidBootType),
         }
     }
+}
 
-    pub fn as_u32(self) -> u32 {
-        self as u32
-    }
+impl BootType {
+    pub fn as_u32(self) -> u32 { self as u32 }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,13 +344,17 @@ pub enum DriverRole {
     Filter = 2,
 }
 
-impl DriverRole {
-    pub fn from_str(value: &str) -> Option<Self> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDriverRole;
+
+impl FromStr for DriverRole {
+    type Err = InvalidDriverRole;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "service" => Some(Self::Service),
-            "function" => Some(Self::Function),
-            "filter" => Some(Self::Filter),
-            _ => None,
+            "service" => Ok(Self::Service),
+            "function" => Ok(Self::Function),
+            "filter" => Ok(Self::Filter),
+            _ => Err(InvalidDriverRole),
         }
     }
 }

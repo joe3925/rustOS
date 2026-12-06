@@ -3,7 +3,7 @@ use crate::platform::current_percpu;
 use crate::scheduling::state::State;
 use crate::structs::per_cpu_vec::PerCpuVec;
 use crate::util::KERNEL_INITIALIZED;
-use kernel_types::irq::{IrqBorrowedHandle, IrqFrame};
+use kernel_types::irq::{IrqHandleRef, IrqFrame};
 use super::super::timer::APIC_TICKS_PER_NS;
 #[cfg(feature = "kernel-bench")]
 use core::hint::spin_loop;
@@ -37,7 +37,7 @@ pub(crate) extern "C" fn timer_interrupt(
     _: u32,
     _: u32,
     _: &mut IrqFrame,
-    _: IrqBorrowedHandle,
+    _: IrqHandleRef<'_>,
     _: usize,
 ) -> bool {
     if !KERNEL_INITIALIZED.load(Ordering::Relaxed) {

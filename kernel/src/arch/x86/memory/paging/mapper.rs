@@ -16,23 +16,24 @@ use x86_64_paging::paging::table::{
 use x86_64_paging::paging::translation::walk::WalkInputAddr;
 
 pub(super) type X86RootTable = RootTable<Amd64, LongMode4Level, Granule4KiB>;
+pub(super) const INPUT_ADDRESS_BITS: u8 = 48;
 
 
 pub(super) fn root_table(root: AddressSpaceRoot) -> Result<X86RootTable, PageMapError> {
-    let address = TableAddr::new(root.as_u64()).map_err(|_| PageMapError::TranslationFailed())?;
+    let address = TableAddr::new(root.as_u64()).map_err(|_| PageMapError::TranslationFailed)?;
     RootTableGeometry::<Amd64, Granule4KiB>::new(
         address,
-        48,
+        INPUT_ADDRESS_BITS,
         paging_properties().output_address_bits,
     )
         .map(|geometry| geometry.with_regime())
-        .map_err(|_| PageMapError::TranslationFailed())
+        .map_err(|_| PageMapError::TranslationFailed)
 }
 
 pub(super) fn input_address(
     address: VirtAddr,
 ) -> Result<WalkInputAddr, PageMapError> {
-    from_canonical(address.as_u64(), 48).map_err(|_| PageMapError::TranslationFailed())
+    from_canonical(address.as_u64(), INPUT_ADDRESS_BITS).map_err(|_| PageMapError::TranslationFailed)
 }
 
 pub(super) fn mapping_level(size: MappingSize) -> Result<Level, PageMapError> {
@@ -40,7 +41,7 @@ pub(super) fn mapping_level(size: MappingSize) -> Result<Level, PageMapError> {
         0x4000_0000 => Ok(Level::new(1)),
         0x20_0000 => Ok(Level::new(2)),
         0x1000 => Ok(Level::new(3)),
-        _ => Err(PageMapError::TranslationFailed()),
+        _ => Err(PageMapError::TranslationFailed),
     }
 }
 
@@ -69,7 +70,7 @@ unsafe impl TableAccess<Amd64, Granule4KiB> for X86TableAccess {
             location
                 .shape()
                 .alloc_layout()
-                .map_err(|_| PageMapError::TranslationFailed())?
+                .map_err(|_| PageMapError::TranslationFailed)?
                 .bytes(),
         )?;
         Ok(unsafe { TranslationTable::from_raw_parts(base, location.shape()) })
@@ -86,7 +87,7 @@ unsafe impl TableAccessMut<Amd64, Granule4KiB> for X86TableAccess {
             location
                 .shape()
                 .alloc_layout()
-                .map_err(|_| PageMapError::TranslationFailed())?
+                .map_err(|_| PageMapError::TranslationFailed)?
                 .bytes(),
         )?;
         Ok(unsafe { TranslationTableMut::from_raw_parts(base, location.shape()) })
@@ -97,15 +98,15 @@ fn table_pointer(physical_address: u64, size: u64) -> Result<NonNull<u64>, PageM
     let info = &boot_info().arch_info;
     let end = physical_address
         .checked_add(size)
-        .ok_or(PageMapError::TranslationFailed())?;
+        .ok_or(PageMapError::TranslationFailed)?;
     if end > info.physical_memory_len {
-        return Err(PageMapError::NoMemoryMap());
+        return Err(PageMapError::NoMemoryMap);
     }
     let address = info
         .physical_memory_offset
         .checked_add(physical_address)
-        .ok_or(PageMapError::TranslationFailed())?;
-    NonNull::new(address as *mut u64).ok_or(PageMapError::NoMemoryMap())
+        .ok_or(PageMapError::TranslationFailed)?;
+    NonNull::new(address as *mut u64).ok_or(PageMapError::NoMemoryMap)
 }
 
 pub(super) struct X86TableFrames<'a, A: PageTableFrameAllocator> {
@@ -121,17 +122,17 @@ unsafe impl<A: PageTableFrameAllocator> TableFrameProvider<Granule4KiB> for X86T
         layout: TableAllocLayout,
     ) -> Result<TableAddr<Granule4KiB>, Self::Error> {
         if layout.bytes() != Granule4KiB::SIZE || layout.align() != Granule4KiB::SIZE {
-            return Err(PageMapError::TranslationFailed());
+            return Err(PageMapError::TranslationFailed);
         }
         let address = self
             .allocator
             .allocate_page_table_frame()
-            .ok_or(PageMapError::NoMemory())?;
+            .ok_or(PageMapError::NoMemory)?;
         match TableAddr::new(address.as_u64()) {
             Ok(address) => Ok(address),
             Err(_) => {
                 self.allocator.free_page_table_frame(address);
-                Err(PageMapError::TranslationFailed())
+                Err(PageMapError::TranslationFailed)
             }
         }
     }

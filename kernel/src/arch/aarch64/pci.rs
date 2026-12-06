@@ -80,6 +80,82 @@ fn config_address(address: PciConfigAddress) -> Option<*mut u32> {
 }
 
 impl PciConfigPlatform for Aarch64Platform {
+    fn read_pci_config_u8(address: PciConfigAddress) -> Option<u8> {
+        let byte_offset = (address.offset & 3) as usize;
+        let address = PciConfigAddress {
+            offset: address.aligned_u32_offset(),
+            ..address
+        };
+        let pointer = config_address(address)?;
+        Some(unsafe {
+            pointer
+                .cast::<u8>()
+                .add(byte_offset)
+                .cast::<u8>()
+                .read_volatile()
+        })
+    }
+
+    fn write_pci_config_u8(address: PciConfigAddress, value: u8) -> bool {
+        let byte_offset = (address.offset & 3) as usize;
+        let address = PciConfigAddress {
+            offset: address.aligned_u32_offset(),
+            ..address
+        };
+        let Some(pointer) = config_address(address) else {
+            return false;
+        };
+        unsafe {
+            pointer
+                .cast::<u8>()
+                .add(byte_offset)
+                .cast::<u8>()
+                .write_volatile(value)
+        };
+        true
+    }
+
+    fn read_pci_config_u16(address: PciConfigAddress) -> Option<u16> {
+        if address.offset & 1 != 0 {
+            return None;
+        }
+        let byte_offset = (address.offset & 3) as usize;
+        let address = PciConfigAddress {
+            offset: address.aligned_u32_offset(),
+            ..address
+        };
+        let pointer = config_address(address)?;
+        Some(unsafe {
+            pointer
+                .cast::<u8>()
+                .add(byte_offset)
+                .cast::<u16>()
+                .read_volatile()
+        })
+    }
+
+    fn write_pci_config_u16(address: PciConfigAddress, value: u16) -> bool {
+        if address.offset & 1 != 0 {
+            return false;
+        }
+        let byte_offset = (address.offset & 3) as usize;
+        let address = PciConfigAddress {
+            offset: address.aligned_u32_offset(),
+            ..address
+        };
+        let Some(pointer) = config_address(address) else {
+            return false;
+        };
+        unsafe {
+            pointer
+                .cast::<u8>()
+                .add(byte_offset)
+                .cast::<u16>()
+                .write_volatile(value)
+        };
+        true
+    }
+
     fn read_pci_config_u32(address: PciConfigAddress) -> Option<u32> {
         Some(unsafe { config_address(address)?.read_volatile() })
     }

@@ -1,9 +1,9 @@
 use crate::{
-    DEFAULT_GDB_PORT, QemuOptions, SystemDisk, assert_exists, build_platform, find_firmware,
-    find_qemu, find_tool_in_augmented_path, load_artifact_manifest, qemu_args, system_disk,
+    BuildContext, DEFAULT_GDB_PORT, QemuOptions, SystemDisk, assert_exists, build_platform, find_firmware,
+    find_qemu, find_tool_in_augmented_path, qemu_args, system_disk,
 };
-use crate::config::{BuildPlan, LaunchPlan, load_host, load_launch, load_platform};
-use crate::pgo::{check_merge_tool, collect, default_output, enable_generation};
+use crate::config::{LaunchPlan, load_host, load_launch, load_platform};
+use crate::pgo::{self, check_merge_tool, collect, default_output, PgoMode};
 use fatfs::{FileSystem, FsOptions};
 use fscommon::StreamSlice;
 use gpt::GptConfig;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_value, to_vec_pretty};
 use std::{cmp, process};
 use std::collections::{BTreeMap, BTreeSet};
-use std::env::{set_var, var, var_os};
+use std::env::{var, var_os};
 use std::env::consts::{EXE_SUFFIX, OS};
 use std::fmt::Arguments;
 use std::fs::{
@@ -44,6 +44,7 @@ static ACTION_ANNOTATIONS: AtomicUsize = AtomicUsize::new(0);
 
 pub enum BenchCommand {
     Run(BenchOptions),
+    TrainAndBuild(BenchOptions),
     Compare(CompareOptions),
 }
 
@@ -86,11 +87,23 @@ where
 
 pub fn execute(root: &Path, command: BenchCommand) -> Result<(), String> {
     let annotations = match &command {
-        BenchCommand::Run(_) => true,
+        BenchCommand::Run(_) | BenchCommand::TrainAndBuild(_) => true,
         BenchCommand::Compare(options) => options.annotations,
     };
     let result = match command {
         BenchCommand::Run(options) => run(root, options),
+        BenchCommand::TrainAndBuild(mut options) => {
+            let plan = load_platform(root, &options.platform)?;
+            if options.boot_image.is_some() {
+                return Err("train-and-build must build its training image".into());
+            }
+            let directory = options.pgo_output.as_ref().map(|path| resolve(root, path))
+                .map(Ok).unwrap_or_else(|| default_output(root, &plan, options.release))?;
+            options.pgo_output = Some(directory.clone());
+            let (release, offline) = (options.release, options.offline);
+            run(root, options)?;
+            pgo::execute(root, &plan, release, offline, &[], Some(&directory)).map(|_| ())
+        },
         BenchCommand::Compare(options) => compare(root, options),
     };
     if annotations {
@@ -283,12 +296,6 @@ struct ProtocolEvent {
     payload: Value,
 }
 
-fn existing_image(root: &Path, platform: &BuildPlan, release: bool) -> Result<PathBuf, String> {
-    load_artifact_manifest(root, platform, release)
-        .map(|artifacts| artifacts.boot_image)
-        .map_err(|error| format!("{error}\nBuild a benchmark image explicitly with: cargo xtask build --platform {}{} --kernel-feature kernel-bench", platform.id, if release { " --release" } else { "" }))
-}
-
 fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     let mode = if options.correctness {
         "correctness"
@@ -326,31 +333,24 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         console_serial: false,
         gdb_port: DEFAULT_GDB_PORT,
         lldb_meta: false,
-        platform: Some(platform.id.clone()),
-        launch: Some(launch.id.clone()),
         host: options.host.clone(),
     })?;
 
     let boot_image = if let Some(path) = &options.boot_image {
         resolve(root, path)
-    } else if options.correctness {
-        unsafe {
-            set_var("RUSTOS_CORRECTNESS_SUITES", options.suites.join(","));
-            set_var("RUSTOS_CORRECTNESS_TAGS", options.tags.join(","));
-        }
-        build_platform(root, &platform, options.release, options.offline, &["kernel-correctness".to_string()])?;
-        load_artifact_manifest(root, &platform, options.release)?.boot_image
     } else {
-        if options.pgo {
-            enable_generation();
+        let prefix = if options.correctness { "RUSTOS_CORRECTNESS" } else { "RUSTOS_BENCH" };
+        let mut context = BuildContext {
+            pgo: if options.pgo { PgoMode::Generate } else { PgoMode::Disabled },
+            ..BuildContext::default()
+        };
+        context.kernel_environment.insert(format!("{prefix}_SUITES"), options.suites.join(","));
+        context.kernel_environment.insert(format!("{prefix}_TAGS"), options.tags.join(","));
+        if !options.correctness {
+            context.kernel_environment.insert("RUSTOS_BENCH_AUTORUN".into(), "1".into());
         }
-        unsafe {
-            set_var("RUSTOS_BENCH_SUITES", options.suites.join(","));
-            set_var("RUSTOS_BENCH_TAGS", options.tags.join(","));
-            set_var("RUSTOS_BENCH_AUTORUN", "1");
-        }
-        build_platform(root, &platform, options.release, options.offline, &["kernel-bench".to_string()])?;
-        existing_image(root, &platform, options.release)?
+        let feature = if options.correctness { "kernel-correctness" } else { "kernel-bench" };
+        build_platform(root, &platform, &context, options.release, options.offline, &[feature.to_string()])?.image
     };
     let qemu = find_qemu(&launch, &host)?;
     let firmware = find_firmware(&launch, &host, &qemu)?;
@@ -422,19 +422,11 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
                 bench_dir.join(format!("{cpus}cpu-repetition-{repetition}.serial.log"));
             let topology = run_topology(
                 root,
-                &platform,
-                &launch,
-                &qemu,
-                &firmware,
-                &boot_image,
-                &disk,
-                cpus,
-                repetition,
-                &options.suites,
-                &options.tags,
-                options.pgo,
-                options.boot_timeout,
-                options.timeout,
+                RunInputs { launch: &launch, qemu: &qemu,
+                    firmware: &firmware, boot_image: &boot_image, disk: &disk },
+                RunSelection { cpus, repetition, suite_names: &options.suites,
+                    tags: &options.tags, pgo: options.pgo },
+                RunLimits { boot_timeout: options.boot_timeout, timeout: options.timeout },
                 serial_log,
                 protocol_prefix,
             );
@@ -512,25 +504,38 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_topology(
-    root: &Path,
-    platform: &BuildPlan,
-    launch: &LaunchPlan,
-    qemu: &Path,
-    firmware: &Path,
-    boot_image: &Path,
-    disk: &SystemDisk,
+struct RunInputs<'a> {
+    launch: &'a LaunchPlan,
+    qemu: &'a Path,
+    firmware: &'a Path,
+    boot_image: &'a Path,
+    disk: &'a SystemDisk,
+}
+
+struct RunSelection<'a> {
     cpus: usize,
     repetition: usize,
-    suite_names: &[String],
-    tags: &[String],
+    suite_names: &'a [String],
+    tags: &'a [String],
     pgo: bool,
+}
+
+struct RunLimits {
     boot_timeout: Duration,
     timeout: Duration,
+}
+
+fn run_topology(
+    root: &Path,
+    inputs: RunInputs<'_>,
+    selection: RunSelection<'_>,
+    limits: RunLimits,
     serial_log: PathBuf,
     protocol_prefix: &str,
 ) -> Result<TopologyRun, String> {
+    let RunInputs { launch, qemu, firmware, boot_image, disk } = inputs;
+    let RunSelection { cpus, repetition, suite_names, tags, pgo } = selection;
+    let RunLimits { boot_timeout, timeout } = limits;
     let qemu_options = QemuOptions {
         release: true,
         debug: false,
@@ -539,8 +544,6 @@ fn run_topology(
         console_serial: false,
         gdb_port: DEFAULT_GDB_PORT,
         lldb_meta: false,
-        platform: Some(platform.id.clone()),
-        launch: Some(launch.id.clone()),
         host: None,
     };
     let mut args = qemu_args(root, launch, firmware, boot_image, disk, &qemu_options,
@@ -913,7 +916,6 @@ fn suite_boot_plan(run: &TopologyRun) -> Result<Vec<(String, usize)>, String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 #[derive(Default)]
 struct RunCapture {
     events: Vec<ProtocolEvent>,
@@ -1569,7 +1571,7 @@ fn median_in_place(values: &mut [f64]) -> f64 {
 
 #[cfg(test)]
 mod image_tests {
-    use crate::profile;
+    use crate::{load_artifact_manifest, profile};
     use crate::config::load_platform;
     use serde_json::{json, to_vec};
     use std::fs;
@@ -1656,7 +1658,7 @@ mod image_tests {
             let plan = load_platform(repository, platform).unwrap();
             for release in [false, true] {
                 // A missing build must fail without creating any build output.
-                assert!(existing_image(&root, &plan, release).is_err());
+                assert!(load_artifact_manifest(&root, &plan, release).is_err());
                 let directory = root.join("target/rustos").join(platform).join(profile(release));
                 assert!(!directory.exists());
                 create_dir_all(&directory).unwrap();
@@ -1670,7 +1672,7 @@ mod image_tests {
                     "stub": "stub", "boot_image": "boot.img", "boot_packages": [], "debug_search_paths": []
                 });
                 fs::write(directory.join("artifacts.json"), to_vec(&manifest).unwrap()).unwrap();
-                assert_eq!(existing_image(&root, &plan, release).unwrap(), directory.join("boot.img"));
+                assert_eq!(load_artifact_manifest(&root, &plan, release).unwrap().boot_image, directory.join("boot.img"));
             }
         }
         remove_dir_all(root).unwrap();

@@ -2,7 +2,7 @@ use core::cell::{Cell, RefCell};
 use core::marker::PhantomData;
 use core::ptr::null;
 use crate::domain::{BatchSlot, ExecutorDomain};
-use crate::global_async::{GlobalAsyncExecutor, WorkerShared};
+use crate::global_async::{BatchExit, GlobalAsyncExecutor, Suspend, WorkerShared};
 use crate::growable_slab::SlabHandle;
 
 pub use kernel_sync::workers::thread_pool::{Job, JobFn};
@@ -85,7 +85,7 @@ pub(crate) struct ExecutorBatchGuard<E: ExecutorPlatform> {
 
 impl<E: ExecutorPlatform> Drop for ExecutorBatchGuard<E> {
     fn drop(&mut self) {
-        GlobalAsyncExecutor::<E>::global().release_local_batch::<false>(false);
+        GlobalAsyncExecutor::<E>::global().release_local_batch::<BatchExit>();
         with_executor_local::<E, _>(|tls| {
             tls.active_domain.set(self.previous_domain);
             tls.batch.set(self.previous_batch);
@@ -100,7 +100,7 @@ pub(crate) struct ExecutorSuspendGuard<E: ExecutorPlatform> {
 
 impl<E: ExecutorPlatform> ExecutorSuspendGuard<E> {
     pub(crate) fn enter() -> Self {
-        GlobalAsyncExecutor::<E>::global().release_local_batch::<true>(true);
+        GlobalAsyncExecutor::<E>::global().release_local_batch::<Suspend>();
         with_executor_local::<E, _>(|tls| Self {
             worker: tls.worker.replace(null()),
             domain: tls.active_domain.replace(null()),

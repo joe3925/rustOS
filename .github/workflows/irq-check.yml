@@ -55,7 +55,7 @@ jobs:
           irq-check --self-check
 
       - name: Build IRQ task runner
-        run: cargo build --release -p xtask --target-dir target/irq-task-runner
+        run: cargo build --locked --release -p xtask --target-dir target/irq-task-runner
 
       - name: Check IRQ paths for ${{ matrix.platform }}
         shell: bash

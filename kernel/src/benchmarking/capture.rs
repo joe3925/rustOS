@@ -29,14 +29,14 @@ use crate::platform::{
     context_switch_count, current_cpu_id, processor_count, scheduler_time_ns,
 };
 use crate::profiling::backtrace::{Backtrace, BacktraceStatus, MAX_BACKTRACE_DEPTH};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::State;
 use crate::scheduling::task::{Task, TaskHandle};
 use crate::structs::bench_archive::{BenchArchive, BenchArchiveRecord};
 use crate::structs::stopwatch::Stopwatch;
 use crate::util::{TOTAL_TIME, boot_info};
-use kernel_executor::runtime::runtime::{JoinAll, block_on, spawn_blocking, spawn_detached};
+use kernel_executor::runtime::{JoinAll, block_on, spawn_blocking, spawn_detached};
 use kernel_types::Message;
 use kernel_types::bench_archive::BENCH_ARCHIVE_EXTENSION;
 use kernel_types::benchmark::{
@@ -50,7 +50,7 @@ use kernel_types::benchmark::{
 };
 use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
 use kernel_types::error::KernelError;
-use kernel_types::fs::{FsSeekWhence, OpenFlags, Path};
+use kernel_types::fs::{FsSeekWhence, OpenFlags, Path, PathError};
 use kernel_types::memory::{PePdbFormat, PePdbInfo};
 use kernel_types::request::DeviceControl;
 use serde_json::{Value, json, to_string_pretty};
@@ -235,7 +235,6 @@ struct BenchSampleEvent {
 struct BenchSpanEvent {
     span_id: u32,
     tag: &'static str,
-    object_id: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1094,7 +1093,7 @@ fn bench_alloc_span_id() -> Option<u32> {
     bench_state().map(|s| s.alloc_span_id())
 }
 
-fn bench_log_span_begin(span_id: u32, tag: &'static str, object_id: u64) {
+fn bench_log_span_begin(span_id: u32, tag: &'static str) {
     if !BENCH_ENABLED || !bench_spans_enabled() {
         return;
     }
@@ -1110,7 +1109,6 @@ fn bench_log_span_begin(span_id: u32, tag: &'static str, object_id: u64) {
         data: BenchEventData::SpanBegin(BenchSpanEvent {
             span_id,
             tag,
-            object_id,
         }),
     };
 
@@ -1118,7 +1116,7 @@ fn bench_log_span_begin(span_id: u32, tag: &'static str, object_id: u64) {
     bench_capture_metrics(core_id, ts);
 }
 
-pub fn bench_log_span_end(span_id: u32, tag: &'static str, object_id: u64) {
+pub fn bench_log_span_end(span_id: u32, tag: &'static str) {
     if !BENCH_ENABLED || !bench_spans_enabled() {
         return;
     }
@@ -1134,7 +1132,6 @@ pub fn bench_log_span_end(span_id: u32, tag: &'static str, object_id: u64) {
         data: BenchEventData::SpanEnd(BenchSpanEvent {
             span_id,
             tag,
-            object_id,
         }),
     };
 
@@ -1145,15 +1142,14 @@ pub fn bench_log_span_end(span_id: u32, tag: &'static str, object_id: u64) {
 #[derive(Debug)]
 pub struct BenchSpanGuard {
     tag: &'static str,
-    object_id: u64,
     span_id: u32,
     enabled: bool,
 }
 
 impl BenchSpanGuard {
-    pub fn new(tag: &'static str, object_id: u64) -> Self {
-        let span_id = bench_span_begin(tag, object_id);
-        Self { tag, object_id, span_id: span_id.unwrap_or(0), enabled: span_id.is_some() }
+    pub fn new(tag: &'static str) -> Self {
+        let span_id = bench_span_begin(tag);
+        Self { tag, span_id: span_id.unwrap_or(0), enabled: span_id.is_some() }
     }
 
 }
@@ -1161,22 +1157,22 @@ impl BenchSpanGuard {
 impl Drop for BenchSpanGuard {
     fn drop(&mut self) {
         if self.enabled {
-            bench_log_span_end(self.span_id, self.tag, self.object_id);
+            bench_log_span_end(self.span_id, self.tag);
         }
     }
 }
 
-pub fn bench_span_begin(tag: &'static str, object_id: u64) -> Option<u32> {
+pub fn bench_span_begin(tag: &'static str) -> Option<u32> {
     if !BENCH_ENABLED || !bench_spans_enabled() {
         return None;
     }
     let span_id = bench_alloc_span_id()?;
-    bench_log_span_begin(span_id, tag, object_id);
+    bench_log_span_begin(span_id, tag);
     Some(span_id)
 }
 
-pub fn bench_span_guard(tag: &'static str, object_id: u64) -> BenchSpanGuard {
-    BenchSpanGuard::new(tag, object_id)
+pub fn bench_span_guard(tag: &'static str) -> BenchSpanGuard {
+    BenchSpanGuard::new(tag)
 }
 
 // ===== Sessions + window dirs =====
@@ -1231,13 +1227,13 @@ fn parse_session_suffix(entry: &str) -> Option<u32> {
     suffix.parse::<u32>().ok()
 }
 
-async fn ensure_session_async(root: &str) -> BenchSessionInfo {
+async fn ensure_session_async(root: &str) -> Result<BenchSessionInfo, PathError> {
     let mut reg = session_registry().lock().await;
     if let Some(info) = reg.get(root) {
-        return info.clone();
+        return Ok(info.clone());
     }
 
-    let root_path = Path::from_string(root);
+    let root_path = Path::from_string(root)?;
     let _ = File::make_dir(&root_path).await;
 
     let entries = File::list_dir(&root_path)
@@ -1265,7 +1261,7 @@ async fn ensure_session_async(root: &str) -> BenchSessionInfo {
     };
 
     reg.insert(root.to_string(), info.clone());
-    info
+    Ok(info)
 }
 
 fn allocate_window_name(session: &str, name: &str) -> String {
@@ -1527,15 +1523,15 @@ fn write_span_row(
     row: &mut String,
     run_id: u32,
     tag: &'static str,
-    object_id: u64,
+    span_id: u32,
     start_core: u16,
     start_ts: u64,
     dur: u64,
 ) {
     let _ = writeln!(
         row,
-        "{},{},0x{:016x},{},{},{}",
-        run_id, tag, object_id, start_core, start_ts, dur
+        "{},{},{},{},{},{}",
+        run_id, tag, span_id, start_core, start_ts, dur
     );
 }
 
@@ -1791,11 +1787,11 @@ async fn build_exports_for_window(
                     let end_ts = logical_event_timestamp_ns(ev.timestamp_ns, pause_intervals);
                     let duration = end_ts.saturating_sub(start_ts);
                     write_span_row(&mut bundle.spans_rows[avg], run_id, start_span.tag,
-                        start_span.object_id, start_core, start_ts, duration);
+                        start_span.span_id, start_core, start_ts, duration);
                     let start_idx = start_core as usize;
                     if per_core_enabled && start_idx < ncores {
                         write_span_row(&mut bundle.spans_rows[start_idx], run_id, start_span.tag,
-                            start_span.object_id, start_core, start_ts, duration);
+                            start_span.span_id, start_core, start_ts, duration);
                     }
                 }
             }
@@ -1951,7 +1947,7 @@ impl BenchWindow {
             (inner.cfg.folder.clone(), inner.cfg.name.clone())
         };
 
-        let session = ensure_session_async(&folder).await;
+        let Ok(session) = ensure_session_async(&folder).await else { return false };
         let window_dir = allocate_window_name(&session.archive_path, &name);
 
         {
@@ -2027,8 +2023,8 @@ impl BenchWindow {
             return false;
         }
 
-        let auto_persist_secs_opt;
-        let timeout_ms_opt;
+        let auto_persist_interval_opt;
+        let timeout_opt;
         let resolved_cfg;
 
         {
@@ -2064,14 +2060,14 @@ impl BenchWindow {
             if inner.cfg.log_spans {
                 SPAN_REFCOUNT.fetch_add(1, Ordering::Relaxed);
             }
-            auto_persist_secs_opt = inner.cfg.auto_persist_secs;
-            timeout_ms_opt = inner.cfg.timeout_ms;
+            auto_persist_interval_opt = inner.cfg.auto_persist_interval;
+            timeout_opt = inner.cfg.timeout;
         }
 
-        if let Some(timeout_ms) = timeout_ms_opt {
+        if let Some(timeout) = timeout_opt {
             let this = self.clone();
             spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
-                platform::wait_duration(timeout_ms);
+                platform::wait_duration(timeout);
                 this.stop();
                 println!("starting timeout persist");
                 block_on::<KernelExecutorPlatform, _>(this.persist());
@@ -2079,7 +2075,7 @@ impl BenchWindow {
             });
         }
 
-        if let Some(secs) = auto_persist_secs_opt {
+        if let Some(secs) = auto_persist_interval_opt {
             if !secs.is_zero() {
                 let interval = secs;
                 let this = self.clone();
@@ -2138,8 +2134,8 @@ impl BenchWindow {
         }
     }
 
-    pub fn span_guard(&self, tag: &'static str, object_id: u64) -> BenchSpanGuard {
-        BenchSpanGuard::new(tag, object_id)
+    pub fn span_guard(&self, tag: &'static str) -> BenchSpanGuard {
+        BenchSpanGuard::new(tag)
     }
 
     pub async fn persist(&self) -> bool {
@@ -2296,7 +2292,7 @@ impl BenchWindow {
                             ncores,
                             "spans",
                         );
-                        let csv = "run_id,tag,object_id,core,start_ns,duration_ns\n".to_string();
+                        let csv = "run_id,tag,span_id,core,start_ns,duration_ns\n".to_string();
                         push_csv_archive_record(&mut records, path, csv, rows, bench_now_ns());
                     }
                 }
@@ -2643,7 +2639,7 @@ pub async fn bench_c_drive_io_inner(
         total_bytes
     );
     let setup_timer = Stopwatch::start();
-    let mut dir_path = Path::from_string(DISK_BENCH_DIR);
+    let mut dir_path = Path::from_string(DISK_BENCH_DIR).ok()?;
     println!("[disk-bench] setup: creating/opening directory");
     let dir_timer = Stopwatch::start();
     if let Err(e) = File::make_dir(&dir_path).await {
@@ -2659,7 +2655,7 @@ pub async fn bench_c_drive_io_inner(
         dir_ns as f64 / 1_000_000.0
     );
 
-    dir_path.push(file_name);
+    dir_path.push(file_name).ok()?;
 
     println!("[disk-bench] setup: opening/creating file");
     let open_timer = Stopwatch::start();

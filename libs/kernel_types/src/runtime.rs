@@ -1,3 +1,4 @@
+pub use kernel_executor::blocking_task::PreparedBlocking;
 use alloc::sync::Arc;
 pub use kernel_executor::thread_state::BlockOnThreadState;
 pub use kernel_executor::cancellation::TaskCancellationGuard;

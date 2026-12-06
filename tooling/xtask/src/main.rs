@@ -6,10 +6,11 @@ use bench::BenchCommand;
 use config::{
     BuildPlan, HostPlan, LaunchPlan, load_host, load_launch, load_platform,
 };
-use driver::{cargo_artifact, cargo_manifest, cargo_package_identity, resolve_all};
-use pgo::{configure, execute};
-use rustos_boot_image::{ImageRequest, create_uefi_image, path_with_rust_linkers};
-use serde::Serialize;
+use driver::{cargo_artifact, cargo_manifest, resolve_all, ResolvedComponent, TargetKind};
+use pgo::{configure, execute, PgoMode};
+use std::collections::BTreeMap;
+use rustos_boot_image::{ImageRequest, create_uefi_image};
+use rustos_build_support::{BootPackageEntry, BootPackageManifest, path_with_rust_linkers, find_tool_in_augmented_path};
 use serde_json::{Value, from_str, json, to_vec_pretty};
 use std::{env, fs};
 use std::env::{split_paths, var, var_os};
@@ -36,6 +37,13 @@ mod driver;
 mod ide;
 mod pgo;
 
+#[derive(Default)]
+struct BuildContext {
+    pgo: PgoMode,
+    artifact_base: Option<PathBuf>,
+    kernel_environment: BTreeMap<String, String>,
+}
+
 const DEFAULT_GDB_PORT: u16 = 1234;
 const DEFAULT_SERIAL_PORT: u16 = 4321;
 
@@ -48,14 +56,12 @@ fn main() {
 
 fn try_main() -> Result<(), String> {
     let root = workspace_root();
-    let cli = Cli::parse(env::args().skip(1))?;
+    let context = BuildContext::default();
+    let command = CliCommand::parse(env::args_os().skip(1))?;
 
-    match cli.command {
+    match command {
         CliCommand::Build(options) => {
-            let platform = options
-                .platform
-                .as_deref()
-                .ok_or_else(|| "build requires --platform NAME|FILE".to_string())?;
+            let platform = &options.platform;
             let plan = load_platform(&root, platform)?;
             if options.pgo {
                 return execute(&root, &plan, options.release, options.offline,
@@ -65,6 +71,7 @@ fn try_main() -> Result<(), String> {
             build_platform(
                 &root,
                 &plan,
+                &context,
                 options.release,
                 options.offline,
                 &options.kernel_features,
@@ -72,8 +79,7 @@ fn try_main() -> Result<(), String> {
             Ok(())
         }
         CliCommand::IrqCheck { options, build_output } => {
-            let platform = options.platform.as_deref()
-                .ok_or_else(|| "irq-check requires --platform NAME|FILE".to_string())?;
+            let platform = &options.platform;
             let plan = load_platform(&root, platform)?;
             let output = root.join("target/irq-check").join(&plan.id).join(profile(options.release));
             create_dir_all(&output)
@@ -82,19 +88,19 @@ fn try_main() -> Result<(), String> {
                 .map_err(|error| format!("failed to initialize IRQ results: {error}"))?;
             let checker = probe_irq_check()?;
             let (mut kernel, _) = kernel_command(
-                &root, &plan, options.release, options.offline, &options.kernel_features, "check",
+                &root, &plan, &context, options.release, options.offline, &options.kernel_features, "check",
             )?;
             configure_irq_check(&mut kernel, &root, &plan, "kernel", &checker)?;
             let mut checks = vec![("kernel".to_string(), plan.kernel.target.clone(), kernel)];
-            let sdk = create_kernel_sdk(&root, &plan, options.release)?;
+            let sdk = create_kernel_sdk(&root, &plan, &context, options.release)?;
             for source in &plan.drivers.boot_packages {
                 let Some(manifest) = cargo_manifest(&root, source, options.offline)? else { continue };
-                let (package_id, package_name) = cargo_package_identity(&manifest, options.offline)?;
-                let mut command = driver::cargo_command(&root, &plan, &manifest, &package_id, &sdk,
-                    "check", options.release, options.offline);
-                command.arg("--lib");
+                let component = ResolvedComponent::resolve(&manifest, None, plan.drivers.target.as_os_str(),
+                    driver::cargo_target_dir(&root, &plan.id, &manifest), TargetKind::Driver, options.offline)?;
+                let mut command = component.command(&root, "check", options.release, options.offline);
+                command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                 configure_irq_check(&mut command, &root, &plan, "drivers", &checker)?;
-                checks.push((package_name, plan.drivers.target.clone(), command));
+                checks.push((component.package.name.clone(), plan.drivers.target.clone(), command));
             }
             let mut results = Vec::new();
             let mut failed = 0;
@@ -171,49 +177,40 @@ fn try_main() -> Result<(), String> {
             if failed == 0 { Ok(()) } else { Err(format!("IRQ checks failed for {failed} component(s)")) }
         }
         CliCommand::Qemu {
+            platform,
+            launch,
             options,
             file_serial,
         } => {
-            let platform = options
-                .platform
-                .as_deref()
-                .ok_or_else(|| "qemu requires --platform NAME|FILE".to_string())?;
-            let launch = options
-                .launch
-                .as_deref()
-                .ok_or_else(|| "qemu requires --launch NAME|FILE".to_string())?;
-            let plan = load_platform(&root, platform)?;
-            let launch = load_launch(&root, launch)?;
+            let plan = load_platform(&root, &platform)?;
+            let launch = load_launch(&root, &launch)?;
             let host_selector = options.host.as_deref().unwrap_or(OS);
             let host = load_host(&root, host_selector)?;
             run_qemu(&root, &plan, &launch, &host, options, file_serial)
         }
         CliCommand::Bench(command) => bench::execute(&root, command),
         CliCommand::Cargo(options) => {
-            let platform = options
-                .platform
-                .as_deref()
-                .ok_or_else(|| "cargo requires --platform NAME|FILE".to_string())?;
+            let platform = &options.platform;
             let plan = load_platform(&root, platform)?;
             let release = options.args.iter().any(|arg| arg == "--release");
             let offline = options.args.iter().any(|arg| arg == "--offline");
 
-            match options.component.as_str() {
-                "kernel" => {
-                    let (mut command, _) = kernel_command(&root, &plan, release, offline, &[], &options.args[0])?;
+            match options.component {
+                CargoComponent::Kernel => {
+                    let (mut command, _) = kernel_command(&root, &plan, &context, release, offline, &[], &options.args[0])?;
                     command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
                     run(command, "running Cargo for kernel")
                 }
-                "drivers" => {
-                    let sdk = create_kernel_sdk(&root, &plan, release)?;
+                CargoComponent::Drivers => {
+                    let sdk = create_kernel_sdk(&root, &plan, &context, release)?;
                     let mut found = false;
                     for source in &plan.drivers.boot_packages {
                         let Some(manifest) = cargo_manifest(&root, source, offline)? else { continue };
                         found = true;
-                        let (package_id, _) = cargo_package_identity(&manifest, offline)?;
-                        let mut command = driver::cargo_command(&root, &plan, &manifest, &package_id, &sdk,
-                            &options.args[0], release, offline);
-                        command.arg("--lib");
+                        let component = ResolvedComponent::resolve(&manifest, None, plan.drivers.target.as_os_str(),
+                            driver::cargo_target_dir(&root, &plan.id, &manifest), TargetKind::Driver, offline)?;
+                        let mut command = component.command(&root, &options.args[0], release, offline);
+                        command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                         command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
                         run(
                             command,
@@ -226,10 +223,10 @@ fn try_main() -> Result<(), String> {
                         Err("platform has no Cargo drivers".to_string())
                     }
                 }
-                "stub" => {
+                CargoComponent::Stub => {
                     let observations = std::sync::Mutex::new(Vec::new());
                     let (kernel, _, _, package_manifest) = prepare_stub_inputs(
-                        &root, &plan, release, offline, &[], &observations,
+                        &root, &plan, &context, release, offline, &[], &observations,
                     )?;
                     let (mut command, _) = stub_command(
                         &root, &plan, release, offline, &options.args[0], &kernel.pe, &package_manifest,
@@ -241,16 +238,9 @@ fn try_main() -> Result<(), String> {
                     }
                     result
                 }
-                other => Err(format!(
-                    "unknown cargo component `{other}`; expected kernel, drivers, or stub"
-                )),
             }
         }
     }
-}
-
-struct Cli {
-    command: CliCommand,
 }
 
 enum CliCommand {
@@ -260,6 +250,8 @@ enum CliCommand {
         build_output: bool,
     },
     Qemu {
+        platform: String,
+        launch: String,
         options: QemuOptions,
         file_serial: Option<PathBuf>,
     },
@@ -268,17 +260,19 @@ enum CliCommand {
 }
 
 struct CargoOptions {
-    platform: Option<String>,
-    component: String,
-    args: Vec<String>,
+    platform: String,
+    component: CargoComponent,
+    args: Vec<OsString>,
 }
+
+enum CargoComponent { Kernel, Drivers, Stub }
 
 struct BuildOptions {
     release: bool,
     pgo: bool,
     pgo_profile: Option<PathBuf>,
     offline: bool,
-    platform: Option<String>,
+    platform: String,
     kernel_features: Vec<String>,
 }
 
@@ -290,17 +284,44 @@ struct QemuOptions {
     console_serial: bool,
     gdb_port: u16,
     lldb_meta: bool,
-    platform: Option<String>,
-    launch: Option<String>,
     host: Option<String>,
 }
 
-impl Cli {
+impl CliCommand {
     fn parse<I>(args: I) -> Result<Self, String>
     where
-        I: IntoIterator<Item = String>,
+        I: IntoIterator<Item = OsString>,
     {
-        let mut args = args.into_iter().peekable();
+        let mut raw = args.into_iter().peekable();
+        if raw.peek().is_some_and(|arg| arg == "cargo") {
+            raw.next();
+            let mut platform = None;
+            while let Some(arg) = raw.next() {
+                if arg == "--platform" {
+                    platform = Some(raw.next().ok_or("--platform requires a name or TOML path")?
+                        .into_string().map_err(|_| "Platform selector is not UTF-8")?);
+                    continue;
+                }
+                let component = match arg.to_str() {
+                    Some("kernel") => CargoComponent::Kernel,
+                    Some("drivers") => CargoComponent::Drivers,
+                    Some("stub") => CargoComponent::Stub,
+                    _ => return Err("Expected cargo component kernel, drivers, or stub".into()),
+                };
+                if raw.next().as_deref() != Some(OsStr::new("--")) {
+                    return Err("Cargo component must be followed by --".into());
+                }
+                let args = raw.collect::<Vec<_>>();
+                if args.is_empty() { return Err("Cargo passthrough requires a command".into()); }
+                return Ok(Self::Cargo(CargoOptions {
+                    platform: platform.ok_or("cargo requires --platform NAME|FILE")?, component, args,
+                }));
+            }
+            return Err(usage());
+        }
+        let values = raw.map(|arg| arg.into_string().map_err(|_| "Command option is not UTF-8".to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut args = values.into_iter().peekable();
 
         match args.peek().map(String::as_str) {
             Some("build" | "irq-check") => {
@@ -343,14 +364,17 @@ impl Cli {
                 if pgo_profile.is_some() && !pgo {
                     return Err("--pgo-profile requires --pgo".to_string());
                 }
+                let platform = platform.ok_or_else(|| format!("{command} requires --platform NAME|FILE"))?;
                 let options = BuildOptions { release, pgo, pgo_profile, offline, platform, kernel_features };
-                Ok(Self { command: if command == "irq-check" {
+                Ok(if command == "irq-check" {
                     CliCommand::IrqCheck { options, build_output }
-                } else { CliCommand::Build(options) } })
+                } else { CliCommand::Build(options) })
             }
             Some("qemu") => {
                 args.next();
                 let mut file_serial = None;
+                let mut platform = None;
+                let mut launch = None;
                 let mut options = QemuOptions {
                     release: false,
                     debug: false,
@@ -359,8 +383,6 @@ impl Cli {
                     console_serial: false,
                     gdb_port: DEFAULT_GDB_PORT,
                     lldb_meta: false,
-                    platform: None,
-                    launch: None,
                     host: None,
                 };
 
@@ -387,12 +409,12 @@ impl Cli {
                         }
                         "--lldb-meta" => options.lldb_meta = true,
                         "--platform" => {
-                            options.platform = Some(args.next().ok_or_else(|| {
+                            platform = Some(args.next().ok_or_else(|| {
                                 "--platform requires a name or TOML path".to_string()
                             })?);
                         }
                         "--launch" => {
-                            options.launch = Some(args.next().ok_or_else(|| {
+                            launch = Some(args.next().ok_or_else(|| {
                                 "--launch requires a name or TOML path".to_string()
                             })?);
                         }
@@ -412,53 +434,22 @@ impl Cli {
                     return Err("--console-serial cannot be used with --detach".to_string());
                 }
 
-                Ok(Self {
-                    command: CliCommand::Qemu {
-                        options,
-                        file_serial,
-                    },
+                Ok(Self::Qemu {
+                    platform: platform.ok_or("qemu requires --platform")?,
+                    launch: launch.ok_or("qemu requires --launch")?,
+                    options, file_serial,
                 })
+            }
+            Some("train-and-build") => {
+                args.next();
+                match bench::parse(args.chain(["--pgo".to_string(), "--merge".to_string()]), false)? {
+                    BenchCommand::Run(options) => Ok(Self::Bench(BenchCommand::TrainAndBuild(options))),
+                    _ => Err("train-and-build does not support compare".into()),
+                }
             }
             Some("bench" | "correctness") => {
                 let command = args.next().unwrap();
-                bench::parse(args, command == "correctness").map(|command| Self {
-                    command: CliCommand::Bench(command),
-                })
-            }
-            Some("cargo") => {
-                args.next();
-                let mut platform = None;
-                while args.peek().is_some_and(|arg| arg != "--") {
-                    match args.next().unwrap().as_str() {
-                        "--platform" => {
-                            platform = Some(args.next().ok_or_else(|| {
-                                "--platform requires a name or TOML path".to_string()
-                            })?);
-                        }
-                        component => {
-                            if args.next().as_deref() != Some("--") {
-                                return Err(format!(
-                                    "cargo component `{component}` must be followed by `--`"
-                                ));
-                            }
-                            let cargo_args = args.collect::<Vec<_>>();
-                            if cargo_args.is_empty() {
-                                return Err(
-                                    "cargo passthrough requires a Cargo command after `--`"
-                                        .to_string(),
-                                );
-                            }
-                            return Ok(Self {
-                                command: CliCommand::Cargo(CargoOptions {
-                                    platform,
-                                    component: component.to_string(),
-                                    args: cargo_args,
-                                }),
-                            });
-                        }
-                    }
-                }
-                Err(usage())
+                bench::parse(args, command == "correctness").map(Self::Bench)
             }
             Some("-h" | "--help") => Err(usage()),
             Some(other) => Err(format!("unknown command `{other}`\n\n{}", usage())),
@@ -474,6 +465,7 @@ fn usage() -> String {
         "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME] [--build-output]",
         "  cargo run -p xtask -- qemu --platform NAME|FILE --launch NAME|FILE [--host NAME|FILE] [--debug] [--detach] [--console-serial] [--file-serial PATH] [--dry-run] [--release] [--gdb-port PORT] [--lldb-meta]",
         "  cargo run -p xtask -- bench [--platform NAME] [--launch NAME] [--release|--debug] [--cpus 1,2,4] [--suite NAME,NAME] [--tag TAG,TAG] [--pgo [--merge] [--pgo-output DIR]] [--boot-image FILE] [--export-boot-image FILE] [--output FILE] [--boot-timeout-secs N] [--timeout-secs N] [--max-repetitions N] [--offline]",
+        "  cargo run -p xtask -- train-and-build --platform NAME --launch NAME [BENCH_OPTIONS...]",
         "  cargo run -p xtask -- bench compare --base FILE --head FILE [--output FILE]",
         "  cargo run -p xtask -- correctness [--cpus 1,2,4] [--suite NAME] [--tag TAG] [--output FILE]",
         "  cargo run -p xtask -- cargo --platform NAME|FILE kernel|drivers|stub -- CARGO_ARGS...",
@@ -572,21 +564,22 @@ fn run_qemu(
 fn prepare_stub_inputs(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     release: bool,
     offline: bool,
     kernel_features: &[String],
     ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<(KernelArtifact, KernelSdkArtifact, Vec<DriverPackageArtifact>, PathBuf), String> {
-    let output = artifact_root(root, plan, release);
+    let output = artifact_root(root, plan, release, context);
     create_dir_all(&output).map_err(|error| error.to_string())?;
     println!("==> building kernel");
-    let kernel_artifact = build_kernel(root, plan, release, offline, kernel_features, ide_output)?;
+    let kernel_artifact = build_kernel(root, plan, context, release, offline, kernel_features, ide_output)?;
 
     println!("==> generating kernel SDK");
-    let sdk = create_kernel_sdk(root, plan, release)?;
+    let sdk = create_kernel_sdk(root, plan, context, release)?;
 
     println!("==> building drivers");
-    let mut drivers = resolve_all(root, plan, &sdk, release, offline, ide_output)?;
+    let mut drivers = resolve_all(root, plan, context, &sdk, release, offline, ide_output)?;
 
     println!("==> publishing drivers");
     publish_drivers(&output, &mut drivers)?;
@@ -600,22 +593,23 @@ fn prepare_stub_inputs(
 fn build_platform(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     release: bool,
     offline: bool,
     kernel_features: &[String],
 ) -> Result<BootArtifact, String> {
     let ide_output = std::sync::Mutex::new(Vec::new());
     let result = (|| {
-        let output = artifact_root(root, plan, release);
+        let output = artifact_root(root, plan, release, context);
         create_dir_all(&output)
             .map_err(|err| format!("failed to create {}: {err}", output.display()))?;
 
         let (kernel_artifact, sdk, drivers, package_manifest) =
-            prepare_stub_inputs(root, plan, release, offline, kernel_features, &ide_output)?;
+            prepare_stub_inputs(root, plan, context, release, offline, kernel_features, &ide_output)?;
         let debug_search_paths = vec![output.join("drivers")];
 
         println!("==> building bootloader-visible kernel stub");
-        let stub = build_stub(root, plan, release, offline, &kernel_artifact, &package_manifest, &ide_output)?;
+        let stub = build_stub(root, plan, context, release, offline, &kernel_artifact, &package_manifest, &ide_output)?;
 
         println!("==> creating UEFI boot image");
         let image_path = output.join("image").join(&plan.bootloader.output);
@@ -654,9 +648,8 @@ fn build_platform(
     }
     result
 }
-fn artifact_root(root: &Path, plan: &BuildPlan, release: bool) -> PathBuf {
-    var_os("RUSTOS_PGO_ARTIFACT_ROOT")
-        .map(PathBuf::from)
+fn artifact_root(root: &Path, plan: &BuildPlan, release: bool, context: &BuildContext) -> PathBuf {
+    context.artifact_base.clone()
         .unwrap_or_else(|| root.join("target/rustos"))
         .join(&plan.id)
         .join(profile(release))
@@ -665,40 +658,24 @@ fn artifact_root(root: &Path, plan: &BuildPlan, release: bool) -> PathBuf {
 fn kernel_command(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     release: bool,
     offline: bool,
     extra_features: &[String],
-    action: &str,
-) -> Result<(Command, String), String> {
-    let (package_id, package_name) = cargo_package_identity(&plan.kernel.manifest, offline)?;
-    if package_name != plan.kernel.package {
-        return Err(format!(
-            "kernel manifest contains package `{package_name}`, expected `{}`",
-            plan.kernel.package
-        ));
-    }
-    let mut kernel = cargo(root);
-    kernel
-        .arg(action)
-        .args(["--manifest-path"])
-        .arg(&plan.kernel.manifest)
-        .args(["-p", &package_id, "--target"])
-        .arg(&plan.kernel.target)
-        .args(["--bin", &plan.kernel.binary])
-        .args(build_std_args())
-        .env(
-            "CARGO_TARGET_DIR",
-            root.join("target/cargo")
-                .join(&plan.id)
-                .join("kernel"),
-        );
+    action: impl AsRef<OsStr>,
+) -> Result<(Command, ResolvedComponent), String> {
+    let component = ResolvedComponent::resolve(&plan.kernel.manifest, Some(&plan.kernel.package),
+        plan.kernel.target.as_os_str(), root.join("target/cargo").join(&plan.id).join("kernel"),
+        TargetKind::Binary { name: plan.kernel.binary.clone(), extension: "exe" }, offline)?;
+    let mut kernel = component.command(root, action, release, offline);
+    kernel.envs(&context.kernel_environment);
 
     if plan.kernel.no_default_features {
         kernel.arg("--no-default-features");
     }
     let mut features = plan.kernel.features.clone();
     if !extra_features.iter().any(|feature| feature == "kernel-correctness")
-        && configure(&mut kernel, "kernel", &plan.kernel.target)?
+        && configure(&mut kernel, &context.pgo, "kernel", &plan.kernel.target)?
     {
         features.push("kernel-pgo".to_string());
         kernel.env("RUSTOS_BENCH_AUTORUN", if extra_features.iter().any(|feature| feature == "kernel-bench") { "1" } else { "0" });
@@ -711,34 +688,27 @@ fn kernel_command(
     if !features.is_empty() {
         kernel.arg("--features").arg(features.join(","));
     }
-    if release {
-        kernel.arg("--release");
-    }
-    if offline {
-        kernel.arg("--offline");
-    }
-    Ok((kernel, package_id))
+    Ok((kernel, component))
 }
 
 fn build_kernel(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     release: bool,
     offline: bool,
     extra_features: &[String],
     ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<KernelArtifact, String> {
-    let (mut kernel, package_id) = kernel_command(root, plan, release, offline, extra_features, "build")?;
+    let (mut kernel, component) = kernel_command(root, plan, context, release, offline, extra_features, "build")?;
     kernel.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
     let kernel_pe = cargo_artifact(
         kernel,
-        &package_id,
-        &plan.kernel.binary,
-        "exe",
+        &component,
         "building PE kernel",
         ide_output,
     )?;
-    let output = artifact_root(root, plan, release).join("kernel");
+    let output = artifact_root(root, plan, release, context).join("kernel");
     let published = output.join("kernel.exe");
     copy_artifact(&kernel_pe, &published, "kernel PE")?;
 
@@ -761,58 +731,40 @@ fn stub_command(
     plan: &BuildPlan,
     release: bool,
     offline: bool,
-    action: &str,
+    action: impl AsRef<OsStr>,
     kernel: &Path,
     boot_packages: &Path,
-) -> Result<(Command, String), String> {
-    let (package_id, package_name) = cargo_package_identity(&plan.stub.manifest, offline)?;
-    if package_name != plan.stub.package {
-        return Err(format!(
-            "stub manifest contains package `{package_name}`, expected `{}`",
-            plan.stub.package
-        ));
-    }
-    let mut stub = cargo(root);
-    stub.arg(action)
-        .args(["--manifest-path"])
-        .arg(&plan.stub.manifest)
-        .args(["-p", &package_id, "--target", &plan.stub.target])
-        .args(build_std_args())
-        .env(
-            "CARGO_TARGET_DIR",
-            root.join("target/cargo").join(&plan.id).join("stub"),
-        )
-        .env(stub_rustflags_env(&plan.stub.target), &plan.stub.rustflags)
+) -> Result<(Command, ResolvedComponent), String> {
+    let component = ResolvedComponent::resolve(&plan.stub.manifest, Some(&plan.stub.package),
+        OsStr::new(&plan.stub.target), root.join("target/cargo").join(&plan.id).join("stub"),
+        TargetKind::Binary { name: plan.stub.binary.clone(), extension: "" }, offline)?;
+    let mut stub = component.command(root, action, release, offline);
+    stub        .env(stub_rustflags_env(&plan.stub.target), &plan.stub.rustflags)
         .env("KERNEL_PE_PATH", kernel)
         .env("RUSTOS_BOOT_PACKAGES_MANIFEST", boot_packages);
 
-    if release {
-        stub.arg("--release");
-    }
-    if offline { stub.arg("--offline"); }
-    Ok((stub, package_id))
+    Ok((stub, component))
 }
 
 fn build_stub(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     release: bool,
     offline: bool,
     kernel: &KernelArtifact,
     boot_packages: &Path,
     ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
 ) -> Result<StubArtifact, String> {
-    let (mut stub, package_id) = stub_command(root, plan, release, offline, "build", &kernel.pe, boot_packages)?;
+    let (mut stub, component) = stub_command(root, plan, release, offline, "build", &kernel.pe, boot_packages)?;
     stub.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
     let executable = cargo_artifact(
         stub,
-        &package_id,
-        &plan.stub.binary,
-        "",
+        &component,
         "building bootloader-visible kernel stub",
         ide_output,
     )?;
-    let published = artifact_root(root, plan, release)
+    let published = artifact_root(root, plan, release, context)
         .join("stub")
         .join(&plan.stub.binary);
     copy_artifact(&executable, &published, "kernel stub")?;
@@ -832,9 +784,10 @@ kernel_abi::kernel_exports!(export_names);
 fn create_kernel_sdk(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     release: bool,
 ) -> Result<KernelSdkArtifact, String> {
-    let target_dir = artifact_root(root, plan, release).join("sdk");
+    let target_dir = artifact_root(root, plan, release, context).join("sdk");
     let kernel_lib = target_dir.join("kernel.lib");
     let def_path = target_dir.join("kernel.def");
     let cache_path = target_dir.join("inputs.json");
@@ -878,12 +831,6 @@ fn create_kernel_sdk(
     Ok(KernelSdkArtifact { definition_file: def_path, import_library: kernel_lib })
 }
 
-#[derive(Serialize)]
-struct EmbeddedPackageManifest<'a> {
-    schema: u32,
-    packages: &'a [DriverPackageArtifact],
-}
-
 fn write_boot_package_manifest(
     output: &Path,
     packages: &[DriverPackageArtifact],
@@ -892,10 +839,16 @@ fn write_boot_package_manifest(
     create_dir_all(&generated)
         .map_err(|err| format!("failed to create {}: {err}", generated.display()))?;
     let path = generated.join("boot-packages.toml");
-    let encoded = to_string_pretty(&EmbeddedPackageManifest {
+    let manifest = BootPackageManifest {
         schema: 1,
-        packages,
-    })
+        packages: packages.iter().map(|package| BootPackageEntry {
+            name: package.name.clone(),
+            configuration: package.configuration.clone(),
+            binary: package.binary.clone(),
+        }).collect(),
+    };
+    manifest.validate()?;
+    let encoded = to_string_pretty(&manifest)
     .map_err(|err| format!("failed to encode boot package manifest: {err}"))?;
     write(&path, encoded)
         .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
@@ -1216,7 +1169,7 @@ fn load_artifact_manifest(
     plan: &BuildPlan,
     release: bool,
 ) -> Result<ResolvedArtifacts, String> {
-    let output = artifact_root(root, plan, release);
+    let output = artifact_root(root, plan, release, &BuildContext::default());
     let path = output.join("artifacts.json");
     let build_command = format!(
         "cargo run -p xtask -- build --platform {}{}",
@@ -1916,10 +1869,6 @@ fn find_executable(name: &str, path: OsString) -> Option<PathBuf> {
     }
 
     None
-}
-
-fn find_tool_in_augmented_path(name: &str) -> Option<PathBuf> {
-    find_executable(name, path_with_rust_linkers()?)
 }
 
 fn require_file(path: PathBuf, name: &str) -> Result<PathBuf, String> {

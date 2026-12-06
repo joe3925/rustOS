@@ -7,9 +7,9 @@ use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure};
 use crate::platform::{
     current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
 };
-use crate::scheduling::domain::{KERNEL_DOMAIN_ID, TaskSchedBinding, USER_DOMAIN_ID};
+use crate::scheduling::domain::{KERNEL_DOMAIN_ID, USER_DOMAIN_ID};
 use crate::scheduling::fifo_scheduler::{FifoPriority, FifoTaskState};
-use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler};
 use crate::scheduling::state::SchedState;
 use crate::scheduling::task::TaskHandle;
@@ -80,13 +80,11 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                             scheduler().unpark(&responder_pair.tasks.get().unwrap()[0]);
                         }
                     },
-                    TaskSchedBinding::new(
-                        if mode == 4 {
+                    scheduler().fifo_domain_binding(if mode == 4 {
                             USER_DOMAIN_ID
                         } else {
                             KERNEL_DOMAIN_ID
-                        },
-                        FifoTaskState::new(if mode == 3 {
+                        }).bind(FifoTaskState::new(if mode == 3 {
                             FifoPriority::Realtime
                         } else {
                             FifoPriority::Normal
@@ -113,13 +111,11 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                                 yield_now();
                             }
                             if mode == 5 {
-                                let binding = TaskSchedBinding::new(
-                                    if sample % 2 == 0 {
+                                let binding = scheduler().fifo_domain_binding(if sample % 2 == 0 {
                                         USER_DOMAIN_ID
                                     } else {
                                         KERNEL_DOMAIN_ID
-                                    },
-                                    FifoTaskState::new(FifoPriority::Normal),
+                                    }).bind(FifoTaskState::new(FifoPriority::Normal),
                                 );
                                 let cpu = current_cpu_id();
                                 let start = ordered_cycle_counter();
@@ -248,13 +244,11 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         let mut completion = Vec::with_capacity(SAMPLES);
                         let mut redundant = Vec::with_capacity(SAMPLES);
                         for sample in 0..32 + SAMPLES {
-                            let binding = TaskSchedBinding::new(
-                                if sample % 2 == 0 {
+                            let binding = scheduler().fifo_domain_binding(if sample % 2 == 0 {
                                     USER_DOMAIN_ID
                                 } else {
                                     KERNEL_DOMAIN_ID
-                                },
-                                FifoTaskState::new(FifoPriority::Normal),
+                                }).bind(FifoTaskState::new(FifoPriority::Normal),
                             );
                             let destination = binding.domain_id();
                             let cpu = current_cpu_id();

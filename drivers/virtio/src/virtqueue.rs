@@ -11,7 +11,8 @@ use crate::pci::{
 };
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, KernelError, error_with_message};
-use kernel_api::memory::{VirtAddr};
+use kernel_api::memory::VirtAddr;
+use kernel_api::kernel_types::mmio::{MmioRegion, MmioRegister};
 
 pub const VRING_DESC_F_NEXT: u16 = 1;
 pub const VRING_DESC_F_WRITE: u16 = 2;
@@ -37,7 +38,7 @@ pub struct VirtqUsedElem {
 pub struct Virtqueue {
     pub idx: u16,
     pub size: u16,
-    pub queue_notify_off: u16,
+    notify: MmioRegister<u16>,
 
     desc: ContiguousDmaRegion,
     avail: ContiguousDmaRegion,
@@ -61,7 +62,7 @@ impl Virtqueue {
     pub(crate) unsafe fn new(
         queue_idx: u16,
         common_cfg: VirtAddr,
-        notify_len: u64,
+        notify_region: &MmioRegion,
         notify_off_multiplier: u32,
         device: &Arc<DeviceObject>,
     ) -> Result<Self, KernelError> {
@@ -69,12 +70,12 @@ impl Virtqueue {
 
         let queue_notify_off = unsafe { common_read_u16(common_cfg, COMMON_QUEUE_NOTIFY_OFF) };
         let notify_offset = u64::from(queue_notify_off) * u64::from(notify_off_multiplier);
-        if notify_offset.checked_add(2).is_none_or(|end| end > notify_len) || notify_offset & 1 != 0 {
-            return Err(error_with_message(
+        let notify = notify_region.register::<u16>(notify_offset).ok_or_else(|| {
+            error_with_message(
                 DriverErrorKind::InvalidParameter,
                 format_args!("virtio queue notification exceeds its capability region"),
-            ));
-        }
+            )
+        })?;
 
         let max_size = unsafe { common_read_u16(common_cfg, COMMON_QUEUE_SIZE) };
         if max_size == 0 {
@@ -140,7 +141,7 @@ impl Virtqueue {
             free_head: 0,
             num_free: size,
             last_used_idx: AtomicU16::new(0),
-            queue_notify_off,
+            notify,
         })
     }
 
@@ -242,11 +243,9 @@ impl Virtqueue {
     }
 
     /// Write to the device's notify register to kick the queue.
-    pub(crate) unsafe fn notify(&self, notify_base: VirtAddr, notify_off_multiplier: u32) {
-        let offset = self.queue_notify_off as u64 * notify_off_multiplier as u64;
-        let addr = (notify_base.as_u64() + offset) as *mut u16;
+    pub(crate) unsafe fn notify(&self) {
         fence(Ordering::SeqCst);
-        unsafe { write_volatile(addr, self.idx) };
+        unsafe { write_volatile(self.notify.as_ptr(), self.idx) };
     }
 
     /// Pop one completed entry from the used ring.

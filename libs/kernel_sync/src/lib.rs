@@ -1,5 +1,6 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![feature(allocator_api)]
+#![cfg_attr(any(loom, feature = "loom"), feature(arbitrary_self_types))]
 
 extern crate alloc;
 

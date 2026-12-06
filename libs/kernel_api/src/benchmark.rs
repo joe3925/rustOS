@@ -7,7 +7,7 @@ use kernel_sys::{
 };
 use kernel_types::{
     async_ffi::AbiFuture,
-    benchmark::{BenchCoreId, BenchObjectId, BenchTag, BenchWindowConfig, BenchWindowHandle},
+    benchmark::{BenchCoreId, BenchTag, BenchWindowConfig, BenchWindowHandle},
 };
 
 use crate::util::get_current_cpu_id;
@@ -67,10 +67,10 @@ pub fn submit_rip_sample_current_core(rip: u64, stack: &[u64]) {
 }
 
 #[inline]
-pub fn span(tag: BenchTag, object_id: BenchObjectId) -> BenchSpanGuard {
-    match unsafe { bench_kernel_span_begin(tag, object_id) } {
-        Some(id) => BenchSpanGuard::enabled(id, tag, object_id),
-        None => BenchSpanGuard::disabled(tag, object_id),
+pub fn span(tag: BenchTag) -> BenchSpanGuard {
+    match unsafe { bench_kernel_span_begin(tag) } {
+        Some(id) => BenchSpanGuard::enabled(id, tag),
+        None => BenchSpanGuard::disabled(tag),
     }
 }
 

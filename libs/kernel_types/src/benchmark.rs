@@ -16,11 +16,6 @@ pub struct BenchCoreId(pub u16);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BenchSpanId(pub u32);
 
-/// User-defined object identifier for associating spans/samples with a logical object.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BenchObjectId(pub u64);
-
 /// Static tag used to categorize spans.
 pub type BenchTag = &'static str;
 
@@ -166,9 +161,9 @@ pub struct BenchWindowConfig {
     /// When true, stop and asynchronously persist the window when the handle is dropped.
     pub end_on_drop: bool,
     /// Optional timeout duration after `start` before the window automatically stops and persists.
-    pub timeout_ms: Option<Duration>,
+    pub timeout: Option<Duration>,
     /// Optional interval duration between automatic persists while the window is running.
-    pub auto_persist_secs: Option<Duration>,
+    pub auto_persist_interval: Option<Duration>,
 
     /// Default per-core sample event capacity, in events; zero falls back to the kernel default.
     pub sample_reserve: usize,
@@ -198,8 +193,8 @@ impl Default for BenchWindowConfig {
             log_mem_on_persist: false,
             export_debug_metadata: false,
             end_on_drop: true,
-            timeout_ms: None,
-            auto_persist_secs: None,
+            timeout: None,
+            auto_persist_interval: None,
             sample_reserve: 8192,
             span_reserve: 1024,
             overflow_policy: None,

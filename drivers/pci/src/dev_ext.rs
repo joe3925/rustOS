@@ -1,7 +1,8 @@
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
-use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfigAddress};
+use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfigAddress, PciCapabilities};
 use kernel_api::memory::{KernelMapping, PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pci::{pci_read_config_u32, pci_write_config_u32};
 use kernel_api::status::PageMapError;
@@ -85,22 +86,11 @@ impl ConfigAccess for MappedConfig {
 }
 
 fn probe_msix_capability(config: &impl ConfigAccess) -> Option<MsixInfo> {
-    let status = (config.read32(0x04)? >> 16) as u16;
-    if (status & (1 << 4)) == 0 {
-        return None;
-    }
-
-    let mut cap_ptr = (config.read32(0x34)? & 0xFF) as u16;
-
-    let mut visited = [false; 64];
-    while cap_ptr != 0 {
-        if !(0x40..=0xFC).contains(&cap_ptr) || cap_ptr & 3 != 0 || visited[(cap_ptr / 4) as usize] {
-            return None;
-        }
-        visited[(cap_ptr / 4) as usize] = true;
-        let cap_header = config.read32(cap_ptr)?;
-        let cap_id = (cap_header & 0xFF) as u8;
-        let next_ptr = ((cap_header >> 8) & 0xFF) as u16;
+    for capability in PciCapabilities::new(|offset| config.read32(offset)).ok()? {
+        let capability = capability.ok()?;
+        let cap_ptr = capability.offset;
+        let cap_header = capability.header;
+        let cap_id = (cap_header & 0xff) as u8;
 
         if cap_id == 0x11 {
             if cap_ptr > 0xF4 {
@@ -126,7 +116,6 @@ fn probe_msix_capability(config: &impl ConfigAccess) -> Option<MsixInfo> {
                 pba_offset,
             });
         }
-        cap_ptr = next_ptr;
     }
     None
 }
@@ -197,7 +186,7 @@ pub fn map_ecam_segment_range(seg: &McfgSegment) -> Result<KernelMapping, PageMa
     let start = seg.start_bus as u64;
     let end = seg.end_bus as u64;
     if end < start {
-        return Err(PageMapError::TranslationFailed());
+        return Err(PageMapError::TranslationFailed);
     }
     let bus_count = (end - start) + 1;
     let sz = bus_count << 20;
@@ -214,25 +203,6 @@ pub fn ecam_bus_base_from_segment(
 ) -> VirtAddr {
     let delta = (bus.wrapping_sub(start_bus)) as u64;
     VirtAddr::new(mapping.address().as_u64() + (delta << 20))
-}
-
-#[inline]
-fn probe_function_mapped(
-    seg: &McfgSegment,
-    bus: u8,
-    dev: u8,
-    func: u8,
-    func_base: VirtAddr,
-) -> Option<PciPdoExt> {
-    let config = MappedConfig { base: func_base };
-    probe_function_with(
-        &config,
-        seg.seg,
-        bus,
-        dev,
-        func,
-        ecam_phys_addr(seg, bus, dev, func, 0),
-    )
 }
 
 fn probe_function_with(
@@ -383,26 +353,35 @@ pub(crate) unsafe fn scan_ecam_bus_mapped(
     bus: u8,
     bus_base: VirtAddr,
 ) -> Vec<PciPdoExt> {
+    scan_bus(
+        |dev, func| MappedConfig { base: function_base(bus_base, dev, func) },
+        seg.seg,
+        bus,
+        |dev, func| ecam_phys_addr(seg, bus, dev, func, 0),
+    )
+}
+
+fn scan_bus<C: ConfigAccess>(
+    config_for: impl Fn(u8, u8) -> C,
+    segment: u16,
+    bus: u8,
+    physical_for: impl Fn(u8, u8) -> u64,
+) -> Vec<PciPdoExt> {
     let mut out = Vec::new();
-
-    for dev in 0u8..32 {
-        let func0_base = function_base(bus_base, dev, 0);
-        let vid = unsafe { cfg_read32(func0_base, 0x00) } & 0xFFFF;
-        if vid == 0xFFFF {
-            continue;
-        }
-
-        let ht = ((unsafe { cfg_read32(func0_base, 0x0C) } >> 16) & 0xFF) as u8;
-        let multi = (ht & 0x80) != 0;
-        let func_span = if multi { 0u8..8 } else { 0u8..1 };
-        for func in func_span {
-            let fbase = function_base(bus_base, dev, func);
-            if let Some(p) = probe_function_mapped(seg, bus, dev, func, fbase) {
-                out.push(p);
+    for dev in 0..32 {
+        let first = config_for(dev, 0);
+        let Some(vendor) = first.read32(0) else { continue; };
+        if vendor & 0xffff == 0xffff { continue; }
+        let Some(header) = first.read32(0x0c) else { continue; };
+        let functions = if header & (0x80 << 16) != 0 { 8 } else { 1 };
+        for func in 0..functions {
+            if let Some(device) = probe_function_with(
+                &config_for(dev, func), segment, bus, dev, func, physical_for(dev, func),
+            ) {
+                out.push(device);
             }
         }
     }
-
     out
 }
 
@@ -421,43 +400,18 @@ pub fn hwids_for(
     let cc_full = format!("{:02X}{:02X}{:02X}", p.class, p.subclass, p.prog_if);
     let cc_nopi = format!("{:02X}{:02X}00", p.class, p.subclass);
 
-    let mut hardware = Vec::new();
-    hardware.push(format!(
-        "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:08X}&REV_{:02X}",
-        ven,
-        dev,
-        ss,
-        rev
-    ));
-    hardware.push(format!(
-        "PCI\\VEN_{:04X}&DEV_{:04X}&SUBSYS_{:08X}",
-        ven,
-        dev,
-        ss
-    ));
-    hardware.push(format!(
-        "PCI\\VEN_{:04X}&DEV_{:04X}&REV_{:02X}",
-        ven,
-        dev,
-        rev
-    ));
-    hardware.push(format!("PCI\\VEN_{:04X}&DEV_{:04X}", ven, dev));
-
-    let mut compatible = Vec::new();
-    compatible.push(format!(
-        "PCI\\VEN_{:04X}&DEV_{:04X}&CC_{}",
-        ven,
-        dev,
-        cc_full
-    ));
-    compatible.push(format!(
-        "PCI\\VEN_{:04X}&DEV_{:04X}&CC_{}",
-        ven,
-        dev,
-        cc_nopi
-    ));
-    compatible.push(format!("PCI\\CC_{}", cc_full));
-    compatible.push(format!("PCI\\CC_{}", cc_nopi));
+    let hardware = vec![
+        format!("PCI\\VEN_{ven:04X}&DEV_{dev:04X}&SUBSYS_{ss:08X}&REV_{rev:02X}"),
+        format!("PCI\\VEN_{ven:04X}&DEV_{dev:04X}&SUBSYS_{ss:08X}"),
+        format!("PCI\\VEN_{ven:04X}&DEV_{dev:04X}&REV_{rev:02X}"),
+        format!("PCI\\VEN_{ven:04X}&DEV_{dev:04X}"),
+    ];
+    let compatible = vec![
+        format!("PCI\\VEN_{ven:04X}&DEV_{dev:04X}&CC_{cc_full}"),
+        format!("PCI\\VEN_{ven:04X}&DEV_{dev:04X}&CC_{cc_nopi}"),
+        format!("PCI\\CC_{cc_full}"),
+        format!("PCI\\CC_{cc_nopi}"),
+    ];
 
     let class_tag = format!("CC_{}", &cc_nopi);
 
@@ -552,16 +506,6 @@ pub fn platform_config_access_available() -> bool {
     platform_config_read32(0, 0, 0, 0x00).is_some()
 }
 
-pub fn header_type_config(bus: u8, dev: u8) -> Option<u8> {
-    let config = PlatformConfig { bus, dev, func: 0 };
-    let vid = config.read32(0x00)? & 0xFFFF;
-    if vid == 0xFFFF {
-        return None;
-    }
-    Some(((config.read32(0x0C)? >> 16) & 0xFF) as u8)
-}
-
-pub fn probe_function_config(bus: u8, dev: u8, func: u8) -> Option<PciPdoExt> {
-    let config = PlatformConfig { bus, dev, func };
-    probe_function_with(&config, 0, bus, dev, func, 0)
+pub fn scan_platform_bus(bus: u8) -> Vec<PciPdoExt> {
+    scan_bus(|dev, func| PlatformConfig { bus, dev, func }, 0, bus, |_, _| 0)
 }

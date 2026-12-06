@@ -2,8 +2,8 @@ use acpi::AcpiTables;
 use alloc::string::String;
 use alloc::sync::Arc;
 use kernel_sys::{KernelAcpiHandler, pnp_create_pdo};
-use kernel_types::{ClassEventCallback, EvtDriverDeviceAdd, EvtDriverProbeDevice, EvtDriverUnload};
-use kernel_types::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
+use kernel_types::ClassEventCallback;
+use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
 use kernel_types::error::{DriverErrorKind, KernelError};
 use kernel_types::fdt::FdtHeader;
 use kernel_types::io::IoTarget;
@@ -43,7 +43,7 @@ pub mod pnp {
     };
 }
 
-pub fn create_pdo(
+pub fn create_child(
     parent: &Arc<DevNode>,
     name: String,
     instance_path: String,
@@ -53,7 +53,7 @@ pub fn create_pdo(
     unsafe { pnp_create_pdo(parent, name, instance_path, ids, class) }
 }
 
-pub fn pnp_create_child_devnode_and_pdo_with_init(
+pub fn create_child_with_init(
     parent: &Arc<DevNode>,
     name: String,
     instance_path: String,
@@ -73,26 +73,26 @@ pub fn pnp_create_child_devnode_and_pdo_with_init(
     }
 }
 
-pub async fn pnp_bind_and_start(dn: &Arc<DevNode>) -> Result<(), KernelError> {
+pub async fn bind_and_start(dn: &Arc<DevNode>) -> Result<(), KernelError> {
     unsafe { kernel_sys::pnp_bind_and_start(dn).await }
 }
 
-pub fn pnp_get_device_target(instance_path: &str) -> Option<IoTarget> {
+pub fn get_device_target(instance_path: &str) -> Option<IoTarget> {
     unsafe { kernel_sys::pnp_get_device_target(instance_path) }
 }
 
-pub async fn pnp_set_preferred_function_driver(
+pub async fn set_preferred_function_driver(
     instance_path: &str,
     driver_name: &str,
 ) -> Result<(), KernelError> {
     unsafe { kernel_sys::pnp_set_preferred_function_driver(instance_path, driver_name).await }
 }
 
-pub fn pnp_create_control_device_with_init(name: String, init: DeviceInit) -> Arc<DeviceObject> {
+pub fn create_control_device_with_init(name: String, init: DeviceInit) -> Arc<DeviceObject> {
     unsafe { kernel_sys::pnp_create_control_device_with_init(name, init) }
 }
 
-pub fn pnp_create_control_device_and_link(
+pub fn create_control_device_and_link(
     name: String,
     init: DeviceInit,
     link: String,
@@ -100,52 +100,37 @@ pub fn pnp_create_control_device_and_link(
     unsafe { kernel_sys::pnp_create_control_device_and_link(name, init, link) }
 }
 
-pub fn pnp_create_symlink(
+pub fn create_symlink(
     link: String,
     target: String,
 ) -> Result<(), OmError> {
     unsafe { kernel_sys::pnp_create_symlink(link, target) }
 }
 
-pub fn pnp_replace_symlink(
+pub fn replace_symlink(
     link: String,
     target: String,
 ) -> Result<(), OmError> {
     unsafe { kernel_sys::pnp_replace_symlink(link, target) }
 }
 
-pub fn pnp_create_device_symlink_top(
+pub fn create_device_symlink_top(
     instance_path: String,
     link_path: String,
 ) -> Result<(), OmError> {
     unsafe { kernel_sys::pnp_create_device_symlink_top(instance_path, link_path) }
 }
 
-pub fn pnp_remove_symlink(link_path: String) -> Result<(), DriverErrorKind> {
+pub fn remove_symlink(link_path: String) -> Result<(), DriverErrorKind> {
     unsafe { kernel_sys::pnp_remove_symlink(link_path) }
 }
 
-pub fn pnp_add_class_listener(
+pub fn add_class_listener(
     class: String,
     callback: ClassEventCallback,
     dev_obj: &Arc<DeviceObject>,
 ) {
     unsafe { kernel_sys::pnp_add_class_listener(class, callback, dev_obj) }
-}
-
-#[inline]
-pub fn driver_set_evt_device_add(driver: &Arc<DriverObject>, callback: EvtDriverDeviceAdd) {
-    *driver.evt_device_add.write() = Some(callback);
-}
-
-#[inline]
-pub fn driver_set_evt_probe_device(driver: &Arc<DriverObject>, callback: EvtDriverProbeDevice) {
-    *driver.evt_probe_device.write() = Some(callback);
-}
-
-#[inline]
-pub fn driver_set_evt_driver_unload(driver: &Arc<DriverObject>, callback: EvtDriverUnload) {
-    *driver.evt_driver_unload.write() = Some(callback);
 }
 
 pub fn get_acpi_tables() -> Arc<AcpiTables<KernelAcpiHandler>> {

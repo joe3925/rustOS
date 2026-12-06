@@ -6,24 +6,21 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::fmt::{Debug, Formatter};
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::task::{Context, Poll};
 use crate::executable::pe_loadable::PELoader;
 use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
 use crate::memory::paging::layout::align_up_to_base_page;
 use crate::memory::user_pins::UserMemoryPins;
-use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload};
+use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload};
 use crate::platform::{enable_interrupts_and_halt, user_vm_layout};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::TaskHandle;
 use crate::util::generate_guid;
-use kernel_sync::queues::{AsyncMpmcQueue, AsyncRecvError};
-use kernel_sync::queues::async_mpmc::WaitRegistration;
+use kernel_sync::queues::AsyncMpmcQueue;
 use kernel_types::guid_to_string;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::Path;
 use kernel_types::memory::{PeInfo, RangeManager};
-use kernel_types::object_manager::ObjectTag;
 use kernel_types::status::{LoadError, PageMapError};
 use kernel_types::status::LoadError::NoSuchSymbol;
 use lazy_static::lazy_static;
@@ -72,14 +69,6 @@ impl MessageQueue {
         self.queue.try_pop().ok()
     }
 
-    pub fn poll_message(
-        &self,
-        registration: &mut WaitRegistration,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Message, AsyncRecvError>> {
-        self.queue.poll_pop(registration, cx)
-    }
-
     pub fn shutdown(&self) {
         self.queue.shutdown();
     }
@@ -118,6 +107,12 @@ impl HandleSlot {
 pub struct HandleEntry {
     pub object: ObjectRef,
     pub interface: InterfaceMask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleLookupError {
+    Invalid,
+    AccessDenied,
 }
 
 #[derive(Debug)]
@@ -213,6 +208,18 @@ impl HandleTable {
         }
         let entry = slot.entry.as_ref()?;
         entry.object.is_alive().then_some(entry)
+    }
+
+    pub fn resolve_for(
+        &self,
+        handle: UserHandle,
+        operation: ObjectOperation,
+    ) -> Result<&HandleEntry, HandleLookupError> {
+        let entry = self.resolve_entry(handle).ok_or(HandleLookupError::Invalid)?;
+        if !entry.object.behavior().matches(entry.interface, operation) {
+            return Err(HandleLookupError::AccessDenied);
+        }
+        Ok(entry)
     }
 
     pub fn close(&mut self, handle: UserHandle) -> Option<ObjectRef> {
@@ -433,11 +440,11 @@ impl Program {
         let start = virt_addr;
         let end = virt_addr + size as u64;
         if _guard.is_pinned(start.as_u64(), end.as_u64()) {
-            return Err(PageMapError::RangePinned());
+            return Err(PageMapError::RangePinned);
         }
         self.tracker
             .alloc(start.as_u64(), size as u64)
-            .map_err(|_| PageMapError::NoMemory())?;
+            .map_err(|_| PageMapError::NoMemory)?;
 
         let flags = self.private_mapping_flags();
         let res = unsafe { _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags) };
@@ -454,7 +461,7 @@ impl Program {
         let end = virt_addr + size as u64;
         let guard = self.user_memory.lock();
         if guard.is_pinned(start.as_u64(), end.as_u64()) {
-            return Err(PageMapError::RangePinned());
+            return Err(PageMapError::RangePinned);
         }
         let flags = self.private_mapping_flags();
         unsafe {
@@ -466,7 +473,7 @@ impl Program {
         let start: VirtAddr = self
             .tracker
             .alloc_auto(size as u64)
-            .ok_or(PageMapError::NoMemory())?
+            .ok_or(PageMapError::NoMemory)?
             .into();
         let end = start + size as u64;
 
@@ -498,27 +505,27 @@ impl Program {
 
     pub fn unmap_user_vm(&self, virt_addr: VirtAddr, size: usize) -> Result<(), PageMapError> {
         let size = align_up_to_base_page(size as u64)
-            .ok_or(PageMapError::NoMemory())?;
+            .ok_or(PageMapError::NoMemory)?;
 
         if size == 0 {
             return Ok(());
         }
 
         let start = virt_addr.as_u64();
-        let end = start.checked_add(size).ok_or(PageMapError::NoMemory())?;
+        let end = start.checked_add(size).ok_or(PageMapError::NoMemory)?;
         let layout = user_vm_layout();
 
         if start < layout.start || end > layout.end {
-            return Err(PageMapError::NoMemory());
+            return Err(PageMapError::NoMemory);
         }
 
         if start % layout.base_page_size != 0 {
-            return Err(PageMapError::NoMemory());
+            return Err(PageMapError::NoMemory);
         }
 
         let guard = self.user_memory.lock();
         if guard.is_pinned(start, end) {
-            return Err(PageMapError::RangePinned());
+            return Err(PageMapError::RangePinned);
         }
 
         unsafe {
@@ -558,8 +565,8 @@ impl Program {
     fn module_search_state(&self, mut search_dirs: Vec<Path>) -> (Vec<Path>, BTreeSet<String>) {
         search_dirs.extend([
             self.image_path.parent().unwrap_or(self.working_dir.clone()),
-            Path::from_string(r"C:\bin\mod"),
-            Path::from_string(r"C:\system"),
+            Path::from_string(r"C:\bin\mod").expect("valid built-in path"),
+            Path::from_string(r"C:\system").expect("valid built-in path"),
         ]);
         let existing = self.modules.read().iter()
             .map(|module| strip_ext(&module.read().title).to_ascii_lowercase()).collect();
@@ -585,7 +592,7 @@ impl Program {
                 }
                 let mut dependency = None;
                 for directory in &search_dirs {
-                    let candidate = directory.clone().join(&dll);
+                    let candidate = directory.clone().join(&dll).map_err(|_| LoadError::NoFile)?;
                     if let Some(loader) = PELoader::new(&candidate).await {
                         dependency = Some(loader);
                         break;
@@ -712,6 +719,14 @@ impl Program {
         self.handle_table.read().resolve(handle)
     }
 
+    pub fn resolve_handle_for(
+        &self,
+        handle: UserHandle,
+        operation: ObjectOperation,
+    ) -> Result<HandleEntry, HandleLookupError> {
+        self.handle_table.read().resolve_for(handle, operation).cloned()
+    }
+
     pub fn resolve_handle_entry(&self, handle: UserHandle) -> Option<HandleEntry> {
         self.handle_table.read().resolve_entry(handle).cloned()
     }
@@ -755,7 +770,7 @@ impl Program {
         let _ = OBJECT_MANAGER.mkdir_p(base.clone());
 
         let name = guid_to_string(&generate_guid());
-        let q_obj = Object::with_name(ObjectTag::Queue, name.clone(), ObjectPayload::Queue(qh));
+        let q_obj = Object::with_name(name.clone(), ObjectPayload::Queue(qh));
         let _ = OBJECT_MANAGER.link(format!("{}\\{}", base, name), &q_obj);
         q_obj
     }
@@ -866,24 +881,18 @@ impl ProgramManager {
         let _ = OBJECT_MANAGER.mkdir_p(endpoint_dir);
         let _ = OBJECT_MANAGER.mkdir_p(module_dir.clone());
 
-        let prog_obj = Object::with_name(
-            ObjectTag::Program,
-            "Program".to_string(),
+        let prog_obj = Object::with_name("Program".to_string(),
             ObjectPayload::Program(handle.clone()),
         );
         let _ = OBJECT_MANAGER.link(format!("{}\\Program", proc_dir), &prog_obj);
 
-        let dq_obj = Object::with_name(
-            ObjectTag::Queue,
-            "DefaultQueue".to_string(),
+        let dq_obj = Object::with_name("DefaultQueue".to_string(),
             ObjectPayload::Queue(handle.read().default_queue.clone()),
         );
         let _ = OBJECT_MANAGER.link(format!("{}\\Default", queue_dir), &dq_obj);
 
         if let Some(main_thread) = handle.read().main_thread.clone() {
-            let thread_obj = Object::with_name(
-                ObjectTag::Thread,
-                main_thread.task_id().to_string(),
+            let thread_obj = Object::with_name(main_thread.task_id().to_string(),
                 ObjectPayload::Thread(main_thread.clone()),
             );
             let _ = OBJECT_MANAGER.link(
@@ -895,9 +904,7 @@ impl ProgramManager {
         let modules = handle.read().modules.read().clone();
         for module in modules {
             let name = guid_to_string(&generate_guid());
-            let module_obj = Object::with_name(
-                ObjectTag::Module,
-                name.clone(),
+            let module_obj = Object::with_name(name.clone(),
                 ObjectPayload::Module(module),
             );
             let _ = OBJECT_MANAGER.link(format!("{}\\{}", module_dir, name), &module_obj);

@@ -115,7 +115,7 @@ impl Vfs {
                 }
             };
             // Build the fs_path from components (without drive)
-            let fs_path = user_path.with_symlink(None);
+            let fs_path = user_path.with_symlink(None).map_err(|_| FileErrorKind::BadPath)?;
             return Ok((symlink, fs_path));
         }
 
@@ -214,7 +214,6 @@ impl Vfs {
                 FsOpenParams {
                     path: fs_path.clone(),
                     flags: p.flags,
-                    write_through: p.write_through,
                 },
             )
             .await
@@ -249,8 +248,7 @@ impl Vfs {
                     FsOpenParams {
                         path: fs_path.clone(),
                         flags: p.flags,
-                        write_through: p.write_through,
-                    },
+                        },
                 )
                 .await
                 .with_context(|| format!("opening newly created file `{fs_path:?}`"))?;

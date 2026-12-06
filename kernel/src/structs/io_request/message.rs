@@ -2,19 +2,14 @@ use alloc::sync::Arc;
 use core::any::Any;
 use core::fmt::{Debug, Formatter, Result};
 use core::future::Future;
-use core::mem::size_of;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use crate::executable::program::{Message, ProgramHandle, QueueHandle, UserMessage};
-use crate::memory::io_buffer::OwnedIoBuffer;
+use crate::executable::program::{Message, ProgramHandle};
 use crate::object_manager::behavior::CONFIGURE_BIT;
 use crate::object_manager::manager::{InterfaceMask, Object, ObjectPayload};
-use kernel_sync::queues::AsyncRecvError;
-use kernel_sync::queues::async_mpmc::WaitRegistration;
-use kernel_types::dma::FromDevice;
 use kernel_types::object_manager::ObjectTag;
 use spin::Mutex;
-use super::request::{IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IoRequestOutput};
+use super::request::{IO_STATUS_CANCELLED, IoRequestOutput};
 
 struct DeliveryInner {
     completion: Option<IoRequestOutput>,
@@ -94,10 +89,10 @@ impl Future for MessageSendFuture {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(mut message) = self.message.take() {
             let erased: Arc<dyn Any + Send + Sync> = self.delivery.clone();
-            let control = Object::new(ObjectTag::Generic, ObjectPayload::Generic(erased));
+            let control = Object::new(ObjectPayload::Generic(erased));
             let handle = self.target.read().create_user_handle_with_interface(
                 control,
-                InterfaceMask::from_raw(ObjectTag::Generic, CONFIGURE_BIT),
+                InterfaceMask::new(ObjectTag::Generic, CONFIGURE_BIT),
             );
             if handle == 0 {
                 return Poll::Ready(IoRequestOutput::error(IO_STATUS_CANCELLED));
@@ -115,44 +110,5 @@ impl Drop for MessageSendFuture {
         let _ = self
             .delivery
             .complete(IoRequestOutput::error(IO_STATUS_CANCELLED));
-    }
-}
-
-pub(crate) struct MqReceiveFuture {
-    pub queue: QueueHandle,
-    pub buffer: Option<OwnedIoBuffer<FromDevice>>,
-    pub registration: WaitRegistration,
-}
-
-impl Future for MqReceiveFuture {
-    type Output = IoRequestOutput;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let message = match this.queue.poll_message(&mut this.registration, cx) {
-            Poll::Ready(Ok(message)) => message,
-            Poll::Ready(Err(AsyncRecvError::Closed)) => {
-                return Poll::Ready(IoRequestOutput::error(IO_STATUS_CANCELLED));
-            }
-            Poll::Ready(Err(AsyncRecvError::Empty)) | Poll::Pending => return Poll::Pending,
-        };
-
-        let message_size = size_of::<UserMessage>();
-        if this
-            .buffer
-            .as_ref()
-            .is_none_or(|buffer| buffer.len() < message_size)
-        {
-            return Poll::Ready(IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL));
-        }
-
-        let wire = UserMessage::encode(&message);
-        let mut buffer = this.buffer.take().unwrap();
-        let result = buffer.copy_from_slice(&wire.0);
-        drop(buffer);
-        Poll::Ready(match result {
-            Ok(()) => IoRequestOutput::success(message_size as u64, 0),
-            Err(_) => IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL),
-        })
     }
 }

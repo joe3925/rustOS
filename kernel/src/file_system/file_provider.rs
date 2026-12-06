@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use crate::drivers::drive::vfs::Vfs;
 use crate::error::error;
 use crate::file_system::bootstrap_filesystem::BootstrapProvider;
-use crate::util::take_boot_packages;
+use crate::executable::boot_packages::take_boot_packages;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{FileErrorKind, KernelError};
 use kernel_types::fs::{*, Path};
@@ -55,8 +55,7 @@ impl Provider {
     pub async fn open_path(
         self,
         path: &Path,
-        flags: OpenFlagsMask,
-        write_through: bool,
+        flags: OpenOptions,
     ) -> Result<FsOpenResult, KernelError> {
         match self {
             Provider::Bootstrap => Ok(bootstrap(|| {
@@ -66,7 +65,6 @@ impl Provider {
                 VFS_PROVIDER
                     .open(FsOpenParams {
                         flags,
-                        write_through,
                         path: path.clone(),
                     })
                     .await
@@ -154,9 +152,9 @@ impl Provider {
             Provider::Vfs => {
                 VFS_PROVIDER
                     .write(FsWriteParams {
+                        write_through,
                         fs_file_id: file_id,
                         offset,
-                        write_through,
                         buffer: Some(buffer),
                     })
                     .await
@@ -305,9 +303,9 @@ impl Provider {
             Provider::Vfs => {
                 VFS_PROVIDER
                     .append(FsAppendParams {
+                        write_through,
                         fs_file_id: file_id,
                         buffer: Some(buffer),
-                        write_through,
                     })
                     .await
             }

@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::idt::interrupt_impl::InterruptGuard;
 use crate::platform::current_is_in_interrupt;
 use crate::scheduling::domain::{
-    CpuSet, Domain, DomainOps, EnqueueReason, KERNEL_DOMAIN_ID, SchedulerClass, SwitchOutOutcome,
+    CpuSet, Domain, EnqueueReason, KERNEL_DOMAIN_ID, SchedulerClass, SwitchOutOutcome,
     TaskSchedBinding,
 };
 use crate::scheduling::scheduler::{RunQueueAccess, scheduler};
@@ -37,7 +37,7 @@ impl FifoTaskState {
 }
 
 pub(crate) fn fifo_task_sched_binding(priority: FifoPriority) -> TaskSchedBinding {
-    TaskSchedBinding::new(KERNEL_DOMAIN_ID, FifoTaskState::new(priority))
+    scheduler().fifo_domain_binding(KERNEL_DOMAIN_ID).bind(FifoTaskState::new(priority))
 }
 
 pub struct FifoClass {
@@ -103,18 +103,18 @@ impl FifoCpuState {
     }
 }
 
-pub fn build_fifo_domain(name: &'static str, cpus: CpuSet, cpu_count: usize) -> Box<dyn DomainOps> {
+pub fn build_fifo_domain(name: &'static str, cpus: CpuSet, cpu_count: usize) -> Domain<FifoClass> {
     let mut per_cpu = Vec::with_capacity(cpu_count);
     for cpu_id in 0..cpu_count {
         per_cpu.push(Some(FifoCpuState::new(cpu_id)));
     }
 
-    Box::new(Domain::new(
+    Domain::new(
         name,
         cpus,
         FifoClass::new(),
         per_cpu.into_boxed_slice(),
-    ))
+    )
 }
 
 fn enqueue_inbound(cpu: usize, cpu_state: &FifoCpuState, task: &mut TaskUpdate) {

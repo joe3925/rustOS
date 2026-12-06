@@ -21,13 +21,14 @@
 #define MI_NO_ALIGNED_HINT 1
 
 #include "mimalloc.h"
+#include "rustos_tls.h"
 
 static inline void** rustos_thread_slots(void) {
   void** tls;
 #if defined(__x86_64__)
-  __asm__("movq %%gs:0x58, %0" : "=r"(tls));
+  __asm__("movq %%gs:%c1, %0" : "=r"(tls) : "i"(RUSTOS_PERCPU_TLS_ARRAY_POINTER_OFFSET));
 #elif defined(__aarch64__)
-  __asm__("ldr %0, [x18, #0x58]" : "=r"(tls));
+  __asm__("ldr %0, [x18, #%c1]" : "=r"(tls) : "i"(RUSTOS_PERCPU_TLS_ARRAY_POINTER_OFFSET));
 #else
   #error "Unsupported rustOS TLS architecture"
 #endif
@@ -35,15 +36,15 @@ static inline void** rustos_thread_slots(void) {
 }
 
 #define MI_PRIM_THREAD_ID() ((uintptr_t)rustos_thread_slots())
-#define MI_HAS_TLS_SLOT 2
-#define MI_TLS_SLOT 1
+#define MI_HAS_TLS_SLOT RUSTOS_KERNEL_TLS_SLOT_COUNT
+#define MI_TLS_SLOT RUSTOS_MIMALLOC_TLS_SLOT
 static inline void* mi_prim_tls_slot(size_t slot) {
   (void)slot;
   void* heap;
 #if defined(__x86_64__)
-  __asm__ volatile("movq %%gs:0x10, %0" : "=r"(heap) : : "memory");
+  __asm__ volatile("movq %%gs:%c1, %0" : "=r"(heap) : "i"(RUSTOS_PERCPU_MIMALLOC_HEAP_OFFSET) : "memory");
 #elif defined(__aarch64__)
-  __asm__ volatile("ldr %0, [x18, #0x10]" : "=r"(heap) : : "memory");
+  __asm__ volatile("ldr %0, [x18, #%c1]" : "=r"(heap) : "i"(RUSTOS_PERCPU_MIMALLOC_HEAP_OFFSET) : "memory");
 #endif
   return heap;
 }
@@ -51,9 +52,9 @@ static inline void* mi_prim_tls_slot(size_t slot) {
 static inline void mi_prim_tls_slot_set(size_t slot, void* heap) {
   rustos_thread_slots()[slot] = heap;
 #if defined(__x86_64__)
-  __asm__ volatile("movq %0, %%gs:0x10" : : "r"(heap) : "memory");
+  __asm__ volatile("movq %0, %%gs:%c1" : : "r"(heap), "i"(RUSTOS_PERCPU_MIMALLOC_HEAP_OFFSET) : "memory");
 #elif defined(__aarch64__)
-  __asm__ volatile("str %0, [x18, #0x10]" : : "r"(heap) : "memory");
+  __asm__ volatile("str %0, [x18, #%c1]" : : "r"(heap), "i"(RUSTOS_PERCPU_MIMALLOC_HEAP_OFFSET) : "memory");
 #endif
 }
 

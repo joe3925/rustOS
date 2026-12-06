@@ -6,7 +6,7 @@ use crate::platform::{
     AddressSpacePlatform, PageTableFrameAllocator, PagingPlatform, with_interrupts_disabled,
 };
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
-use kernel_types::memory::PhysicalMappingCache;
+use kernel_types::memory::{PhysicalMappingCache, RangeGeometry};
 use kernel_types::status::{PageMapError, PageMapFailure};
 use super::flags::page_flags_to_x86;
 use super::layout::{
@@ -14,8 +14,8 @@ use super::layout::{
     MANAGED_KERNEL_RANGE_END, MANAGED_KERNEL_RANGE_START, MMIO_BASE,
 };
 use super::mapper::{
-    NoTableFrames, X86TableAccess, X86TableFrames, input_address, mapping_level, page_error,
-    root_table,
+    INPUT_ADDRESS_BITS, NoTableFrames, X86TableAccess, X86TableFrames, input_address, mapping_level,
+    page_error, root_table,
 };
 use super::super::super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC};
 use super::super::super::interrupts::vectors::TLB_FLUSH_VECTOR;
@@ -39,9 +39,16 @@ const X86_MAPPING_SIZES_WITHOUT_1G: [MappingSize; 2] = [
 ];
 
 impl PagingPlatform for X86Platform {
+    const BASE_PAGE_SIZE: u64 = 0x1000;
+    const KERNEL_RANGE_GEOMETRY: RangeGeometry = RangeGeometry::new::<
+        MANAGED_KERNEL_RANGE_START,
+        MANAGED_KERNEL_RANGE_END,
+        { Self::BASE_PAGE_SIZE },
+    >();
     fn paging_capabilities() -> PagingCapabilities {
         PagingCapabilities {
-            base_page_size: 0x1000,
+            base_page_size: Self::BASE_PAGE_SIZE,
+            virtual_address_bits: INPUT_ADDRESS_BITS,
             leaf_mapping_sizes: if paging_properties().supports_1g_pages {
                 &X86_MAPPING_SIZES_WITH_1G
             } else {
@@ -98,7 +105,7 @@ impl PagingPlatform for X86Platform {
                     reclaims: &mut reclaims,
                 };
                 let mut page_mapper = Mapper::new_offline(root_table(root)?, access, frames)
-                    .map_err(|_| PageMapError::TranslationFailed())?;
+                    .map_err(|_| PageMapError::TranslationFailed)?;
                 page_mapper
                     .map_leaf(
                         input,
@@ -109,7 +116,7 @@ impl PagingPlatform for X86Platform {
                     )
                     .map(|_| ())
                     .map_err(|error| match error {
-                        MapperError::Frame(PageMapError::NoMemory()) => {
+                        MapperError::Frame(PageMapError::NoMemory) => {
                             page_error(size, PageMapFailure::FrameAllocationFailed)
                         }
                         MapperError::AlreadyMapped { level: actual, .. }
@@ -121,7 +128,7 @@ impl PagingPlatform for X86Platform {
                             page_error(size, PageMapFailure::PageAlreadyMapped)
                         }
                         MapperError::Access(error) | MapperError::Frame(error) => error,
-                        _ => PageMapError::TranslationFailed(),
+                        _ => PageMapError::TranslationFailed,
                     })
             };
             for physical_address in reclaims {
@@ -145,20 +152,20 @@ impl PagingPlatform for X86Platform {
                 reclaims: table_reclaims,
             };
             let mut page_mapper = Mapper::new_offline(root_table(root)?, access, frames)
-                .map_err(|_| PageMapError::TranslationFailed())?;
+                .map_err(|_| PageMapError::TranslationFailed)?;
             let input = input_address(virt)?;
             let Some(mapping) = page_mapper
                 .translate(input)
-                .map_err(|_| PageMapError::TranslationFailed())?
+                .map_err(|_| PageMapError::TranslationFailed)?
             else {
-                return Err(PageMapError::TranslationFailed());
+                return Err(PageMapError::TranslationFailed);
             };
             if mapping.covered_input_base() != input.raw() || mapping.covered_size() != size.bytes {
-                return Err(PageMapError::TranslationFailed());
+                return Err(PageMapError::TranslationFailed);
             }
             let physical = PhysAddr::new(mapping.output_base().raw());
             unsafe { page_mapper.unmap(input) }
-                .map_err(|_| PageMapError::TranslationFailed())?;
+                .map_err(|_| PageMapError::TranslationFailed)?;
             Ok(Some(physical))
         })
     }

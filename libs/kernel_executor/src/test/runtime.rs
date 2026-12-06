@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use crate::async_ffi::{AbiFuture, FutureExt};
 use crate::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
-use crate::runtime::runtime;
-use crate::runtime::runtime::{
+use crate::runtime::operations as runtime;
+use crate::runtime::operations::{
     JoinAll, TaskOutcome, block_on, spawn_detached, spawn_detached_in_executor_domain,
     spawn, spawn_in_executor_domain,
 };

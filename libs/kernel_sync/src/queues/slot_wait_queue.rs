@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
+use crate::sync::UnsafeCell;
 use crate::platform::contract::Platform;
 use crate::sync::RwLock;
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -48,13 +48,13 @@ impl<P: Platform> WaitSlot<P> {
     #[inline]
     unsafe fn write_task(&self, task: P::Task) { unsafe {
         let id = P::task_id(&task);
-        *self.task.get() = Some(task);
+        self.task.with_mut(|slot| *slot = Some(task));
         self.task_id.store(id, Ordering::Release);
     }}
 
     #[inline]
     unsafe fn take_task(&self) -> Option<P::Task> { unsafe {
-        let task = (*self.task.get()).take();
+        let task = self.task.with_mut(|slot| (*slot).take());
         self.task_id.store(0, Ordering::Release);
         task
     }}
@@ -66,10 +66,10 @@ impl<P: Platform> WaitSlot<P> {
 
     #[inline]
     unsafe fn task_is(&self, target: &P::Task) -> bool { unsafe {
-        match (*self.task.get()).as_ref() {
+        self.task.with(|slot| match (*slot).as_ref() {
             Some(task) => P::same_task(task, target),
             None => false,
-        }
+        })
     }}
 }
 

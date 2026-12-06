@@ -1,3 +1,59 @@
+use core::mem::replace;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciCapabilityError {
+    ConfigUnavailable,
+    InvalidPointer,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PciCapability {
+    pub offset: u16,
+    pub header: u32,
+}
+
+pub struct PciCapabilities<F> {
+    read32: F,
+    next: u16,
+    visited: u64,
+}
+
+impl<F: FnMut(u16) -> Option<u32>> PciCapabilities<F> {
+    pub fn new(mut read32: F) -> Result<Self, PciCapabilityError> {
+        let status = read32(4).ok_or(PciCapabilityError::ConfigUnavailable)?;
+        let next = if status & (1 << 20) == 0 {
+            0
+        } else {
+            (read32(0x34).ok_or(PciCapabilityError::ConfigUnavailable)? & 0xff) as u16
+        };
+        Ok(Self { read32, next, visited: 0 })
+    }
+}
+
+impl<F: FnMut(u16) -> Option<u32>> Iterator for PciCapabilities<F> {
+    type Item = Result<PciCapability, PciCapabilityError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let offset = replace(&mut self.next, 0);
+        if offset == 0 {
+            return None;
+        }
+        if !(0x40..=0xfc).contains(&offset) || offset & 3 != 0 {
+            return Some(Err(PciCapabilityError::InvalidPointer));
+        }
+        let bit = 1u64 << (offset / 4);
+        if self.visited & bit != 0 {
+            return Some(Err(PciCapabilityError::InvalidPointer));
+        }
+        self.visited |= bit;
+        let Some(header) = (self.read32)(offset) else {
+            return Some(Err(PciCapabilityError::ConfigUnavailable));
+        };
+        self.next = ((header >> 8) & 0xff) as u16;
+        Some(Ok(PciCapability { offset, header }))
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EcamSegment {

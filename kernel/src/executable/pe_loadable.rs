@@ -14,6 +14,7 @@ use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded
 use crate::file_system::file::File;
 use crate::memory::paging::address_space::create_user_address_space;
 use crate::memory::paging::layout::base_page_size;
+use crate::platform::{ActivePlatform, PagingPlatform};
 use crate::scheduling::task::Task;
 use goblin::pe::PE;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
@@ -21,7 +22,8 @@ use kernel_types::arch::VirtAddr;
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::memory::{
-    Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo, RangeManager,
+    Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo, RangeGeometry,
+    RangeManager,
 };
 use kernel_types::status::LoadError;
 use spin::rwlock::RwLock;
@@ -315,9 +317,11 @@ impl PELoader {
 
         let layout = self.process_layout()?;
         let range_tracker = Arc::new(RangeManager::new(
-            base_page_size(),
-            0x00007FFFFFFFFFFFu64,
-            base_page_size(),
+            RangeGeometry::new::<
+                { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
+                0x00007FFFFFFFFFFF,
+                { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
+            >(),
         ));
 
         let preferred_image_base = opt_hdr.windows_fields.image_base;
@@ -408,7 +412,7 @@ impl PELoader {
     pub async fn resolve_imports(&mut self, program: &mut Program) -> Result<(), LoadError> {
         for dll in self.list_import_dlls() {
             if !program.has_module(&dll) {
-                program.load_module(Path::from_string(r"C:\BIN\MOD").join(&dll)).await?;
+                program.load_module(Path::from_string(r"C:\BIN\MOD").expect("valid built-in path").join(&dll).map_err(|_| LoadError::NoFile)?).await?;
             }
         }
         Ok(())

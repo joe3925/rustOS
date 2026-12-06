@@ -1,23 +1,23 @@
-use core::arch::global_asm;
-use core::mem::size_of;
+use super::controller::PANIC_STOP_SGI;
+#[cfg(feature = "kernel-bench")]
+use super::controller::VIRTUAL_TIMER_PPI;
+use super::init::controller;
 use crate::arch::aarch64::exception_handlers::{
     Aarch64ExceptionOrigin, dispatch_serror, dispatch_sync, handle_fiq,
 };
 use crate::arch::aarch64::scheduling::state::{FpuState, TaskContext};
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::bench_submit_interrupt_sample_current_core;
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
+#[cfg(feature = "kernel-bench")]
+use crate::platform::current_is_in_interrupt;
 use crate::platform::disable_interrupts;
 use crate::scheduling::scheduler::irq_return_tail;
 use crate::structs::per_cpu::{
     PERCPU_ACTIVE_EXCEPTION_FPU_OFF, PERCPU_IRQ_DEPTH_OFF, PERCPU_IS_IN_INTERRUPT_OFF,
 };
-use super::controller::PANIC_STOP_SGI;
-use super::init::controller;
-#[cfg(feature = "kernel-bench")]
-use crate::benchmarking::bench_submit_interrupt_sample_current_core;
-#[cfg(feature = "kernel-bench")]
-use crate::platform::current_is_in_interrupt;
-#[cfg(feature = "kernel-bench")]
-use super::controller::VIRTUAL_TIMER_PPI;
+use core::arch::global_asm;
+use core::mem::size_of;
 
 pub type InterruptFrame = TaskContext;
 
@@ -66,7 +66,7 @@ const _: () = {
 #[derive(Clone, Copy)]
 pub(super) struct InterruptToken {
     pub(super) raw: u32,
-    pub(super) interrupt_id: u32,
+    pub(super) interrupt_id: Option<u32>,
 }
 
 global_asm!(
@@ -340,20 +340,22 @@ extern "C" fn aarch64_irq_handler(frame: &mut InterruptFrame, _origin: u64) {
         return;
     };
 
-    if token.interrupt_id == PANIC_STOP_SGI as u32 {
+    let Some(interrupt_id) = token.interrupt_id else {
+        controller().end_interrupt(token);
+        return;
+    };
+    if interrupt_id == PANIC_STOP_SGI as u32 {
         controller().end_interrupt(token);
         panic!("CPU stopped for panic");
     }
 
     #[cfg(feature = "kernel-bench")]
-    if token.interrupt_id == VIRTUAL_TIMER_PPI as u32
-        && !current_is_in_interrupt()
-    {
+    if interrupt_id == VIRTUAL_TIMER_PPI as u32 && !current_is_in_interrupt() {
         bench_submit_interrupt_sample_current_core(frame);
     }
 
     let _interrupt_guard = InterruptGuard::for_irq();
-    irq_dispatch(token.interrupt_id, frame);
+    irq_dispatch(interrupt_id, frame);
     disable_interrupts();
 
     controller().end_interrupt(token);

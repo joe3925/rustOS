@@ -16,9 +16,15 @@ pub struct AtomicStateMap<const BITS: usize> {
 }
 
 impl<const BITS: usize> AtomicStateMap<BITS> {
+    const ENTRIES_PER_WORD: Option<usize> = if BITS > 0 && BITS <= 64 && 64 % BITS == 0 {
+        Some(64 / BITS)
+    } else {
+        None
+    };
+
     pub fn try_new(len: usize) -> Result<Self, AtomicStateMapError> {
         let word_len = Self::required_words(len).ok_or_else(|| {
-            if BITS == 0 || BITS > 64 || 64 % BITS != 0 {
+            if Self::ENTRIES_PER_WORD.is_none() {
                 AtomicStateMapError::InvalidBits
             } else {
                 AtomicStateMapError::LengthOverflow
@@ -36,10 +42,10 @@ impl<const BITS: usize> AtomicStateMap<BITS> {
     }
 
     pub const fn required_words(entries: usize) -> Option<usize> {
-        if BITS == 0 || BITS > 64 || 64 % BITS != 0 {
+        if Self::ENTRIES_PER_WORD.is_none() {
             return None;
         }
-        let entries_per_word = 64 / BITS;
+        let entries_per_word = Self::ENTRIES_PER_WORD.unwrap();
         match entries.checked_add(entries_per_word - 1) {
             Some(rounded) => Some(rounded / entries_per_word),
             None => None,
@@ -63,7 +69,7 @@ impl<const BITS: usize> AtomicStateMap<BITS> {
 
     pub fn load(&self, index: usize, ordering: Ordering) -> usize {
         assert!(index < self.len);
-        let entries_per_word = 64 / BITS;
+        let entries_per_word = Self::ENTRIES_PER_WORD.unwrap();
         let shift = (index % entries_per_word) * BITS;
         ((self.words[index / entries_per_word].load(ordering) >> shift) & Self::value_mask())
             as usize
@@ -101,12 +107,13 @@ impl<const BITS: usize> AtomicStateMap<BITS> {
         weak: bool,
     ) -> Result<usize, usize> {
         assert!(index < self.len);
-        let entries_per_word = 64 / BITS;
+        let entries_per_word = Self::ENTRIES_PER_WORD.unwrap();
         let shift = (index % entries_per_word) * BITS;
         let value_mask = Self::value_mask();
         let field_mask = value_mask << shift;
-        let expected_value = (current as u64) & value_mask;
-        let new_value = (new as u64) & value_mask;
+        assert!(current as u64 <= value_mask && new as u64 <= value_mask, "packed state exceeds entry width");
+        let expected_value = current as u64;
+        let new_value = new as u64;
         let word = &self.words[index / entries_per_word];
         let mut observed = word.load(failure);
 
@@ -139,7 +146,7 @@ impl<const BITS: usize> AtomicStateMap<BITS> {
     pub fn any_nonzero(&self, first: usize, count: usize, ordering: Ordering) -> bool {
         let end = first.checked_add(count).expect("state range overflow");
         assert!(end <= self.len);
-        let entries_per_word = 64 / BITS;
+        let entries_per_word = Self::ENTRIES_PER_WORD.unwrap();
         let mut cursor = first;
         while cursor < end {
             let word_index = cursor / entries_per_word;

@@ -1,3 +1,4 @@
+use kernel_sync::completion::TaskToken;
 use core::hint::{cold_path, spin_loop};
 use core::ptr::eq;
 use crate::global_async::GlobalAsyncExecutor;
@@ -297,12 +298,12 @@ pub struct SlotHandle {
 
 impl SlotHandle {
     #[inline]
-    pub fn encoded_ptr(&self) -> usize {
-        encode_slab_task_ptr(
+    pub fn token(&self) -> TaskToken {
+        TaskToken::from_raw(encode_slab_task_ptr(
             self.handle.shard,
             self.handle.local_index,
             self.handle.generation,
-        )
+        )).expect("invalid task token")
     }
 
     #[inline]

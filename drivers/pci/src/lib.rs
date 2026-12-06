@@ -5,10 +5,10 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use dev_ext::{
-    DevExt, McfgSegment, PciPdoExt, PrtEntry, ecam_bus_base_from_segment, header_type_config,
+    DevExt, McfgSegment, PciPdoExt, PrtEntry, ecam_bus_base_from_segment,
     hwids_for, instance_path_for, map_ecam_bus, map_ecam_segment_range,
     name_for, parse_ecam_segments_from_blob, parse_prt_from_blob, platform_config_access_available,
-    probe_function_config, scan_ecam_bus_mapped,
+    scan_platform_bus, scan_ecam_bus_mapped,
 };
 use kernel_api::{println, request_handler};
 use kernel_api::device::{
@@ -26,8 +26,7 @@ use kernel_api::kernel_types::protocol::pci::{PciProtocol, PciProtocolVTable};
 use kernel_api::memory::KernelMapping;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
-    QueryResources, ResourceSet, StartDevice, driver_set_evt_device_add,
-    pnp_create_child_devnode_and_pdo_with_init,
+    QueryResources, ResourceSet, StartDevice, create_child_with_init,
 };
 use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::runtime::{TaskOutcome, spawn_blocking};
@@ -93,7 +92,7 @@ fn panic(info: &PanicInfo) -> ! {
 pub extern "C" fn DriverEntry(
     driver: &Arc<DriverObject>,
 ) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, bus_driver_device_add);
+    driver.set_device_add(bus_driver_device_add);
     Ok(())
 }
 
@@ -115,10 +114,10 @@ pub extern "C" fn bus_driver_device_add(
 }
 
 #[request_handler]
-pub async fn pci_bus_pnp_start<'req, 'data, 'b>(
+pub async fn pci_bus_pnp_start(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
-    _req: &'b mut StartDevice,
+    _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let mut query_handle = QueryResources {
         resources: ResourceSet::default(),
@@ -158,10 +157,10 @@ pub async fn pci_bus_pnp_start<'req, 'data, 'b>(
 }
 
 #[request_handler]
-pub async fn pci_bus_pnp_query_devrels<'req, 'data, 'b>(
+pub async fn pci_bus_pnp_query_devrels(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut QueryDeviceRelations,
+    req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
     if relation == DeviceRelationType::BusRelations {
@@ -221,19 +220,9 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
 
         println!("[PCI] No ECAM segments; scanning through platform PCI config access.");
         for bus in 0u8..=255 {
-            for dev in 0u8..32 {
-                let ht = match header_type_config(bus, dev) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let multi = (ht & 0x80) != 0;
-                let func_span = if multi { 0u8..8 } else { 0u8..1 };
-                for func in func_span {
-                    if let Some(mut p) = probe_function_config(bus, dev, func) {
-                        resolve_gsi(&mut p, prt_arc.as_ref());
-                        make_pdo_for_function(&devnode, &p);
-                    }
-                }
+            for mut device in scan_platform_bus(bus) {
+                resolve_gsi(&mut device, prt_arc.as_ref());
+                make_pdo_for_function(&devnode, &device);
             }
         }
         return Ok(());
@@ -319,7 +308,7 @@ fn make_pdo_for_function(parent: &Arc<DevNode>, p: &PciPdoExt) {
     let name = name_for(p);
     let instance_path = instance_path_for(p);
 
-    let (_child_dn, child_pdo) = pnp_create_child_devnode_and_pdo_with_init(
+    let (_child_dn, child_pdo) = create_child_with_init(
         parent,
         name,
         instance_path,
@@ -356,19 +345,19 @@ fn make_pdo_for_function(parent: &Arc<DevNode>, p: &PciPdoExt) {
 }
 
 #[request_handler]
-pub async fn pci_pdo_query_id<'req, 'data, 'b>(
+pub async fn pci_pdo_query_id(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut QueryId,
+    req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     kernel_api::pnp::query_stored_device_id(dev, req)
 }
 
 #[request_handler]
-pub async fn pci_pdo_start<'req, 'data, 'b>(
+pub async fn pci_pdo_start(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    _req: &'b mut StartDevice,
+    _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let dn = _dev
         .dev_node
@@ -385,10 +374,10 @@ pub async fn pci_pdo_start<'req, 'data, 'b>(
 }
 
 #[request_handler]
-pub async fn pci_pdo_query_devrels<'req, 'data, 'b>(
+pub async fn pci_pdo_query_devrels(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    _req: &'b mut QueryDeviceRelations,
+    _req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
 }

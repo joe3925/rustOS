@@ -22,8 +22,8 @@ use kernel_api::device::{
 };
 use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::irq::{
-    HardwareInterruptId, IrqAction, IrqBorrowedHandle, IrqBorrowedHandleExt, IrqHandle,
-    IrqHandleExt, IrqHandler, bind_wired_interrupt, irq_wait_ok,
+    HardwareInterruptId, IrqAction, IrqHandle, IrqHandleExt, IrqHandleRef, IrqHandler,
+    bind_wired_interrupt, irq_wait_ok,
 };
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, ToDevice};
 use kernel_api::kernel_types::io::{
@@ -38,8 +38,7 @@ use kernel_api::kernel_types::protocol::pci::PciProtocol;
 use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
-    QueryIdType, QueryResources, ResourceKind, ResourceSet, StartDevice, driver_set_evt_device_add,
-    pnp_create_child_devnode_and_pdo_with_init,
+    QueryIdType, QueryResources, ResourceKind, ResourceSet, StartDevice, create_child_with_init,
 };
 use kernel_api::request::{Flush, Read, Write};
 use kernel_api::request_handler;
@@ -199,7 +198,7 @@ extern "C" fn ide_isr(
     _interrupt_id: u32,
     _cpu: u32,
     _frame: &mut IrqFrame,
-    _handle: IrqBorrowedHandle,
+    _handle: IrqHandleRef<'_>,
     ctx: usize,
 ) -> IrqAction {
     let io_base = ctx as u16;
@@ -214,10 +213,10 @@ extern "C" fn ide_signal_interrupt(
     _interrupt_id: u32,
     _cpu: u32,
     count: u32,
-    handle: IrqBorrowedHandle,
+    handle: IrqHandleRef<'_>,
     _ctx: usize,
 ) {
-    unsafe { handle.signal_n(IrqMeta::new(), count) };
+    handle.signal_n(IrqMeta::new(), count);
 }
 
 #[repr(C)]
@@ -550,11 +549,11 @@ impl DeviceFlush for IdePdoIo {
         let dh = cdx.dh.load(Ordering::Acquire);
         unsafe { ctrl.ports.drive_head.write(dh) };
         io_wait_400ns(&mut ctrl.ports.alternative_command);
-        if !wait_status_async(&mut ctrl.ports, irq, AtaCondition::Ready, TIMEOUT_MS).await {
+        if !wait_status_async(&mut ctrl.ports, irq, AtaCondition::Ready).await {
             return Err(error(DriverErrorKind::DeviceError));
         }
         unsafe { ctrl.ports.command.write(ATA_CMD_FLUSH_CACHE) };
-        let ok = wait_status_async(&mut ctrl.ports, irq, AtaCondition::NotBusy, TIMEOUT_MS).await
+        let ok = wait_status_async(&mut ctrl.ports, irq, AtaCondition::NotBusy).await
             && unsafe { ctrl.ports.command.read() } & ATA_SR_ERR == 0;
         if ok {
             Ok(DriverStep::Complete)
@@ -566,7 +565,7 @@ impl DeviceFlush for IdePdoIo {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, ide_device_add);
+    driver.set_device_add(ide_device_add);
     Ok(())
 }
 
@@ -760,7 +759,7 @@ fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, words: [
     let short_name = format!("IDE_Disk_{}_{}", channel, drive);
     let instance = format!("IDE\\DRV_{:02}", drive);
 
-    let (_dn, pdo) = pnp_create_child_devnode_and_pdo_with_init(
+    let (_dn, pdo) = create_child_with_init(
         &parent_dn, short_name, instance, ids, class, child_init,
     );
 }
@@ -912,7 +911,7 @@ async fn ata_pio_read_phys_async(
         };
 
         for _ in 0..chunk {
-            if !wait_status_async(p, irq, AtaCondition::Data, TIMEOUT_MS).await {
+            if !wait_status_async(p, irq, AtaCondition::Data).await {
                 return false;
             }
 
@@ -959,7 +958,7 @@ async fn ata_pio_write_phys_async(
                 if !wait_drq_poll_brief(p) {
                     return false;
                 }
-            } else if !wait_status_async(p, irq, AtaCondition::Data, TIMEOUT_MS).await {
+            } else if !wait_status_async(p, irq, AtaCondition::Data).await {
                 return false;
             }
 
@@ -978,7 +977,7 @@ async fn ata_pio_write_phys_async(
         sectors -= chunk;
     }
 
-    if !wait_status_async(p, irq, AtaCondition::NotBusy, TIMEOUT_MS).await {
+    if !wait_status_async(p, irq, AtaCondition::NotBusy).await {
         return false;
     }
 
@@ -986,7 +985,7 @@ async fn ata_pio_write_phys_async(
         p.command.write(ATA_CMD_FLUSH_CACHE);
     }
 
-    wait_status_async(p, irq, AtaCondition::NotBusy, TIMEOUT_MS).await
+    wait_status_async(p, irq, AtaCondition::NotBusy).await
         && unsafe { p.command.read() } & ATA_SR_ERR == 0
 }
 
@@ -999,7 +998,7 @@ async fn ata_issue_pio(
     command: u8,
 ) -> Option<u32> {
     let chunk = min(sectors, 256);
-    if !wait_status_async(ports, irq, AtaCondition::Ready, TIMEOUT_MS).await {
+    if !wait_status_async(ports, irq, AtaCondition::Ready).await {
         return None;
     }
     unsafe {
@@ -1008,7 +1007,7 @@ async fn ata_issue_pio(
             .write((drive_head & 0xF0) | ((lba >> 24) as u8 & 0x0F));
     }
     io_wait_400ns(&mut ports.control);
-    if !wait_status_async(ports, irq, AtaCondition::Ready, TIMEOUT_MS).await {
+    if !wait_status_async(ports, irq, AtaCondition::Ready).await {
         return None;
     }
     unsafe {
@@ -1090,19 +1089,13 @@ async fn wait_status_async(
     ports: &mut Ports,
     irq: Option<&IrqHandle>,
     condition: AtaCondition,
-    timeout_ms: u64,
 ) -> bool {
     let Some(handle) = irq else {
-        return wait_status_sync(ports, condition, timeout_ms);
+        return wait_status_sync(ports, condition, TIMEOUT_MS);
     };
-    let clock = KernelStopwatch::start();
-    let timeout = Duration::from_millis(timeout_ms);
     loop {
         if let Some(ready) = condition.evaluate(unsafe { ports.command.read() }) {
             return ready;
-        }
-        if clock.elapsed() >= timeout {
-            return false;
         }
         if !irq_wait_ok(handle.wait(IrqMeta::new()).await) {
             return false;

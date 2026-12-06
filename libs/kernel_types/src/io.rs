@@ -38,7 +38,7 @@ pub struct GptHeader {
     pub num_partition_entries: u32,
     pub partition_entry_size: u32,
     pub _partition_crc32: u32,
-    pub_reserved_block: [u8; 420],
+    pub pub_reserved_block: [u8; 420],
 }
 
 #[repr(C)]

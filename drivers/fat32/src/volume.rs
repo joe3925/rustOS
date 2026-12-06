@@ -957,9 +957,9 @@ impl FileSystem for Fat32Fs {
                     let state = node.state.read().await;
                     state.check()?;
                     ctx.check()?;
-                    Ok((state.cached.size(), false, u8::from(FileAttribute::Archive)))
+                    Ok((state.cached.size(), false, u8::from(FileAttribute::ARCHIVE)))
                 }
-                None => Ok::<_, KernelError>((0, true, u8::from(FileAttribute::Directory))),
+                None => Ok::<_, KernelError>((0, true, u8::from(FileAttribute::DIRECTORY))),
             }
         }
         .await;

@@ -16,7 +16,7 @@ use crate::memory::paging::types::{
 use crate::profiling::backtrace::{StackBounds, UnwindStart, UnwindStep};
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::irq::{HardwareInterruptId, MsiBindingRequest, MsiMessage, PlatformCpuId};
-use kernel_types::memory::{Module, PhysicalMappingCache};
+use kernel_types::memory::{Module, PhysicalMappingCache, RangeGeometry};
 use kernel_types::pci::PciConfigAddress;
 use kernel_types::runtime::BlockOnThreadState;
 use kernel_types::status::PageMapError;
@@ -155,6 +155,8 @@ pub trait PageTableFrameAllocator {
 }
 
 pub trait PagingPlatform: AddressSpacePlatform {
+    const BASE_PAGE_SIZE: u64;
+    const KERNEL_RANGE_GEOMETRY: RangeGeometry;
     fn paging_capabilities() -> PagingCapabilities;
     fn kernel_virtual_layout() -> KernelVirtualLayout;
     fn user_virtual_layout() -> UserVmLayout;
@@ -188,6 +190,10 @@ pub trait PagingPlatform: AddressSpacePlatform {
 }
 
 pub trait PciConfigPlatform: Platform {
+    fn read_pci_config_u8(address: PciConfigAddress) -> Option<u8>;
+    fn read_pci_config_u16(address: PciConfigAddress) -> Option<u16>;
+    fn write_pci_config_u8(address: PciConfigAddress, value: u8) -> bool;
+    fn write_pci_config_u16(address: PciConfigAddress, value: u16) -> bool;
     fn read_pci_config_u32(address: PciConfigAddress) -> Option<u32>;
     fn write_pci_config_u32(address: PciConfigAddress, value: u32) -> bool;
 }

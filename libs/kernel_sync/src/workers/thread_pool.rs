@@ -1,7 +1,7 @@
 use alloc::format;
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use crate::sync::Arc;
 use core::marker::PhantomData;
 use crate::channels::mpmc::{
     BoundedReceiver, BoundedSendError, BoundedSender, Receiver, RecvError, Sender, TryRecvError,

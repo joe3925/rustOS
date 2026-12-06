@@ -4,15 +4,14 @@
 use alloc::vec;
 use alloc::string::ToString;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use kernel_api::request_handler;
-use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice,
-    driver_set_evt_device_add, get_device_tree_blob, get_rsdp,
-    pnp_create_child_devnode_and_pdo_with_init,
+    get_device_tree_blob, get_rsdp,
+    create_child_with_init,
 };
 use kernel_api::util::panic_common;
 #[cfg(not(test))]
@@ -30,7 +29,7 @@ fn panic(info: &PanicInfo) -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, root_device_add);
+    driver.set_device_add(root_device_add);
     Ok(())
 }
 
@@ -68,63 +67,26 @@ pub async fn root_query_devrels(
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
-    if get_rsdp().is_some() {
-        ensure_acpi_node(&root_dn);
-    }
-
-    if get_device_tree_blob().is_some() {
-        ensure_device_tree_node(&root_dn);
+    for (present, name, instance, hardware, compatible) in [
+        (get_rsdp().is_some(), "ACPI", "ACPI\\ROOT\\0", "ACPI\\ROOT", None),
+        (get_device_tree_blob().is_some(), "devicetree", "FDT\\ROOT\\0", "FDT\\ROOT", Some("OF\\root")),
+    ] {
+        if !present {
+            continue;
+        }
+        let ids = DeviceIds {
+            hardware: vec![hardware.to_string()],
+            compatible: compatible.into_iter().map(ToString::to_string).collect(),
+        };
+        let _ = create_child_with_init(
+            &root_dn,
+            name.to_string(),
+            instance.to_string(),
+            ids,
+            None,
+            DeviceInit::with_pnp(Some(PnpOps::new())),
+        );
     }
 
     Ok(DriverStep::Complete)
-}
-
-fn child_exists(parent: &Arc<DevNode>, instance_path: &str) -> bool {
-    parent
-        .children
-        .read()
-        .iter()
-        .any(|child| child.instance_path == instance_path)
-}
-
-fn ensure_acpi_node(parent: &Arc<DevNode>) {
-    const INSTANCE: &str = "ACPI\\ROOT\\0";
-    if child_exists(parent, INSTANCE) {
-        return;
-    }
-
-    let ids = DeviceIds {
-        hardware: vec!["ACPI\\ROOT".to_string()],
-        compatible: Vec::new(),
-    };
-
-    let _ = pnp_create_child_devnode_and_pdo_with_init(
-        parent,
-        "ACPI".to_string(),
-        INSTANCE.to_string(),
-        ids,
-        None,
-        DeviceInit::with_pnp(Some(PnpOps::new())),
-    );
-}
-
-fn ensure_device_tree_node(parent: &Arc<DevNode>) {
-    const INSTANCE: &str = "FDT\\ROOT\\0";
-    if child_exists(parent, INSTANCE) {
-        return;
-    }
-
-    let ids = DeviceIds {
-        hardware: vec!["FDT\\ROOT".to_string()],
-        compatible: vec!["OF\\root".to_string()],
-    };
-
-    let _ = pnp_create_child_devnode_and_pdo_with_init(
-        parent,
-        "devicetree".to_string(),
-        INSTANCE.to_string(),
-        ids,
-        None,
-        DeviceInit::with_pnp(Some(PnpOps::new())),
-    );
 }

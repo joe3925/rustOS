@@ -56,13 +56,39 @@ pub enum DriverState {
 pub struct DriverRuntime {
     pub pkg: Arc<DriverPackage>,
     pub module: ModuleHandle,
-    pub state: AtomicU8,
+    state: AtomicU8,
     pub refcnt: AtomicU32,
 }
 
 impl DriverRuntime {
-    pub fn set_state(&self, s: DriverState) {
-        self.state.store(s as u8, Ordering::Release);
+    pub fn new(pkg: Arc<DriverPackage>, module: ModuleHandle, refcnt: u32) -> Self {
+        Self {
+            pkg,
+            module,
+            state: AtomicU8::new(DriverState::Loaded as u8),
+            refcnt: AtomicU32::new(refcnt),
+        }
+    }
+
+    pub fn set_state(&self, next: DriverState) -> Result<(), DriverState> {
+        let mut current = self.get_state();
+        loop {
+            if current == next {
+                return Ok(());
+            }
+            if !matches!((current, next),
+                (DriverState::Loaded, DriverState::Continue | DriverState::Started | DriverState::Failed)
+                    | (DriverState::Continue, DriverState::Started | DriverState::Failed)
+                    | (DriverState::Started, DriverState::Stopped | DriverState::Failed)
+                    | (DriverState::Stopped, DriverState::Started | DriverState::Failed)
+            ) {
+                return Err(current);
+            }
+            match self.state.compare_exchange(current as u8, next as u8, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(_) => current = self.get_state(),
+            }
+        }
     }
 
     pub fn get_state(&self) -> DriverState {
@@ -89,6 +115,18 @@ pub struct DriverObject {
 }
 
 impl DriverObject {
+    pub fn set_device_add(&self, callback: EvtDriverDeviceAdd) {
+        *self.evt_device_add.write() = Some(callback);
+    }
+
+    pub fn set_probe_device(&self, callback: EvtDriverProbeDevice) {
+        *self.evt_probe_device.write() = Some(callback);
+    }
+
+    pub fn set_unload(&self, callback: EvtDriverUnload) {
+        *self.evt_driver_unload.write() = Some(callback);
+    }
+
     pub fn allocate(runtime: Arc<DriverRuntime>, driver_name: String) -> Arc<Self> {
         Arc::new(Self {
             runtime,
@@ -177,12 +215,60 @@ pub struct DevNode {
     pub instance_path: String,
     pub ids: DeviceIds,
     pub class: Option<String>,
-    pub state: AtomicU8,
+    state: AtomicU8,
     pub pdo: RwLock<Option<Arc<DeviceObject>>>,
     pub stack: RwLock<Option<DeviceStack>>,
 }
 
 impl DevNode {
+    pub fn new(
+        name: String,
+        instance_path: String,
+        ids: DeviceIds,
+        class: Option<String>,
+        parent: Option<&Arc<Self>>,
+    ) -> Arc<Self> {
+        let parent_once = Once::new();
+        if let Some(parent) = parent {
+            parent_once.call_once(|| Arc::downgrade(parent));
+        }
+        Arc::new(Self {
+            name,
+            parent: parent_once,
+            children: RwLock::new(Vec::new()),
+            instance_path,
+            ids,
+            class,
+            state: AtomicU8::new(DevNodeState::Initialized as u8),
+            pdo: RwLock::new(None),
+            stack: RwLock::new(Some(DeviceStack::new())),
+        })
+    }
+
+    pub fn set_state(&self, next: DevNodeState) -> Result<(), DevNodeState> {
+        let mut current = self.state();
+        loop {
+            if current == next {
+                return Ok(());
+            }
+            if !matches!((current, next),
+                (DevNodeState::Empty, DevNodeState::Initialized)
+                    | (DevNodeState::Initialized, DevNodeState::DriversBound | DevNodeState::Faulted | DevNodeState::Deleted)
+                    | (DevNodeState::DriversBound, DevNodeState::Started | DevNodeState::Stopped | DevNodeState::Faulted)
+                    | (DevNodeState::Started, DevNodeState::Stopped | DevNodeState::SurpriseRemoved | DevNodeState::Faulted)
+                    | (DevNodeState::Stopped, DevNodeState::Initialized | DevNodeState::DriversBound | DevNodeState::Started | DevNodeState::Deleted | DevNodeState::Faulted)
+                    | (DevNodeState::SurpriseRemoved, DevNodeState::Deleted)
+                    | (DevNodeState::Faulted, DevNodeState::Initialized | DevNodeState::DriversBound | DevNodeState::Deleted)
+            ) {
+                return Err(current);
+            }
+            match self.state.compare_exchange(current as u8, next as u8, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(_) => current = self.state(),
+            }
+        }
+    }
+
     #[inline]
     pub fn state(&self) -> DevNodeState {
         match self.state.load(Ordering::Acquire) {

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter};
 use crate::scheduling::domain::TaskSchedBinding;
-use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
 use kernel_types::benchmark::{BenchMetricDirection, BenchMetricUnit, BenchRunHandle};

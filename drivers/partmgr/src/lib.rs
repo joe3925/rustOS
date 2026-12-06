@@ -9,10 +9,11 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::hint::cold_path;
-use core::mem::size_of;
+use core::num::NonZeroU32;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
-use core::ptr::read_unaligned;
+use kernel_api::kernel_types::storage::{BIOS_BOOT, EFI_SYSTEM, PartitionGeometry};
+mod gpt;
 use kernel_api::device::{
     DevNode, DeviceInit, DeviceObject, DriverObject, open_public_protocol, publish_stack_protocol,
     register_protocol,
@@ -24,7 +25,7 @@ use kernel_api::kernel_types::dma::{
 use kernel_api::kernel_types::guid_to_string;
 use kernel_api::kernel_types::io::{
     DeviceFlush, DeviceFlushDirty, DeviceFlushDirtyOp, DeviceFlushOp, DeviceRead, DeviceReadOp,
-    DeviceWrite, DeviceWriteOp, DiskInfo, GptHeader, GptPartitionEntry, PartitionInfo,
+    DeviceWrite, DeviceWriteOp, DiskInfo, PartitionInfo,
 };
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::protocol::disk::{
@@ -34,8 +35,8 @@ use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::{send_next_lower, send_to_stack_top};
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations,
-    RegisterDmaBacking, StartDevice, driver_set_evt_device_add, pnp,
-    pnp_create_child_devnode_and_pdo_with_init,
+    RegisterDmaBacking, StartDevice, pnp,
+    create_child_with_init,
 };
 use kernel_api::request::{DeviceControl, Flush, FlushDirty, Read, Write};
 use kernel_api::request_handler;
@@ -58,7 +59,7 @@ const IOCTL_DRIVE_IDENTIFY: u32 = 0xB000_0004;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, partmgr_device_add);
+    driver.set_device_add(partmgr_device_add);
     Ok(())
 }
 
@@ -98,23 +99,16 @@ pub fn ext<'a, T: 'static>(dev: &'a Arc<DeviceObject>) -> &'a T {
 
 #[repr(C)]
 struct PartDevExt {
-    base_bytes: u64,
-    len_bytes: u64,
-    block_size: u32,
+    geometry: PartitionGeometry,
     part: PartitionInfo,
     parent: Weak<DevNode>,
 }
 
 struct PartitionPdoIo;
 
-fn partition_geometry(dx: &PartDevExt) -> (u64, u64, u64) {
-    (dx.len_bytes, dx.base_bytes, u64::from(dx.block_size))
-}
-
 fn validate_partition_chain(
     requests: impl Iterator<Item = (u64, usize, bool, Option<usize>)>,
-    part_bytes: u64,
-    block_size: u64,
+    geometry: PartitionGeometry,
 ) -> Result<(), DriverErrorKind> {
     for (offset, len, no_buffer, buffer_len) in requests {
         if len == 0 {
@@ -128,12 +122,10 @@ fn validate_partition_chain(
                 return Err(DriverErrorKind::InvalidParameter);
             }
         }
-        let end = offset
-            .checked_add(len as u64)
+        geometry
+            .translate(offset, len as u64)
             .ok_or(DriverErrorKind::InvalidParameter)?;
-        if end > part_bytes {
-            return Err(DriverErrorKind::InvalidParameter);
-        }
+        let block_size = u64::from(geometry.block_size().get());
         if offset % block_size != 0 || !(len as u64).is_multiple_of(block_size) {
             return Err(DriverErrorKind::InvalidParameter);
         }
@@ -148,7 +140,6 @@ impl DeviceRead for PartitionPdoIo {
         request: &'b mut Read<'data>,
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<PartDevExt>(&device);
-        let (part_bytes, base, block_size) = partition_geometry(&dx);
 
         {
             let body = &request;
@@ -161,8 +152,7 @@ impl DeviceRead for PartitionPdoIo {
                         read.buffer.as_ref().map(|buffer| buffer.len()),
                     )
                 }),
-                part_bytes,
-                block_size,
+                dx.geometry,
             ) {
                 cold_path();
                 return Err(error(kind));
@@ -170,9 +160,9 @@ impl DeviceRead for PartitionPdoIo {
         }
 
         for read in request.iter_mut() {
-            read.offset = read
-                .offset
-                .checked_add(base)
+            read.offset = dx
+                .geometry
+                .translate(read.offset, read.len as u64)
                 .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
         }
 
@@ -189,7 +179,6 @@ impl DeviceWrite for PartitionPdoIo {
         request: &'b mut Write<'data>,
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<PartDevExt>(&device);
-        let (part_bytes, base, block_size) = partition_geometry(&dx);
 
         {
             let body = &request;
@@ -202,8 +191,7 @@ impl DeviceWrite for PartitionPdoIo {
                         write.buffer.as_ref().map(|buffer| buffer.len()),
                     )
                 }),
-                part_bytes,
-                block_size,
+                dx.geometry,
             ) {
                 cold_path();
                 return Err(error(kind));
@@ -211,9 +199,9 @@ impl DeviceWrite for PartitionPdoIo {
         }
 
         for write in request.iter_mut() {
-            write.offset = write
-                .offset
-                .checked_add(base)
+            write.offset = dx
+                .geometry
+                .translate(write.offset, write.len as u64)
                 .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
         }
 
@@ -373,43 +361,17 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
     let sec_sz = sec_sz_u32 as usize;
     let hdr_bytes = read_from_lower_async(&device, sec_sz as u64, sec_sz).await?;
 
-    if hdr_bytes.len() < size_of::<GptHeader>() {
-        return Ok(DriverStep::Continue);
-    }
-
-    let hdr: GptHeader = unsafe { read_unaligned(hdr_bytes.as_ptr() as *const GptHeader) };
-
-    if &hdr.signature != b"EFI PART" {
+    if hdr_bytes.get(..8) != Some(b"EFI PART") {
         *enumerated = true;
         return Ok(DriverStep::Continue);
     }
-    if hdr.partition_entry_size != 128 || hdr.num_partition_entries == 0 {
-        return Ok(DriverStep::Continue);
-    }
-
-    let total_bytes = (hdr.num_partition_entries as usize)
-        .checked_mul(hdr.partition_entry_size as usize)
+    let header = gpt::Header::decode(&hdr_bytes, di)
         .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
-    let aligned_bytes = total_bytes
-        .checked_next_multiple_of(sec_sz)
+    let entries = read_from_lower_async(&device, header.table_offset, header.read_bytes).await?;
+    let partitions = header
+        .partitions(&entries)
         .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
-    let table_offset = hdr
-        .partition_entry_lba
-        .checked_mul(sec_sz as u64)
-        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
-    let disk_bytes = di
-        .total_logical_blocks
-        .checked_mul(sec_sz as u64)
-        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
-    if table_offset
-        .checked_add(aligned_bytes as u64)
-        .is_none_or(|end| end > disk_bytes)
-        || hdr.first_usable_lba > hdr.last_usable_lba
-        || hdr.last_usable_lba >= di.total_logical_blocks
-    {
-        return Err(error(DriverErrorKind::InvalidParameter));
-    }
-    let entries = read_from_lower_async(&device, table_offset, aligned_bytes).await?;
+    let hdr = header.raw;
 
     let parent_dn = match device.dev_node.get().unwrap().upgrade() {
         Some(dn) => dn,
@@ -421,30 +383,11 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
     let disk_guid_s = guid_to_string(&hdr.disk_guid);
 
     let mut idx: u32 = 0;
-    for ch in entries[..total_bytes].chunks_exact(128) {
-        let e: GptPartitionEntry =
-            unsafe { read_unaligned(ch.as_ptr() as *const GptPartitionEntry) };
-
-        if e.partition_type_guid == [0u8; 16] {
+    for e in partitions {
+        if e.partition_type_guid == [0; 16] {
             continue;
         }
         idx += 1;
-
-        if e.first_lba < hdr.first_usable_lba
-            || e.last_lba > hdr.last_usable_lba
-            || e.first_lba > e.last_lba
-        {
-            continue;
-        }
-
-        const EFI_SYSTEM: [u8; 16] = [
-            0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E,
-            0xC9, 0x3B,
-        ];
-        const BIOS_BOOT: [u8; 16] = [
-            0x48, 0x61, 0x68, 0x21, 0x49, 0x64, 0x6F, 0x6E, 0x74, 0x4E, 0x65, 0x66, 0x64, 0x45,
-            0x46, 0x49,
-        ];
         let ptype = e.partition_type_guid;
         if ptype == EFI_SYSTEM || ptype == BIOS_BOOT {
             continue;
@@ -464,19 +407,14 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
             .register_dma_backing
             .set(partition_pdo_register_dma_backing);
         child_init.pnp_ops = Some(pnp_vt);
-        let base_bytes = e.first_lba.checked_mul(sec_sz as u64);
-        let len_bytes = e
-            .last_lba
-            .checked_sub(e.first_lba)
-            .and_then(|count| count.checked_add(1))
-            .and_then(|count| count.checked_mul(sec_sz as u64));
-        let (Some(base_bytes), Some(len_bytes)) = (base_bytes, len_bytes) else {
-            continue;
-        };
+        let geometry = PartitionGeometry::from_lbas(
+            e.first_lba,
+            e.last_lba,
+            NonZeroU32::new(sec_sz_u32).ok_or_else(|| error(DriverErrorKind::InvalidParameter))?,
+        )
+        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
         child_init.set_dev_ext_from(PartDevExt {
-            base_bytes,
-            len_bytes,
-            block_size: sec_sz_u32,
+            geometry,
             parent: Arc::downgrade(&parent_dn),
             part: PartitionInfo {
                 disk: *di,
@@ -492,7 +430,7 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
             compatible: vec!["STOR\\Partition".into()],
         };
 
-        pnp_create_child_devnode_and_pdo_with_init(
+        create_child_with_init(
             &parent_dn,
             name,
             inst,

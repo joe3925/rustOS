@@ -1,0 +1,35 @@
+[root]
+source = { kind = "local-cargo", manifest = "../../drivers/root/Cargo.toml" }
+
+[devicetree]
+source = { kind = "local-cargo", manifest = "../../drivers/devicetree/Cargo.toml" }
+
+[acpi]
+source = { kind = "local-cargo", manifest = "../../drivers/acpi/Cargo.toml" }
+
+[pci]
+source = { kind = "local-cargo", manifest = "../../drivers/pci/Cargo.toml" }
+
+[ide]
+source = { kind = "local-cargo", manifest = "../../drivers/ide/Cargo.toml" }
+
+[disk]
+source = { kind = "local-cargo", manifest = "../../drivers/disk/Cargo.toml" }
+
+[partmgr]
+source = { kind = "local-cargo", manifest = "../../drivers/partmgr/Cargo.toml" }
+
+[volmgr]
+source = { kind = "local-cargo", manifest = "../../drivers/volmgr/Cargo.toml" }
+
+[mountmgr]
+source = { kind = "local-cargo", manifest = "../../drivers/mountmgr/Cargo.toml" }
+
+[fat32]
+source = { kind = "local-cargo", manifest = "../../drivers/fat32/Cargo.toml" }
+
+[i8042]
+source = { kind = "local-cargo", manifest = "../../drivers/i8042/Cargo.toml" }
+
+[virtio]
+source = { kind = "local-cargo", manifest = "../../drivers/virtio/Cargo.toml" }

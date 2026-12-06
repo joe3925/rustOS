@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use crate::async_ffi::{AbiFuture, FutureExt};
 use crate::device::DeviceObject;
 use crate::error::{DriverErrorKind, KernelError};
-use crate::pnp::{BootType, DriverStep, PnpOp, PnpOps, StartDevice, UnhandledBehavior};
+use crate::pnp::{BootType, DriverStep, InvalidBootType, PnpOp, PnpOps, StartDevice, UnhandledBehavior};
 
 extern "C" fn start_device_handler(
     _dev: &Arc<DeviceObject>,
@@ -14,11 +14,11 @@ extern "C" fn start_device_handler(
 
 #[test]
 fn boot_type_parses_kernel_driver_start_modes() {
-    assert_eq!(BootType::from_str("boot"), Some(BootType::Boot));
-    assert_eq!(BootType::from_str("system"), None);
-    assert_eq!(BootType::from_str("demand"), Some(BootType::Demand));
-    assert_eq!(BootType::from_str("disabled"), Some(BootType::Disabled));
-    assert_eq!(BootType::from_str("manual"), None);
+    assert_eq!("boot".parse::<BootType>(), Ok(BootType::Boot));
+    assert_eq!("system".parse::<BootType>(), Err(InvalidBootType));
+    assert_eq!("demand".parse::<BootType>(), Ok(BootType::Demand));
+    assert_eq!("disabled".parse::<BootType>(), Ok(BootType::Disabled));
+    assert_eq!("manual".parse::<BootType>(), Err(InvalidBootType));
     assert_eq!(BootType::Demand.as_u32(), 1);
 }
 

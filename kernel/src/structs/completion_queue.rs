@@ -5,12 +5,12 @@ use core::fmt::{Debug, Formatter};
 use core::future::Future;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::scheduling::runtime::runtime::{KernelExecutorPlatform, yield_now};
+use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
 use crate::structs::executor_domain::UserExecutorDomain;
 use crate::structs::stopwatch::Stopwatch;
 use crate::sync_platform::{CompletionPort, CompletionPortPermit};
 use kernel_executor::global_async::ExecutorDomainId;
-use kernel_executor::runtime::runtime::{SpawnToPortError, try_spawn_to_port_in_executor_domain};
+use kernel_executor::runtime::{SpawnToPortError, try_spawn_to_port_in_executor_domain};
 use kernel_sync::channels::mpmc::TryRecvError;
 use kernel_sync::completion::{CompletionPermit, PortReserveError, TaskCompletion, TaskOutcome};
 use super::io_request::request::{
@@ -160,12 +160,12 @@ impl CompletionQueue {
         match op {
             KernelIoOp::FileRead { file, buffer, offset, .. } => {
                 self.enqueue_future(request_id, permit, true, move || {
-                    run_file_read(file, buffer, offset)
+                    async move { run_file_read(file, buffer, offset).await.into() }
                 })
             }
             KernelIoOp::FileWrite { file, buffer, offset, .. } => {
                 self.enqueue_future(request_id, permit, true, move || {
-                    run_file_write(file, buffer, offset)
+                    async move { run_file_write(file, buffer, offset).await.into() }
                 })
             }
             op => self.enqueue_future(request_id, permit, false, move || op.execute()),

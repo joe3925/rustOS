@@ -1,11 +1,11 @@
 use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::hint::spin_loop;
+use crate::sync::UnsafeCell;
+use crate::sync::spin_loop;
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundedMpmcPushError<T> {
@@ -35,19 +35,19 @@ impl<T> QueueSlot<T> {
     #[inline]
     unsafe fn write_value(&self, value: T) {
         unsafe {
-            (*self.value.get()).write(value);
+            self.value.with_mut(|slot| (*slot).write(value));
         }
     }
 
     #[inline]
     unsafe fn read_value(&self) -> T {
-        unsafe { (*self.value.get()).assume_init_read() }
+        unsafe { self.value.with_mut(|slot| (*slot).assume_init_read()) }
     }
 
     #[inline]
     unsafe fn drop_value(&self) {
         unsafe {
-            (*self.value.get()).assume_init_drop();
+            self.value.with_mut(|slot| (*slot).assume_init_drop());
         }
     }
 }

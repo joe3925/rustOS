@@ -1,7 +1,9 @@
-use crate::global_async::GlobalAsyncExecutor;
+use crate::global_async::{GlobalAsyncExecutor, Wake};
 use crate::growable_slab::{MAX_LOCAL_SLOTS, SLAB_GENERATION_BITS};
 use crate::platform::{ExecutorPlatform, POLL_NOTIFIED};
-use super::slot::{PollResult, TaskSlot, WakeAction};
+use crate::sync::atomic::Ordering;
+use super::queued::QueuedTask;
+use super::slot::{PollResult, WakeAction};
 use super::super::waker::create_slab_task_waker;
 use super::task_slab::{TaskTable, get_task_table};
 
@@ -41,16 +43,12 @@ pub fn decode_slab_task_ptr(ptrv: usize) -> Option<(usize, usize, u32)> {
 #[inline(never)]
 pub(crate) extern "C" fn poll_slab_task<E: ExecutorPlatform>(
     slab: &'static TaskTable<E>,
-    ctx: usize,
-    cached_slot: Option<&'static TaskSlot>,
+    task: QueuedTask,
 ) {
-    let Some((shard_idx, local_idx, generation)) = decode_slab_task_ptr(ctx) else {
-        return;
-    };
-
-    let Some(slot) = cached_slot.or_else(|| slab.get_slot(shard_idx, local_idx, generation)) else {
-        return;
-    };
+    let slot = unsafe { task.slot() };
+    let (shard_idx, local_idx, generation) =
+        decode_slab_task_ptr(slot.task_id.load(Ordering::Relaxed) as usize)
+            .expect("invalid queued task token");
 
     let waker = create_slab_task_waker::<E>(shard_idx, local_idx, generation);
 
@@ -74,10 +72,9 @@ pub fn enqueue_slab_task<E: ExecutorPlatform>(shard_idx: usize, local_idx: usize
     }
     if slot.record_wake() == WakeAction::Enqueue {
         if let Some(domain_id) = slot.executor_domain_id() {
-            let task_id = encode_slab_task_ptr(shard_idx as u8, local_idx as u32, generation);
             let executor = GlobalAsyncExecutor::<E>::global();
             let accepted = executor.with_executor_domain(domain_id, |domain, tls| {
-                executor.enqueue_task::<false, false, false>(domain, tls, task_id, slot);
+                executor.enqueue_task::<Wake>(domain, tls, slot);
                 true
             }).unwrap_or(false);
             if accepted {
@@ -90,7 +87,14 @@ pub fn enqueue_slab_task<E: ExecutorPlatform>(shard_idx: usize, local_idx: usize
 
 #[inline(never)]
 pub extern "C" fn slab_task_poll_trampoline<E: ExecutorPlatform>(ctx: usize) {
-    poll_slab_task::<E>(get_task_table::<E>(), ctx, None);
+    let Some((shard_idx, local_idx, generation)) = decode_slab_task_ptr(ctx) else {
+        return;
+    };
+    let slab = get_task_table::<E>();
+    let Some(slot) = slab.get_slot(shard_idx, local_idx, generation) else {
+        return;
+    };
+    poll_slab_task::<E>(slab, unsafe { QueuedTask::from_slot(slot) });
 }
 
 #[cfg(test)]

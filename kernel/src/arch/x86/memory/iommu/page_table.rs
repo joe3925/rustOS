@@ -1,8 +1,6 @@
 use super::domain::IommuError;
 use crate::memory::device_mmu::DeviceMmuMapPermissions;
-use crate::memory::paging::map::{
-    allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys,
-};
+use crate::memory::paging::map::{allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys};
 use kernel_types::memory::KernelMapping;
 use x86_64::structures::paging::PageTableFlags;
 
@@ -132,15 +130,7 @@ pub fn map_range(
 
             2 * 1024 * 1024
         } else {
-            map_4k(
-                root_phys,
-                cur_iova,
-                cur_phys,
-                |level| format.interior_flags(permissions, level),
-                format.leaf_flags(permissions, 1),
-                format.present_mask(),
-                format.root_level(),
-            )?;
+            map_4k(root_phys, cur_iova, cur_phys, permissions, format)?;
 
             4096
         };
@@ -165,34 +155,15 @@ pub fn ensure_iommu_2mib_mapped(
         return Err(IommuError::InvalidRange);
     }
 
-    let mut table_phys = root_phys;
-
-    for lvl in (3..=format.root_level()).rev() {
-        let idx = iova_index(iova, lvl);
-        let entry = read_entry(table_phys, idx);
-
-        if entry & format.present_mask() == 0 {
-            let new_table = alloc_pt_frame_phys().ok_or(IommuError::NoBackingFrame)?;
-            let new_entry = (new_table & PTE_ADDR_MASK) | format.interior_flags(permissions, lvl);
-
-            write_entry(table_phys, idx, new_entry);
-            table_phys = new_table;
-        } else {
-            table_phys = entry & PTE_ADDR_MASK;
-        }
-    }
+    let table_phys = descend_to_level(root_phys, iova, 2, permissions, format)?;
 
     let idx = iova_index(iova, 2);
     let entry = read_entry(table_phys, idx);
-    let has_table = entry & format.present_mask() != 0
-        && match format {
-            X86IommuPageTableFormat::Intel { .. } => entry & (1 << 7) == 0,
-            X86IommuPageTableFormat::Amd => entry & (7 << 9) != 0,
-        };
+    let has_table = entry & format.present_mask() != 0 && !format.is_leaf(entry, 2);
     if has_table {
         for index in 0..512 {
-            let leaf = ((phys + index as u64 * 4096) & PTE_ADDR_MASK)
-                | format.leaf_flags(permissions, 1);
+            let leaf =
+                ((phys + index as u64 * 4096) & PTE_ADDR_MASK) | format.leaf_flags(permissions, 1);
             write_entry(entry & PTE_ADDR_MASK, index, leaf);
         }
     } else {
@@ -216,30 +187,11 @@ pub fn ensure_iommu_1gib_mapped(
         return Err(IommuError::InvalidRange);
     }
 
-    let mut table_phys = root_phys;
-
-    for lvl in (4..=format.root_level()).rev() {
-        let idx = iova_index(iova, lvl);
-        let entry = read_entry(table_phys, idx);
-
-        if entry & format.present_mask() == 0 {
-            let new_table = alloc_pt_frame_phys().ok_or(IommuError::NoBackingFrame)?;
-            let new_entry = (new_table & PTE_ADDR_MASK) | format.interior_flags(permissions, lvl);
-
-            write_entry(table_phys, idx, new_entry);
-            table_phys = new_table;
-        } else {
-            table_phys = entry & PTE_ADDR_MASK;
-        }
-    }
+    let table_phys = descend_to_level(root_phys, iova, 3, permissions, format)?;
 
     let idx = iova_index(iova, 3);
     let entry = read_entry(table_phys, idx);
-    let has_table = entry & format.present_mask() != 0
-        && match format {
-            X86IommuPageTableFormat::Intel { .. } => entry & (1 << 7) == 0,
-            X86IommuPageTableFormat::Amd => entry & (7 << 9) != 0,
-        };
+    let has_table = entry & format.present_mask() != 0 && !format.is_leaf(entry, 3);
     if has_table {
         for index in 0..512 {
             let offset = index * 2 * 1024 * 1024;
@@ -253,34 +205,48 @@ pub fn ensure_iommu_1gib_mapped(
     Ok(())
 }
 
-pub fn map_4k<F: Fn(u32) -> u64>(
+fn descend_to_level(
     root_phys: u64,
     iova: u64,
-    phys: u64,
-    interior_flags: F,
-    leaf_flags: u64,
-    present_mask: u64,
-    root_level: u32,
-) -> Result<(), IommuError> {
-    debug_assert_eq!(iova & 0xFFF, 0);
-    debug_assert_eq!(phys & 0xFFF, 0);
-
+    target_level: u32,
+    permissions: DeviceMmuMapPermissions,
+    format: X86IommuPageTableFormat,
+) -> Result<u64, IommuError> {
     let mut table_phys = root_phys;
-
-    for lvl in (2..=root_level).rev() {
+    for lvl in (target_level + 1..=format.root_level()).rev() {
         let idx = iova_index(iova, lvl);
         let entry = read_entry(table_phys, idx);
-        if entry & present_mask != 0 {
+        if entry & format.present_mask() != 0 {
+            if format.is_leaf(entry, lvl) {
+                return Err(IommuError::InvalidRange);
+            }
             table_phys = entry & PTE_ADDR_MASK;
         } else {
             let np = alloc_pt_frame_phys().ok_or(IommuError::NoBackingFrame)?;
-            write_entry(table_phys, idx, np | interior_flags(lvl));
+            write_entry(
+                table_phys,
+                idx,
+                np | format.interior_flags(permissions, lvl),
+            );
             table_phys = np;
         }
     }
+    Ok(table_phys)
+}
+
+pub fn map_4k(
+    root_phys: u64,
+    iova: u64,
+    phys: u64,
+    permissions: DeviceMmuMapPermissions,
+    format: X86IommuPageTableFormat,
+) -> Result<(), IommuError> {
+    debug_assert_eq!(iova & 0xFFF, 0);
+    debug_assert_eq!(phys & 0xFFF, 0);
+    let table_phys = descend_to_level(root_phys, iova, 1, permissions, format)?;
 
     let idx = iova_index(iova, 1);
-    let leaf = (phys & PTE_ADDR_MASK) | leaf_flags;
+    let leaf = (phys & PTE_ADDR_MASK) | format.leaf_flags(permissions, 1);
     write_entry(table_phys, idx, leaf);
     Ok(())
 }
@@ -307,11 +273,7 @@ pub fn unmap_range(
                 cur += (page_size - offset).min(end - cur);
                 break;
             }
-            let is_leaf = level == 1
-                || match format {
-                    X86IommuPageTableFormat::Intel { .. } => entry & (1 << 7) != 0,
-                    X86IommuPageTableFormat::Amd => entry & (7 << 9) == 0,
-                };
+            let is_leaf = format.is_leaf(entry, level);
             if !is_leaf {
                 table_phys = entry & PTE_ADDR_MASK;
                 continue;
@@ -338,7 +300,11 @@ pub fn unmap_range(
                 }
             };
             for index in 0..512 {
-                write_entry(child, index, (phys + index as u64 * child_size) | leaf_flags);
+                write_entry(
+                    child,
+                    index,
+                    (phys + index as u64 * child_size) | leaf_flags,
+                );
             }
             write_entry(table_phys, idx, child | table_flags);
             table_phys = child;
@@ -353,23 +319,14 @@ pub fn identity_map_range(
     root_phys: u64,
     base: u64,
     limit: u64,
-    interior_flags: impl Fn(u32) -> u64 + Copy,
-    leaf_flags: u64,
-    present_mask: u64,
+    permissions: DeviceMmuMapPermissions,
+    format: X86IommuPageTableFormat,
 ) -> Result<(), IommuError> {
     let start = base & !0xFFFu64;
     let end = (limit + 0xFFF) & !0xFFFu64;
     let mut cur = start;
     while cur < end {
-        map_4k(
-            root_phys,
-            cur,
-            cur,
-            interior_flags,
-            leaf_flags,
-            present_mask,
-            4,
-        )?;
+        map_4k(root_phys, cur, cur, permissions, format)?;
         cur += 0x1000;
     }
     Ok(())
@@ -386,6 +343,15 @@ pub enum X86IommuPageTableFormat {
 }
 
 impl X86IommuPageTableFormat {
+    #[inline]
+    fn is_leaf(self, entry: u64, level: u32) -> bool {
+        level == 1
+            || match self {
+                Self::Intel { .. } => entry & (1 << 7) != 0,
+                Self::Amd => entry & (7 << 9) == 0,
+            }
+    }
+
     #[inline]
     fn interior_flags(self, permissions: DeviceMmuMapPermissions, level: u32) -> u64 {
         match self {
@@ -404,9 +370,7 @@ impl X86IommuPageTableFormat {
                 }
                 flags
             }
-            Self::Amd => {
-                amd_permission_flags(permissions)
-            }
+            Self::Amd => amd_permission_flags(permissions),
         }
     }
 

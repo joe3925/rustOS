@@ -12,7 +12,7 @@ use loom::thread::yield_now;
 #[cfg(any(loom, feature = "loom"))]
 pub mod atomic {
     pub use loom::sync::atomic::{
-        AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
+        AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
     };
 
 }
@@ -20,7 +20,7 @@ pub mod atomic {
 #[cfg(not(any(loom, feature = "loom")))]
 pub mod atomic {
     pub use core::sync::atomic::{
-        AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
+        AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
     };
 }
 

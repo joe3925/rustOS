@@ -11,12 +11,10 @@ use blk::{
     VIRTIO_STATUS_FAILED, init_device, reset_device, set_driver_ok,
 };
 use completion::{CompletionError, CompletionTable, CompletionToken};
-use core::future::poll_fn;
 use core::hint::{cold_path, likely, spin_loop, unlikely};
 use core::panic::PanicInfo;
 use core::ptr::read_volatile;
-use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
-use core::task::Poll;
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering, fence};
 use core::time::Duration;
 use dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
 use io::VirtioPdoIo;
@@ -30,7 +28,7 @@ use kernel_api::error::{
     DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
 use kernel_api::irq::{
-    HardwareInterruptId, IrqAction, IrqBorrowedHandle, IrqBorrowedHandleExt, IrqHandle,
+    HardwareInterruptId, IrqAction, IrqHandleRef, IrqHandle,
     IrqHandleExt, IrqHandler, MsiRequest, bind_wired_interrupt, irq_wait_closed, platform_cpu_ids,
 };
 use kernel_api::kernel_types::dma::{DmaMappingStrategy, IoBuffer, IoBufferAccess, ToDevice};
@@ -41,6 +39,7 @@ use kernel_api::kernel_types::irq::{
     IRQ_RESCUE_WAKEUP, IrqFrame, IrqMeta, MsiBindingRequest, MsiTarget,
 };
 use kernel_api::kernel_types::pci::BarKind;
+use kernel_api::kernel_types::mmio::MmioRegion;
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtocolVTable};
 use kernel_api::kernel_types::protocol::pci::PciProtocol;
@@ -48,10 +47,10 @@ use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
     QueryResources, RegisterDmaBacking, RemoveDevice, StartDevice,
-    driver_set_evt_device_add, pnp_create_child_devnode_and_pdo_with_init,
+    create_child_with_init,
 };
 use kernel_api::request::DeviceControl;
-use kernel_api::runtime::{KernelStopwatch, cycle_counter, spawn_detached};
+use kernel_api::runtime::{KernelStopwatch, cycle_counter, spawn_detached, yield_once};
 use kernel_api::util::panic_common;
 use outstanding::{PendingOpPool, SubmittedCompletionPool};
 use pci::{
@@ -80,6 +79,16 @@ const COMPLETION_FIT_FALLBACK_BASE_NS: u64 = 5_000;
 const COMPLETION_FIT_FALLBACK_NS_PER_KIB: u64 = 1_250;
 const COMPLETION_FIT_MAX_SAMPLE_NS: u64 = 2_000_000;
 const COMPLETION_FIT_MAX_X_KIB: u64 = 1024 * 1024;
+const COMPLETION_FIT_MAX_SAMPLES: u64 = 1 << 20;
+
+const _: () = {
+    let count = COMPLETION_FIT_MAX_SAMPLES as u128;
+    let x = COMPLETION_FIT_MAX_X_KIB as u128;
+    let y = COMPLETION_FIT_MAX_SAMPLE_NS as u128;
+    assert!(count * x * x <= u64::MAX as u128);
+    assert!(count * x * y <= u64::MAX as u128);
+    assert!(4 * count.pow(3) * x.pow(2) * y <= i128::MAX as u128);
+};
 
 fn cleanup_failed_queue_init(
     queue_states: &[QueueState],
@@ -88,7 +97,6 @@ fn cleanup_failed_queue_init(
     msix_allocations: &mut [Option<(IrqHandle, u16)>],
     line_irq_handle: &mut Option<IrqHandle>,
     common_cfg: VirtAddr,
-    _mapped_bars: &[(u32, VirtAddr, u64)],
 ) {
     for state in queue_states {
         if let Some(handle) = state.irq_handle.get() {
@@ -117,11 +125,20 @@ fn cleanup_failed_queue_init(
     }
 }
 
-static COMPLETION_FIT_COUNT: AtomicU64 = AtomicU64::new(0);
-static COMPLETION_FIT_SUM_X: AtomicU64 = AtomicU64::new(0);
-static COMPLETION_FIT_SUM_Y: AtomicU64 = AtomicU64::new(0);
-static COMPLETION_FIT_SUM_XY: AtomicU64 = AtomicU64::new(0);
-static COMPLETION_FIT_SUM_X2: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy, Default)]
+struct CompletionFit {
+    count: u64,
+    sum_x: u64,
+    sum_y: u64,
+    sum_xy: u64,
+    sum_x2: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct CompletionPollPolicy {
+    fit: Mutex<CompletionFit>,
+}
+
 #[inline]
 fn completion_fit_x(byte_len: usize) -> u64 {
     if byte_len == 0 {
@@ -151,7 +168,7 @@ fn completion_fallback_poll_ns(byte_len: usize) -> Option<usize> {
 }
 
 #[inline]
-fn record_completion_fit_sample(byte_len: usize, elapsed_ns: u64) {
+fn record_completion_fit_sample(policy: &CompletionPollPolicy, byte_len: usize, elapsed_ns: u64) {
     let x = completion_fit_x(byte_len);
 
     if x == 0 {
@@ -162,22 +179,32 @@ fn record_completion_fit_sample(byte_len: usize, elapsed_ns: u64) {
     let xy = x.saturating_mul(y);
     let x2 = x.saturating_mul(x);
 
-    COMPLETION_FIT_SUM_X.fetch_add(x, Ordering::Relaxed);
-    COMPLETION_FIT_SUM_Y.fetch_add(y, Ordering::Relaxed);
-    COMPLETION_FIT_SUM_XY.fetch_add(xy, Ordering::Relaxed);
-    COMPLETION_FIT_SUM_X2.fetch_add(x2, Ordering::Relaxed);
-    COMPLETION_FIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    let Some(mut fit) = policy.fit.try_lock() else { return; };
+    if fit.count >= COMPLETION_FIT_MAX_SAMPLES {
+        *fit = CompletionFit::default();
+    }
+    fit.sum_x += x;
+    fit.sum_y += y;
+    fit.sum_xy += xy;
+    fit.sum_x2 += x2;
+    fit.count += 1;
 }
 
 #[inline]
-pub(crate) fn virtio_completion_should_poll(byte_len: usize) -> Option<usize> {
+fn virtio_completion_should_poll(policy: &CompletionPollPolicy, byte_len: usize) -> Option<usize> {
     let x = completion_fit_x(byte_len);
 
     if x == 0 {
         return None;
     }
 
-    let n = COMPLETION_FIT_COUNT.load(Ordering::Relaxed);
+    let fit = {
+        let Some(fit) = policy.fit.try_lock() else {
+            return completion_fallback_poll_ns(byte_len);
+        };
+        *fit
+    };
+    let n = fit.count;
 
     if n < COMPLETION_FIT_MIN_SAMPLES {
         return completion_fallback_poll_ns(byte_len);
@@ -185,10 +212,10 @@ pub(crate) fn virtio_completion_should_poll(byte_len: usize) -> Option<usize> {
 
     let n = n as i128;
     let x = x as i128;
-    let sum_x = COMPLETION_FIT_SUM_X.load(Ordering::Relaxed) as i128;
-    let sum_y = COMPLETION_FIT_SUM_Y.load(Ordering::Relaxed) as i128;
-    let sum_xy = COMPLETION_FIT_SUM_XY.load(Ordering::Relaxed) as i128;
-    let sum_x2 = COMPLETION_FIT_SUM_X2.load(Ordering::Relaxed) as i128;
+    let sum_x = fit.sum_x as i128;
+    let sum_y = fit.sum_y as i128;
+    let sum_xy = fit.sum_xy as i128;
+    let sum_x2 = fit.sum_x2 as i128;
 
     let denom = n * sum_x2 - sum_x * sum_x;
 
@@ -218,20 +245,11 @@ pub(crate) async fn wait_completion_hybrid(
 ) -> Result<u8, CompletionError> {
     let profile_timer = KernelStopwatch::start();
     if byte_len >= 4 * 1024 * 1024 && !completion.is_ready() {
-        let mut yielded = false;
-        poll_fn(|cx| {
-            if yielded {
-                Poll::Ready(())
-            } else {
-                yielded = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }).await;
+        yield_once().await;
     }
 
     if !completion.is_ready() {
-        let poll_ns = virtio_completion_should_poll(byte_len);
+        let poll_ns = virtio_completion_should_poll(&qs.completion_poll, byte_len);
         if poll_ns.is_some() || qs.irq_handle.get().is_none() {
             let poll_timer = KernelStopwatch::start();
             let poll_cycles = poll_ns.map(|ns| {
@@ -260,7 +278,7 @@ pub(crate) async fn wait_completion_hybrid(
 
     let result = completion.await;
     let elapsed_ns = profile_timer.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    record_completion_fit_sample(byte_len, elapsed_ns);
+    record_completion_fit_sample(&qs.completion_poll, byte_len, elapsed_ns);
     result
 }
 #[inline(always)]
@@ -308,7 +326,7 @@ fn panic(info: &PanicInfo) -> ! {
 pub extern "C" fn DriverEntry(
     driver: &Arc<DriverObject>,
 ) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, virtio_device_add);
+    driver.set_device_add(virtio_device_add);
     Ok(())
 }
 
@@ -334,7 +352,7 @@ extern "C" fn virtio_isr(
     _interrupt_id: u32,
     _cpu: u32,
     _frame: &mut IrqFrame,
-    _handle: IrqBorrowedHandle,
+    _handle: IrqHandleRef<'_>,
     ctx: usize,
 ) -> IrqAction {
     let isr_va = ctx as *const u8;
@@ -353,10 +371,10 @@ extern "C" fn virtio_signal_interrupt(
     _interrupt_id: u32,
     _cpu: u32,
     count: u32,
-    handle: IrqBorrowedHandle,
+    handle: IrqHandleRef<'_>,
     _ctx: usize,
 ) {
-    unsafe { handle.signal_n(IrqMeta::new(), count) };
+    handle.signal_n(IrqMeta::new(), count);
 }
 
 fn setup_msix_via_pci(
@@ -380,19 +398,19 @@ fn setup_msix_via_pci(
     }
 }
 #[request_handler]
-async fn virtio_pnp_start<'req, 'data, 'b>(
+async fn virtio_pnp_start(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    _req: &'b mut StartDevice,
+    _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Continue)
 }
 
 #[request_handler]
-async fn virtio_init_complete<'req, 'data, 'b>(
+async fn virtio_init_complete(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut InitComplete,
+    req: &mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
     let proto = match open_protocol_to_next_lower::<PciProtocol>(dev) {
         Ok(p) => p,
@@ -410,7 +428,9 @@ async fn virtio_init_complete<'req, 'data, 'b>(
             if bar.kind == BarKind::Mem32 || bar.kind == BarKind::Mem64 {
                 if bar.size > 0 {
                     if let Ok(va) = map_mmio_region(PhysAddr::new(bar.base), bar.size) {
-                        mapped_bars.push((i as u32, va, bar.size));
+                        if let Some(region) = MmioRegion::new(va, 0, bar.size) {
+                            mapped_bars.push((i as u32, region));
+                        }
                     }
                 }
             }
@@ -424,11 +444,6 @@ async fn virtio_init_complete<'req, 'data, 'b>(
             format_args!("virtio-blk: no memory BARs found"),
         ));
     }
-    let mapped_bar_addresses: Vec<(u32, VirtAddr, u64)> = mapped_bars
-        .iter()
-        .map(|(index, mapping, size)| (*index, mapping.address(), *size))
-        .collect();
-
     let gsi = (proto.get_gsi)(&proto.provider());
     let int_line = (proto.get_interrupt_line)(&proto.provider());
 
@@ -456,7 +471,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
         }
     };
 
-    let caps = match unsafe { parse_virtio_caps(cfg_base.address(), &mapped_bar_addresses) } {
+    let caps = match unsafe { parse_virtio_caps(cfg_base.address(), &mapped_bars) } {
         Some(c) => c,
         None => {
             println!("virtio-blk: failed to parse virtio PCI capabilities");
@@ -469,7 +484,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
     drop(cfg_base);
 
-    let init_result = match unsafe { init_device(caps.common_cfg, caps.device_cfg, caps.device_cfg_len) } {
+    let init_result = match unsafe { init_device(caps.common_cfg.address(), caps.device_cfg.address(), caps.device_cfg.len()) } {
         Ok(r) => r,
         Err(message) => {
             println!(
@@ -489,7 +504,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
     let mut virtqueues: Vec<Virtqueue> = Vec::with_capacity(target_queue_count);
     for queue_idx in 0..target_queue_count {
-        match unsafe { Virtqueue::new(queue_idx as u16, caps.common_cfg, caps.notify_len, caps.notify_off_multiplier, &dev) } {
+        match unsafe { Virtqueue::new(queue_idx as u16, caps.common_cfg.address(), &caps.notify, caps.notify_off_multiplier, &dev) } {
             Ok(vq) => virtqueues.push(vq),
             Err(e) => {
                 println!(
@@ -503,7 +518,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
     if virtqueues.is_empty() {
         println!("virtio-blk: no queues created");
-        unsafe { reset_device(caps.common_cfg) };
+        unsafe { reset_device(caps.common_cfg.address()) };
         return Err(error_with_message(
             DriverErrorKind::DeviceError,
             format_args!("virtio-blk: no queues created; requested {target_queue_count}"),
@@ -524,20 +539,20 @@ async fn virtio_init_complete<'req, 'data, 'b>(
                 Ok(handle) => {
                     unsafe {
                         common_write_u16(
-                            caps.common_cfg,
+                            caps.common_cfg.address(),
                             COMMON_QUEUE_SELECT,
                             queue_idx as u16,
                         );
 
                         common_write_u16(
-                            caps.common_cfg,
+                            caps.common_cfg.address(),
                             COMMON_QUEUE_MSIX_VECTOR,
                             table_index,
                         );
                     }
 
                     let readback = unsafe {
-                        common_read_u16(caps.common_cfg, COMMON_QUEUE_MSIX_VECTOR)
+                        common_read_u16(caps.common_cfg.address(), COMMON_QUEUE_MSIX_VECTOR)
                     };
 
                     if readback == 0xFFFF {
@@ -563,7 +578,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
         if !msix_allocations.is_empty() {
             unsafe {
-                common_write_u16(caps.common_cfg, COMMON_MSIX_CONFIG, 0);
+                common_write_u16(caps.common_cfg.address(), COMMON_MSIX_CONFIG, 0);
             }
         }
     }
@@ -590,7 +605,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
                     hard: virtio_isr,
                     soft: virtio_signal_interrupt,
                 },
-                caps.isr_cfg.as_u64() as usize,
+                caps.isr_cfg.address().as_u64() as usize,
             );
             if handle.is_none() {
                 println!("virtio-blk: failed to bind INTx GSI {g}; using polling");
@@ -607,6 +622,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
         None
     };
 
+    let completion_poll = Arc::new(CompletionPollPolicy::default());
     let mut queue_states: Vec<QueueState> = Vec::with_capacity(final_queue_count);
     let mut virtqueue_iter = virtqueues.into_iter();
 
@@ -629,8 +645,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
                     &mut virtqueue_iter,
                     &mut msix_allocations,
                     &mut line_irq_handle,
-                    caps.common_cfg,
-                    &mapped_bar_addresses,
+                    caps.common_cfg.address(),
                 );
 
                 return Err(err).with_context(|| {
@@ -654,8 +669,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
                     &mut virtqueue_iter,
                     &mut msix_allocations,
                     &mut line_irq_handle,
-                    caps.common_cfg,
-                    &mapped_bar_addresses,
+                    caps.common_cfg.address(),
                 );
                 return Err(error_with_message(
                     DriverErrorKind::DeviceError,
@@ -680,8 +694,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
                     &mut virtqueue_iter,
                     &mut msix_allocations,
                     &mut line_irq_handle,
-                    caps.common_cfg,
-                    &mapped_bar_addresses,
+                    caps.common_cfg.address(),
                 );
                 return Err(error(DriverErrorKind::InsufficientResources)).with_context(|| {
                     format!(
@@ -705,8 +718,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
                     &mut virtqueue_iter,
                     &mut msix_allocations,
                     &mut line_irq_handle,
-                    caps.common_cfg,
-                    &mapped_bar_addresses,
+                    caps.common_cfg.address(),
                 );
                 return Err(error(DriverErrorKind::InsufficientResources)).with_context(|| {
                     format!(
@@ -730,8 +742,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
                     &mut virtqueue_iter,
                     &mut msix_allocations,
                     &mut line_irq_handle,
-                    caps.common_cfg,
-                    &mapped_bar_addresses,
+                    caps.common_cfg.address(),
                 );
                 return Err(error(DriverErrorKind::InsufficientResources)).with_context(|| {
                     format!(
@@ -760,6 +771,7 @@ async fn virtio_init_complete<'req, 'data, 'b>(
             arena,
             irq_handle: irq_handle_once,
             completion_slots,
+            completion_poll: completion_poll.clone(),
             read_ops,
             write_ops,
             submitted_completions,
@@ -770,21 +782,21 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 
     for (idx, qs) in queue_states.iter().enumerate() {
         unsafe {
-            common_write_u16(caps.common_cfg, COMMON_QUEUE_SELECT, idx as u16);
+            common_write_u16(caps.common_cfg.address(), COMMON_QUEUE_SELECT, idx as u16);
         }
         let vq = qs.queue.try_write().expect("queue not locked during init");
-        unsafe { vq.enable(caps.common_cfg) };
+        unsafe { vq.enable(caps.common_cfg.address()) };
     }
 
-    unsafe { set_driver_ok(caps.common_cfg) };
+    unsafe { set_driver_ok(caps.common_cfg.address()) };
 
-    let status = unsafe { common_read_u8(caps.common_cfg, COMMON_DEVICE_STATUS) };
+    let status = unsafe { common_read_u8(caps.common_cfg.address(), COMMON_DEVICE_STATUS) };
     if status & VIRTIO_STATUS_FAILED != 0 || status & VIRTIO_STATUS_DRIVER_OK == 0 {
         println!(
             "virtio-blk: device status bad after DRIVER_OK: status={:#x}",
             status
         );
-        unsafe { reset_device(caps.common_cfg) };
+        unsafe { reset_device(caps.common_cfg.address()) };
         for qs in queue_states.iter() {
             if let Some(h) = qs.irq_handle.get() {
                 h.unregister();
@@ -803,14 +815,11 @@ async fn virtio_init_complete<'req, 'data, 'b>(
     let dx = dev.try_devext::<DevExt>().expect("virtio: DevExt missing");
     dx.inner.call_once(|| {
         Arc::new(DevExtInner {
-            common_cfg: caps.common_cfg,
-            notify_base: caps.notify_base,
-            notify_off_multiplier: caps.notify_off_multiplier,
+            caps,
             queues: queue_states,
             rr_counter: AtomicUsize::new(0),
             capacity: init_result.capacity,
             flush_supported: init_result.flush_supported,
-            mapped_bars: Mutex::new(mapped_bars),
         })
     });
 
@@ -833,14 +842,14 @@ async fn virtio_init_complete<'req, 'data, 'b>(
 }
 
 #[request_handler]
-async fn virtio_pnp_remove<'req, 'data, 'b>(
+async fn virtio_pnp_remove(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut RemoveDevice,
+    req: &mut RemoveDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Ok(dx) = dev.try_devext::<DevExt>() {
         if let Some(inner) = dx.inner.get().cloned() {
-            unsafe { reset_device(inner.common_cfg) };
+            unsafe { reset_device(inner.caps.common_cfg.address()) };
 
             for qs in inner.queues.iter() {
                 // Unregistering closes the handle, causing the drain task's
@@ -857,9 +866,6 @@ async fn virtio_pnp_remove<'req, 'data, 'b>(
                 qs.completion_slots.cancel_all();
             }
 
-            {
-                inner.mapped_bars.lock().clear();
-            }
         }
     }
 
@@ -867,10 +873,10 @@ async fn virtio_pnp_remove<'req, 'data, 'b>(
 }
 
 #[request_handler]
-async fn virtio_pnp_query_devrels<'req, 'data, 'b>(
+async fn virtio_pnp_query_devrels(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut QueryDeviceRelations,
+    req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
     if relation == DeviceRelationType::BusRelations {
@@ -889,10 +895,6 @@ fn create_child_pdo(parent: &Arc<DeviceObject>) {
     let Some(inner) = dx.inner.get() else { return; };
     let capacity = inner.capacity;
     let Some(total_bytes) = capacity.checked_mul(512) else { return; };
-
-    if dx.enumerated.swap(true, Ordering::AcqRel) {
-        return;
-    }
 
     let ids = DeviceIds {
         hardware: vec!["VirtIO\\Disk".into(), "GenDisk".into()],
@@ -926,7 +928,7 @@ fn create_child_pdo(parent: &Arc<DeviceObject>) {
     });
 
     let parent_dn = parent.dev_node.get().unwrap().upgrade().unwrap();
-    let (devnode, pdo) = pnp_create_child_devnode_and_pdo_with_init(
+    let (devnode, pdo) = create_child_with_init(
         &parent_dn,
         "VirtIO_Disk_0".into(),
         "VirtIO\\Disk_0".into(),
@@ -995,10 +997,10 @@ async fn queue_drain_loop(inner: Arc<DevExtInner>, queue_idx: usize, irq_handle:
 }
 
 #[request_handler]
-pub async fn virtio_pdo_start<'req, 'data, 'b>(
+pub async fn virtio_pdo_start(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut StartDevice,
+    req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Some(dn) = _dev.dev_node.get() {
         if let Some(dn) = dn.upgrade() {
@@ -1014,19 +1016,19 @@ pub async fn virtio_pdo_start<'req, 'data, 'b>(
 }
 
 #[request_handler]
-pub async fn virtio_pdo_query_id<'req, 'data, 'b>(
+pub async fn virtio_pdo_query_id(
     pdo: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut QueryId,
+    req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     kernel_api::pnp::query_stored_device_id(pdo, req)
 }
 
 #[request_handler]
-pub async fn virtio_pdo_register_dma_backing<'req, 'data, 'b>(
+pub async fn virtio_pdo_register_dma_backing<'data>(
     pdo: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut RegisterDmaBacking<'data>,
+    req: &mut RegisterDmaBacking<'data>,
 ) -> Result<DriverStep, KernelError> {
     let cdx = match pdo.try_devext::<ChildExt>() {
         Ok(cdx) => cdx,

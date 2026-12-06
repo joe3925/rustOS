@@ -9,7 +9,7 @@ use aml::aml::namespace::AmlName;
 use aml::aml::object::{Object, WrappedObject};
 use aml::sdt::mcfg::Mcfg;
 use core::hint::spin_loop;
-use core::mem::size_of;
+use core::mem::{size_of, take};
 use core::ptr::{NonNull, read_volatile, write_volatile};
 use core::slice::from_raw_parts;
 use core::str::FromStr;
@@ -23,7 +23,7 @@ use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::memory::{KernelMapping, PhysAddr, PhysicalMappingCache, map_physical_pages};
 use kernel_api::pnp::{
     DriverStep, PnpOp, PnpOps, QueryId, QueryResources, ResourceKind, ResourceSet,
-    StartDevice, get_acpi_tables, pnp_create_child_devnode_and_pdo_with_init,
+    StartDevice, get_acpi_tables, create_child_with_init,
 };
 use spin::{Mutex, RwLock};
 
@@ -437,7 +437,7 @@ pub fn create_pnp_bus_from_acpi(
     ext.prt = evaluate_prt(&mut ctx, &dev_name);
     init.set_dev_ext_from(ext);
 
-    let (_dn, _pdo) = pnp_create_child_devnode_and_pdo_with_init(
+    let (_dn, _pdo) = create_child_with_init(
         parent_dev_node,
         short_name,
         instance_path,
@@ -515,6 +515,36 @@ fn append_ecam(out: &mut Vec<u8>, base: u64, seg: u16, sb: u8, eb: u8) {
     out.push(eb);
 }
 
+struct CrsDescriptor<'a> {
+    large: bool,
+    kind: u8,
+    body: &'a [u8],
+}
+
+struct CrsDescriptors<'a>(&'a [u8]);
+
+impl<'a> Iterator for CrsDescriptors<'a> {
+    type Item = Result<CrsDescriptor<'a>, ()>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = take(&mut self.0);
+        let first = *bytes.first()?;
+        let large = first & 0x80 != 0;
+        let (header, length, kind) = if large {
+            let Some(length) = bytes.get(1..3) else { return Some(Err(())); };
+            (3, u16::from_le_bytes([length[0], length[1]]) as usize, first & 0x7f)
+        } else {
+            (1, (first & 7) as usize, (first >> 3) & 0x0f)
+        };
+        let Some(body) = bytes.get(header..header + length) else { return Some(Err(())); };
+        if !large && kind == 0x0f {
+            return if length == 1 { None } else { Some(Err(())) };
+        }
+        self.0 = &bytes[header + length..];
+        Some(Ok(CrsDescriptor { large, kind, body }))
+    }
+}
+
 fn irqs_from_crs(ctx: &mut AmlContext, link: &AmlName) -> Option<Vec<u32>> {
     let crs_path = AmlName::from_str(&(link.as_string() + "._CRS")).ok()?;
     let crs_val = ctx.evaluate(crs_path, vec![]).ok()?;
@@ -523,64 +553,24 @@ fn irqs_from_crs(ctx: &mut AmlContext, link: &AmlName) -> Option<Vec<u32>> {
         return None;
     };
 
-    let mut bytes = buf.as_slice();
     let mut irqs = Vec::new();
-
-    while !bytes.is_empty() {
-        let b0 = bytes[0];
-
-        if (b0 & 0x80) != 0 {
-            if bytes.len() < 3 {
-                break;
-            }
-            let len = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
-            if bytes.len() < 3 + len {
-                break;
-            }
-
-            let body = &bytes[3..3 + len];
-            let typ = b0 & 0x7F;
-
-            if typ == 0x09 && body.len() >= 2 {
-                let count = body[1] as usize;
-                let mut off = 2;
-                for _ in 0..count {
-                    if off + 4 > body.len() {
-                        break;
-                    }
-                    let irq = u32::from_le_bytes([
-                        body[off],
-                        body[off + 1],
-                        body[off + 2],
-                        body[off + 3],
-                    ]);
-                    irqs.push(irq);
-                    off += 4;
+    for descriptor in CrsDescriptors(buf.as_slice()) {
+        let CrsDescriptor { large, kind, body } = descriptor.ok()?;
+        match (large, kind) {
+            (true, 0x09) => {
+                let count = *body.get(1)? as usize;
+                for bytes in body.get(2..2 + count * 4)?.chunks_exact(4) {
+                    irqs.push(u32::from_le_bytes(bytes.try_into().ok()?));
                 }
             }
-
-            bytes = &bytes[3 + len..];
-        } else {
-            let typ = (b0 >> 3) & 0x0F;
-            let len = (b0 & 0x07) as usize;
-            if bytes.len() < 1 + len {
-                break;
-            }
-            if typ == 0x0F {
-                break;
-            }
-
-            let body = &bytes[1..1 + len];
-            if typ == 0x04 && len >= 2 {
-                let mask = u16::from_le_bytes([body[0], body[1]]);
+            (false, 0x04) => {
+                let bytes = body.get(..2)?;
+                let mask = u16::from_le_bytes([bytes[0], bytes[1]]);
                 for bit in 0..16 {
-                    if (mask & (1 << bit)) != 0 {
-                        irqs.push(bit as u32);
-                    }
+                    if mask & (1 << bit) != 0 { irqs.push(bit); }
                 }
             }
-
-            bytes = &bytes[1 + len..];
+            _ => {}
         }
     }
 
@@ -697,34 +687,15 @@ fn bus_range_from_crs(ctx: &mut AmlContext, dev: &AmlName) -> Option<(u8, u8)> {
     let Object::Buffer(b) = &*value else {
         return None;
     };
-    let mut bytes = b.as_slice();
     let mut lo = None;
     let mut hi = None;
-
-    while !bytes.is_empty() {
-        let b0 = bytes[0];
-        if (b0 & 0x80) != 0 {
-            if bytes.len() < 3 {
-                break;
-            }
-            let len = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
-            if bytes.len() < 3 + len {
-                break;
-            }
-            let body = &bytes[3..3 + len];
-            let typ = b0 & 0x7F;
-
-            if let Some((2, _, start, end, _)) = address_resource(typ, body) {
+    for descriptor in CrsDescriptors(b.as_slice()) {
+        let descriptor = descriptor.ok()?;
+        if descriptor.large {
+            if let Some((2, _, start, end, _)) = address_resource(descriptor.kind, descriptor.body) {
                 lo = Some(u8::try_from(start).ok()?);
                 hi = Some(u8::try_from(end).ok()?);
             }
-            bytes = &bytes[3 + len..];
-        } else {
-            let len = (b0 & 0x07) as usize;
-            if bytes.len() < 1 + len {
-                break;
-            }
-            bytes = &bytes[1 + len..];
         }
     }
     Some((lo?, hi?))
@@ -767,27 +738,15 @@ pub(crate) fn build_query_resources_blob(ctx: &mut AmlContext, dev: &AmlName) ->
         _ => return None,
     };
 
-    let mut bytes = buf.as_slice();
     let mut out = Vec::new();
 
     let mut bus_lo: Option<u8> = None;
     let mut bus_hi: Option<u8> = None;
 
-    while !bytes.is_empty() {
-        let b0 = bytes[0];
-
-        if (b0 & 0x80) != 0 {
-            if bytes.len() < 3 {
-                break;
-            }
-            let len = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
-            if bytes.len() < 3 + len {
-                break;
-            }
-
-            let body = &bytes[3..3 + len];
-            let typ = b0 & 0x7F;
-
+    for descriptor in CrsDescriptors(buf.as_slice()) {
+        let CrsDescriptor { large, kind: typ, body } = descriptor.ok()?;
+        let len = body.len();
+        if large {
             match typ {
                 0x06 => {
                     if body.len() >= 9 {
@@ -839,15 +798,7 @@ pub(crate) fn build_query_resources_blob(ctx: &mut AmlContext, dev: &AmlName) ->
                 _ => {}
             }
 
-            bytes = &bytes[3 + len..];
         } else {
-            let typ = (b0 >> 3) & 0x0F;
-            let len = (b0 & 0x07) as usize;
-            if bytes.len() < 1 + len {
-                break;
-            }
-            let body = &bytes[1..1 + len];
-
             match typ {
                 0x04 => {
                     if len >= 2 {
@@ -888,7 +839,6 @@ pub(crate) fn build_query_resources_blob(ctx: &mut AmlContext, dev: &AmlName) ->
                 _ => {}
             }
 
-            bytes = &bytes[1 + len..];
         }
     }
 
@@ -908,10 +858,10 @@ pub(crate) fn build_query_resources_blob(ctx: &mut AmlContext, dev: &AmlName) ->
 }
 
 #[request_handler]
-pub async fn acpi_pdo_query_resources<'req, 'data, 'b>(
+pub async fn acpi_pdo_query_resources(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut QueryResources,
+    req: &mut QueryResources,
 ) -> Result<DriverStep, KernelError> {
     let pext: &AcpiPdoExt = &dev.try_devext().expect("Failed to get devext");
 
@@ -935,19 +885,19 @@ pub async fn acpi_pdo_query_resources<'req, 'data, 'b>(
 }
 
 #[request_handler]
-pub async fn acpi_pdo_query_id<'req, 'data, 'b>(
+pub async fn acpi_pdo_query_id(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &'b mut QueryId,
+    req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     kernel_api::pnp::query_stored_device_id(dev, req)
 }
 
 #[request_handler]
-pub async fn acpi_pdo_start<'req, 'data, 'b>(
+pub async fn acpi_pdo_start(
     _dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    _req: &'b mut StartDevice,
+    _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
 }

@@ -27,7 +27,7 @@ use crate::platform::{
 };
 use crate::util::boot_info;
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
-use kernel_types::memory::PhysicalMappingCache;
+use kernel_types::memory::{PhysicalMappingCache, RangeGeometry};
 use kernel_types::status::{PageMapError, PageMapFailure};
 use super::layout::{
     HEAP_RANGE_END, HEAP_RANGE_START, KERNEL_SPACE_BASE, LOW_PHYSICAL_RESERVE_BYTES,
@@ -80,23 +80,23 @@ unsafe impl<A: PageTableFrameAllocator> TableFrameProvider<Granule> for Aarch64T
         layout: TableAllocLayout,
     ) -> Result<TableAddr<Granule>, Self::Error> {
         if layout.bytes() > Granule::SIZE || layout.align() > Granule::SIZE {
-            return Err(PageMapError::TranslationFailed());
+            return Err(PageMapError::TranslationFailed);
         }
 
         let physical_address = self
             .allocator
             .allocate_page_table_frame()
-            .ok_or(PageMapError::NoMemory())?;
+            .ok_or(PageMapError::NoMemory)?;
         if physical_address.as_u64() & (Granule::SIZE - 1) != 0 {
             self.allocator.free_page_table_frame(physical_address);
-            return Err(PageMapError::TranslationFailed());
+            return Err(PageMapError::TranslationFailed);
         }
 
         match TableAddr::new(physical_address.as_u64()) {
             Ok(address) => Ok(address),
             Err(_) => {
                 self.allocator.free_page_table_frame(physical_address);
-                Err(PageMapError::TranslationFailed())
+                Err(PageMapError::TranslationFailed)
             }
         }
     }
@@ -110,13 +110,13 @@ unsafe impl<A: PageTableFrameAllocator> TableFrameProvider<Granule> for Aarch64T
 fn root_table(root: AddressSpaceRoot) -> Result<RootTable<Format, Regime, Granule>, PageMapError> {
     let info = &boot_info().arch_info;
     let address = TableAddr::new(root.physical_address().as_u64())
-        .map_err(|_| PageMapError::TranslationFailed())?;
+        .map_err(|_| PageMapError::TranslationFailed)?;
     let geometry = RootTableGeometry::<Format, Granule>::new(
         address,
         info.input_addr_bits,
         info.output_addr_bits,
     )
-    .map_err(|_| PageMapError::TranslationFailed())?;
+    .map_err(|_| PageMapError::TranslationFailed)?;
     Ok(geometry.with_regime::<Regime>())
 }
 
@@ -125,7 +125,7 @@ fn input_address(
     address: u64,
 ) -> Result<WalkInputAddr, PageMapError> {
     from_canonical(address, root.addr_bits())
-        .map_err(|_| PageMapError::TranslationFailed())
+        .map_err(|_| PageMapError::TranslationFailed)
 }
 
 fn mapping_level(size: MappingSize) -> Result<Level, PageMapError> {
@@ -133,7 +133,7 @@ fn mapping_level(size: MappingSize) -> Result<Level, PageMapError> {
         0x4000_0000 => Ok(Level::L1),
         0x20_0000 => Ok(Level::L2),
         Granule::SIZE => Ok(Level::L3),
-        _ => Err(PageMapError::TranslationFailed()),
+        _ => Err(PageMapError::TranslationFailed),
     }
 }
 
@@ -157,21 +157,21 @@ impl OffsetTableAccess {
         let bytes = location
             .shape()
             .alloc_layout()
-            .map_err(|_| PageMapError::TranslationFailed())?
+            .map_err(|_| PageMapError::TranslationFailed)?
             .bytes();
         let end = location
             .addr()
             .raw()
             .checked_add(bytes)
-            .ok_or(PageMapError::TranslationFailed())?;
+            .ok_or(PageMapError::TranslationFailed)?;
         if end > info.physical_memory_len {
-            return Err(PageMapError::NoMemoryMap());
+            return Err(PageMapError::NoMemoryMap);
         }
         let address = info
             .physical_memory_offset
             .checked_add(location.addr().raw())
-            .ok_or(PageMapError::TranslationFailed())?;
-        NonNull::new(address as *mut u64).ok_or(PageMapError::NoMemoryMap())
+            .ok_or(PageMapError::TranslationFailed)?;
+        NonNull::new(address as *mut u64).ok_or(PageMapError::NoMemoryMap)
     }
 }
 
@@ -306,9 +306,16 @@ fn resolve_in_root(
 }
 
 impl PagingPlatform for Aarch64Platform {
+    const BASE_PAGE_SIZE: u64 = Granule::SIZE;
+    const KERNEL_RANGE_GEOMETRY: RangeGeometry = RangeGeometry::new::<
+        MANAGED_KERNEL_RANGE_START,
+        MANAGED_KERNEL_RANGE_END,
+        { Self::BASE_PAGE_SIZE },
+    >();
     fn paging_capabilities() -> PagingCapabilities {
         PagingCapabilities {
-            base_page_size: Granule::SIZE,
+            base_page_size: Self::BASE_PAGE_SIZE,
+            virtual_address_bits: boot_info().arch_info.input_addr_bits,
             leaf_mapping_sizes: &AARCH64_MAPPING_SIZES,
             supports_global_mappings: true,
             supports_execute_disable: true,
@@ -375,7 +382,7 @@ impl PagingPlatform for Aarch64Platform {
                     reclaims: &mut reclaims,
                 };
                 let mut mapper = Mapper::new_offline(root, access, frames)
-                    .map_err(|_| PageMapError::TranslationFailed())?;
+                    .map_err(|_| PageMapError::TranslationFailed)?;
                 mapper
                     .map_semantic_leaf(
                         &config,
@@ -388,7 +395,7 @@ impl PagingPlatform for Aarch64Platform {
                     .map(|_| ())
                     .map_err(|error| match error {
                         SemanticMapperError::Mapper(MapperError::Frame(
-                            PageMapError::NoMemory(),
+                            PageMapError::NoMemory,
                         )) => page_error(size, PageMapFailure::FrameAllocationFailed),
                         SemanticMapperError::Mapper(MapperError::AlreadyMapped {
                             level: existing,
@@ -401,7 +408,7 @@ impl PagingPlatform for Aarch64Platform {
                         }
                         SemanticMapperError::Mapper(MapperError::Access(error))
                         | SemanticMapperError::Mapper(MapperError::Frame(error)) => error,
-                        _ => PageMapError::TranslationFailed(),
+                        _ => PageMapError::TranslationFailed,
                     })
             };
             for physical_address in reclaims {
@@ -429,20 +436,20 @@ impl PagingPlatform for Aarch64Platform {
                 reclaims: table_reclaims,
             };
             let mut mapper = Mapper::new_offline(root, access, frames)
-                .map_err(|_| PageMapError::TranslationFailed())?;
+                .map_err(|_| PageMapError::TranslationFailed)?;
             let mapping = mapper
                 .translate(input)
-                .map_err(|_| PageMapError::TranslationFailed())?
-                .ok_or(PageMapError::TranslationFailed())?;
+                .map_err(|_| PageMapError::TranslationFailed)?
+                .ok_or(PageMapError::TranslationFailed)?;
             if mapping.level() != level
                 || mapping.covered_input_base() != input.raw()
                 || mapping.covered_size() != size.bytes
             {
-                return Err(PageMapError::TranslationFailed());
+                return Err(PageMapError::TranslationFailed);
             }
             let physical_address = PhysAddr::new(mapping.output_base().raw());
             unsafe { mapper.unmap(input) }
-                .map_err(|_| PageMapError::TranslationFailed())?;
+                .map_err(|_| PageMapError::TranslationFailed)?;
             Ok(Some(physical_address))
         })
     }

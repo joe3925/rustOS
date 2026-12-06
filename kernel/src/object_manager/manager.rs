@@ -117,7 +117,6 @@ pub enum ObjectPayload {
 #[derive(Debug)]
 pub struct Object {
     pub id: u64,
-    pub tag: ObjectTag,
     pub name: RwLock<Option<Arc<str>>>,
     canonical_path: RwLock<Option<Arc<str>>>,
     pub payload: ObjectPayload,
@@ -138,13 +137,10 @@ impl Object {
         }
     }
 
-    #[inline]
-    pub fn new(tag: ObjectTag, payload: ObjectPayload) -> Arc<Self> {
-        let id = OBJECT_MANAGER.alloc_id();
+    fn create(id: u64, name: Option<Arc<str>>, payload: ObjectPayload) -> Arc<Self> {
         Arc::new(Self {
             id,
-            tag,
-            name: RwLock::new(None),
+            name: RwLock::new(name),
             canonical_path: RwLock::new(None),
             payload,
             state: AtomicU8::new(OBJECT_ALIVE),
@@ -153,18 +149,31 @@ impl Object {
     }
 
     #[inline]
-    pub fn with_name(tag: ObjectTag, name: String, payload: ObjectPayload) -> Arc<Self> {
-        let id = OBJECT_MANAGER.alloc_id();
-        let n: Arc<str> = Arc::<str>::from(name.into_boxed_str());
-        Arc::new(Self {
-            id,
-            tag,
-            name: RwLock::new(Some(n)),
-            canonical_path: RwLock::new(None),
-            payload,
-            state: AtomicU8::new(OBJECT_ALIVE),
-            symlinks: Mutex::new(Vec::new()),
-        })
+    pub fn new(payload: ObjectPayload) -> Arc<Self> {
+        Self::create(OBJECT_MANAGER.alloc_id(), None, payload)
+    }
+
+    #[inline]
+    pub fn with_name(name: String, payload: ObjectPayload) -> Arc<Self> {
+        Self::create(OBJECT_MANAGER.alloc_id(), Some(Arc::from(name.into_boxed_str())), payload)
+    }
+
+    #[inline]
+    pub fn tag(&self) -> ObjectTag {
+        match &self.payload {
+            ObjectPayload::Directory(_) => ObjectTag::Directory,
+            ObjectPayload::Symlink(_) => ObjectTag::Symlink,
+            ObjectPayload::Generic(_) => ObjectTag::Generic,
+            ObjectPayload::Program(_) => ObjectTag::Program,
+            ObjectPayload::Thread(_) => ObjectTag::Thread,
+            ObjectPayload::Queue(_) => ObjectTag::Queue,
+            ObjectPayload::CompletionQueue(_) => ObjectTag::CompletionQueue,
+            ObjectPayload::File(_) => ObjectTag::File,
+            ObjectPayload::Module(_) => ObjectTag::Module,
+            ObjectPayload::Device(_) => ObjectTag::Device,
+            ObjectPayload::IoBufferBacking(_) => ObjectTag::IoBufferBacking,
+            ObjectPayload::ExecutorDomain(_) => ObjectTag::ExecutorDomain,
+        }
     }
 
     #[inline]
@@ -183,39 +192,7 @@ impl Object {
     }
 
     fn new_directory_with_id(id: u64) -> Arc<Self> {
-        Arc::new(Self {
-            id,
-            tag: ObjectTag::Directory,
-            name: RwLock::new(None),
-            canonical_path: RwLock::new(None),
-            payload: ObjectPayload::Directory(DirectoryBody::new()),
-            state: AtomicU8::new(OBJECT_ALIVE),
-            symlinks: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn new_symlink_with_id(id: u64, target: SymlinkBody) -> Arc<Self> {
-        Arc::new(Self {
-            id,
-            tag: ObjectTag::Symlink,
-            name: RwLock::new(None),
-            canonical_path: RwLock::new(None),
-            payload: ObjectPayload::Symlink(target),
-            state: AtomicU8::new(OBJECT_ALIVE),
-            symlinks: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn new_generic_with_id(id: u64, obj: ObjRef) -> Arc<Self> {
-        Arc::new(Self {
-            id,
-            tag: ObjectTag::Generic,
-            name: RwLock::new(None),
-            canonical_path: RwLock::new(None),
-            payload: ObjectPayload::Generic(obj),
-            state: AtomicU8::new(OBJECT_ALIVE),
-            symlinks: Mutex::new(Vec::new()),
-        })
+        Self::create(id, None, ObjectPayload::Directory(DirectoryBody::new()))
     }
 
     pub fn downcast_arc<T: Any + Send + Sync>(self: &Arc<Self>) -> Option<Arc<T>> {
@@ -565,7 +542,7 @@ impl ObjectManager {
         self.id_index.read().get(&id).and_then(Weak::upgrade)
     }
 
-    pub fn mkdirp<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
+    pub fn mkdir_p<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
         let comps = split_path_borrowed(path.as_ref())?;
         let mut cur = self.root.clone();
         for name in comps {
@@ -574,9 +551,6 @@ impl ObjectManager {
         Ok(cur)
     }
 
-    pub fn mkdir_p<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
-        self.mkdirp(path)
-    }
 
     pub fn link<P: AsRef<str>>(&self, path: P, obj: &Arc<Object>) -> Result<(), OmError> {
         let path = path.as_ref();
@@ -775,7 +749,7 @@ impl ObjectManager {
 
         let key = normalize_component(name);
         if let Some(existing) = map.get(key.as_str()) {
-            if existing.tag == ObjectTag::Directory {
+            if existing.tag() == ObjectTag::Directory {
                 return Ok(existing.clone());
             }
             return Err(OmError::AlreadyExists);
@@ -800,7 +774,7 @@ impl ObjectManager {
         name: Arc<str>,
         obj: ObjRef,
     ) -> Result<Arc<Object>, OmError> {
-        let node = Object::new_generic_with_id(self.alloc_id(), obj);
+        let node = Object::create(self.alloc_id(), None, ObjectPayload::Generic(obj));
         self.insert_child_node(parent, name, node)
     }
 
@@ -812,7 +786,7 @@ impl ObjectManager {
         exposed: InterfaceMask,
     ) -> Result<Arc<Object>, OmError> {
         let sl = SymlinkBody::new(target.clone(), exposed);
-        let node = Object::new_symlink_with_id(self.alloc_id(), sl);
+        let node = Object::create(self.alloc_id(), None, ObjectPayload::Symlink(sl));
         let node = self.insert_child_node(parent, name, node)?;
         target.symlinks.lock().push(Arc::downgrade(&node));
         Ok(node)
@@ -861,7 +835,7 @@ impl ObjectManager {
             }
             .ok_or(OmError::NotFound)?;
 
-            match next.tag {
+            match next.tag() {
                 ObjectTag::Directory => {
                     cur = next;
                     idx += 1;

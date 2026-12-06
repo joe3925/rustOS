@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 use core::ptr::NonNull;
 use kernel_types::arch::PhysAddr;
-use kernel_types::benchmark::{BenchObjectId, BenchSpanId, BenchTag};
+use kernel_types::benchmark::{BenchSpanId, BenchTag};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
 
@@ -135,28 +135,25 @@ impl Handler for KernelAcpiHandler {
 #[derive(Debug)]
 pub struct BenchSpanGuard {
     tag: BenchTag,
-    object_id: BenchObjectId,
     span_id: BenchSpanId,
     enabled: bool,
 }
 
 impl BenchSpanGuard {
     #[inline]
-    pub fn disabled(tag: BenchTag, object_id: BenchObjectId) -> Self {
+    pub fn disabled(tag: BenchTag) -> Self {
         BenchSpanGuard {
             span_id: BenchSpanId(0),
             tag,
-            object_id,
             enabled: false,
         }
     }
 
     #[inline]
-    pub fn enabled(span_id: BenchSpanId, tag: BenchTag, object_id: BenchObjectId) -> Self {
+    pub fn enabled(span_id: BenchSpanId, tag: BenchTag) -> Self {
         BenchSpanGuard {
             span_id,
             tag,
-            object_id,
             enabled: true,
         }
     }
@@ -175,17 +172,12 @@ impl BenchSpanGuard {
     pub fn tag(&self) -> BenchTag {
         self.tag
     }
-
-    #[inline]
-    pub fn object_id(&self) -> BenchObjectId {
-        self.object_id
-    }
 }
 
 impl Drop for BenchSpanGuard {
     fn drop(&mut self) {
         if self.enabled {
-            unsafe { bench_kernel_span_end(self.span_id, self.tag, self.object_id) };
+            unsafe { bench_kernel_span_end(self.span_id, self.tag) };
         }
     }
 }

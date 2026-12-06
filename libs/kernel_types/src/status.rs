@@ -33,10 +33,10 @@ pub enum PageMapError {
     Page4KiB(PageMapFailure),
     Page2MiB(PageMapFailure),
     Page1GiB(PageMapFailure),
-    TranslationFailed(),
-    NoMemory(),
-    NoMemoryMap(),
-    RangePinned(),
+    TranslationFailed,
+    NoMemory,
+    NoMemoryMap,
+    RangePinned,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

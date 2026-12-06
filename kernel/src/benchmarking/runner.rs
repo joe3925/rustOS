@@ -257,7 +257,7 @@ async fn persist_output(output_id: &str, profiles: Vec<(String, Vec<u8>)>, passe
 
     let directory = format!("C:\\bench\\{output_id}");
     let result: Result<(), String> = async {
-        File::make_dir(&Path::from_string(&directory)).await
+        File::make_dir(&Path::from_string(&directory).map_err(|error| format!("directory path: {error:?}"))?).await
             .map_err(|error| format!("Cannot create {directory}: {error:?}"))?;
         let mut files = Vec::new();
         let mut components = BTreeSet::new();
@@ -288,7 +288,7 @@ async fn persist_output(output_id: &str, profiles: Vec<(String, Vec<u8>)>, passe
         files.push((String::from("results.json"), report));
 
         for (name, bytes) in files {
-            let path = Path::from_string(&format!("{directory}\\{name}"));
+            let path = Path::from_string(&format!("{directory}\\{name}")).map_err(|error| format!("file path: {error:?}"))?;
             let mut file = File::open(&path, &[OpenFlags::CreateNew, OpenFlags::ReadWrite]).await
                 .map_err(|error| format!("Cannot create {name}: {error:?}"))?;
             let written: Result<(), String> = async {

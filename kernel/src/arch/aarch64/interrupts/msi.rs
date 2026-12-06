@@ -4,6 +4,12 @@ use super::discovery::MsiControllerDescription;
 use super::gicv2m::GicV2m;
 use super::its::Its;
 
+pub(super) enum MsiRoute {
+    OutsideRange,
+    Unbound,
+    Vector(u8),
+}
+
 pub(super) struct MsiBinding {
     pub(super) message: MsiMessage,
     pub(super) spi: Option<(u32, PlatformCpuId)>,
@@ -17,7 +23,7 @@ pub(super) enum MsiInterruptController {
 impl MsiInterruptController {
     pub(super) fn new(description: MsiControllerDescription) -> Option<Self> {
         match description {
-            MsiControllerDescription::Its(base) => Its::new(base).map(Self::Its),
+            MsiControllerDescription::Its(base) => Its::new(base).ok().map(Self::Its),
             MsiControllerDescription::GicV2m {
                 base,
                 spi_base,
@@ -41,7 +47,7 @@ impl MsiInterruptController {
     pub(super) fn bind(&self, request: &MsiBindingRequest, vector: u8) -> Option<MsiBinding> {
         match self {
             Self::Its(its) => Some(MsiBinding {
-                message: its.bind(request, vector)?,
+                message: its.bind(request, vector).ok()?,
                 spi: None,
             }),
             Self::GicV2m(gicv2m) => gicv2m.bind(request, vector),
@@ -51,7 +57,7 @@ impl MsiInterruptController {
     pub(super) fn unbind(&self, vector: u8) -> Option<u32> {
         match self {
             Self::Its(its) => {
-                its.unbind(vector);
+                let _ = its.unbind(vector);
                 None
             }
             Self::GicV2m(gicv2m) => gicv2m.unbind(vector),
@@ -65,9 +71,9 @@ impl MsiInterruptController {
         }
     }
 
-    pub(super) fn vector_for_interrupt(&self, intid: u32) -> Option<u32> {
+    pub(super) fn vector_for_interrupt(&self, intid: u32) -> MsiRoute {
         match self {
-            Self::Its(its) => its.vector_for_lpi(intid).map(u32::from),
+            Self::Its(its) => its.vector_for_lpi(intid),
             Self::GicV2m(gicv2m) => gicv2m.vector_for_spi(intid),
         }
     }

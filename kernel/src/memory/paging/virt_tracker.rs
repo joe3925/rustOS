@@ -1,10 +1,9 @@
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicUsize;
+use crate::platform::{ActivePlatform, PagingPlatform};
 use kernel_types::memory::{RangeAllocationError, RangeManager, RangeReservation};
 use lazy_static::lazy_static;
-use super::layout::{
-    align_up_to_base_page, base_page_size, managed_kernel_range_end, managed_kernel_range_start,
-};
+use super::layout::align_up_to_base_page;
 
 pub(crate) const MAX_PENDING_FREES: usize = 64;
 pub(crate) static mut PENDING_FREES: [Option<(u64, u64)>; MAX_PENDING_FREES] =
@@ -13,9 +12,7 @@ pub(crate) static PENDING_FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 lazy_static! {
     pub static ref KERNEL_RANGE_MANAGER: Arc<RangeManager> = Arc::new(RangeManager::new(
-        managed_kernel_range_start().as_u64(),
-        managed_kernel_range_end().as_u64(),
-        base_page_size(),
+        <ActivePlatform as PagingPlatform>::KERNEL_RANGE_GEOMETRY,
     ));
 }
 pub fn reserve_auto_kernel_range(size: u64) -> Result<RangeReservation, RangeAllocationError> {

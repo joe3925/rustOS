@@ -1,14 +1,16 @@
-use alloc::sync::Arc;
-use core::cell::UnsafeCell;
+use crate::sync::Arc;
+use crate::sync::UnsafeCell;
 use core::future::Future;
-use core::hint::spin_loop;
+use crate::sync::spin_loop;
 use core::marker::PhantomData;
 use core::mem::forget;
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use crate::queues::waiter_queue::{WaitRegistration, WaiterQueue};
+#[cfg(any(loom, feature = "loom"))]
+use loom::cell::{ConstPtr, MutPtr};
 
 #[repr(C)]
 pub struct AsyncMutex<T> {
@@ -22,6 +24,8 @@ unsafe impl<T: Send> Send for AsyncMutex<T> {}
 
 #[repr(C)]
 pub struct AsyncMutexGuard<'a, T> {
+    #[cfg(any(loom, feature = "loom"))]
+    data: Option<MutPtr<T>>,
     m: &'a AsyncMutex<T>,
     _pd: PhantomData<&'a mut T>,
 }
@@ -34,11 +38,23 @@ pub struct AsyncMutexLockFuture<'a, T> {
 
 #[repr(C)]
 pub struct AsyncMutexOwnedGuard<T> {
+    #[cfg(any(loom, feature = "loom"))]
+    data: Option<MutPtr<T>>,
     m: Arc<AsyncMutex<T>>,
 }
 
 impl<T> AsyncMutex<T> {
+    #[cfg(not(any(loom, feature = "loom")))]
     pub const fn new(value: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            waiters: WaiterQueue::new(),
+            data: UnsafeCell::new(value),
+        }
+    }
+
+    #[cfg(any(loom, feature = "loom"))]
+    pub fn new(value: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
             waiters: WaiterQueue::new(),
@@ -48,7 +64,7 @@ impl<T> AsyncMutex<T> {
 
     #[inline]
     pub fn as_ptr(&self) -> *mut T {
-        self.data.get()
+        self.data.with_mut(|value| value)
     }
 
     #[inline]
@@ -59,6 +75,8 @@ impl<T> AsyncMutex<T> {
             .is_ok()
         {
             Some(AsyncMutexGuard {
+                #[cfg(any(loom, feature = "loom"))]
+                data: Some(self.data.get_mut()),
                 m: self,
                 _pd: PhantomData,
             })
@@ -94,9 +112,16 @@ impl<T> AsyncMutex<T> {
     }
 
     pub async fn lock_owned(self: Arc<Self>) -> AsyncMutexOwnedGuard<T> {
-        let g = self.lock().await;
+        #[allow(unused_mut)]
+        let mut g = self.lock().await;
+        #[cfg(any(loom, feature = "loom"))]
+        let data = g.data.take();
         forget(g);
-        AsyncMutexOwnedGuard { m: self }
+        AsyncMutexOwnedGuard {
+            #[cfg(any(loom, feature = "loom"))]
+            data,
+            m: self,
+        }
     }
 }
 
@@ -123,18 +148,26 @@ impl<'a, T> Deref for AsyncMutexGuard<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        unsafe { &*self.m.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &*self.m.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<'a, T> DerefMut for AsyncMutexGuard<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.m.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &mut *self.m.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<'a, T> Drop for AsyncMutexGuard<'a, T> {
     fn drop(&mut self) {
+        #[cfg(any(loom, feature = "loom"))]
+        drop(self.data.take());
         self.m.unlock_and_wake_one();
     }
 }
@@ -143,18 +176,26 @@ impl<T> Deref for AsyncMutexOwnedGuard<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        unsafe { &*self.m.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &*self.m.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<T> DerefMut for AsyncMutexOwnedGuard<T> {
     fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.m.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &mut *self.m.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<T> Drop for AsyncMutexOwnedGuard<T> {
     fn drop(&mut self) {
+        #[cfg(any(loom, feature = "loom"))]
+        drop(self.data.take());
         self.m.unlock_and_wake_one();
     }
 }
@@ -176,12 +217,16 @@ unsafe impl<T: Send> Send for AsyncRwLock<T> {}
 
 #[repr(C)]
 pub struct AsyncRwLockReadGuard<'a, T> {
+    #[cfg(any(loom, feature = "loom"))]
+    data: Option<ConstPtr<T>>,
     l: &'a AsyncRwLock<T>,
     _pd: PhantomData<&'a T>,
 }
 
 #[repr(C)]
 pub struct AsyncRwLockWriteGuard<'a, T> {
+    #[cfg(any(loom, feature = "loom"))]
+    data: Option<MutPtr<T>>,
     l: &'a AsyncRwLock<T>,
     _pd: PhantomData<&'a mut T>,
 }
@@ -201,16 +246,32 @@ pub struct AsyncRwLockWriteFuture<'a, T> {
 
 #[repr(C)]
 pub struct AsyncRwLockOwnedReadGuard<T> {
+    #[cfg(any(loom, feature = "loom"))]
+    data: Option<ConstPtr<T>>,
     l: Arc<AsyncRwLock<T>>,
 }
 
 #[repr(C)]
 pub struct AsyncRwLockOwnedWriteGuard<T> {
+    #[cfg(any(loom, feature = "loom"))]
+    data: Option<MutPtr<T>>,
     l: Arc<AsyncRwLock<T>>,
 }
 
 impl<T> AsyncRwLock<T> {
+    #[cfg(not(any(loom, feature = "loom")))]
     pub const fn new(value: T) -> Self {
+        Self {
+            state: AtomicIsize::new(0),
+            waiting_writers: AtomicUsize::new(0),
+            r_waiters: WaiterQueue::new(),
+            w_waiters: WaiterQueue::new(),
+            data: UnsafeCell::new(value),
+        }
+    }
+
+    #[cfg(any(loom, feature = "loom"))]
+    pub fn new(value: T) -> Self {
         Self {
             state: AtomicIsize::new(0),
             waiting_writers: AtomicUsize::new(0),
@@ -242,6 +303,8 @@ impl<T> AsyncRwLock<T> {
             {
                 Ok(_) => {
                     return Some(AsyncRwLockReadGuard {
+                        #[cfg(any(loom, feature = "loom"))]
+                        data: Some(self.data.get()),
                         l: self,
                         _pd: PhantomData,
                     });
@@ -258,6 +321,8 @@ impl<T> AsyncRwLock<T> {
             .is_ok()
         {
             Some(AsyncRwLockWriteGuard {
+                #[cfg(any(loom, feature = "loom"))]
+                data: Some(self.data.get_mut()),
                 l: self,
                 _pd: PhantomData,
             })
@@ -311,15 +376,29 @@ impl<T> AsyncRwLock<T> {
     }
 
     pub async fn read_owned(self: Arc<Self>) -> AsyncRwLockOwnedReadGuard<T> {
-        let g = self.read().await;
+        #[allow(unused_mut)]
+        let mut g = self.read().await;
+        #[cfg(any(loom, feature = "loom"))]
+        let data = g.data.take();
         forget(g);
-        AsyncRwLockOwnedReadGuard { l: self }
+        AsyncRwLockOwnedReadGuard {
+            #[cfg(any(loom, feature = "loom"))]
+            data,
+            l: self,
+        }
     }
 
     pub async fn write_owned(self: Arc<Self>) -> AsyncRwLockOwnedWriteGuard<T> {
-        let g = self.write().await;
+        #[allow(unused_mut)]
+        let mut g = self.write().await;
+        #[cfg(any(loom, feature = "loom"))]
+        let data = g.data.take();
         forget(g);
-        AsyncRwLockOwnedWriteGuard { l: self }
+        AsyncRwLockOwnedWriteGuard {
+            #[cfg(any(loom, feature = "loom"))]
+            data,
+            l: self,
+        }
     }
 }
 
@@ -379,12 +458,17 @@ impl<'a, T> Deref for AsyncRwLockReadGuard<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        unsafe { &*self.l.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &*self.l.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<'a, T> Drop for AsyncRwLockReadGuard<'a, T> {
     fn drop(&mut self) {
+        #[cfg(any(loom, feature = "loom"))]
+        drop(self.data.take());
         self.l.read_unlock_and_wake_one();
     }
 }
@@ -393,18 +477,26 @@ impl<'a, T> Deref for AsyncRwLockWriteGuard<'a, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        unsafe { &*self.l.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &*self.l.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<'a, T> DerefMut for AsyncRwLockWriteGuard<'a, T> {
     fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.l.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &mut *self.l.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<'a, T> Drop for AsyncRwLockWriteGuard<'a, T> {
     fn drop(&mut self) {
+        #[cfg(any(loom, feature = "loom"))]
+        drop(self.data.take());
         self.l.write_unlock_and_wake_one();
     }
 }
@@ -413,12 +505,17 @@ impl<T> Deref for AsyncRwLockOwnedReadGuard<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        unsafe { &*self.l.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &*self.l.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<T> Drop for AsyncRwLockOwnedReadGuard<T> {
     fn drop(&mut self) {
+        #[cfg(any(loom, feature = "loom"))]
+        drop(self.data.take());
         self.l.read_unlock_and_wake_one();
     }
 }
@@ -427,18 +524,26 @@ impl<T> Deref for AsyncRwLockOwnedWriteGuard<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        unsafe { &*self.l.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &*self.l.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<T> DerefMut for AsyncRwLockOwnedWriteGuard<T> {
     fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.l.data.get() }
+        #[cfg(not(any(loom, feature = "loom")))]
+        { unsafe { &mut *self.l.data.get() } }
+        #[cfg(any(loom, feature = "loom"))]
+        { unsafe { self.data.as_ref().unwrap().deref() } }
     }
 }
 
 impl<T> Drop for AsyncRwLockOwnedWriteGuard<T> {
     fn drop(&mut self) {
+        #[cfg(any(loom, feature = "loom"))]
+        drop(self.data.take());
         self.l.write_unlock_and_wake_one();
     }
 }

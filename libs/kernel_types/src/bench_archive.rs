@@ -92,7 +92,7 @@
 //! CSV records are still used for spans and memory:
 //!
 //! ```text
-//! run_id,tag,object_id,core,start_ns,duration_ns
+//! run_id,tag,span_id,core,start_ns,duration_ns
 //! ```
 //!
 //! `memory.csv` records contain:

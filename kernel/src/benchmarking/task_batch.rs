@@ -5,8 +5,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use crate::platform::{current_cpu_id, processor_count};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use kernel_executor::runtime::runtime::spawn_detached;
+use crate::scheduling::runtime::KernelExecutorPlatform;
+use kernel_executor::runtime::spawn_detached;
 use spin::Mutex;
 
 struct YieldOnce(bool);

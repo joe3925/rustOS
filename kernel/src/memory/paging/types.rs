@@ -14,6 +14,7 @@ pub struct MappingSize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagingCapabilities {
     pub base_page_size: u64,
+    pub virtual_address_bits: u8,
     pub leaf_mapping_sizes: &'static [MappingSize],
     pub supports_global_mappings: bool,
     pub supports_execute_disable: bool,

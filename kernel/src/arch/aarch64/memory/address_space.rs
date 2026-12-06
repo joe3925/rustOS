@@ -76,16 +76,16 @@ impl AddressSpacePlatform for Aarch64Platform {
             .arch_info
             .physical_memory_offset
             .checked_add(Self::kernel_root().as_u64())
-            .ok_or(PageMapError::TranslationFailed())?;
+            .ok_or(PageMapError::TranslationFailed)?;
 
         let root_phys = allocator
             .allocate_page_table_frame()
-            .ok_or(PageMapError::NoMemory())?;
+            .ok_or(PageMapError::NoMemory)?;
         let table_size = root_table_size();
 
         if root_phys.as_u64() & (table_size - 1) != 0 {
             allocator.free_page_table_frame(root_phys);
-            return Err(PageMapError::TranslationFailed());
+            return Err(PageMapError::TranslationFailed);
         }
 
         let root_virt = match map_physical_pages(
@@ -121,7 +121,7 @@ impl AddressSpacePlatform for Aarch64Platform {
         allocator: &mut A,
     ) -> Result<(), PageMapError> {
         if root == Self::current_root() || root == Self::kernel_root() {
-            return Err(PageMapError::TranslationFailed());
+            return Err(PageMapError::TranslationFailed);
         }
         allocator.free_page_table_frame(root.physical_address());
         Ok(())

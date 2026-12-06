@@ -92,9 +92,9 @@ impl BenchArchive {
 
     async fn open_file(&self) -> Result<File, KernelError> {
         let parent = File::remove_file_from_path(&self.path);
-        File::make_dir(&Path::from_string(parent)).await?;
+        File::make_dir(&Path::from_string(parent)?).await?;
 
-        let path = Path::from_string(&self.path);
+        let path = Path::from_string(&self.path)?;
         match File::open(
             &path,
             &[

@@ -1,16 +1,12 @@
-use core::arch::asm;
-use core::mem::offset_of;
-use crate::arch::unwind::{
-    PeUnwindModule, STATUS_BAD_STACK_READ, STATUS_BAD_UNWIND_INFO, STATUS_LEAF_FALLBACK,
-    STATUS_NO_UNWIND_INFO, STATUS_PE_UNWIND, STATUS_UNKNOWN_FRAME, STATUS_UNSUPPORTED_OPCODE,
-    backtrace_status, read_image_bytes, read_image_u32, read_stack_u64,
-};
-use crate::platform::UnwindPlatform;
-use crate::profiling::backtrace::{StackBounds, UnwindStart, UnwindStep};
-use kernel_types::arch::VirtAddr;
-use kernel_types::memory::Module;
 use super::platform::X86Platform;
 use super::scheduling::state::State;
+use crate::arch::unwind::{PeUnwindModule, read_image_bytes, read_image_u32, read_stack_u64};
+use crate::platform::UnwindPlatform;
+use crate::profiling::backtrace::{BacktraceStatus, StackBounds, UnwindStart, UnwindStep};
+use core::arch::asm;
+use core::mem::offset_of;
+use kernel_types::arch::VirtAddr;
+use kernel_types::memory::Module;
 
 const UNW_FLAG_EHANDLER: u8 = 0x1;
 const UNW_FLAG_UHANDLER: u8 = 0x2;
@@ -37,6 +33,12 @@ struct RuntimeFunction {
 enum UnwindFinish {
     NeedsReturnAddress,
     ContextIsCaller,
+}
+
+struct DecodedUnwindStep {
+    chained: Option<RuntimeFunction>,
+    finish: UnwindFinish,
+    status: BacktraceStatus,
 }
 
 impl UnwindPlatform for X86Platform {
@@ -115,10 +117,12 @@ impl UnwindPlatform for X86Platform {
             Some(module) => unwind_pe_x64(context, stack_bounds, control_pc, &module),
 
             None => {
-                let status = STATUS_UNKNOWN_FRAME | STATUS_NO_UNWIND_INFO | STATUS_LEAF_FALLBACK;
+                let status = BacktraceStatus::UNKNOWN_FRAME
+                    | BacktraceStatus::NO_UNWIND_INFO
+                    | BacktraceStatus::LEAF_FALLBACK;
 
                 leaf_unwind(context, stack_bounds)
-                    .map_or(status | STATUS_BAD_STACK_READ, |_| status)
+                    .map_or(status | BacktraceStatus::BAD_STACK_READ, |_| status)
             }
         };
 
@@ -127,10 +131,7 @@ impl UnwindPlatform for X86Platform {
             && (context.rip != before_rip || context.rsp != before_rsp))
             .then(|| VirtAddr::new(context.rip));
 
-        UnwindStep {
-            pc,
-            status: backtrace_status(status),
-        }
+        UnwindStep { pc, status }
     }
 }
 
@@ -139,69 +140,62 @@ fn unwind_pe_x64(
     bounds: StackBounds,
     control_pc: u64,
     module: &PeUnwindModule,
-) -> u32 {
-    if control_pc < module.image_base || control_pc >= module.image_end {
-        let status = STATUS_NO_UNWIND_INFO | STATUS_LEAF_FALLBACK;
-        return leaf_unwind(ctx, bounds).map_or(status | STATUS_BAD_STACK_READ, |_| status);
+) -> BacktraceStatus {
+    if control_pc < module.image_base() || control_pc >= module.image_end() {
+        let status = BacktraceStatus::NO_UNWIND_INFO | BacktraceStatus::LEAF_FALLBACK;
+        return leaf_unwind(ctx, bounds)
+            .map_or(status | BacktraceStatus::BAD_STACK_READ, |_| status);
     }
 
-    let rva = (control_pc - module.image_base) as u32;
+    let rva = (control_pc - module.image_base()) as u32;
     let Some(mut rf) = lookup_runtime_function(module, rva) else {
-        let status = STATUS_NO_UNWIND_INFO | STATUS_LEAF_FALLBACK;
-        return leaf_unwind(ctx, bounds).map_or(status | STATUS_BAD_STACK_READ, |_| status);
+        let status = BacktraceStatus::NO_UNWIND_INFO | BacktraceStatus::LEAF_FALLBACK;
+        return leaf_unwind(ctx, bounds)
+            .map_or(status | BacktraceStatus::BAD_STACK_READ, |_| status);
     };
 
-    let mut status = STATUS_PE_UNWIND;
+    let mut status = BacktraceStatus::PE_UNWIND;
 
     if let Some(epilog_status) = try_unwind_epilog(module, control_pc, ctx, bounds) {
         return status | epilog_status;
     }
 
     for _ in 0..8 {
-        let (flags, chained, finish, op_status) = process_unwind_info(module, rf, rva, ctx, bounds);
-
-        status |= op_status;
-
-        if status & (STATUS_BAD_UNWIND_INFO | STATUS_BAD_STACK_READ | STATUS_UNSUPPORTED_OPCODE)
-            != 0
-        {
+        let step = match process_unwind_info(module, rf, rva, ctx, bounds) {
+            Ok(step) => step,
+            Err(error) => return status | error,
+        };
+        status |= step.status;
+        if step.finish == UnwindFinish::ContextIsCaller {
             return status;
         }
-
-        if finish == UnwindFinish::ContextIsCaller {
-            return status;
-        }
-
-        if flags & UNW_FLAG_CHAININFO == 0 {
-            return leaf_unwind(ctx, bounds).map_or(status | STATUS_BAD_STACK_READ, |_| status);
-        }
-
-        let Some(next) = chained else {
-            return status | STATUS_BAD_UNWIND_INFO;
+        let Some(next) = step.chained else {
+            return leaf_unwind(ctx, bounds)
+                .map_or(status | BacktraceStatus::BAD_STACK_READ, |_| status);
         };
 
         rf = next;
     }
 
-    status | STATUS_BAD_UNWIND_INFO
+    status | BacktraceStatus::BAD_UNWIND_INFO
 }
 
 fn lookup_runtime_function(module: &PeUnwindModule, rva: u32) -> Option<RuntimeFunction> {
     let mut lo = 0usize;
-    let mut hi = module.pdata_len / 12;
+    let mut hi = module.pdata_len() / 12;
 
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let address = module.pdata_base.checked_add((mid * 12) as u64)?;
+        let address = module.pdata_base().checked_add((mid * 12) as u64)?;
         let f = RuntimeFunction {
             begin_rva: read_image_u32(module, address)?,
             end_rva: read_image_u32(module, address.checked_add(4)?)?,
             unwind_rva: read_image_u32(module, address.checked_add(8)?)?,
         };
         if f.end_rva <= f.begin_rva
-            || f.end_rva as u64 > module.image_end - module.image_base
+            || f.end_rva as u64 > module.image_end() - module.image_base()
             || f.unwind_rva == 0
-            || f.unwind_rva as u64 >= module.image_end - module.image_base
+            || f.unwind_rva as u64 >= module.image_end() - module.image_base()
         {
             return None;
         }
@@ -224,15 +218,13 @@ fn process_unwind_info(
     rva: u32,
     ctx: &mut UnwindContext,
     bounds: StackBounds,
-) -> (u8, Option<RuntimeFunction>, UnwindFinish, u32) {
-    let info = module.image_base.saturating_add(rf.unwind_rva as u64);
+) -> Result<DecodedUnwindStep, BacktraceStatus> {
+    let info = module
+        .image_base()
+        .checked_add(rf.unwind_rva as u64)
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
     let Some(header) = read_image_bytes(module, info, 4) else {
-        return (
-            0,
-            None,
-            UnwindFinish::NeedsReturnAddress,
-            STATUS_BAD_UNWIND_INFO,
-        );
+        return Err(BacktraceStatus::BAD_UNWIND_INFO);
     };
 
     let version = header[0] & 0x7;
@@ -243,21 +235,11 @@ fn process_unwind_info(
     let frame_off = (header[3] >> 4) as u64 * 16;
 
     if version != 1 {
-        return (
-            flags,
-            None,
-            UnwindFinish::NeedsReturnAddress,
-            STATUS_BAD_UNWIND_INFO,
-        );
+        return Err(BacktraceStatus::BAD_UNWIND_INFO);
     }
 
     if flags & UNW_FLAG_CHAININFO != 0 && flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
-        return (
-            flags,
-            None,
-            UnwindFinish::NeedsReturnAddress,
-            STATUS_BAD_UNWIND_INFO,
-        );
+        return Err(BacktraceStatus::BAD_UNWIND_INFO);
     }
 
     let function_offset = rva.saturating_sub(rf.begin_rva);
@@ -271,16 +253,11 @@ fn process_unwind_info(
     };
 
     let mut idx = 0usize;
-    let mut status = 0u32;
+    let mut status = BacktraceStatus::empty();
 
     while idx < code_count {
         let Some((code_offset, op, op_info)) = read_unwind_code(module, info, idx) else {
-            return (
-                flags,
-                None,
-                UnwindFinish::NeedsReturnAddress,
-                status | STATUS_BAD_UNWIND_INFO,
-            );
+            return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
         };
 
         idx += 1;
@@ -295,28 +272,18 @@ fn process_unwind_info(
                             ctx.set_reg(op_info, value);
                             ctx.rsp = ctx.rsp.saturating_add(8);
                         }
-                        None => status |= STATUS_BAD_STACK_READ,
+                        None => status |= BacktraceStatus::BAD_STACK_READ,
                     }
                 }
             }
             UWOP_ALLOC_LARGE => {
                 let needed = if op_info == 0 { 1 } else { 2 };
                 if op_info > 1 || idx.checked_add(needed).is_none_or(|end| end > code_count) {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 }
 
                 let Some(size) = read_alloc_large_size(module, info, idx, op_info) else {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 };
 
                 idx += needed;
@@ -337,21 +304,11 @@ fn process_unwind_info(
             }
             UWOP_SAVE_NONVOL => {
                 if idx >= code_count {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 }
 
                 let Some(slot) = read_unwind_u16_slot(module, info, idx) else {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 };
 
                 idx += 1;
@@ -360,27 +317,17 @@ fn process_unwind_info(
                     let addr = frame_base.saturating_add(slot as u64 * 8);
                     match read_stack_u64(bounds, addr) {
                         Some(value) => ctx.set_reg(op_info, value),
-                        None => status |= STATUS_BAD_STACK_READ,
+                        None => status |= BacktraceStatus::BAD_STACK_READ,
                     }
                 }
             }
             UWOP_SAVE_NONVOL_FAR => {
                 if idx.checked_add(2).is_none_or(|end| end > code_count) {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 }
 
                 let Some(slot) = read_unwind_u32_slot(module, info, idx) else {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 };
 
                 idx += 2;
@@ -389,30 +336,20 @@ fn process_unwind_info(
                     let addr = frame_base.saturating_add(slot as u64);
                     match read_stack_u64(bounds, addr) {
                         Some(value) => ctx.set_reg(op_info, value),
-                        None => status |= STATUS_BAD_STACK_READ,
+                        None => status |= BacktraceStatus::BAD_STACK_READ,
                     }
                 }
             }
             UWOP_SAVE_XMM128 => {
                 if idx >= code_count {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 }
 
                 idx += 1;
             }
             UWOP_SAVE_XMM128_FAR => {
                 if idx.checked_add(2).is_none_or(|end| end > code_count) {
-                    return (
-                        flags,
-                        None,
-                        UnwindFinish::NeedsReturnAddress,
-                        status | STATUS_BAD_UNWIND_INFO,
-                    );
+                    return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
                 }
 
                 idx += 2;
@@ -422,24 +359,25 @@ fn process_unwind_info(
                     let error_code = op_info != 0;
                     match unwind_machine_frame(ctx, bounds, error_code) {
                         Some(()) => {
-                            return (flags, None, UnwindFinish::ContextIsCaller, status);
+                            return Ok(DecodedUnwindStep {
+                                chained: None,
+                                finish: UnwindFinish::ContextIsCaller,
+                                status,
+                            });
                         }
-                        None => status |= STATUS_BAD_STACK_READ,
+                        None => status |= BacktraceStatus::BAD_STACK_READ,
                     }
                 }
             }
             _ => {
-                return (
-                    flags,
-                    None,
-                    UnwindFinish::NeedsReturnAddress,
-                    status | STATUS_UNSUPPORTED_OPCODE | STATUS_BAD_UNWIND_INFO,
-                );
+                return Err(status
+                    | BacktraceStatus::UNSUPPORTED_OPERATION
+                    | BacktraceStatus::BAD_UNWIND_INFO);
             }
         }
 
-        if status & STATUS_BAD_STACK_READ != 0 {
-            return (flags, None, UnwindFinish::NeedsReturnAddress, status);
+        if status.contains(BacktraceStatus::BAD_STACK_READ) {
+            return Err(status);
         }
     }
 
@@ -449,7 +387,14 @@ fn process_unwind_info(
         None
     };
 
-    (flags, chained, UnwindFinish::NeedsReturnAddress, status)
+    if flags & UNW_FLAG_CHAININFO != 0 && chained.is_none() {
+        return Err(status | BacktraceStatus::BAD_UNWIND_INFO);
+    }
+    Ok(DecodedUnwindStep {
+        chained,
+        finish: UnwindFinish::NeedsReturnAddress,
+        status,
+    })
 }
 
 fn try_unwind_epilog(
@@ -457,7 +402,7 @@ fn try_unwind_epilog(
     control_pc: u64,
     ctx: &mut UnwindContext,
     bounds: StackBounds,
-) -> Option<u32> {
+) -> Option<BacktraceStatus> {
     let bytes = read_image_bytes(module, control_pc, 32)?;
     let mut tmp = *ctx;
     let mut idx = 0usize;
@@ -481,7 +426,7 @@ fn try_unwind_epilog(
 
         if let Some((reg, consumed)) = decode_pop_reg(bytes, idx) {
             let Some(value) = read_stack_u64(bounds, tmp.rsp) else {
-                return Some(STATUS_BAD_STACK_READ);
+                return Some(BacktraceStatus::BAD_STACK_READ);
             };
 
             tmp.set_reg(reg, value);
@@ -492,14 +437,14 @@ fn try_unwind_epilog(
 
         if bytes[idx] == 0xc3 {
             let Some(rip) = read_stack_u64(bounds, tmp.rsp) else {
-                return Some(STATUS_BAD_STACK_READ);
+                return Some(BacktraceStatus::BAD_STACK_READ);
             };
 
             tmp.rsp = tmp.rsp.saturating_add(8);
             tmp.rip = rip;
             tmp.rip_is_return_address = true;
             *ctx = tmp;
-            return Some(0);
+            return Some(BacktraceStatus::empty());
         }
 
         if bytes[idx] == 0xc2 {
@@ -509,14 +454,14 @@ fn try_unwind_epilog(
 
             let stack_adjust = u16::from_le_bytes([bytes[idx + 1], bytes[idx + 2]]) as u64;
             let Some(rip) = read_stack_u64(bounds, tmp.rsp) else {
-                return Some(STATUS_BAD_STACK_READ);
+                return Some(BacktraceStatus::BAD_STACK_READ);
             };
 
             tmp.rsp = tmp.rsp.saturating_add(8).saturating_add(stack_adjust);
             tmp.rip = rip;
             tmp.rip_is_return_address = true;
             *ctx = tmp;
-            return Some(0);
+            return Some(BacktraceStatus::empty());
         }
 
         return None;

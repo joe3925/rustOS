@@ -2,7 +2,7 @@ use core::future::{pending, poll_fn};
 use core::hint::spin_loop;
 use core::task::Poll;
 use crate::global_async::{ExecutorDomain, ExecutorDomainConfig, GlobalAsyncExecutor};
-use crate::runtime::runtime::{
+use crate::runtime::operations::{
     TaskOutcome, block_on, spawn_detached_in_executor_domain, spawn_in_executor_domain,
 };
 use crate::test_support::{

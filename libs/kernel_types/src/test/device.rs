@@ -2,7 +2,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::type_name;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use crate::arch::VirtAddr;
 use crate::device::{
     DevExtError, DeviceInit, DeviceObject, DeviceStack, DriverObject, DriverPackage, DriverRuntime,
@@ -19,27 +18,26 @@ struct TestExt {
 }
 
 fn runtime(name: &str) -> Arc<DriverRuntime> {
-    Arc::new(DriverRuntime {
-        pkg: Arc::new(DriverPackage {
+    Arc::new(DriverRuntime::new(
+        Arc::new(DriverPackage {
             name: name.into(),
-            image_path: Path::from_string("C:/drivers/test.dll"),
+            image_path: Path::from_string("C:/drivers/test.dll").unwrap(),
             toml_path: String::from("C:/drivers/test.toml"),
             start: BootType::Demand,
             role: DriverRole::Function,
             hwids: Vec::new(),
         }),
-        module: Arc::new(RwLock::new(Module {
+        Arc::new(RwLock::new(Module {
             title: name.into(),
-            image_path: Path::from_string("C:/drivers/test.dll"),
+            image_path: Path::from_string("C:/drivers/test.dll").unwrap(),
             parent_pid: 0,
             image_base: VirtAddr::new(0),
             image_size: 0,
             exports: Vec::new(),
             pe_info: None,
         })),
-        state: AtomicU8::new(DriverState::Loaded as u8),
-        refcnt: AtomicU32::new(1),
-    })
+        1,
+    ))
 }
 
 #[test]
@@ -47,10 +45,10 @@ fn driver_runtime_state_round_trips_through_atomic_storage() {
     let runtime = runtime("drv");
 
     assert_eq!(runtime.get_state(), DriverState::Loaded);
-    runtime.set_state(DriverState::Started);
+    runtime.set_state(DriverState::Started).unwrap();
     assert_eq!(runtime.get_state(), DriverState::Started);
-    runtime.state.store(200, Ordering::Release);
-    assert_eq!(runtime.get_state(), DriverState::Failed);
+    assert_eq!(runtime.set_state(DriverState::Loaded), Err(DriverState::Started));
+    assert_eq!(runtime.get_state(), DriverState::Started);
 }
 
 #[test]

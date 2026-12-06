@@ -6,7 +6,7 @@
 #include "mimalloc.h"
 #include "mimalloc/prim.h"
 
-#define RUSTOS_PAGE_SIZE ((size_t)4096)
+static size_t rustos_page_size;
 
 extern void* rustos_mi_os_alloc(size_t size, size_t alignment);
 extern void rustos_mi_os_free(void* addr, size_t size);
@@ -14,6 +14,7 @@ extern bool rustos_mi_os_commit(void* addr, size_t size);
 extern bool rustos_mi_os_decommit(void* addr, size_t size);
 extern bool rustos_mi_is_precommitted(void* addr, size_t size);
 extern size_t rustos_mi_physical_memory_kib(void);
+extern void rustos_mi_memory_geometry(size_t* page_size, size_t* address_bits);
 extern uint64_t rustos_mi_clock_now(void);
 extern bool rustos_mi_random_buf(void* buf, size_t len);
 extern void rustos_mi_out_stderr(const char* msg);
@@ -32,11 +33,13 @@ void _mi_prim_mem_init(mi_os_mem_config_t* config) {
     return;
   }
 
-  config->page_size = RUSTOS_PAGE_SIZE;
+  size_t address_bits;
+  rustos_mi_memory_geometry(&rustos_page_size, &address_bits);
+  config->page_size = rustos_page_size;
   config->large_page_size = 0;
-  config->alloc_granularity = RUSTOS_PAGE_SIZE;
+  config->alloc_granularity = rustos_page_size;
   config->physical_memory_in_kib = rustos_mi_physical_memory_kib();
-  config->virtual_address_bits = 48;
+  config->virtual_address_bits = address_bits;
   config->has_overcommit = false;
   config->has_partial_free = false;
   config->has_virtual_reserve = false;
@@ -68,7 +71,7 @@ int _mi_prim_alloc(
     return ENOMEM;
   }
 
-  const size_t alignment = rustos_max_size(try_alignment, RUSTOS_PAGE_SIZE);
+  const size_t alignment = rustos_max_size(try_alignment, rustos_page_size);
   void* p = rustos_mi_os_alloc(size, alignment);
 
   *addr = p;

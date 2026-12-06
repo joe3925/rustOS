@@ -1,10 +1,10 @@
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use crate::sync::Arc;
 use alloc::vec::Vec;
 use core::hint;
-use core::cell::UnsafeCell;
+use crate::sync::UnsafeCell;
 use core::ptr::null_mut;
-use core::sync::atomic::AtomicPtr;
+use crate::sync::atomic::AtomicPtr;
 use crate::platform::contract::Platform;
 use crate::queues::bounded_mpmc::{
     BoundedMpmcPopError, BoundedMpmcPushError, MpmcQueue, wait_for_segment_writer,
@@ -113,7 +113,7 @@ impl<P: Platform> Drop for ReceiverRegistration<'_, P> {
                     local.fetch_and(!self.mask, Ordering::AcqRel);
                 }
                 unsafe {
-                    drop((*self.slot.task.get()).take());
+                    self.slot.task.with_mut(|slot| drop((*slot).take()));
                 }
                 self.slot.state.store(WAITER_EMPTY, Ordering::Release);
                 return;
@@ -202,9 +202,11 @@ impl<P: Platform, T, const GROWABLE: bool> MpmcInner<P, T, GROWABLE> {
                             )
                             .is_ok()
                         {
-                            if let Some(task) = unsafe { &*slot.task.get() } {
-                                P::unpark(task);
-                            }
+                            slot.task.with(|task| {
+                                if let Some(task) = unsafe { &*task } {
+                                    P::unpark(task);
+                                }
+                            });
                             slot.state.store(WAITER_NOTIFIED, Ordering::Release);
                             remaining -= 1;
                             if remaining == 0 {
@@ -235,7 +237,7 @@ impl<P: Platform, T, const GROWABLE: bool> MpmcInner<P, T, GROWABLE> {
 
 impl<P: Platform, T, const GROWABLE: bool> Drop for MpmcInner<P, T, GROWABLE> {
     fn drop(&mut self) {
-        let mut block = *self.receivers.get_mut();
+        let mut block = self.receivers.load(Ordering::Relaxed);
         while !block.is_null() {
             let owned = unsafe { Box::from_raw(block) };
             block = owned.next.load(Ordering::Relaxed);
@@ -509,7 +511,7 @@ impl<P: Platform, T, const GROWABLE: bool> Receiver<P, T, GROWABLE> {
             };
             let slot = registration.slot;
             unsafe {
-                *slot.task.get() = Some(task);
+                slot.task.with_mut(|slot| *slot = Some(task));
             }
             if spins != 0 {
                 slot.state.store(WAITER_SPINNING, Ordering::Release);

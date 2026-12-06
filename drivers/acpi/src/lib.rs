@@ -20,8 +20,7 @@ use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice, driver_set_evt_device_add,
-    get_rsdp, pnp_create_child_devnode_and_pdo_with_init,
+    DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice, get_rsdp, create_child_with_init,
 };
 use kernel_api::runtime::{TaskOutcome, spawn_blocking};
 use spin::{Mutex, RwLock};
@@ -44,7 +43,7 @@ fn panic(info: &PanicInfo) -> ! {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, bus_driver_device_add);
+    driver.set_device_add(bus_driver_device_add);
     Ok(())
 }
 
@@ -63,10 +62,10 @@ pub extern "C" fn bus_driver_device_add(
 }
 
 #[request_handler]
-pub async fn bus_driver_prepare_hardware<'req, 'data, 'b>(
+pub async fn bus_driver_prepare_hardware(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
-    _req: &'b mut StartDevice,
+    _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let Some(rsdp) = get_rsdp() else { return Ok(DriverStep::Continue); };
 
@@ -97,10 +96,10 @@ pub async fn bus_driver_prepare_hardware<'req, 'data, 'b>(
 }
 
 #[request_handler]
-pub async fn enumerate_bus<'req, 'data, 'b>(
+pub async fn enumerate_bus(
     device: &Arc<DeviceObject>,
     _op: PnpOp,
-    _req: &'b mut QueryDeviceRelations,
+    _req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let dev_ext: &DevExt = &device.try_devext().expect("Failed to get dev ext ACPI");
 
@@ -152,5 +151,5 @@ fn create_synthetic_i8042_pdo(parent: &Arc<DevNode>) {
     let instance = "ACPI\\I8042\\0".to_string();
 
     let _ =
-        pnp_create_child_devnode_and_pdo_with_init(parent, name, instance, ids, None, child_init);
+        create_child_with_init(parent, name, instance, ids, None, child_init);
 }

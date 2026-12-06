@@ -1,15 +1,11 @@
-use core::arch::asm;
-use core::mem::offset_of;
-use crate::arch::unwind::{
-    PeUnwindModule, STATUS_BAD_STACK_READ, STATUS_BAD_UNWIND_INFO, STATUS_LEAF_FALLBACK,
-    STATUS_NO_UNWIND_INFO, STATUS_PE_UNWIND, STATUS_UNKNOWN_FRAME, STATUS_UNSUPPORTED_OPCODE,
-    backtrace_status, read_image_bytes, read_image_u32, read_stack_u64,
-};
-use crate::platform::UnwindPlatform;
-use crate::profiling::backtrace::{BacktraceStatus, StackBounds, UnwindStart, UnwindStep};
-use kernel_types::arch::VirtAddr;
 use super::platform::Aarch64Platform;
 use super::scheduling::state::TaskContext;
+use crate::arch::unwind::{PeUnwindModule, read_image_bytes, read_image_u32, read_stack_u64};
+use crate::platform::UnwindPlatform;
+use crate::profiling::backtrace::{BacktraceStatus, StackBounds, UnwindStart, UnwindStep};
+use core::arch::asm;
+use core::mem::offset_of;
+use kernel_types::arch::VirtAddr;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -122,16 +118,14 @@ impl UnwindPlatform for Aarch64Platform {
         let control_pc = context.control_pc();
 
         let status = match module {
-            Some(module) if module.pdata_len >= 8 => {
+            Some(module) if module.pdata_len() >= 8 => {
                 unwind_pe(context, stack_bounds, control_pc, &module)
             }
             Some(_) => fallback(context, false),
             None => fallback(context, true),
         };
 
-        let mapped_status = backtrace_status(status);
-
-        if mapped_status.intersects(
+        if status.intersects(
             BacktraceStatus::BAD_STACK_READ
                 | BacktraceStatus::BAD_UNWIND_INFO
                 | BacktraceStatus::UNSUPPORTED_OPERATION,
@@ -140,7 +134,7 @@ impl UnwindPlatform for Aarch64Platform {
 
             return UnwindStep {
                 pc: None,
-                status: mapped_status,
+                status,
             };
         }
 
@@ -150,18 +144,21 @@ impl UnwindPlatform for Aarch64Platform {
             && (context.pc, context.sp) != (original.pc, original.sp))
             .then(|| VirtAddr::new(context.pc));
 
-        UnwindStep {
-            pc,
-            status: mapped_status,
-        }
+        UnwindStep { pc, status }
     }
 }
 
-fn fallback(context: &mut UnwindContext, unknown: bool) -> u32 {
+fn fallback(context: &mut UnwindContext, unknown: bool) -> BacktraceStatus {
     context.pc = context.lr;
     context.pc_is_return_address = true;
 
-    STATUS_NO_UNWIND_INFO | STATUS_LEAF_FALLBACK | if unknown { STATUS_UNKNOWN_FRAME } else { 0 }
+    BacktraceStatus::NO_UNWIND_INFO
+        | BacktraceStatus::LEAF_FALLBACK
+        | if unknown {
+            BacktraceStatus::UNKNOWN_FRAME
+        } else {
+            BacktraceStatus::empty()
+        }
 }
 
 fn unwind_pe(
@@ -169,12 +166,12 @@ fn unwind_pe(
     bounds: StackBounds,
     pc: u64,
     module: &PeUnwindModule,
-) -> u32 {
-    if pc < module.image_base || pc >= module.image_end {
+) -> BacktraceStatus {
+    if pc < module.image_base() || pc >= module.image_end() {
         return fallback(context, false);
     }
 
-    let rva = (pc - module.image_base) as u32;
+    let rva = (pc - module.image_base()) as u32;
 
     let Some(function) = lookup_function(module, rva) else {
         return fallback(context, false);
@@ -188,17 +185,17 @@ fn unwind_pe(
         unwind_packed(context, bounds, function.unwind_data, offset)
     };
 
-    STATUS_PE_UNWIND | result.err().unwrap_or(0)
+    BacktraceStatus::PE_UNWIND | result.err().unwrap_or_default()
 }
 
 fn lookup_function(module: &PeUnwindModule, rva: u32) -> Option<RuntimeFunction> {
     let mut low = 0usize;
-    let mut high = module.pdata_len / 8;
+    let mut high = module.pdata_len() / 8;
 
     while low < high {
         let middle = (low + high) / 2;
 
-        let begin = read_image_u32(module, module.pdata_base + (middle * 8) as u64)?;
+        let begin = read_image_u32(module, module.pdata_base() + (middle * 8) as u64)?;
 
         if begin <= rva {
             low = middle + 1;
@@ -207,7 +204,7 @@ fn lookup_function(module: &PeUnwindModule, rva: u32) -> Option<RuntimeFunction>
         }
     }
 
-    let address = module.pdata_base + (low.checked_sub(1)? * 8) as u64;
+    let address = module.pdata_base() + (low.checked_sub(1)? * 8) as u64;
 
     let function = RuntimeFunction {
         begin_rva: read_image_u32(module, address)?,
@@ -217,7 +214,7 @@ fn lookup_function(module: &PeUnwindModule, rva: u32) -> Option<RuntimeFunction>
     let length = if function.unwind_data & 3 == 0 {
         let header = read_image_u32(
             module,
-            module.image_base + (function.unwind_data & !3) as u64,
+            module.image_base() + (function.unwind_data & !3) as u64,
         )?;
 
         (header & 0x3ffff) * 4
@@ -234,16 +231,16 @@ fn unwind_full(
     module: &PeUnwindModule,
     data: u32,
     function_offset: u32,
-) -> Result<(), u32> {
+) -> Result<(), BacktraceStatus> {
     let xdata = module
-        .image_base
+        .image_base()
         .checked_add((data & !3) as u64)
-        .ok_or(STATUS_BAD_UNWIND_INFO)?;
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
-    let header = read_image_u32(module, xdata).ok_or(STATUS_BAD_UNWIND_INFO)?;
+    let header = read_image_u32(module, xdata).ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
     if (header >> 18) & 3 != 0 {
-        return Err(STATUS_BAD_UNWIND_INFO);
+        return Err(BacktraceStatus::BAD_UNWIND_INFO);
     }
 
     let packed_epilog = header & (1 << 21) != 0;
@@ -252,10 +249,11 @@ fn unwind_full(
     let mut header_size = 4u64;
 
     if epilogs == 0 && words == 0 {
-        let extension = read_image_u32(module, xdata + 4).ok_or(STATUS_BAD_UNWIND_INFO)?;
+        let extension =
+            read_image_u32(module, xdata + 4).ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
         if extension >> 24 != 0 {
-            return Err(STATUS_BAD_UNWIND_INFO);
+            return Err(BacktraceStatus::BAD_UNWIND_INFO);
         }
 
         epilogs = (extension & 0xffff) as usize;
@@ -264,7 +262,7 @@ fn unwind_full(
     }
 
     if words == 0 {
-        return Err(STATUS_BAD_UNWIND_INFO);
+        return Err(BacktraceStatus::BAD_UNWIND_INFO);
     }
 
     let scope_count = if packed_epilog { 0 } else { epilogs };
@@ -272,9 +270,10 @@ fn unwind_full(
 
     let codes_address = scopes
         .checked_add((scope_count * 4) as u64)
-        .ok_or(STATUS_BAD_UNWIND_INFO)?;
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
-    let codes = read_image_bytes(module, codes_address, words * 4).ok_or(STATUS_BAD_UNWIND_INFO)?;
+    let codes = read_image_bytes(module, codes_address, words * 4)
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
     let instruction = (function_offset / 4) as usize;
 
@@ -295,10 +294,10 @@ fn unwind_full(
     } else {
         for index in 0..epilogs {
             let scope = read_image_u32(module, scopes + (index * 4) as u64)
-                .ok_or(STATUS_BAD_UNWIND_INFO)?;
+                .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
             if scope & 0x003c0000 != 0 {
-                return Err(STATUS_BAD_UNWIND_INFO);
+                return Err(BacktraceStatus::BAD_UNWIND_INFO);
             }
 
             let epilog_start = (scope & 0x3ffff) as usize;
@@ -330,7 +329,7 @@ fn unwind_packed(
     bounds: StackBounds,
     data: u32,
     function_offset: u32,
-) -> Result<(), u32> {
+) -> Result<(), BacktraceStatus> {
     let flag = data & 3;
     let function_length = ((data >> 2) & 0x7ff) * 4;
     let reg_f = (data >> 13) & 7;
@@ -340,28 +339,34 @@ fn unwind_packed(
     let frame_size = ((data >> 23) & 0x1ff) * 16;
 
     if flag == 3 || function_length == 0 || reg_i > 10 || frame_size == 0 {
-        return Err(STATUS_BAD_UNWIND_INFO);
+        return Err(BacktraceStatus::BAD_UNWIND_INFO);
     }
 
     let int_size = reg_i * 8 + u32::from(chain == 1) * 8;
     let fp_size = if reg_f == 0 { 0 } else { (reg_f + 1) * 8 };
     let save_size = (int_size + fp_size + homes * 64 + 15) & !15;
-    let local_size = frame_size.checked_sub(save_size).ok_or(STATUS_BAD_UNWIND_INFO)?;
+    let local_size = frame_size
+        .checked_sub(save_size)
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
     let instruction_count = packed_code_count(reg_i, reg_f, homes, chain, local_size);
 
     if flag == 1 {
         let instruction = function_offset / 4;
-        let epilog_size = instruction_count.checked_mul(4).ok_or(STATUS_BAD_UNWIND_INFO)?;
-        let epilog_start = function_length.checked_sub(epilog_size).ok_or(STATUS_BAD_UNWIND_INFO)?;
+        let epilog_size = instruction_count
+            .checked_mul(4)
+            .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
+        let epilog_start = function_length
+            .checked_sub(epilog_size)
+            .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
         if instruction < instruction_count || function_offset >= epilog_start {
-            return Err(STATUS_UNSUPPORTED_OPCODE);
+            return Err(BacktraceStatus::UNSUPPORTED_OPERATION);
         }
     }
 
     let save_base = context
         .sp
         .checked_add(local_size as u64)
-        .ok_or(STATUS_BAD_STACK_READ)?;
+        .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
     for index in 0..reg_i {
         restore_reg(
@@ -373,8 +378,8 @@ fn unwind_packed(
     }
 
     if chain == 1 {
-        context.lr =
-            read_stack_u64(bounds, save_base + (reg_i * 8) as u64).ok_or(STATUS_BAD_STACK_READ)?;
+        context.lr = read_stack_u64(bounds, save_base + (reg_i * 8) as u64)
+            .ok_or(BacktraceStatus::BAD_STACK_READ)?;
     } else if chain >= 2 {
         restore_fplr(context, bounds, context.sp)?;
     }
@@ -382,7 +387,7 @@ fn unwind_packed(
     context.sp = context
         .sp
         .checked_add(frame_size as u64)
-        .ok_or(STATUS_BAD_STACK_READ)?;
+        .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
     finish(context);
 
@@ -407,7 +412,7 @@ fn packed_code_count(reg_i: u32, reg_f: u32, homes: u32, chain: u32, local: u32)
     count
 }
 
-fn code_count(codes: &[u8], start: usize) -> Result<usize, u32> {
+fn code_count(codes: &[u8], start: usize) -> Result<usize, BacktraceStatus> {
     let mut index = start;
     let mut count = 0usize;
 
@@ -420,16 +425,16 @@ fn code_count(codes: &[u8], start: usize) -> Result<usize, u32> {
 
         index = index
             .checked_add(opcode_len(opcode))
-            .ok_or(STATUS_BAD_UNWIND_INFO)?;
+            .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
         if index > codes.len() {
-            return Err(STATUS_BAD_UNWIND_INFO);
+            return Err(BacktraceStatus::BAD_UNWIND_INFO);
         }
 
         count += 1;
     }
 
-    Err(STATUS_BAD_UNWIND_INFO)
+    Err(BacktraceStatus::BAD_UNWIND_INFO)
 }
 
 fn opcode_len(opcode: u8) -> usize {
@@ -448,17 +453,17 @@ fn execute_codes(
     codes: &[u8],
     start: usize,
     mut skip: usize,
-) -> Result<(), u32> {
+) -> Result<(), BacktraceStatus> {
     let mut index = start;
 
     for _ in 0..256 {
-        let opcode = *codes.get(index).ok_or(STATUS_BAD_UNWIND_INFO)?;
+        let opcode = *codes.get(index).ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
         let length = opcode_len(opcode);
 
         let bytes = codes
             .get(index..index + length)
-            .ok_or(STATUS_BAD_UNWIND_INFO)?;
+            .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
         index += length;
 
@@ -496,7 +501,7 @@ fn execute_codes(
                 let address = context
                     .sp
                     .checked_add((opcode & 63) as u64 * 8)
-                    .ok_or(STATUS_BAD_STACK_READ)?;
+                    .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
                 restore_fplr(context, bounds, address)?;
             }
@@ -519,7 +524,7 @@ fn execute_codes(
                 let address = context
                     .sp
                     .checked_add((bytes[1] & 63) as u64 * 8)
-                    .ok_or(STATUS_BAD_STACK_READ)?;
+                    .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
                 restore_reg(context, bounds, reg, address)?;
             }
@@ -540,11 +545,12 @@ fn execute_codes(
                 let address = context
                     .sp
                     .checked_add((bytes[1] & 63) as u64 * 8)
-                    .ok_or(STATUS_BAD_STACK_READ)?;
+                    .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
                 restore_reg(context, bounds, reg, address)?;
 
-                context.lr = read_stack_u64(bounds, address + 8).ok_or(STATUS_BAD_STACK_READ)?;
+                context.lr =
+                    read_stack_u64(bounds, address + 8).ok_or(BacktraceStatus::BAD_STACK_READ)?;
             }
 
             0xd8..=0xd9 => {}
@@ -560,7 +566,7 @@ fn execute_codes(
             }
 
             0xdf => {
-                return Err(STATUS_UNSUPPORTED_OPCODE);
+                return Err(BacktraceStatus::UNSUPPORTED_OPERATION);
             }
 
             0xe0 => {
@@ -577,7 +583,7 @@ fn execute_codes(
                 context.sp = context
                     .fp
                     .checked_sub(bytes[1] as u64 * 8)
-                    .ok_or(STATUS_BAD_STACK_READ)?;
+                    .ok_or(BacktraceStatus::BAD_STACK_READ)?;
             }
 
             0xe3 | 0xfc => {}
@@ -595,45 +601,51 @@ fn execute_codes(
             }
 
             _ => {
-                return Err(STATUS_UNSUPPORTED_OPCODE);
+                return Err(BacktraceStatus::UNSUPPORTED_OPERATION);
             }
         }
     }
 
-    Err(STATUS_BAD_UNWIND_INFO)
+    Err(BacktraceStatus::BAD_UNWIND_INFO)
 }
 
 fn save_next_target(
     context: &UnwindContext,
     codes: &[u8],
     mut index: usize,
-) -> Result<SavedPair, u32> {
+) -> Result<SavedPair, BacktraceStatus> {
     let mut distance = 1u8;
 
-    while *codes.get(index).ok_or(STATUS_BAD_UNWIND_INFO)? == 0xe6 {
-        distance = distance.checked_add(1).ok_or(STATUS_BAD_UNWIND_INFO)?;
+    while *codes.get(index).ok_or(BacktraceStatus::BAD_UNWIND_INFO)? == 0xe6 {
+        distance = distance
+            .checked_add(1)
+            .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
-        index = index.checked_add(1).ok_or(STATUS_BAD_UNWIND_INFO)?;
+        index = index
+            .checked_add(1)
+            .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
     }
 
     let base = decode_pair_base(context, codes, index)?;
 
-    let register_offset = distance.checked_mul(2).ok_or(STATUS_BAD_UNWIND_INFO)?;
+    let register_offset = distance
+        .checked_mul(2)
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
     let reg = base
         .reg
         .checked_add(register_offset)
-        .ok_or(STATUS_BAD_UNWIND_INFO)?;
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
     let address_offset = base
         .stride
         .checked_mul(distance as u64)
-        .ok_or(STATUS_BAD_STACK_READ)?;
+        .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
     let address = base
         .address
         .checked_add(address_offset)
-        .ok_or(STATUS_BAD_STACK_READ)?;
+        .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
     Ok(SavedPair {
         kind: base.kind,
@@ -643,14 +655,18 @@ fn save_next_target(
     })
 }
 
-fn decode_pair_base(context: &UnwindContext, codes: &[u8], index: usize) -> Result<SavedPair, u32> {
-    let opcode = *codes.get(index).ok_or(STATUS_BAD_UNWIND_INFO)?;
+fn decode_pair_base(
+    context: &UnwindContext,
+    codes: &[u8],
+    index: usize,
+) -> Result<SavedPair, BacktraceStatus> {
+    let opcode = *codes.get(index).ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
     let length = opcode_len(opcode);
 
     let bytes = codes
         .get(index..index + length)
-        .ok_or(STATUS_BAD_UNWIND_INFO)?;
+        .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
 
     match opcode {
         0x20..=0x3f => Ok(SavedPair {
@@ -666,7 +682,7 @@ fn decode_pair_base(context: &UnwindContext, codes: &[u8], index: usize) -> Resu
             let address = context
                 .sp
                 .checked_add((bytes[1] & 63) as u64 * 8)
-                .ok_or(STATUS_BAD_STACK_READ)?;
+                .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
             Ok(SavedPair {
                 kind: SavedPairKind::Integer,
@@ -695,7 +711,7 @@ fn decode_pair_base(context: &UnwindContext, codes: &[u8], index: usize) -> Resu
             let address = context
                 .sp
                 .checked_add((bytes[1] & 63) as u64 * 8)
-                .ok_or(STATUS_BAD_STACK_READ)?;
+                .ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
             Ok(SavedPair {
                 kind: SavedPairKind::Float64,
@@ -718,18 +734,22 @@ fn decode_pair_base(context: &UnwindContext, codes: &[u8], index: usize) -> Resu
 
         0xe7 => {
             if bytes[1] & 0x40 == 0 {
-                return Err(STATUS_BAD_UNWIND_INFO);
+                return Err(BacktraceStatus::BAD_UNWIND_INFO);
             }
             let saved = decode_save_any(context.sp, bytes)?;
             Ok(SavedPair {
                 kind: saved.kind,
                 reg: saved.reg,
                 address: saved.address,
-                stride: if matches!(saved.kind, SavedPairKind::Float128) { 32 } else { 16 },
+                stride: if matches!(saved.kind, SavedPairKind::Float128) {
+                    32
+                } else {
+                    16
+                },
             })
         }
 
-        _ => Err(STATUS_BAD_UNWIND_INFO),
+        _ => Err(BacktraceStatus::BAD_UNWIND_INFO),
     }
 }
 
@@ -742,9 +762,9 @@ struct SavedAny {
     address: u64,
 }
 
-fn decode_save_any(sp: u64, bytes: &[u8]) -> Result<SavedAny, u32> {
+fn decode_save_any(sp: u64, bytes: &[u8]) -> Result<SavedAny, BacktraceStatus> {
     if bytes.len() != 3 || bytes[1] & 0x80 != 0 {
-        return Err(STATUS_BAD_UNWIND_INFO);
+        return Err(BacktraceStatus::BAD_UNWIND_INFO);
     }
     let pair = bytes[1] & 0x40 != 0;
     let preindexed = bytes[1] & 0x20 != 0;
@@ -752,26 +772,43 @@ fn decode_save_any(sp: u64, bytes: &[u8]) -> Result<SavedAny, u32> {
         0 => SavedPairKind::Integer,
         1 => SavedPairKind::Float64,
         2 => SavedPairKind::Float128,
-        _ => return Err(STATUS_UNSUPPORTED_OPCODE),
+        _ => return Err(BacktraceStatus::UNSUPPORTED_OPERATION),
     };
-    let scale = if pair || preindexed || matches!(kind, SavedPairKind::Float128) { 16 } else { 8 };
+    let scale = if pair || preindexed || matches!(kind, SavedPairKind::Float128) {
+        16
+    } else {
+        8
+    };
     let offset = (bytes[2] & 0x3f) as u64 * scale;
-    let address = if preindexed { sp } else {
-        sp.checked_add(offset).ok_or(STATUS_BAD_STACK_READ)?
+    let address = if preindexed {
+        sp
+    } else {
+        sp.checked_add(offset)
+            .ok_or(BacktraceStatus::BAD_STACK_READ)?
     };
-    Ok(SavedAny { kind, reg: bytes[1] & 0x1f, pair, preindexed, offset, address })
+    Ok(SavedAny {
+        kind,
+        reg: bytes[1] & 0x1f,
+        pair,
+        preindexed,
+        offset,
+        address,
+    })
 }
 
 fn execute_save_any(
     context: &mut UnwindContext,
     bounds: StackBounds,
     bytes: &[u8],
-) -> Result<(), u32> {
+) -> Result<(), BacktraceStatus> {
     let saved = decode_save_any(context.sp, bytes)?;
     if matches!(saved.kind, SavedPairKind::Integer) {
         restore_reg(context, bounds, saved.reg, saved.address)?;
         if saved.pair {
-            let next_reg = saved.reg.checked_add(1).ok_or(STATUS_BAD_UNWIND_INFO)?;
+            let next_reg = saved
+                .reg
+                .checked_add(1)
+                .ok_or(BacktraceStatus::BAD_UNWIND_INFO)?;
             restore_reg(context, bounds, next_reg, saved.address + 8)?;
         }
     }
@@ -786,7 +823,7 @@ fn restore_pair(
     bounds: StackBounds,
     reg: u8,
     address: u64,
-) -> Result<(), u32> {
+) -> Result<(), BacktraceStatus> {
     restore_reg(context, bounds, reg, address)?;
 
     restore_reg(context, bounds, reg + 1, address + 8)
@@ -797,24 +834,28 @@ fn restore_reg(
     bounds: StackBounds,
     reg: u8,
     address: u64,
-) -> Result<(), u32> {
-    let value = read_stack_u64(bounds, address).ok_or(STATUS_BAD_STACK_READ)?;
+) -> Result<(), BacktraceStatus> {
+    let value = read_stack_u64(bounds, address).ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
     context.set_reg(reg, value);
 
     Ok(())
 }
 
-fn restore_fplr(context: &mut UnwindContext, bounds: StackBounds, address: u64) -> Result<(), u32> {
-    context.fp = read_stack_u64(bounds, address).ok_or(STATUS_BAD_STACK_READ)?;
+fn restore_fplr(
+    context: &mut UnwindContext,
+    bounds: StackBounds,
+    address: u64,
+) -> Result<(), BacktraceStatus> {
+    context.fp = read_stack_u64(bounds, address).ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
-    context.lr = read_stack_u64(bounds, address + 8).ok_or(STATUS_BAD_STACK_READ)?;
+    context.lr = read_stack_u64(bounds, address + 8).ok_or(BacktraceStatus::BAD_STACK_READ)?;
 
     Ok(())
 }
 
-fn add_sp(sp: u64, size: u64) -> Result<u64, u32> {
-    sp.checked_add(size).ok_or(STATUS_BAD_STACK_READ)
+fn add_sp(sp: u64, size: u64) -> Result<u64, BacktraceStatus> {
+    sp.checked_add(size).ok_or(BacktraceStatus::BAD_STACK_READ)
 }
 
 fn finish(context: &mut UnwindContext) {

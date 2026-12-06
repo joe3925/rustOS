@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use crate::platform::{MAX_CPUS, TimerPlatform, current_percpu};
 use crate::util::KERNEL_INITIALIZED;
-use kernel_types::irq::{IrqBorrowedHandle, IrqFrame};
+use kernel_types::irq::{IrqHandleRef, IrqFrame};
 use super::platform::Aarch64Platform;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
@@ -60,7 +60,7 @@ pub(crate) extern "C" fn timer_interrupt(
     _: u32,
     _: u32,
     _: &mut IrqFrame,
-    _: IrqBorrowedHandle,
+    _: IrqHandleRef<'_>,
     _: usize,
 ) -> bool {
     program_period();

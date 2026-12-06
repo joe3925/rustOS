@@ -42,6 +42,7 @@ pub mod fs;
 pub mod io;
 pub mod irq;
 pub mod memory;
+pub mod mmio;
 pub mod object_manager;
 pub mod pci;
 pub mod pnp;
@@ -53,6 +54,7 @@ pub mod runtime;
 pub mod state_map;
 pub mod sparse_range_radix;
 pub mod status;
+pub mod storage;
 
 #[cfg(test)]
 mod test;

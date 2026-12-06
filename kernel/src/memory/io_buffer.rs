@@ -47,10 +47,10 @@ impl KernelIoMapping {
     fn map_pages(mut physical_memory: PhysicalMemoryIter<'_>) -> Result<Self, PageMapError> {
         let mapped_len = physical_memory.len();
         if mapped_len == 0 {
-            return Err(PageMapError::NoMemory());
+            return Err(PageMapError::NoMemory);
         }
 
-        let reservation = reserve_auto_kernel_range(mapped_len).map_err(|_| PageMapError::NoMemory())?;
+        let reservation = reserve_auto_kernel_range(mapped_len).map_err(|_| PageMapError::NoMemory)?;
         let base = reservation.start();
         let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::GLOBAL;
         let mut mapped = 0u64;
@@ -58,9 +58,9 @@ impl KernelIoMapping {
         let result = (|| {
             for extent in &mut physical_memory {
                 let extent_len = extent.len();
-                let next_mapped = mapped.checked_add(extent_len).ok_or(PageMapError::NoMemory())?;
+                let next_mapped = mapped.checked_add(extent_len).ok_or(PageMapError::NoMemory)?;
                 if next_mapped > mapped_len {
-                    return Err(PageMapError::TranslationFailed());
+                    return Err(PageMapError::TranslationFailed);
                 }
                 unsafe {
                     map_contiguous_physical_range(
@@ -75,7 +75,7 @@ impl KernelIoMapping {
                 mapped = next_mapped;
             }
             if mapped != mapped_len {
-                return Err(PageMapError::TranslationFailed());
+                return Err(PageMapError::TranslationFailed);
             }
             Ok(())
         })();
@@ -90,7 +90,7 @@ impl KernelIoMapping {
             .map_err(|reservation| {
                 unsafe { unmap_kernel_range_keep_frames_unchecked(base, mapped_len) };
                 drop(reservation);
-                PageMapError::TranslationFailed()
+                PageMapError::TranslationFailed
             })?;
         Ok(Self { mapping })
     }

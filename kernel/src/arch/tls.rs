@@ -2,7 +2,10 @@ use alloc::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use core::fmt::{Debug, Formatter, Result};
 use core::mem::offset_of;
 use core::ptr::copy_nonoverlapping;
+use crate::util::boot_info;
 use spin::Once;
+
+include!("tls_constants.rs");
 
 #[repr(C)]
 struct KernelThreadSlots {
@@ -14,7 +17,10 @@ unsafe extern "C" {
     static _mi_heap_empty: u8;
 }
 
-const _: () = assert!(offset_of!(KernelThreadSlots, mimalloc_heap) == 8);
+const _: () = {
+    assert!(offset_of!(KernelThreadSlots, mimalloc_heap) == MIMALLOC_TLS_SLOT * size_of::<usize>());
+    assert!(size_of::<KernelThreadSlots>() == KERNEL_TLS_SLOT_COUNT * size_of::<usize>());
+};
 
 #[inline]
 pub(super) unsafe fn mimalloc_heap_for_thread(thread_pointer: u64) -> u64 {
@@ -22,7 +28,9 @@ pub(super) unsafe fn mimalloc_heap_for_thread(thread_pointer: u64) -> u64 {
         return 0;
     }
     #[cfg_attr(irq_check, irq::trusted(unsafe))]
-    unsafe { (*(thread_pointer as *const KernelThreadSlots)).mimalloc_heap as u64 }
+    unsafe {
+        (*(thread_pointer as *const KernelThreadSlots)).mimalloc_heap as u64
+    }
 }
 
 static KERNEL_TLS_LAYOUT: Once<Option<KernelTlsLayout>> = Once::new();
@@ -51,7 +59,11 @@ pub struct KernelTls {
 
 impl KernelTls {
     pub fn for_kernel_thread() -> Option<Self> {
-        let directory = crate::util::boot_info().arch_info.pe_tls_directory.as_ref().copied()?;
+        let directory = boot_info()
+            .arch_info
+            .pe_tls_directory
+            .as_ref()
+            .copied()?;
         Self::new(TlsDirectory {
             start: directory.start_address_of_raw_data,
             end: directory.end_address_of_raw_data,
@@ -138,8 +150,8 @@ fn detect_kernel_tls_layout(directory: TlsDirectory) -> Option<KernelTlsLayout> 
         code @ 1..=14 => 1usize << (code - 1),
         _ => 1,
     };
-    let tls_layout = Layout::from_size_align(tls_block_size, align)
-        .expect("invalid kernel TLS block layout");
+    let tls_layout =
+        Layout::from_size_align(tls_block_size, align).expect("invalid kernel TLS block layout");
     let (allocation_layout, tls_block_offset) = Layout::new::<KernelThreadSlots>()
         .extend(tls_layout)
         .expect("kernel TLS layout overflow");

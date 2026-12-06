@@ -1,12 +1,13 @@
-use aarch64_cpu::asm::barrier::{SY, dsb};
-use alloc::vec;
-use alloc::vec::Vec;
-use core::hint::spin_loop;
-use core::ptr::write_bytes;
+use super::super::platform::Aarch64Platform;
+use super::msi::MsiRoute;
 use crate::arch::aarch64::cpu::clean_to_poc;
 use crate::memory::paging::map::{allocate_auto_contiguous_kernel_mapping, kernel_virt_to_phys};
 use crate::memory::paging::mmio::map_physical_pages;
 use crate::platform::CpuPlatform;
+use aarch64_cpu::asm::barrier::{SY, dsb};
+use core::hint::spin_loop;
+use core::mem::forget;
+use core::ptr::write_bytes;
 use core::sync::atomic::{AtomicU16, Ordering};
 use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
 use kernel_types::irq::{
@@ -15,7 +16,6 @@ use kernel_types::irq::{
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
-use super::super::platform::Aarch64Platform;
 
 const ITS_REGISTER_SIZE: u64 = 0x20_000;
 const GITS_CTLR: usize = 0x0000;
@@ -58,13 +58,21 @@ const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_BASER_CACHE_WB: u64 = 0b111 << 7 | 0b111 << 56;
 const GICR_BASER_SHARE_INNER: u64 = 0b01 << 10;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ItsError {
+    Allocation,
+    Unsupported,
+    Capacity,
+    CommandTimeout,
+    ControllerFailed,
+}
+
 struct Memory {
+    mapping: KernelMapping,
     virt: u64,
     phys: u64,
 }
 
-#[derive(Clone, Copy)]
 struct Device {
     id: u32,
     itt: Memory,
@@ -92,7 +100,7 @@ struct State {
 
 pub(super) struct Its {
     register_mapping: KernelMapping,
-    mapping_owners: Mutex<Vec<KernelMapping>>,
+    base_tables: Mutex<[Option<Memory>; 8]>,
     registers: usize,
     physical_base: u64,
     command_queue: Memory,
@@ -107,18 +115,16 @@ unsafe impl Send for Its {}
 unsafe impl Sync for Its {}
 
 impl Its {
-    pub(super) fn new(physical_base: u64) -> Option<Self> {
+    pub(super) fn new(physical_base: u64) -> Result<Self, ItsError> {
         let register_mapping = map_physical_pages(
             PhysAddr::new(physical_base),
             ITS_REGISTER_SIZE,
             PhysicalMappingCache::Uncached,
         )
-        .ok()?;
+        .map_err(|_| ItsError::Allocation)?;
         let registers = register_mapping.address().as_u64() as usize;
-        let (command_queue, command_queue_mapping) =
-            allocate_memory_aligned(GITS_CMD_QUEUE_SIZE, GITS_CMD_QUEUE_SIZE)?;
-        let (property_table, property_table_mapping) =
-            allocate_memory_aligned(LPI_PROPERTY_SIZE, 0x1_0000)?;
+        let command_queue = allocate_memory_aligned(GITS_CMD_QUEUE_SIZE, GITS_CMD_QUEUE_SIZE)?;
+        let property_table = allocate_memory_aligned(LPI_PROPERTY_SIZE, 0x1_0000)?;
         unsafe {
             write_bytes(
                 property_table.virt as *mut u8,
@@ -131,7 +137,7 @@ impl Its {
         let itt_entry_size = ((typer >> 4) & 0xf) + 1;
         let its = Self {
             register_mapping,
-            mapping_owners: Mutex::new(vec![command_queue_mapping, property_table_mapping]),
+            base_tables: Mutex::new([const { None }; 8]),
             registers,
             physical_base,
             command_queue,
@@ -142,18 +148,21 @@ impl Its {
             state: Mutex::new(State {
                 writer: 0,
                 failed: false,
-                devices: [None; ITS_MAX_DEVICES],
+                devices: [const { None }; ITS_MAX_DEVICES],
                 bindings: [None; ITS_MAX_BINDINGS],
                 collections: [false; 256],
                 collection_targets: [None; 256],
-                pending: [None; 256],
+                pending: [const { None }; 256],
             }),
         };
-        its.initialize()?;
-        Some(its)
+        if let Err(error) = its.initialize() {
+            forget(its);
+            return Err(error);
+        }
+        Ok(its)
     }
 
-    fn initialize(&self) -> Option<()> {
+    fn initialize(&self) -> Result<(), ItsError> {
         self.write32(GITS_CTLR, 0);
         let mut quiescent = false;
         for _ in 0..1_000_000 {
@@ -164,7 +173,7 @@ impl Its {
             spin_loop();
         }
         if !quiescent {
-            return None;
+            return Err(ItsError::CommandTimeout);
         }
         self.write64(
             GITS_CBASER,
@@ -182,8 +191,7 @@ impl Its {
             if table_type == 0 {
                 continue;
             }
-            let (memory, mapping) = allocate_memory_aligned(ITS_TABLE_SIZE, ITS_TABLE_SIZE)?;
-            self.mapping_owners.lock().push(mapping);
+            let memory = allocate_memory_aligned(ITS_TABLE_SIZE, ITS_TABLE_SIZE)?;
             let value = memory.phys
                 | GITS_BASER_VALID
                 | GITS_CACHE_WB
@@ -191,13 +199,16 @@ impl Its {
                 | table_type
                 | (original & GITS_BASER_ENTRY_SIZE_MASK)
                 | (ITS_TABLE_SIZE / 4096 - 1);
+            self.base_tables.lock()[index] = Some(memory);
             self.write64(offset, value);
             if self.read64(offset) & GITS_BASER_VALID == 0 {
-                return None;
+                return Err(ItsError::Unsupported);
             }
         }
         self.write32(GITS_CTLR, GITS_CTLR_ENABLE);
-        (self.read32(GITS_CTLR) & GITS_CTLR_ENABLE != 0).then_some(())
+        (self.read32(GITS_CTLR) & GITS_CTLR_ENABLE != 0)
+            .then_some(())
+            .ok_or(ItsError::Unsupported)
     }
 
     pub(super) fn init_cpu(
@@ -219,18 +230,13 @@ impl Its {
         } else {
             ((typer >> 8) & 0xffff) << 16
         });
-        let pending = match state.pending[index] {
-            Some(memory) => memory,
-            None => {
-                let Some((memory, mapping)) = allocate_memory_aligned(LPI_PENDING_SIZE, LPI_PENDING_SIZE)
-                else {
-                    return false;
-                };
-                self.mapping_owners.lock().push(mapping);
-                state.pending[index] = Some(memory);
-                memory
-            }
-        };
+        if state.pending[index].is_none() {
+            let Ok(memory) = allocate_memory_aligned(LPI_PENDING_SIZE, LPI_PENDING_SIZE) else {
+                return false;
+            };
+            state.pending[index] = Some(memory);
+        }
+        let pending = state.pending[index].as_ref().unwrap();
         unsafe {
             ((redistributor as u64 + GICR_PROPBASER) as *mut u64).write_volatile(
                 self.property_table.phys
@@ -249,54 +255,74 @@ impl Its {
         true
     }
 
-    pub(super) fn bind(&self, request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage> {
+    pub(super) fn bind(
+        &self,
+        request: &MsiBindingRequest,
+        vector: u8,
+    ) -> Result<MsiMessage, ItsError> {
         if !matches!(request.kind, MSI_KIND_MSI | MSI_KIND_MSIX)
             || request.requester.kind != MSI_REQUESTER_PCI
         {
-            return None;
+            return Err(ItsError::Unsupported);
         }
         let target_cpu = match request.target.mode {
             MSI_TARGET_ANY => Aarch64Platform::current_platform_cpu_id(),
             MSI_TARGET_PLATFORM_CPU => request.target.platform_cpu_id,
-            _ => return None,
+            _ => return Err(ItsError::Unsupported),
         };
-        let collection = u16::try_from(target_cpu).ok()?;
+        let collection = u16::try_from(target_cpu).map_err(|_| ItsError::Unsupported)?;
         let device_id = request.requester.requester_id as u32;
         let event_id = request.table_index as u32;
         let mut state = self.state.lock();
-        if state.failed || event_id >= 256 {
-            return None;
+        if state.failed {
+            return Err(ItsError::ControllerFailed);
         }
-        let target = (*state.collection_targets.get(collection as usize)?)?;
-        let binding_index = state.bindings.iter().position(Option::is_none)?;
+        if event_id >= 256 {
+            return Err(ItsError::Unsupported);
+        }
+        let target = state
+            .collection_targets
+            .get(collection as usize)
+            .copied()
+            .flatten()
+            .ok_or(ItsError::Unsupported)?;
+        let binding_index = state
+            .bindings
+            .iter()
+            .position(Option::is_none)
+            .ok_or(ItsError::Capacity)?;
         let lpi = LPI_BASE + binding_index as u32;
         let device_index = match state
             .devices
             .iter()
-            .position(|slot| slot.is_some_and(|device| device.id == device_id))
+            .position(|slot| slot.as_ref().is_some_and(|device| device.id == device_id))
         {
             Some(index) => index,
             None => {
-                let index = state.devices.iter().position(Option::is_none)?;
+                let index = state
+                    .devices
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(ItsError::Capacity)?;
                 let entries = 256u64;
-                let (itt, mapping) =
+                let itt =
                     allocate_memory_aligned((entries * self.itt_entry_size).max(4096), 0x1_0000)?;
-                self.mapping_owners.lock().push(mapping);
                 let size = entries.trailing_zeros() as u64 - 1;
-                self.command(
-                    &mut state,
-                    [
-                        GITS_CMD_MAPD | (device_id as u64) << 32,
-                        size,
-                        itt.phys | 1 << 63,
-                        0,
-                    ],
-                )?;
+                let itt_phys = itt.phys;
                 state.devices[index] = Some(Device {
                     id: device_id,
                     itt,
                     users: 0,
                 });
+                self.command(
+                    &mut state,
+                    [
+                        GITS_CMD_MAPD | (device_id as u64) << 32,
+                        size,
+                        itt_phys | 1 << 63,
+                        0,
+                    ],
+                )?;
                 index
             }
         };
@@ -318,7 +344,10 @@ impl Its {
             ],
         )?;
         self.command(&mut state, [GITS_CMD_SYNC, 0, target, 0])?;
-        state.devices[device_index].as_mut()?.users += 1;
+        state.devices[device_index]
+            .as_mut()
+            .expect("ITS device disappeared")
+            .users += 1;
         state.bindings[binding_index] = Some(Binding {
             vector,
             lpi,
@@ -327,56 +356,69 @@ impl Its {
             target,
         });
         self.dispatch[binding_index].store(vector as u16, Ordering::Release);
-        Some(MsiMessage::new(
+        Ok(MsiMessage::new(
             self.physical_base + GITS_TRANSLATER,
             event_id,
         ))
     }
 
-    pub(super) fn unbind(&self, vector: u8) {
+    pub(super) fn unbind(&self, vector: u8) -> Result<(), ItsError> {
         let mut state = self.state.lock();
         let Some(index) = state
             .bindings
             .iter()
             .position(|slot| slot.is_some_and(|binding| binding.vector == vector))
         else {
-            return;
+            return Ok(());
         };
         self.dispatch[index].store(u16::MAX, Ordering::Release);
         let binding = state.bindings[index].unwrap();
-        if self.command(
+        self.command(
             &mut state,
-            [GITS_CMD_DISCARD | (binding.device as u64) << 32, binding.event as u64, 0, 0],
-        ).is_none() || self.command(&mut state, [GITS_CMD_SYNC, 0, binding.target, 0]).is_none() {
-            return;
-        }
+            [
+                GITS_CMD_DISCARD | (binding.device as u64) << 32,
+                binding.event as u64,
+                0,
+                0,
+            ],
+        )?;
+        self.command(&mut state, [GITS_CMD_SYNC, 0, binding.target, 0])?;
         state.bindings[index] = None;
-        if let Some(device_index) = state
-            .devices
-            .iter()
-            .position(|slot| slot.is_some_and(|device| device.id == binding.device))
-        {
+        if let Some(device_index) = state.devices.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|device| device.id == binding.device)
+        }) {
             let device = state.devices[device_index].as_mut().unwrap();
             device.users = device.users.saturating_sub(1);
             if device.users == 0 {
-                if self.command(
+                self.command(
                     &mut state,
                     [GITS_CMD_MAPD | (binding.device as u64) << 32, 0, 0, 0],
-                ).is_some() {
-                    state.devices[device_index] = None;
-                }
+                )?;
+                self.command(&mut state, [GITS_CMD_SYNC, 0, binding.target, 0])?;
+                state.devices[device_index] = None;
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn vector_for_lpi(&self, lpi: u32) -> MsiRoute {
+        let Some(index) = lpi.checked_sub(LPI_BASE).map(|index| index as usize) else {
+            return MsiRoute::OutsideRange;
+        };
+        match self
+            .dispatch
+            .get(index)
+            .and_then(|entry| u8::try_from(entry.load(Ordering::Acquire)).ok())
+        {
+            Some(vector) => MsiRoute::Vector(vector),
+            None => MsiRoute::Unbound,
         }
     }
 
-    pub(super) fn vector_for_lpi(&self, lpi: u32) -> Option<u8> {
-        let index = lpi.checked_sub(LPI_BASE)? as usize;
-        u8::try_from(self.dispatch.get(index)?.load(Ordering::Acquire)).ok()
-    }
-
-    fn command(&self, state: &mut State, words: [u64; 4]) -> Option<()> {
+    fn command(&self, state: &mut State, words: [u64; 4]) -> Result<(), ItsError> {
         if state.failed {
-            return None;
+            return Err(ItsError::ControllerFailed);
         }
         let address = self.command_queue.virt + state.writer;
         unsafe {
@@ -390,12 +432,12 @@ impl Its {
         self.write64(GITS_CWRITER, state.writer);
         for _ in 0..1_000_000 {
             if self.read64(GITS_CREADR) & (GITS_CMD_QUEUE_SIZE - 1) == state.writer {
-                return Some(());
+                return Ok(());
             }
             spin_loop();
         }
         state.failed = true;
-        None
+        Err(ItsError::CommandTimeout)
     }
 
     fn read32(&self, offset: usize) -> u32 {
@@ -412,24 +454,29 @@ impl Its {
     }
 }
 
-fn allocate_memory_aligned(bytes: u64, alignment: u64) -> Option<(Memory, KernelMapping)> {
-    let allocation_bytes = bytes.checked_add(alignment)?;
+fn allocate_memory_aligned(bytes: u64, alignment: u64) -> Result<Memory, ItsError> {
+    if !alignment.is_power_of_two() {
+        return Err(ItsError::Unsupported);
+    }
+    let allocation_bytes = bytes.checked_add(alignment).ok_or(ItsError::Allocation)?;
     let mapping = allocate_auto_contiguous_kernel_mapping(
         allocation_bytes,
         PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
     )
-    .ok()?;
+    .map_err(|_| ItsError::Allocation)?;
     let virt = mapping.address();
-    let (_, phys) = kernel_virt_to_phys(virt)?;
-    let aligned_phys = phys.as_u64().checked_add(alignment - 1)? & !(alignment - 1);
+    let (_, phys) = kernel_virt_to_phys(virt).ok_or(ItsError::Allocation)?;
+    let aligned_phys = phys
+        .as_u64()
+        .checked_add(alignment - 1)
+        .ok_or(ItsError::Allocation)?
+        & !(alignment - 1);
     let aligned_virt = virt.as_u64() + aligned_phys - phys.as_u64();
     unsafe { write_bytes(aligned_virt as *mut u8, 0, bytes as usize) };
     clean_to_poc(aligned_virt, bytes as usize);
-    Some((
-        Memory {
-            virt: aligned_virt,
-            phys: aligned_phys,
-        },
+    Ok(Memory {
         mapping,
-    ))
+        virt: aligned_virt,
+        phys: aligned_phys,
+    })
 }

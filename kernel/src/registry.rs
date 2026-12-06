@@ -432,7 +432,7 @@ fn decode_snapshot(bytes: &[u8]) -> Result<(Registry, u64), KernelError> {
 async fn read_file(path: &str) -> Result<Vec<u8>, KernelError> {
     let file = File::open_on(
         Provider::Vfs,
-        &Path::from_string(path),
+        &Path::from_string(path)?,
         &[OpenFlags::Open, OpenFlags::ReadOnly],
     )
     .await?;
@@ -479,7 +479,7 @@ async fn load_legacy_snapshot() -> Result<(Registry, u64), KernelError> {
 async fn persist_snapshot_at(path: &str, bytes: &[u8]) -> Result<(), KernelError> {
     let mut file = match File::open_on(
         Provider::Vfs,
-        &Path::from_string(path),
+        &Path::from_string(path)?,
         &[OpenFlags::Create, OpenFlags::WriteThrough],
     )
     .await
@@ -494,7 +494,7 @@ async fn persist_snapshot_at(path: &str, bytes: &[u8]) -> Result<(), KernelError
         {
             File::open_on(
                 Provider::Vfs,
-                &Path::from_string(path),
+                &Path::from_string(path)?,
                 &[
                     OpenFlags::Open,
                     OpenFlags::ReadWrite,
@@ -545,7 +545,7 @@ fn missing(error: &KernelError) -> bool {
 }
 
 async fn open_wal() -> Result<File, KernelError> {
-    let path = Path::from_string(WAL_PATH);
+    let path = Path::from_string(WAL_PATH)?;
     match File::open_on(
         Provider::Vfs,
         &path,
@@ -763,6 +763,32 @@ pub mod reg {
             .ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?
             .set_value(key_path, name, data)
             .await
+    }
+
+    pub async fn append_unique_string(key_path: &str, entry: &str) -> Result<(), KernelError> {
+        let store = REGISTRY.get().ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?;
+        let mut io = store.io.lock().await;
+        let value = value_from_data(&Data::Str(entry.to_string()));
+        let index = {
+            let state = store.state.read();
+            let key = walk(&state.registry, key_path)
+                .ok_or_else(|| error(RegistryErrorKind::KeyNotFound))?;
+            if key.values.values().any(|existing| existing == &value) {
+                return Ok(());
+            }
+            key.values.keys().filter_map(|name| name.parse::<u32>().ok()).max()
+                .map(|index| index.checked_add(1).ok_or_else(|| error(RegistryErrorKind::EncodingFailed)))
+                .transpose()?.unwrap_or(0).to_string()
+        };
+        let delta = Delta {
+            delta: Some(delta::Delta::SetValue(SetValue {
+                key_path: key_path.to_string(), name: index.clone(), data: Some(value.clone()),
+            })),
+        };
+        store.commit(&mut io, &delta, |state| {
+            walk_mut(&mut state.registry, key_path).expect("validated registry key disappeared")
+                .values.insert(index, value);
+        }).await
     }
 
     pub async fn delete_value(key_path: &str, name: &str) -> Result<bool, KernelError> {

@@ -1,13 +1,13 @@
-use core::cell::UnsafeCell;
-use core::hint::spin_loop;
+use crate::sync::UnsafeCell;
+use crate::sync::spin_loop;
 use core::marker::PhantomPinned;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{from_mut, null_mut, with_exposed_provenance_mut};
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
-use core::sync::atomic::Ordering::SeqCst;
+use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
+use crate::sync::atomic::Ordering::SeqCst;
 use core::task::{Context, Poll, Waker};
-use portable_atomic::AtomicU128;
+use crate::sync::AtomicU128;
 
 const COUNT_MASK: u64 = (1 << 48) - 1;
 const PHASE_MASK: u64 = 0xff << 48;
@@ -35,7 +35,13 @@ fn link_pointer(value: u128) -> *mut RawWaiterNode {
 struct CountedLink(AtomicU128);
 
 impl CountedLink {
+    #[cfg(not(any(loom, feature = "loom")))]
     const fn new() -> Self {
+        Self(AtomicU128::new(END))
+    }
+
+    #[cfg(any(loom, feature = "loom"))]
+    fn new() -> Self {
         Self(AtomicU128::new(END))
     }
 
@@ -216,7 +222,20 @@ unsafe impl Send for RawWaiterNode {}
 unsafe impl Sync for RawWaiterNode {}
 
 impl RawWaiterNode {
+    #[cfg(not(any(loom, feature = "loom")))]
     pub const fn new() -> Self {
+        Self {
+            prev: CountedLink::new(),
+            next: CountedLink::new(),
+            meta: AtomicU64::new(LOCAL),
+            ticket: UnsafeCell::new(0),
+            waker: UnsafeCell::new(None),
+            _pin: PhantomPinned,
+        }
+    }
+
+    #[cfg(any(loom, feature = "loom"))]
+    pub fn new() -> Self {
         Self {
             prev: CountedLink::new(),
             next: CountedLink::new(),
@@ -282,7 +301,23 @@ impl Drop for NotificationOwner<'_> {
 }
 
 impl RawWaiterQueue {
+    #[cfg(not(any(loom, feature = "loom")))]
     pub const fn new() -> Self {
+        Self {
+            head: CountedLink::new(),
+            tail: CountedLink::new(),
+            head_edit: AtomicBool::new(false),
+            tail_edit: AtomicBool::new(false),
+            notifier_hazard: AtomicPtr::new(null_mut()),
+            notification_control: AtomicU8::new(0),
+            pending_one: AtomicUsize::new(0),
+            broadcast_until: AtomicU64::new(0),
+            last_ticket: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(any(loom, feature = "loom"))]
+    pub fn new() -> Self {
         Self {
             head: CountedLink::new(),
             tail: CountedLink::new(),
@@ -298,6 +333,7 @@ impl RawWaiterQueue {
 
     #[cfg_attr(irq_check, irq::forbidden)]
     pub unsafe fn register(&self, node: Pin<&mut RawWaiterNode>, waker: &Waker) {
+        #[cfg(not(any(loom, feature = "loom")))]
         assert!(
             AtomicU128::is_lock_free(),
             "waiter queue requires native 128-bit atomics"
@@ -305,7 +341,7 @@ impl RawWaiterQueue {
         assert_eq!(usize::BITS, 64);
         let node = unsafe { node.get_unchecked_mut() };
         let phase = node.meta.load(SeqCst) & PHASE_MASK;
-        if phase == WAITING && unsafe { (&*node.waker.get()).as_ref().unwrap().will_wake(waker) } {
+        if phase == WAITING && unsafe { node.waker.with(|slot| (*slot).as_ref().unwrap().will_wake(waker)) } {
             return;
         }
         let new_waker = waker.clone();
@@ -313,7 +349,7 @@ impl RawWaiterQueue {
             unsafe { self.remove(Pin::new_unchecked(&mut *node)) };
         }
         assert!(matches!(node.meta.load(SeqCst), LOCAL | DETACHED));
-        unsafe { *node.waker.get() = Some(new_waker) };
+        unsafe { node.waker.with_mut(|slot| *slot = Some(new_waker)) };
         node.prev.0.store(END, SeqCst);
         node.next.0.store(END, SeqCst);
         node.meta.store(LOCAL, SeqCst);
@@ -359,7 +395,7 @@ impl RawWaiterQueue {
                 .expect("waiter ticket exhausted")
                 + 1;
             unsafe {
-                *node.ticket.get() = ticket;
+                node.ticket.with_mut(|value| *value = ticket);
                 RawWaiterNode::reserve(node_ptr);
                 RawWaiterNode::reserve(node_ptr);
                 RawWaiterNode::reserve(tail);
@@ -485,7 +521,7 @@ impl RawWaiterQueue {
             while self.notifier_hazard.load(SeqCst) == node_ptr {
                 spin_loop();
             }
-            unsafe { *node.waker.get() = None };
+            unsafe { node.waker.with_mut(|slot| *slot = None) };
             self.drive_notifications();
             return previous & PHASE_MASK == NOTIFIED;
         }
@@ -507,6 +543,7 @@ impl RawWaiterQueue {
     }
 
     fn drive_notifications(&self) {
+        #[cfg(not(any(loom, feature = "loom")))]
         assert!(
             AtomicU128::is_lock_free(),
             "waiter queue requires native 128-bit atomics"
@@ -568,7 +605,7 @@ impl RawWaiterQueue {
                     spin_loop();
                     continue;
                 }
-                let ticket = unsafe { *node.ticket.get() };
+                let ticket = unsafe { node.ticket.with(|value| *value) };
                 if broadcast != 0 && ticket > broadcast {
                     self.broadcast_until
                         .compare_exchange(broadcast, 0, SeqCst, SeqCst)
@@ -578,7 +615,7 @@ impl RawWaiterQueue {
                         break;
                     }
                 }
-                let waker = unsafe { (&*node.waker.get()).as_ref().unwrap().clone() };
+                let waker = unsafe { node.waker.with(|slot| (*slot).as_ref().unwrap().clone()) };
                 let notified = loop {
                     if meta & PHASE_MASK != WAITING {
                         break false;
@@ -641,13 +678,30 @@ pub struct WaiterQueue {
 }
 
 impl WaiterQueue {
+    #[cfg(not(any(loom, feature = "loom")))]
     pub const fn new() -> Self {
         Self {
             raw: RawWaiterQueue::new(),
         }
     }
 
+    #[cfg(any(loom, feature = "loom"))]
+    pub fn new() -> Self {
+        Self {
+            raw: RawWaiterQueue::new(),
+        }
+    }
+
+    #[cfg(not(any(loom, feature = "loom")))]
     pub const fn registration(&self) -> WaitRegistration<'_> {
+        WaitRegistration {
+            queue: &self.raw,
+            node: RawWaiterNode::new(),
+        }
+    }
+
+    #[cfg(any(loom, feature = "loom"))]
+    pub fn registration(&self) -> WaitRegistration<'_> {
         WaitRegistration {
             queue: &self.raw,
             node: RawWaiterNode::new(),

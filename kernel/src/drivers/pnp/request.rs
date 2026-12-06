@@ -3,8 +3,8 @@
 //! Request routing logic is now in the `kernel_routing` crate which compiles per-driver.
 //! This module only contains DPC queue functionality that requires kernel internals.
 
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use kernel_executor::runtime::runtime::spawn_detached;
+use crate::scheduling::runtime::KernelExecutorPlatform;
+use kernel_executor::runtime::spawn_detached;
 use super::manager::PnpManager;
 
 pub type DpcFn = extern "C" fn(usize);

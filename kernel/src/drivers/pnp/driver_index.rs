@@ -1,9 +1,9 @@
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use crate::drivers::driver_install::parse_driver_toml;
-use crate::registry::reg::{get_value, list_keys};
+use crate::registry::reg::{get_value, get_values, list_keys};
 use kernel_types::device::DriverPackage;
 use kernel_types::error::KernelError;
 use kernel_types::fs::Path;
@@ -111,9 +111,90 @@ pub fn escape_key(s: &str) -> String {
     out
 }
 
+pub const SERVICES_ROOT: &str = "SYSTEM/CurrentControlSet/Services";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterPosition {
+    Upper,
+    Lower,
+}
+
+impl FilterPosition {
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "upper" => Some(Self::Upper),
+            "lower" => Some(Self::Lower),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upper => "upper",
+            Self::Lower => "lower",
+        }
+    }
+
+    pub const fn class_list(self) -> &'static str {
+        match self {
+            Self::Upper => "UpperFilters",
+            Self::Lower => "LowerFilters",
+        }
+    }
+}
+
+pub fn service_key(service: &str) -> String {
+    format!("{SERVICES_ROOT}/{service}")
+}
+
+pub fn class_key(class: &str) -> String {
+    format!("SYSTEM/CurrentControlSet/Class/{class}")
+}
+
+pub fn filter_key(kind: &str, id: &str, position: FilterPosition) -> String {
+    format!("SYSTEM/CurrentControlSet/Filters/{kind}/{}/{}", escape_key(id), position.as_str())
+}
+
+pub async fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
+    let key = service_key(service);
+    let image_path = match get_value(&key, "ImagePath").await? {
+        Data::Str(path) => Path::from_string(&path).ok()?,
+        _ => return None,
+    };
+    let toml_path = match get_value(&key, "TomlPath").await? {
+        Data::Str(path) => {
+            Path::from_string(&path).ok()?;
+            path
+        }
+        _ => return None,
+    };
+    let start = match get_value(&key, "Start").await? {
+        Data::U32(0) => BootType::Boot,
+        Data::U32(1) => BootType::Demand,
+        Data::U32(2) => BootType::Disabled,
+        _ => return None,
+    };
+    let role = match get_value(&key, "Role").await? {
+        Data::U32(0) => DriverRole::Service,
+        Data::U32(1) => DriverRole::Function,
+        Data::U32(2) => DriverRole::Filter,
+        _ => return None,
+    };
+    let mut hwids = Vec::new();
+    for (_, value) in get_values(&format!("{key}/Hwids")).unwrap_or_default() {
+        match value {
+            Data::Str(id) if !id.is_empty() => hwids.push(id),
+            _ => return None,
+        }
+    }
+    Some(Arc::new(DriverPackage {
+        name: service.to_string(), image_path, toml_path, start, role, hwids,
+    }))
+}
+
 pub async fn build_hw_index() -> Result<HwIndex, KernelError> {
     let mut idx = HwIndex::new();
-    let services_root = "SYSTEM/CurrentControlSet/Services";
+    let services_root = SERVICES_ROOT;
     let service_keys = list_keys(services_root).await?;
     for kpath in service_keys {
         let rel = kpath
@@ -124,36 +205,9 @@ pub async fn build_hw_index() -> Result<HwIndex, KernelError> {
         }
         let drv_name = rel.to_string();
 
-        let image = match get_value(&kpath, "ImagePath").await {
-            Some(Data::Str(s)) => Path::from_string(&s),
-            _ => continue,
+        let Some(pkg) = read_driver_package(&drv_name).await else {
+            continue;
         };
-        let toml_path = match get_value(&kpath, "TomlPath").await {
-            Some(Data::Str(s)) => s,
-            _ => continue,
-        };
-        let start = match get_value(&kpath, "Start").await {
-            Some(Data::U32(v)) => match v {
-                0 => BootType::Boot,
-                1 => BootType::Demand,
-                2 => BootType::Disabled,
-                _ => continue,
-            },
-            _ => continue,
-        };
-
-        let dt = match parse_driver_toml(&Path::from_string(&toml_path)).await {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        let pkg = Arc::new(DriverPackage {
-            name: drv_name.clone(),
-            image_path: image,
-            toml_path,
-            start,
-            role: dt.role,
-            hwids: dt.hwids,
-        });
 
         idx.by_driver.insert(drv_name, pkg.clone());
         for raw in &pkg.hwids {

@@ -8,7 +8,7 @@ use crate::memory::paging::stack::StackSize;
 use crate::platform::{
     current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
 };
-use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler};
 use crate::scheduling::state::SchedState;
 use crate::scheduling::task::Task;

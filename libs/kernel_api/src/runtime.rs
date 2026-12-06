@@ -1,23 +1,35 @@
-use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::future::Future;
-use core::pin::Pin;
-use core::task::{Context, Poll, Waker};
+use core::future::{Future, poll_fn};
+use core::task::Poll;
 use core::time::Duration;
 use crate::kernel_types::runtime::Stopwatch;
+pub use kernel_executor::blocking_task::BlockingJoin;
+use kernel_executor::blocking_task::PreparedBlocking;
 use kernel_sys::{
-    kernel_block_on_context, kernel_cycle_counter_frequency_hz, kernel_spawn_blocking_raw,
+    kernel_block_on_context, kernel_cycle_counter_frequency_hz, kernel_spawn_blocking_many_raw,
+    kernel_spawn_blocking_raw,
     kernel_spawn_detached_abi, kernel_spawn_joinable_abi, kernel_task_cancellation_guard, kernel_yield_now,
 };
 use kernel_types::arch::{Platform, PlatformInfo};
 use kernel_types::async_ffi::FutureExt;
 use kernel_types::runtime::{BlockOnContext, BlockOnThreadState, TaskCancellationGuard};
-use spin::Mutex;
 
 extern crate alloc;
 
 pub use kernel_sync::completion::TaskOutcome;
+pub async fn yield_once() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }).await
+}
+
 pub fn task_cancellation_guard() -> TaskCancellationGuard {
     unsafe { kernel_task_cancellation_guard() }
 }
@@ -79,80 +91,14 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     })
 }
 
-pub struct BlockingJoin<R> {
-    state: Arc<Mutex<BlockingState<R>>>,
-}
-
-struct BlockingState<R> {
-    result: Option<TaskOutcome<R>>,
-    finished: bool,
-    waker: Option<Waker>,
-}
-
-impl<R> Future for BlockingJoin<R> {
-    type Output = TaskOutcome<R>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut state = self.state.lock();
-        if let Some(result) = state.result.take() {
-            return Poll::Ready(result);
-        }
-        assert!(!state.finished, "blocking result already consumed");
-        match state.waker.as_mut() {
-            Some(waker) => waker.clone_from(cx.waker()),
-            None => state.waker = Some(cx.waker().clone()),
-        }
-        Poll::Pending
-    }
-}
-
-impl<R> Drop for BlockingJoin<R> {
-    fn drop(&mut self) {
-        let waker = self.state.lock().waker.take();
-        drop(waker);
-    }
-}
-
-extern "C" fn blocking_trampoline<F, R>(ctx: usize, run: bool)
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    let ptr = ctx as *mut (Arc<Mutex<BlockingState<R>>>, F);
-    let (state, function) = *unsafe { Box::from_raw(ptr) };
-    let result = if run {
-        TaskOutcome::Completed(function())
-    } else {
-        drop(function);
-        TaskOutcome::Cancelled
-    };
-    let waker = {
-        let mut state = state.lock();
-        state.result = Some(result);
-        state.finished = true;
-        state.waker.take()
-    };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
-}
-
 pub fn spawn_blocking<F, R>(func: F) -> BlockingJoin<R>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let state = Arc::new(Mutex::new(BlockingState {
-        result: None,
-        finished: false,
-        waker: None,
-    }));
-    let pair = Box::new((state.clone(), func));
-    let ctx = Box::into_raw(pair) as usize;
-    unsafe {
-        kernel_spawn_blocking_raw(blocking_trampoline::<F, R>, ctx);
-    }
-    BlockingJoin { state }
+    let (join, job) = PreparedBlocking::prepare(func);
+    unsafe { kernel_spawn_blocking_raw(job) };
+    join
 }
 
 pub fn spawn_blocking_many<F, R>(funcs: Vec<F>) -> Vec<BlockingJoin<R>>
@@ -163,13 +109,14 @@ where
     if funcs.is_empty() {
         return Vec::new();
     }
-
     let mut joins = Vec::with_capacity(funcs.len());
-
-    for f in funcs {
-        joins.push(spawn_blocking(f));
+    let mut jobs = Vec::with_capacity(funcs.len());
+    for func in funcs {
+        let (join, job) = PreparedBlocking::prepare(func);
+        joins.push(join);
+        jobs.push(job);
     }
-
+    unsafe { kernel_spawn_blocking_many_raw(jobs) };
     joins
 }
 

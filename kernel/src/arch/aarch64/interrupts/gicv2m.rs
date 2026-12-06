@@ -1,17 +1,17 @@
-use kernel_types::arch::PhysAddr;
-use spin::Mutex;
 use core::sync::atomic::{AtomicU16, Ordering};
+use kernel_types::arch::PhysAddr;
 use kernel_types::irq::{
-    MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
-    MsiBindingRequest, MsiMessage,
+    MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU, MsiBindingRequest,
+    MsiMessage,
 };
 use kernel_types::memory::PhysicalMappingCache;
+use spin::Mutex;
 
 use crate::memory::paging::mmio::map_physical_pages;
 use crate::platform::CpuPlatform;
 
 use super::controller::{SPI_END, SPI_START};
-use super::msi::MsiBinding;
+use super::msi::{MsiBinding, MsiRoute};
 use crate::arch::aarch64::platform::Aarch64Platform;
 
 const FRAME_SIZE: u64 = 0x1000;
@@ -49,7 +49,9 @@ impl GicV2m {
             PhysicalMappingCache::Uncached,
         )
         .ok()?;
-        let typer = unsafe { ((registers.address().as_u64() as usize + MSI_TYPER) as *const u32).read_volatile() };
+        let typer = unsafe {
+            ((registers.address().as_u64() as usize + MSI_TYPER) as *const u32).read_volatile()
+        };
         let spi_base = described_spi_base.unwrap_or((typer >> 16) & 0x3ff);
         let spi_count = described_spi_count.unwrap_or(typer & 0x3ff);
         let last = spi_base.checked_add(spi_count.checked_sub(1)?)?;
@@ -115,12 +117,16 @@ impl GicV2m {
             .map(|binding| binding.intid)
     }
 
-    pub(super) fn vector_for_spi(&self, intid: u32) -> Option<u32> {
-        let index = intid.checked_sub(self.spi_base)? as usize;
+    pub(super) fn vector_for_spi(&self, intid: u32) -> MsiRoute {
+        let Some(index) = intid.checked_sub(self.spi_base).map(|index| index as usize) else {
+            return MsiRoute::OutsideRange;
+        };
         if index >= self.spi_count as usize {
-            return None;
+            return MsiRoute::OutsideRange;
         }
-        let vector = self.dispatch[index].load(Ordering::Acquire);
-        Some(if vector == u16::MAX { u32::MAX } else { u32::from(vector) })
+        match u8::try_from(self.dispatch[index].load(Ordering::Acquire)) {
+            Ok(vector) => MsiRoute::Vector(vector),
+            Err(_) => MsiRoute::Unbound,
+        }
     }
 }

@@ -45,11 +45,11 @@ impl AddressSpacePlatform for X86Platform {
         let kernel_pml4_address = info
             .physical_memory_offset
             .checked_add(Self::kernel_root().as_u64())
-            .ok_or(PageMapError::TranslationFailed())?;
+            .ok_or(PageMapError::TranslationFailed)?;
 
         let root_phys = allocator
             .allocate_page_table_frame()
-            .ok_or(PageMapError::NoMemory())?;
+            .ok_or(PageMapError::NoMemory)?;
 
         let root_virt = match map_physical_pages(
             root_phys,
@@ -78,7 +78,7 @@ impl AddressSpacePlatform for X86Platform {
         allocator: &mut A,
     ) -> Result<(), PageMapError> {
         if root == Self::current_root() || root == Self::kernel_root() {
-            return Err(PageMapError::TranslationFailed());
+            return Err(PageMapError::TranslationFailed);
         }
         allocator.free_page_table_frame(root.physical_address());
         Ok(())

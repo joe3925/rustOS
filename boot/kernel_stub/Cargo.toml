@@ -27,6 +27,6 @@ bootloader-api = { git = "https://github.com/joe3925/aarch64-bootloader.git", re
 aarch64-vmsa = { git = "https://github.com/joe3925/aarch64-vmsa.git" }
 
 [build-dependencies]
+rustos_build_support = { path = "../../tooling/build_support" }
 kernel_abi = { path = "../../libs/kernel_abi" }
-serde = { version = "1", features = ["derive"] }
 toml = "0.9"

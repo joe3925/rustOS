@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use crate::sync::Arc;
 use alloc::vec::Vec;
 use core::hint;
 use crate::channels::mpmc::{RecvError, TryRecvError};
@@ -73,12 +73,11 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         assert!(initial_capacity > 0);
         assert!(chunk_capacity > 0);
         assert!(chunk_capacity <= isize::MAX as usize);
-        let mut chunks = Vec::new();
-        let mut remaining = initial_capacity;
-        while remaining != 0 {
-            let size = remaining.min(chunk_capacity);
-            chunks.push(Arc::new(PortChunk::try_new(size).expect("port allocation failed")));
-            remaining -= size;
+        let count = initial_capacity.div_ceil(chunk_capacity);
+        let initial_capacity = count.checked_mul(chunk_capacity).expect("port capacity overflow");
+        let mut chunks = Vec::with_capacity(count);
+        for _ in 0..count {
+            chunks.push(Arc::new(PortChunk::try_new(chunk_capacity).expect("port allocation failed")));
         }
         Arc::new(Self {
             chunks: RwLock::new(chunks),
@@ -122,6 +121,9 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         }
         let mut chunks = self.chunks.write();
         let current = self.capacity.load(Ordering::Acquire);
+        let count = additional_capacity.div_ceil(self.chunk_capacity);
+        let additional_capacity = count.checked_mul(self.chunk_capacity)
+            .ok_or(PortResizeError::CapacityOverflow)?;
         let new_capacity = current
             .checked_add(additional_capacity)
             .ok_or(PortResizeError::CapacityOverflow)?;
@@ -133,7 +135,10 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         while remaining != 0 {
             let size = remaining.min(self.chunk_capacity);
             let chunk = PortChunk::try_new(size).and_then(|chunk| {
-                Arc::try_new(chunk).map_err(|_| PortResizeError::AllocationFailed)
+                #[cfg(not(any(loom, feature = "loom")))]
+                { Arc::try_new(chunk).map_err(|_| PortResizeError::AllocationFailed) }
+                #[cfg(any(loom, feature = "loom"))]
+                { Ok(Arc::new(chunk)) }
             });
             match chunk {
                 Ok(chunk) => chunks.push(chunk),
@@ -148,8 +153,6 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         Ok(new_capacity)
     }
 
-    /// Shrinks to `target_capacity` only when whole idle chunks reach that
-    /// target exactly. Failure leaves the port unchanged.
     #[cfg_attr(irq_check, irq::forbidden)]
     pub fn try_shrink_to(&self, target_capacity: usize) -> Result<usize, PortResizeError> {
         let mut chunks = self.chunks.write();
@@ -161,69 +164,22 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
             return Ok(current);
         }
 
-        let required = current - target_capacity;
-        if let Some(index) = chunks.iter().position(|chunk| chunk.capacity == required && chunk.is_idle()) {
-            chunks.remove(index);
-            self.capacity.store(target_capacity, Ordering::Release);
-            return Ok(target_capacity);
-        }
-        let mut idle = Vec::new();
-        idle.try_reserve_exact(chunks.len())
-            .map_err(|_| PortResizeError::AllocationFailed)?;
-        for (index, chunk) in chunks.iter().enumerate() {
-            if chunk.is_idle() {
-                idle.push((index, chunk.capacity));
-            }
-        }
-        let (idle_capacity, scale) = idle
-            .iter()
-            .fold((0, 0), |(total, mut divisor), &(_, mut size)| {
-                let total = total + size;
-                while size != 0 {
-                    (divisor, size) = (size, divisor % size);
-                }
-                (total, divisor)
-            });
-        if idle_capacity < required {
+        let target_count = target_capacity.div_ceil(self.chunk_capacity);
+        let target_capacity = target_count.checked_mul(self.chunk_capacity)
+            .ok_or(PortResizeError::CapacityOverflow)?;
+        let required = chunks.len() - target_count;
+        if chunks.iter().filter(|chunk| chunk.is_idle()).take(required).count() < required {
             return Err(PortResizeError::InUse);
         }
-        if required % scale != 0 {
-            return Err(PortResizeError::InvalidTarget);
-        }
-
-        let required = required / scale;
-        let mut predecessors = Vec::new();
-        predecessors
-            .try_reserve_exact(required + 1)
-            .map_err(|_| PortResizeError::AllocationFailed)?;
-        predecessors.resize(required + 1, usize::MAX);
-        predecessors[0] = chunks.len();
-        for &(index, capacity) in &idle {
-            let size = capacity / scale;
-            if size > required {
-                continue;
-            }
-            for sum in (size..=required).rev() {
-                if predecessors[sum] == usize::MAX
-                    && predecessors[sum - size] != usize::MAX
-                {
-                    predecessors[sum] = index;
-                }
-            }
-            if predecessors[required] != usize::MAX {
-                break;
-            }
-        }
-        if predecessors[required] == usize::MAX {
-            return Err(PortResizeError::InvalidTarget);
-        }
-
         let mut remaining = required;
-        while remaining != 0 {
-            let index = predecessors[remaining];
-            remaining -= chunks[index].capacity / scale;
-            chunks.remove(index);
-        }
+        chunks.retain(|chunk| {
+            if remaining != 0 && chunk.is_idle() {
+                remaining -= 1;
+                false
+            } else {
+                true
+            }
+        });
         self.capacity.store(target_capacity, Ordering::Release);
         Ok(target_capacity)
     }

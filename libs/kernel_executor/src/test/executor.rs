@@ -8,7 +8,7 @@ use core::pin::Pin;
 use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use crate::runtime::runtime::{JoinAll, block_on, spawn};
+use crate::runtime::operations::{JoinAll, block_on, spawn};
 use crate::test_support::{BASELINE_FUTURE_ALIGN, LARGE_FUTURE_THRESHOLD};
 use crate::test_support::{
     TestExecutorPlatform, global_runtime_lock, init_threaded_runtime, test_shard_count, wait_until,

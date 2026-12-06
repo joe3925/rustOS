@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import codecs
 import os
 import shlex
@@ -34,48 +35,21 @@ def _write_codelldb_console(debugger, text: str) -> None:
         return
 
 
+@dataclass
 class _Section:
-    __slots__ = (
-        "name",
-        "addr",
-        "size",
-    )
-
-    def __init__(
-        self,
-        name: str,
-        addr: int,
-        size: int,
-    ) -> None:
-        self.name = name
-        self.addr = addr
-        self.size = size
+    name: str
+    addr: int
+    size: int
 
 
+@dataclass
 class _PendingModule:
-    __slots__ = (
-        "id",
-        "name",
-        "path",
-        "preferred",
-        "loaded",
-        "sections",
-    )
-
-    def __init__(
-        self,
-        module_id: int,
-        name: str,
-        path: str,
-        preferred: int,
-        loaded: int,
-    ) -> None:
-        self.id = module_id
-        self.name = name
-        self.path = path
-        self.preferred = preferred
-        self.loaded = loaded
-        self.sections: List[_Section] = []
+    id: int
+    name: str
+    path: str
+    preferred: int
+    loaded: int
+    sections: List[_Section] = field(default_factory=list)
 
 
 class _MetaProtocol:

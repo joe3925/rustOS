@@ -1,10 +1,10 @@
+use crate::arch::VirtAddr;
+use crate::fs::Path;
+use crate::sparse_range_radix::{SparseRangeRadix, SparseRangeRadixError};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::forget;
-use crate::arch::VirtAddr;
-use crate::fs::Path;
-use crate::sparse_range_radix::{SparseRangeRadix, SparseRangeRadixError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeAllocationError {
@@ -32,6 +32,39 @@ impl Iterator for RangeAllocationIter<'_> {
 }
 
 #[derive(Debug)]
+pub struct RangeGeometry {
+    start: u64,
+    end: u64,
+    granularity: u64,
+}
+
+impl RangeGeometry {
+    pub const fn new<const START: u64, const END: u64, const GRANULARITY: u64>() -> Self {
+        struct Checked<const START: u64, const END: u64, const GRANULARITY: u64>;
+        impl<const START: u64, const END: u64, const GRANULARITY: u64> Checked<START, END, GRANULARITY> {
+            const VALUE: RangeGeometry = {
+                assert!(
+                    GRANULARITY.is_power_of_two(),
+                    "range granularity must be a power of two"
+                );
+                assert!(END > START, "range bounds must be ordered");
+                assert!(START % GRANULARITY == 0, "range start must be aligned");
+                assert!(
+                    (END - START) / GRANULARITY != 0,
+                    "range must contain a complete unit"
+                );
+                RangeGeometry {
+                    start: START,
+                    end: END,
+                    granularity: GRANULARITY,
+                }
+            };
+        }
+        Checked::<START, END, GRANULARITY>::VALUE
+    }
+}
+
+#[derive(Debug)]
 pub struct RangeManager {
     ranges: SparseRangeRadix,
     start: u64,
@@ -40,10 +73,13 @@ pub struct RangeManager {
 }
 
 impl RangeManager {
-    pub fn new(start: u64, end: u64, granularity: u64) -> Self {
-        assert!(granularity.is_power_of_two() && end > start, "invalid virtual range geometry");
+    pub fn new(geometry: RangeGeometry) -> Self {
+        let RangeGeometry {
+            start,
+            end,
+            granularity,
+        } = geometry;
         let units = (end - start) / granularity;
-        assert!(units != 0, "virtual range is smaller than its granularity");
         Self {
             ranges: SparseRangeRadix::try_new(units).expect("failed to create sparse range radix"),
             start,
@@ -220,14 +256,22 @@ impl RangeReservation {
     }
     /// # Saftey:
     /// Using this method is safe iff the callers knows that there is no other KernelMapping that overlaps and knows that the created mapping repersents a valid mapping.
-    pub unsafe fn into_allocated_mapping(self, offset: u64, size: u64) -> Result<KernelMapping, Self> {
+    pub unsafe fn into_allocated_mapping(
+        self,
+        offset: u64,
+        size: u64,
+    ) -> Result<KernelMapping, Self> {
         KernelMapping::new(self, offset, size, true)
     }
 
     /// # Saftey:
     /// Using this method is safe iff the caller knows that there is no other KernelMapping that overlaps and knows that the created mapping repersents a valid mapping.
     /// The caller of this method must also own the physical frames backing the mapping.
-    pub unsafe fn into_borrowed_mapping(self, offset: u64, size: u64) -> Result<KernelMapping, Self> {
+    pub unsafe fn into_borrowed_mapping(
+        self,
+        offset: u64,
+        size: u64,
+    ) -> Result<KernelMapping, Self> {
         KernelMapping::new(self, offset, size, false)
     }
 }
@@ -311,7 +355,10 @@ impl KernelMapping {
     }
 
     pub fn into_reservation(self) -> RangeReservation {
-        let Self { mapped, reservation } = self;
+        let Self {
+            mapped,
+            reservation,
+        } = self;
         drop(mapped);
         reservation
     }

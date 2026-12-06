@@ -3,12 +3,13 @@
 #![no_main]
 
 use alloc::alloc::{GlobalAlloc, Layout};
-use core::{fmt, slice};
+use alloc::collections::BTreeMap;
 use core::cmp::max;
 use core::fmt::{Arguments, Write};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of_mut, copy_nonoverlapping, null_mut, write_bytes};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{fmt, slice};
 use goblin::pe::PE;
 use goblin::pe::data_directories::DataDirectory;
 use goblin::pe::optional_header::MAGIC_64;
@@ -48,34 +49,36 @@ static mut HEAP: Heap = Heap([0; STUB_HEAP_SIZE]);
 static NEXT_HEAP_OFFSET: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for BumpAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 { unsafe {
-        let heap_start = addr_of_mut!(HEAP.0).cast::<u8>() as usize;
-        let align_mask = layout.align().saturating_sub(1);
-        let size = layout.size();
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe {
+            let heap_start = addr_of_mut!(HEAP.0).cast::<u8>() as usize;
+            let align_mask = layout.align().saturating_sub(1);
+            let size = layout.size();
 
-        let mut current = NEXT_HEAP_OFFSET.load(Ordering::Relaxed);
-        loop {
-            let aligned = (heap_start + current + align_mask) & !align_mask;
-            let next = aligned
-                .checked_add(size)
-                .and_then(|end| end.checked_sub(heap_start));
-            let Some(next) = next else {
-                return null_mut();
-            };
-            if next > STUB_HEAP_SIZE {
-                return null_mut();
-            }
-            match NEXT_HEAP_OFFSET.compare_exchange(
-                current,
-                next,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return aligned as *mut u8,
-                Err(actual) => current = actual,
+            let mut current = NEXT_HEAP_OFFSET.load(Ordering::Relaxed);
+            loop {
+                let aligned = (heap_start + current + align_mask) & !align_mask;
+                let next = aligned
+                    .checked_add(size)
+                    .and_then(|end| end.checked_sub(heap_start));
+                let Some(next) = next else {
+                    return null_mut();
+                };
+                if next > STUB_HEAP_SIZE {
+                    return null_mut();
+                }
+                match NEXT_HEAP_OFFSET.compare_exchange(
+                    current,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return aligned as *mut u8,
+                    Err(actual) => current = actual,
+                }
             }
         }
-    }}
+    }
 
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
 }
@@ -101,7 +104,7 @@ static mut ABI_KERNEL_EXPORT_SYMBOLS: [KernelSymbol; MAX_KERNEL_EXPORT_SYMBOLS] 
     [KernelSymbol::empty(); MAX_KERNEL_EXPORT_SYMBOLS];
 static mut ABI_KERNEL_SYMBOL_STRING_BYTES: [u8; MAX_KERNEL_SYMBOL_STRING_BYTES] =
     [0; MAX_KERNEL_SYMBOL_STRING_BYTES];
-static mut ABI_KERNEL_SYMBOL_STRING_LEN: usize = 0;
+static ABI_STORAGE_TAKEN: AtomicBool = AtomicBool::new(false);
 static mut ABI_BOOT_INFO: ActiveBootInfo = ActiveBootInfo::empty();
 static mut ALLOCATED_RANGES: [PhysRange; MAX_ALLOCATED_RANGES] =
     [PhysRange::empty(); MAX_ALLOCATED_RANGES];
@@ -116,12 +119,14 @@ pub fn start(boot_info: &'static mut <ActivePlatform as BootloaderPlatform>::Boo
     let mut mapper =
         ActivePlatform::init_mapper(boot_info).unwrap_or_else(|err| fatal::<ActivePlatform>(err));
 
-    let pe = PE::parse(KERNEL_PE)
-        .unwrap_or_else(|_| fatal::<ActivePlatform>("kernel_stub: embedded kernel is not a PE image"));
-    let (loaded, tls_directory) = load_kernel_pe::<ActivePlatform>(&pe, &mut mapper, &mut frame_allocator)
+    let pe = PE::parse(KERNEL_PE).unwrap_or_else(|_| {
+        fatal::<ActivePlatform>("kernel_stub: embedded kernel is not a PE image")
+    });
+    let (loaded, tls_directory) =
+        load_kernel_pe::<ActivePlatform>(&pe, &mut mapper, &mut frame_allocator)
+            .unwrap_or_else(|err| fatal::<ActivePlatform>(err));
+    let handoff = build_handoff(boot_info, loaded, &pe, tls_directory)
         .unwrap_or_else(|err| fatal::<ActivePlatform>(err));
-    let handoff =
-        build_handoff(boot_info, loaded, &pe, tls_directory).unwrap_or_else(|err| fatal::<ActivePlatform>(err));
 
     serial_println("kernel_stub: jumping to PE kernel");
 
@@ -166,7 +171,14 @@ where
         .checked_add(pe.entry as u64)
         .ok_or("kernel_stub: PE entry address overflow")?;
 
-    Ok((LoadedKernel { image_base, image_size, entry }, tls_directory))
+    Ok((
+        LoadedKernel {
+            image_base,
+            image_size,
+            entry,
+        },
+        tls_directory,
+    ))
 }
 
 fn validate_kernel_pe<P>(pe: &PE<'_>) -> Result<(), &'static str>
@@ -314,43 +326,48 @@ fn build_handoff(
     pe: &PE<'_>,
     tls_directory: Optional<PeTlsDirectory64>,
 ) -> Result<&'static mut ActiveBootInfo, &'static str> {
-    let memory_region_count = translate_memory_regions::<ActivePlatform>(boot_info)?;
-    let section_count = translate_kernel_sections(loaded.image_base, &pe.sections)?;
+    if ABI_STORAGE_TAKEN.swap(true, Ordering::AcqRel) {
+        return Err("kernel_stub: boot handoff storage was already taken");
+    }
+    let (memory, sections, imports, exports, strings, output) = unsafe {
+        (
+            &mut *addr_of_mut!(ABI_MEMORY_REGIONS),
+            &mut *addr_of_mut!(ABI_KERNEL_SECTIONS),
+            &mut *addr_of_mut!(ABI_KERNEL_IMPORT_SYMBOLS),
+            &mut *addr_of_mut!(ABI_KERNEL_EXPORT_SYMBOLS),
+            &mut *addr_of_mut!(ABI_KERNEL_SYMBOL_STRING_BYTES),
+            &mut *addr_of_mut!(ABI_BOOT_INFO),
+        )
+    };
+    let memory_region_count = translate_memory_regions::<ActivePlatform>(boot_info, memory)?;
+    let section_count = translate_kernel_sections(loaded.image_base, &pe.sections, sections)?;
     let kernel_text = translate_kernel_text_section(loaded.image_base, &pe.sections);
-    let (kernel_import_count, kernel_export_count) = translate_kernel_symbols(pe)?;
+    let (kernel_import_count, kernel_export_count) =
+        translate_kernel_symbols(pe, imports, exports, strings)?;
 
     unsafe {
         let parts = BootInfoParts {
-            memory_regions: MemoryRegions::from_raw_parts(
-                addr_of_mut!(ABI_MEMORY_REGIONS).cast::<MemoryRegion>(),
-                memory_region_count,
-            ),
-            kernel_imports: KernelSymbols::from_raw_parts(
-                addr_of_mut!(ABI_KERNEL_IMPORT_SYMBOLS).cast::<KernelSymbol>(),
-                kernel_import_count,
-            ),
-            kernel_exports: KernelSymbols::from_raw_parts(
-                addr_of_mut!(ABI_KERNEL_EXPORT_SYMBOLS).cast::<KernelSymbol>(),
-                kernel_export_count,
-            ),
+            memory_regions: MemoryRegions::from_raw_parts(memory.as_mut_ptr(), memory_region_count),
+            kernel_imports: KernelSymbols::from_raw_parts(imports.as_ptr(), kernel_import_count),
+            kernel_exports: KernelSymbols::from_raw_parts(exports.as_ptr(), kernel_export_count),
             kernel_text,
-            kernel_sections: KernelSections::from_raw_parts(
-                addr_of_mut!(ABI_KERNEL_SECTIONS).cast::<KernelSection>(),
-                section_count,
-            ),
+            kernel_sections: KernelSections::from_raw_parts(sections.as_ptr(), section_count),
             boot_packages: BootPackages::from_static(EMBEDDED_BOOT_PACKAGES),
             loaded_kernel: loaded,
             tls_directory,
         };
 
         let boot_info = ActivePlatform::finalize_boot_info(boot_info, parts)?;
-        ABI_BOOT_INFO = boot_info;
+        *output = boot_info;
 
-        Ok(&mut *addr_of_mut!(ABI_BOOT_INFO))
+        Ok(output)
     }
 }
 
-fn translate_memory_regions<P>(boot_info: &P::BootloaderInfo) -> Result<usize, &'static str>
+fn translate_memory_regions<P>(
+    boot_info: &P::BootloaderInfo,
+    memory: &mut [MemoryRegion],
+) -> Result<usize, &'static str>
 where
     P: BootloaderPlatform,
 {
@@ -365,16 +382,18 @@ where
         let kind = region.kind;
 
         P::for_each_reserved_memory_range(|reserved| {
-            cursor = translate_reserved_range(&mut out_len, region, cursor, kind, reserved)?;
+            cursor =
+                translate_reserved_range(memory, &mut out_len, region, cursor, kind, reserved)?;
             Ok(())
         })?;
 
         for reserved in allocated_ranges() {
-            cursor = translate_reserved_range(&mut out_len, region, cursor, kind, *reserved)?;
+            cursor =
+                translate_reserved_range(memory, &mut out_len, region, cursor, kind, *reserved)?;
         }
 
         if cursor < region.end {
-            push_translated_region(&mut out_len, cursor, region.end, kind)?;
+            push_translated_region(memory, &mut out_len, cursor, region.end, kind)?;
         }
 
         Ok(())
@@ -383,6 +402,7 @@ where
 }
 
 fn translate_reserved_range(
+    memory: &mut [MemoryRegion],
     out_len: &mut usize,
     region: BootloaderMemoryRegion,
     cursor: u64,
@@ -396,13 +416,14 @@ fn translate_reserved_range(
     }
 
     if cursor < start {
-        push_translated_region(out_len, cursor, start, kind)?;
+        push_translated_region(memory, out_len, cursor, start, kind)?;
     }
-    push_translated_region(out_len, start, end, MemoryRegionKind::Bootloader)?;
+    push_translated_region(memory, out_len, start, end, MemoryRegionKind::Bootloader)?;
     Ok(end)
 }
 
 fn push_translated_region(
+    memory: &mut [MemoryRegion],
     out_len: &mut usize,
     start: u64,
     end: u64,
@@ -412,41 +433,40 @@ fn push_translated_region(
         return Ok(());
     }
 
-    unsafe {
-        if *out_len > 0 {
-            let prev = &mut ABI_MEMORY_REGIONS[*out_len - 1];
-            if prev.end == start && prev.kind == kind {
-                prev.end = end;
-                return Ok(());
-            }
+    if *out_len > 0 {
+        let prev = &mut memory[*out_len - 1];
+        if prev.end == start && prev.kind == kind {
+            prev.end = end;
+            return Ok(());
         }
-
-        if *out_len >= MAX_BOOT_MEMORY_REGIONS {
-            return Err("kernel_stub: translated memory map is too large");
-        }
-        ABI_MEMORY_REGIONS[*out_len] = MemoryRegion { start, end, kind };
-        *out_len += 1;
     }
+    let slot = memory
+        .get_mut(*out_len)
+        .ok_or("kernel_stub: translated memory map is too large")?;
+    *slot = MemoryRegion { start, end, kind };
+    *out_len += 1;
 
     Ok(())
 }
 
-fn translate_kernel_sections(image_base: u64, sections: &[SectionTable]) -> Result<usize, &'static str> {
+fn translate_kernel_sections(
+    image_base: u64,
+    sections: &[SectionTable],
+    output: &mut [KernelSection],
+) -> Result<usize, &'static str> {
     for (idx, section) in sections.iter().enumerate() {
-        if idx >= MAX_KERNEL_SECTIONS {
-            return Err("kernel_stub: too many PE sections for handoff");
-        }
-        unsafe {
-            ABI_KERNEL_SECTIONS[idx] = KernelSection {
-                name: section.name,
-                virtual_address: section.virtual_address,
-                virtual_size: section.virtual_size,
-                raw_offset: section.pointer_to_raw_data,
-                raw_size: section.size_of_raw_data,
-                characteristics: section.characteristics,
-                loaded_address: image_base + section.virtual_address as u64,
-            };
-        }
+        let slot = output
+            .get_mut(idx)
+            .ok_or("kernel_stub: too many PE sections for handoff")?;
+        *slot = KernelSection {
+            name: section.name,
+            virtual_address: section.virtual_address,
+            virtual_size: section.virtual_size,
+            raw_offset: section.pointer_to_raw_data,
+            raw_size: section.size_of_raw_data,
+            characteristics: section.characteristics,
+            loaded_address: image_base + section.virtual_address as u64,
+        };
     }
 
     Ok(sections.len())
@@ -467,70 +487,56 @@ fn translate_kernel_text_section(
     Optional::None
 }
 
-fn translate_kernel_symbols(pe: &PE<'_>) -> Result<(usize, usize), &'static str> {
-
-    unsafe {
-        ABI_KERNEL_SYMBOL_STRING_LEN = 0;
+fn translate_kernel_symbols(
+    pe: &PE<'_>,
+    imports: &mut [KernelSymbol],
+    exports: &mut [KernelSymbol],
+    strings: &mut [u8],
+) -> Result<(usize, usize), &'static str> {
+    let mut string_len = 0;
+    let mut modules = BTreeMap::new();
+    for (index, import) in pe.imports.iter().enumerate() {
+        let slot = imports
+            .get_mut(index)
+            .ok_or("kernel_stub: kernel PE has too many imported symbols")?;
+        let module = if let Some(module) = modules.get(import.dll) {
+            *module
+        } else {
+            let module = store_kernel_symbol_string(strings, &mut string_len, import.dll)?;
+            modules.insert(import.dll, module);
+            module
+        };
+        let name = store_kernel_symbol_string(strings, &mut string_len, import.name.as_ref())?;
+        *slot = KernelSymbol { name, module };
     }
-
-    let mut import_count = 0usize;
-    for import in &pe.imports {
-        if import_count >= MAX_KERNEL_IMPORT_SYMBOLS {
-            return Err("kernel_stub: kernel PE has too many imported symbols");
-        }
-
-        let name = store_kernel_symbol_string(import.name.as_ref())?;
-        let module = store_kernel_symbol_string(import.dll)?;
-        unsafe {
-            ABI_KERNEL_IMPORT_SYMBOLS[import_count] = KernelSymbol { name, module };
-        }
-        import_count += 1;
+    let module = store_kernel_symbol_string(strings, &mut string_len, pe.name.unwrap_or("kernel"))?;
+    for (index, export) in pe.exports.iter().enumerate() {
+        let slot = exports
+            .get_mut(index)
+            .ok_or("kernel_stub: kernel PE has too many exported symbols")?;
+        let name = store_kernel_symbol_string(strings, &mut string_len, export.name.unwrap_or(""))?;
+        *slot = KernelSymbol { name, module };
     }
-
-    let export_module = store_kernel_symbol_string(pe.name.unwrap_or("kernel"))?;
-    let mut export_count = 0usize;
-    for export in &pe.exports {
-        if export_count >= MAX_KERNEL_EXPORT_SYMBOLS {
-            return Err("kernel_stub: kernel PE has too many exported symbols");
-        }
-
-        let name = store_kernel_symbol_string(export.name.unwrap_or(""))?;
-        let module = export_module;
-        unsafe {
-            ABI_KERNEL_EXPORT_SYMBOLS[export_count] = KernelSymbol { name, module };
-        }
-        export_count += 1;
-    }
-
-    Ok((import_count, export_count))
+    Ok((pe.imports.len(), pe.exports.len()))
 }
 
-fn store_kernel_symbol_string(value: &str) -> Result<KernelSymbolString, &'static str> {
+fn store_kernel_symbol_string(
+    storage: &mut [u8],
+    used: &mut usize,
+    value: &str,
+) -> Result<KernelSymbolString, &'static str> {
     if value.is_empty() {
         return Ok(KernelSymbolString::empty());
     }
-
-    let bytes = value.as_bytes();
-    unsafe {
-        let start = ABI_KERNEL_SYMBOL_STRING_LEN;
-        let end = start
-            .checked_add(bytes.len())
-            .ok_or("kernel_stub: kernel symbol string storage overflow")?;
-        if end > MAX_KERNEL_SYMBOL_STRING_BYTES {
-            return Err("kernel_stub: kernel symbol strings exceed handoff storage");
-        }
-
-        let dst = addr_of_mut!(ABI_KERNEL_SYMBOL_STRING_BYTES)
-            .cast::<u8>()
-            .add(start);
-        copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        ABI_KERNEL_SYMBOL_STRING_LEN = end;
-
-        Ok(KernelSymbolString::from_raw_parts(
-            dst.cast_const(),
-            bytes.len(),
-        ))
-    }
+    let end = used
+        .checked_add(value.len())
+        .ok_or("kernel_stub: kernel symbol string storage overflow")?;
+    let destination = storage
+        .get_mut(*used..end)
+        .ok_or("kernel_stub: kernel symbol strings exceed handoff storage")?;
+    destination.copy_from_slice(value.as_bytes());
+    *used = end;
+    Ok(unsafe { KernelSymbolString::from_raw_parts(destination.as_ptr(), destination.len()) })
 }
 
 pub(crate) fn record_allocated_frame_range(phys: u64, size: u64) -> Result<(), &'static str> {

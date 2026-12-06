@@ -169,7 +169,7 @@ impl Backtrace {
                         if current_address >= start && current_address < end {
                             return Ok(<ActivePlatform as UnwindPlatform>::unwind_next(
                                 &mut context,
-                                PeUnwindModule::from_module(&module),
+                                unsafe { PeUnwindModule::from_loaded_module(&module) },
                                 bounds,
                             ));
                         }

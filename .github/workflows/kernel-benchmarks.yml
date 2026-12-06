@@ -93,112 +93,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BENCH_BRANCH: ${{ github.head_ref || github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          baseline_cache="$(mktemp -d "$RUNNER_TEMP/rustos-baselines-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.XXXXXX")"
-          trap 'rm -rf -- "$baseline_cache"' EXIT
-          mkdir -p "$baseline_cache" target/bench
-
-          list_runs() {
-            local branch="$1"
-            local status="$2"
-            local encoded_branch
-            encoded_branch="$(jq -rn --arg value "$branch" '$value | @uri')"
-            local query="repos/${GITHUB_REPOSITORY}/actions/workflows/kernel-benchmarks.yml/runs?branch=${encoded_branch}&status=${status}&per_page=50"
-            gh api --paginate "$query"
-          }
-
-          echo "trusted_available=false" >> "$GITHUB_OUTPUT"
-          trusted_candidates="$baseline_cache/trusted-candidates.txt"
-          for baseline_branch in "$BENCH_BRANCH" "$DEFAULT_BRANCH"; do
-            best_acceptance=0
-            best_dir=""
-            list_runs "$baseline_branch" completed |
-              jq -r '.workflow_runs[].id' > "$trusted_candidates"
-            while read -r run_id; do
-              [[ "$run_id" == "$GITHUB_RUN_ID" ]] && continue
-              run_dir="$baseline_cache/trusted-${run_id}"
-              mkdir -p "$run_dir"
-              if ! gh run download "$run_id" \
-                --name kernel-benchmark-anchor \
-                --dir "$run_dir"; then
-                rm -rf -- "$run_dir"
-                continue
-              fi
-
-              manifest="$run_dir/manifest.json"
-              result="$run_dir/results.json"
-              boot_image="$run_dir/boot.img"
-              if [[ -f "$manifest" && -f "$result" && -f "$boot_image" ]] &&
-                [[ "$(jq -r '.environment_version // empty' "$manifest")" == "$BENCH_ENV_VERSION" ]] &&
-                [[ "$(jq -r --arg default_branch "$DEFAULT_BRANCH" '.branch // $default_branch' "$manifest")" == "$baseline_branch" ]] &&
-                jq -e '.schema == "rustos.bench-run.v1" and (.runs | length > 0) and all(.runs[]; .complete and .status == "passed")' "$result" >/dev/null; then
-                baseline_commit="$(jq -r '.commit // empty' "$manifest")"
-                if [[ -z "$baseline_commit" ]] || ! git merge-base --is-ancestor "$baseline_commit" "$GITHUB_SHA"; then
-                  rm -rf -- "$run_dir"
-                  continue
-                fi
-                acceptance="$(jq -r '.accepted_by_run' "$manifest")"
-                if [[ "$acceptance" =~ ^[0-9]+$ ]] && (( acceptance > best_acceptance )); then
-                  if [[ -n "$best_dir" ]]; then
-                    rm -rf -- "$best_dir"
-                  fi
-                  best_acceptance="$acceptance"
-                  best_dir="$run_dir"
-                fi
-              fi
-              if [[ "$run_dir" != "$best_dir" ]]; then
-                rm -rf -- "$run_dir"
-              fi
-            done < "$trusted_candidates"
-            if [[ -n "$best_dir" ]]; then
-              mkdir -p target/bench/anchor target/bench/trusted
-              cp -r "$best_dir/." target/bench/anchor/
-              cp "$best_dir/boot.img" target/bench/trusted/boot.img
-              echo "trusted_available=true" >> "$GITHUB_OUTPUT"
-              echo "trusted_run_id=$(jq -r '.run_id' "$best_dir/manifest.json")" >> "$GITHUB_OUTPUT"
-              echo "trusted_commit=$(jq -r '.commit' "$best_dir/manifest.json")" >> "$GITHUB_OUTPUT"
-              break
-            fi
-            [[ "$BENCH_BRANCH" == "$DEFAULT_BRANCH" ]] && break
-          done
-
-          if [[ ! -f target/bench/anchor/manifest.json && "$BENCH_BRANCH" != "$DEFAULT_BRANCH" ]]; then
-            list_runs "$DEFAULT_BRANCH" success |
-              jq -r '.workflow_runs[] | [.id, .head_sha] | @tsv' > "$trusted_candidates"
-            while IFS=$'\t' read -r run_id commit; do
-              [[ "$run_id" == "$GITHUB_RUN_ID" ]] && continue
-              git merge-base --is-ancestor "$commit" "$GITHUB_SHA" || continue
-              run_dir="$baseline_cache/main-${run_id}"
-              bash .github/scripts/restore-benchmark-source.sh "$commit" "$run_dir"
-              if [[ -f "$run_dir/boot.img" ]]; then
-                mkdir -p target/bench/trusted
-                cp -r "$run_dir/." target/bench/trusted/
-                echo "trusted_available=true" >> "$GITHUB_OUTPUT"
-                echo "trusted_run_id=$run_id" >> "$GITHUB_OUTPUT"
-                echo "trusted_commit=$commit" >> "$GITHUB_OUTPUT"
-                break
-              fi
-            done < "$trusted_candidates"
-          fi
-
-          echo "previous_available=false" >> "$GITHUB_OUTPUT"
-          previous_candidates="$baseline_cache/previous-candidates.txt"
-          list_runs "$BENCH_BRANCH" completed |
-            jq -r '.workflow_runs[] | [.id, .head_sha] | @tsv' > "$previous_candidates"
-          while IFS=$'\t' read -r run_id commit; do
-            [[ "$run_id" == "$GITHUB_RUN_ID" || "$commit" == "$GITHUB_SHA" ]] && continue
-            git merge-base --is-ancestor "$commit" "$GITHUB_SHA" || continue
-            run_dir="$baseline_cache/previous-${run_id}"
-            bash .github/scripts/restore-benchmark-source.sh "$commit" "$run_dir"
-            if [[ -f "$run_dir/boot.img" ]]; then
-              mkdir -p target/bench/previous
-              cp -r "$run_dir/." target/bench/previous/
-              echo "previous_available=true" >> "$GITHUB_OUTPUT"
-              echo "previous_run_id=$run_id" >> "$GITHUB_OUTPUT"
-              echo "previous_commit=$commit" >> "$GITHUB_OUTPUT"
-              break
-            fi
-          done < "$previous_candidates"
+        run: bash .github/scripts/select-benchmark-baselines.sh
 
       - name: Restore earlier default branch source when no baseline run is available
         id: main-baseline
@@ -226,34 +121,17 @@ jobs:
           RUSTOS_DISK: ${{ runner.temp }}/rustos-ci-seed.img
           RUSTOS_DISK_FORMAT: raw
         run: |
-          cargo run --release -p xtask -- bench \
+          cargo run --locked --release -p xtask -- bench \
             --platform x86_64-uefi --release \
             --launch qemu-x86_64-q35-ci --tag ci --cpus 4 --max-repetitions 1 \
             --pgo --merge --pgo-output target/bench/training/profiles \
             --output target/bench/training/results.json
-          RUSTOS_BENCH_TAGS=ci cargo run --release -p xtask -- build --pgo \
+          RUSTOS_BENCH_TAGS=ci cargo run --locked --release -p xtask -- build --pgo \
             --platform x86_64-uefi --release --kernel-feature kernel-bench \
             --pgo-profile target/bench/training/profiles
-          mkdir -p target/bench/head/profiles
-          cp target/rustos/x86_64-uefi/release/image/boot.img target/bench/head/boot.img
-          printf '%s\n' "$BENCH_ENV_VERSION" > target/bench/head/environment-version
-          cp target/bench/training/profiles/*.profdata target/bench/head/profiles/
-          jq --arg commit "$GITHUB_SHA" '. + {source_commit: $commit}' \
-            target/bench/training/profiles/profiles.json > target/bench/head/profiles/profiles.json
-          jq -n \
-            --arg commit "$GITHUB_SHA" \
-            --arg environment_version "$BENCH_ENV_VERSION" \
-            --arg run_id "$GITHUB_RUN_ID" \
-            --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
-            --slurpfile profiles target/bench/head/profiles/profiles.json \
-            '{schema: 1, commit: $commit, environment_version: $environment_version,
-              run_id: $run_id, run_attempt: $run_attempt, compiler: $profiles[0].compiler,
-              platform: $profiles[0].platform, profile: $profiles[0].profile}' \
-            > target/bench/head/source.json
-          (
-            cd target/bench/head
-            sha256sum boot.img profiles/profiles.json profiles/*.profdata > checksums.sha256
-          )
+          python3 .github/scripts/benchmark-artifacts.py create target/bench/head "$GITHUB_SHA" \
+            --profiles target/bench/training/profiles \
+            --image target/rustos/x86_64-uefi/release/image/boot.img
 
       - name: Save PGO profiles and image for proposed commit
         uses: actions/upload-artifact@v4
@@ -312,7 +190,7 @@ jobs:
               return 1
             fi
             mkdir -p "target/bench/${variant}"
-            cargo run --release -p xtask -- bench \
+            cargo run --locked --release -p xtask -- bench \
               --platform x86_64-uefi --release \
               --launch qemu-x86_64-q35-ci --cpus 1,2,4 \
               --boot-image "$boot_image" \
@@ -368,7 +246,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "$TRUSTED_AVAILABLE" == "true" ]]; then
-            cargo run --release -p xtask -- bench compare \
+            cargo run --locked --release -p xtask -- bench compare \
               --base target/bench/trusted/results.json \
               --head target/bench/head/results.json \
               --output target/bench/comparison-trusted.md \
@@ -388,7 +266,7 @@ jobs:
           fi
 
           if [[ "$PREVIOUS_AVAILABLE" == "true" ]]; then
-            cargo run --release -p xtask -- bench compare \
+            cargo run --locked --release -p xtask -- bench compare \
               --base target/bench/previous/results.json \
               --head target/bench/head/results.json \
               --output target/bench/comparison-previous.md \
@@ -463,74 +341,16 @@ jobs:
     timeout-minutes: 10
 
     steps:
+      - name: Check out baseline policy
+        uses: actions/checkout@v4
+
       - name: Validate and stage selected benchmark run
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           ACCEPT_RUN_ID: ${{ inputs.accept_run_id }}
           BENCH_BRANCH: ${{ github.ref_name }}
-        run: |
-          run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${ACCEPT_RUN_ID}")"
-          source_branch="$(jq -r '.head_branch' <<< "$run_json")"
-          source_commit="$(jq -r '.head_sha' <<< "$run_json")"
-          source_status="$(jq -r '.status' <<< "$run_json")"
-          source_workflow="$(jq -r '.path' <<< "$run_json")"
-
-          if [[ "$source_workflow" != ".github/workflows/kernel-benchmarks.yml" ]]; then
-            echo "::error::Run $ACCEPT_RUN_ID is not a Kernel benchmarks workflow run."
-            exit 1
-          fi
-          if [[ "$source_branch" != "$BENCH_BRANCH" ]]; then
-            echo "::error::Run $ACCEPT_RUN_ID must be from the selected branch ($BENCH_BRANCH)."
-            exit 1
-          fi
-          if [[ "$source_status" != "completed" ]]; then
-            echo "::error::Benchmark run $ACCEPT_RUN_ID has not completed."
-            exit 1
-          fi
-
-          mkdir -p selected-run target/bench/anchor
-          gh run download "$ACCEPT_RUN_ID" \
-            --repo "$GITHUB_REPOSITORY" \
-            --name kernel-benchmarks \
-            --dir selected-run
-
-          result="$(find selected-run -path '*/head/results.json' -print -quit)"
-          boot_image="$(find selected-run -path '*/head/boot.img' -print -quit)"
-          environment_version="$(find selected-run -path '*/head/environment-version' -print -quit)"
-          if [[ -z "$result" || -z "$boot_image" || -z "$environment_version" ]]; then
-            echo "::error::Run $ACCEPT_RUN_ID does not contain a complete kernel benchmark artifact."
-            exit 1
-          fi
-          if [[ "$(<"$environment_version")" != "$BENCH_ENV_VERSION" ]]; then
-            echo "::error::Run $ACCEPT_RUN_ID uses a different benchmark environment version."
-            exit 1
-          fi
-          jq -e '.schema == "rustos.bench-run.v1" and (.runs | length > 0) and all(.runs[]; .complete and .status == "passed")' "$result" >/dev/null
-
-          cp "$result" target/bench/anchor/results.json
-          cp "$boot_image" target/bench/anchor/boot.img
-          source_manifest="$(find selected-run -path '*/head/source.json' -print -quit)"
-          if [[ -n "$source_manifest" ]]; then
-            jq -e --arg commit "$source_commit" '.commit == $commit' "$source_manifest" >/dev/null
-            cp "$source_manifest" target/bench/anchor/source.json
-          fi
-          jq -n \
-            --arg run_id "$ACCEPT_RUN_ID" \
-            --arg commit "$source_commit" \
-            --arg branch "$source_branch" \
-            --arg environment_version "$BENCH_ENV_VERSION" \
-            --arg accepted_by_run "$GITHUB_RUN_ID" \
-            --arg accepted_at "$(date --utc --iso-8601=seconds)" \
-            '{
-              schema: 1,
-              run_id: $run_id,
-              commit: $commit,
-              branch: $branch,
-              environment_version: $environment_version,
-              accepted_by_run: $accepted_by_run,
-              accepted_at: $accepted_at
-            }' > target/bench/anchor/manifest.json
+        run: bash .github/scripts/accept-benchmark-baseline.sh
 
       - name: Publish trusted benchmark baseline
         uses: actions/upload-artifact@v4

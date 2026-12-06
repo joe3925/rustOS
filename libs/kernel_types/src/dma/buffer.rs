@@ -1,13 +1,13 @@
-use core::any::type_name;
-use fmt::{Debug, Formatter};
-use ptr::{copy_nonoverlapping, read};
-use super::*;
-use super::backing::{BackingMemory, LeaseChunkRange, LeaseHandle, NO_DMA_RECORD};
+use super::backing::{BackingMemory, LeaseChunkRange, LeaseHandle};
 use super::construction::{
     checked_slice, checked_slice_mut, describe_virtual_buffer_to_frames,
     validate_dma_mapping_layout,
 };
 use super::descriptors::DmaDropContext;
+use super::*;
+use core::any::type_name;
+use fmt::{Debug, Formatter};
+use ptr::{copy_nonoverlapping, read};
 
 pub struct IoBuffer<'backing, 'data, Access: IoBufferAccess> {
     source: IoBufferSource<'backing, 'data>,
@@ -132,13 +132,7 @@ impl VirtIoBuffer {
             let (frame_count, frame_offset) =
                 describe_virtual_buffer_to_frames(self.virt_base, self.len, &mut frames)?;
             let extents = [unsafe {
-                IoBufferExtent::new(
-                    Some(self.virt_base),
-                    frame_offset,
-                    self.len,
-                    0,
-                    frame_count,
-                )
+                IoBufferExtent::new(Some(self.virt_base), frame_offset, self.len, 0, frame_count)
             }];
             self.details = Some(
                 Box::try_new(VirtDetails {
@@ -279,19 +273,28 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             },
             IoBufferSource::Factory { anchor, mapping } => {
                 if let FactoryDmaMapping::Owned { backing, record } = mapping {
-                    if let Err(err) = backing.retain_dma_record(*record) {
-                        return Err((ManuallyDrop::into_inner(this), err));
+                    match backing.retain_dma_record(*record) {
+                        Ok(retained) => {
+                            retained.into_lease();
+                        }
+                        Err(err) => return Err((ManuallyDrop::into_inner(this), err)),
                     }
                 }
                 Ok((
                     Self {
-                        source: IoBufferSource::Factory { anchor, mapping: *mapping },
+                        source: IoBufferSource::Factory {
+                            anchor,
+                            mapping: *mapping,
+                        },
                         offset: this.offset,
                         len: mid,
                         _access: PhantomData,
                     },
                     Self {
-                        source: IoBufferSource::Factory { anchor, mapping: *mapping },
+                        source: IoBufferSource::Factory {
+                            anchor,
+                            mapping: *mapping,
+                        },
                         offset: this.offset + mid,
                         len: this.len - mid,
                         _access: PhantomData,
@@ -441,7 +444,10 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             let take = min(region.len() - skip, len - copied);
             if let Some(address) = region.virtual_address() {
                 visit((address + skip) as *mut u8, copied, take);
-            } else if region.page_frames().iter().any(|frame| frame.cpu_address().as_u64() == 0)
+            } else if region
+                .page_frames()
+                .iter()
+                .any(|frame| frame.cpu_address().as_u64() == 0)
                 || !visit_frame_chunks(
                     region.page_frames(),
                     region.frame_offset() + skip,
@@ -465,16 +471,16 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         if let Some(backing) = self.backing() {
             return match backing.memory {
                 BackingMemory::SingleRead { ptr, len, .. }
-                | BackingMemory::SingleWrite { ptr, len, .. } => {
-                    unsafe { checked_slice(ptr as *const u8, len, self.offset, self.len) }
-                }
+                | BackingMemory::SingleWrite { ptr, len, .. } => unsafe {
+                    checked_slice(ptr as *const u8, len, self.offset, self.len)
+                },
                 _ => None,
             };
         }
         match &self.source {
-            IoBufferSource::Virt(virt) => {
-                unsafe { checked_slice(virt.virt_base as *const u8, virt.len, self.offset, self.len) }
-            }
+            IoBufferSource::Virt(virt) => unsafe {
+                checked_slice(virt.virt_base as *const u8, virt.len, self.offset, self.len)
+            },
             IoBufferSource::Backing { .. } | IoBufferSource::Factory { .. } => unreachable!(),
         }
     }
@@ -517,13 +523,13 @@ impl<'backing, 'data, Access: WritableIoBufferAccess> IoBuffer<'backing, 'data, 
     pub fn try_as_mut_slice(&mut self) -> Option<&mut [u8]> {
         match &self.source {
             IoBufferSource::Factory { .. } => None,
-            IoBufferSource::Virt(virt) => {
-                unsafe { checked_slice_mut(virt.virt_base as *mut u8, virt.len, self.offset, self.len) }
-            }
+            IoBufferSource::Virt(virt) => unsafe {
+                checked_slice_mut(virt.virt_base as *mut u8, virt.len, self.offset, self.len)
+            },
             IoBufferSource::Backing { backing, .. } => match backing.memory {
-                BackingMemory::SingleWrite { ptr, len, .. } => {
-                    unsafe { checked_slice_mut(ptr as *mut u8, len, self.offset, self.len) }
-                }
+                BackingMemory::SingleWrite { ptr, len, .. } => unsafe {
+                    checked_slice_mut(ptr as *mut u8, len, self.offset, self.len)
+                },
                 _ => None,
             },
         }
@@ -578,7 +584,10 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             {
                 previous_backing.release_dma_record(previous);
             }
-            *mapping = FactoryDmaMapping::Owned { backing, record };
+            *mapping = FactoryDmaMapping::Owned {
+                backing,
+                record: record.into_lease(),
+            };
             return Ok(self_);
         }
         if let IoBufferSource::Virt(virt) = &mut self_.source {
@@ -631,12 +640,9 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             Err(err) => return Err((ManuallyDrop::into_inner(this), err)),
         };
 
-        match backing.set_lease_dma_record(lease, record) {
+        match backing.set_lease_dma_record(lease, Some(record)) {
             Ok(()) => Ok(ManuallyDrop::into_inner(this)),
-            Err(err) => {
-                backing.release_dma_record(record);
-                Err((ManuallyDrop::into_inner(this), err))
-            }
+            Err(err) => Err((ManuallyDrop::into_inner(this), err)),
         }
     }
 
@@ -672,7 +678,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         let backing = *backing;
         let lease = *lease;
 
-        match backing.set_lease_dma_record(lease, NO_DMA_RECORD) {
+        match backing.set_lease_dma_record(lease, None) {
             Ok(()) => Ok(ManuallyDrop::into_inner(this)),
             Err(err) => Err((ManuallyDrop::into_inner(this), err)),
         }
@@ -692,7 +698,9 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                     backing.dma_record_snapshot(*record).map(Some)
                 }
             },
-            IoBufferSource::Virt(virt) => Ok(virt.details.as_ref()
+            IoBufferSource::Virt(virt) => Ok(virt
+                .details
+                .as_ref()
                 .and_then(|details| details.dma.as_ref())
                 .map(|dma| (dma.mapped_start, dma.mapped_len, dma.layout))),
         }
@@ -706,7 +714,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
     pub fn dma_segments(&self) -> IoBufferDmaSegmentIter<'_> {
         if let Some(backing) = self.backing() {
             let Ok(Some((mapped_start, mapped_len, layout))) = self.dma_mapping_snapshot() else {
-                return IoBufferDmaSegmentIter::empty(&backing.extents, &backing.frames);
+                return IoBufferDmaSegmentIter::empty();
             };
             return IoBufferDmaSegmentIter::new(
                 layout,
@@ -722,7 +730,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             IoBufferSource::Backing { .. } | IoBufferSource::Factory { .. } => unreachable!(),
             IoBufferSource::Virt(virt) => {
                 let Some(details) = &virt.details else {
-                    return IoBufferDmaSegmentIter::empty(&[], &[]);
+                    return IoBufferDmaSegmentIter::empty();
                 };
                 let phys = &details.phys;
                 match &details.dma {
@@ -735,7 +743,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                         &phys.extents,
                         &phys.frames,
                     ),
-                    None => IoBufferDmaSegmentIter::empty(&phys.extents, &phys.frames),
+                    None => IoBufferDmaSegmentIter::empty(),
                 }
             }
         }
@@ -749,7 +757,8 @@ impl<'backing, 'data, Access: IoBufferAccess> Drop for IoBuffer<'backing, 'data,
         } else if let IoBufferSource::Factory {
             mapping: FactoryDmaMapping::Owned { backing, record },
             ..
-        } = &self.source {
+        } = &self.source
+        {
             backing.release_dma_record(*record);
         }
     }

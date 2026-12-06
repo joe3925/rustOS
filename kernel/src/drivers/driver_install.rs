@@ -3,10 +3,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::str::from_utf8;
 use crate::alloc::string::ToString;
-use crate::drivers::pnp::driver_index::escape_key;
+use crate::drivers::pnp::driver_index::{FilterPosition, class_key, filter_key, service_key};
 use crate::error::error_with_message;
 use crate::file_system::file::File;
-use crate::registry::reg::{create_key, get_value, get_values, set_value};
+use crate::registry::reg::{append_unique_string, create_key, get_value, set_value};
 use kernel_types::error::{
     DriverErrorKind, KernelError, ResultErrorContext,
 };
@@ -15,21 +15,6 @@ use kernel_types::pnp::{BootType, DriverRole};
 use kernel_types::status::Data;
 use toml::Spanned;
 use toml::de::{DeInteger, DeTable};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilterPosition {
-    Upper,
-    Lower,
-}
-impl FilterPosition {
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "upper" => Some(Self::Upper),
-            "lower" => Some(Self::Lower),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterTarget {
@@ -105,7 +90,7 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
     let start = tbl
         .get("start")
         .and_then(|v| inner(v).as_str())
-        .and_then(BootType::from_str)
+        .and_then(|value| value.parse::<BootType>().ok())
         .ok_or_else(|| {
             error_with_message(
                 DriverErrorKind::InvalidParameter,
@@ -119,7 +104,7 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
         None => false,
     };
     let explicit_role = tbl.get("role").map(|value| {
-        inner(value).as_str().and_then(DriverRole::from_str)
+        inner(value).as_str().and_then(|value| value.parse::<DriverRole>().ok())
             .ok_or_else(|| invalid_manifest("role"))
     }).transpose()?;
     let role = match (has_filter_tbl, explicit_role) {
@@ -263,7 +248,7 @@ fn invalid_manifest(field: &str) -> KernelError {
 }
 
 async fn ensure_class_key(cls: &str) -> Result<(), KernelError> {
-    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", cls);
+    let class_key = class_key(cls);
 
     create_key(class_key.clone()).await?;
 
@@ -283,16 +268,7 @@ async fn reg_add_filter_index(
         FilterTarget::Class(s) => ("class", s.as_str()),
         FilterTarget::Driver(s) => ("driver", s.as_str()),
     };
-    let id_key = escape_key(id);
-    let pos_s = match pos {
-        FilterPosition::Upper => "upper",
-        FilterPosition::Lower => "lower",
-    };
-
-    let base = format!("SYSTEM/CurrentControlSet/Filters/{}/{}", kind, id_key);
-    create_key(base.clone()).await?;
-
-    let pos_path = format!("{}/{}", base, pos_s);
+    let pos_path = filter_key(kind, id, pos);
     create_key(pos_path.clone()).await?;
 
     let svc_path = format!("{}/{}", pos_path, service);
@@ -308,19 +284,16 @@ async fn reg_append_class_filter(
     pos: FilterPosition,
     service: &str,
 ) -> Result<(), KernelError> {
-    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
+    let class_key = class_key(class);
     create_key(class_key.clone()).await?;
 
-    let list_key = match pos {
-        FilterPosition::Upper => format!("{}/UpperFilters", class_key),
-        FilterPosition::Lower => format!("{}/LowerFilters", class_key),
-    };
+    let list_key = format!("{}/{}", class_key, pos.class_list());
 
     reg_append_service(&list_key, service).await
 }
 
 async fn reg_append_class_member(class: &str, service: &str) -> Result<(), KernelError> {
-    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
+    let class_key = class_key(class);
     create_key(class_key.clone()).await?;
 
     let members_key = format!("{}/Members", class_key);
@@ -329,14 +302,7 @@ async fn reg_append_class_member(class: &str, service: &str) -> Result<(), Kerne
 
 async fn reg_append_service(key: &str, service: &str) -> Result<(), KernelError> {
     create_key(key.to_string()).await?;
-    let values = get_values(key).unwrap_or_default();
-    if values.iter().any(|(_, value)| matches!(value, Data::Str(value) if value == service)) {
-        return Ok(());
-    }
-    let index = values.iter().filter_map(|(name, _)| name.parse::<u32>().ok()).max()
-        .map(|index| index.checked_add(1).ok_or_else(|| invalid_manifest("registry list index")))
-        .transpose()?.unwrap_or(0);
-    set_value(key, &index.to_string(), Data::Str(service.to_string())).await
+    append_unique_string(key, service).await
 }
 
 fn service_name_from_image(image: &str) -> &str {
@@ -349,11 +315,11 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
         .with_context(|| format!("parsing driver manifest `{toml_path:?}`"))?;
     let driver_name = service_name_from_image(&driver.image);
 
-    let key_path = format!("SYSTEM/CurrentControlSet/Services/{}/", driver_name);
+    let key_path = service_key(driver_name);
 
     let toml_target_path =
-        Path::from_string(&format!("C:/system/toml/{}.toml", driver_name));
-    let img_target_path = Path::from_string(&format!("C:/system/mod/{}", driver.image));
+        Path::from_string(&format!("C:/system/toml/{}.toml", driver_name))?;
+    let img_target_path = Path::from_string(&format!("C:/system/mod/{}", driver.image))?;
 
     let toml_dir = toml_path.parent().ok_or_else(|| {
         error_with_message(
@@ -361,17 +327,23 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
             format_args!("driver manifest path has no parent"),
         )
     })?;
-    let img_src_full = toml_dir.clone().join(&driver.image);
+    let img_src_full = toml_dir.clone().join(&driver.image)?;
 
-    ensure_directory(&Path::from_string("C:/system")).await?;
-    ensure_directory(&Path::from_string("C:/system/toml")).await?;
-    ensure_directory(&Path::from_string("C:/system/mod")).await?;
+    ensure_directory(&Path::from_string("C:/system")?).await?;
+    ensure_directory(&Path::from_string("C:/system/toml")?).await?;
+    ensure_directory(&Path::from_string("C:/system/mod")?).await?;
 
-    let img_src = File::open(&img_src_full, &[OpenFlags::ReadOnly, OpenFlags::Open]).await?;
-    img_src.move_no_copy(&img_target_path).await?;
+    let mut img_src = File::open(&img_src_full, &[OpenFlags::ReadOnly, OpenFlags::Open]).await?;
+    if !img_src.link_boot_image(&img_target_path)? {
+        img_src.rename(&img_target_path).await?;
+    }
+    img_src.close().await?;
 
-    let toml_src = File::open(&toml_path, &[OpenFlags::ReadOnly, OpenFlags::Open]).await?;
-    toml_src.move_no_copy(&toml_target_path).await?;
+    let mut toml_src = File::open(&toml_path, &[OpenFlags::ReadOnly, OpenFlags::Open]).await?;
+    if !toml_src.link_boot_image(&toml_target_path)? {
+        toml_src.rename(&toml_target_path).await?;
+    }
+    toml_src.close().await?;
 
     create_key(key_path.clone()).await?;
     set_value(
@@ -403,7 +375,7 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
                 reg_append_class_member(cls, driver_name).await?;
 
                 if driver.hwids.is_empty() {
-                    let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", cls);
+                    let class_key = class_key(cls);
                     set_value(&class_key, "Class", Data::Str(driver_name.to_string())).await?;
                     if get_value(&class_key, "Version").await.is_none() {
                         set_value(&class_key, "Version", Data::U32(1))
@@ -435,10 +407,7 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
             })?;
             let flt_key = format!("{}/Filter", key_path.trim_end_matches('/'));
             create_key(flt_key.clone()).await?;
-            let pos_s = match f.position {
-                FilterPosition::Upper => "upper",
-                FilterPosition::Lower => "lower",
-            };
+            let pos_s = f.position.as_str();
             set_value(&flt_key, "Position", Data::Str(pos_s.to_string())).await?;
             set_value(&flt_key, "Order", Data::U32(f.order)).await?;
             match &f.target {
@@ -479,14 +448,14 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
 pub async fn install_prepacked_drivers() -> Result<(), KernelError> {
     let driver_root: &str = "C:/INSTALL/DRIVERS";
 
-    let packages = File::list_dir(&Path::from_string(driver_root))
+    let packages = File::list_dir(&Path::from_string(driver_root)?)
         .await
         .with_context(|| format!("listing prepacked driver directory `{driver_root}`"))?;
 
     for pkg in packages {
         let pkg_path = format!("{driver_root}/{pkg}");
 
-        let entries = match File::list_dir(&Path::from_string(&pkg_path)).await {
+        let entries = match File::list_dir(&Path::from_string(&pkg_path)?).await {
             Ok(e) => e,
             Err(error) => {
                 return Err(
@@ -508,7 +477,7 @@ pub async fn install_prepacked_drivers() -> Result<(), KernelError> {
             continue;
         };
 
-        let toml_path = Path::from_string(&format!("{pkg_path}/{toml_name}"));
+        let toml_path = Path::from_string(&format!("{pkg_path}/{toml_name}"))?;
         install_driver_toml(toml_path.clone())
             .await
             .with_context(|| format!("installing prepacked driver `{toml_path:?}`"))?;

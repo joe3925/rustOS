@@ -3,6 +3,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use core::cmp::min;
 use core::hint::{cold_path, unlikely};
+use core::num::NonZeroU32;
 use core::ptr::copy_nonoverlapping;
 use core::slice::from_raw_parts_mut;
 use fatfs::{IoBase, IoError, IoKind, Read, ReadIoBuffer, Seek, SeekFrom, Write, WriteIoBuffer};
@@ -12,6 +13,7 @@ use kernel_api::kernel_types::dma::{
     IoBufferBackingDesc, ToDevice,
 };
 use kernel_api::kernel_types::io::IoTarget;
+use kernel_api::kernel_types::storage::PartitionGeometry;
 use kernel_api::pnp::io::send_down_stack;
 
 #[derive(Clone, Debug)]
@@ -72,12 +74,14 @@ impl BlockDev {
         total_sectors: u64,
         owner: u64,
     ) -> Result<Self, KernelError> {
-        if sector_size == 0 {
-            return Err(error(DriverErrorKind::InvalidParameter));
-        }
-        let capacity_bytes = total_sectors
-            .checked_mul(u64::from(sector_size))
-            .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
+        let capacity_bytes = PartitionGeometry::from_blocks(
+            0,
+            total_sectors,
+            NonZeroU32::new(u32::from(sector_size))
+                .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?,
+        )
+        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?
+        .len_bytes();
         let mut scratch_memory = Box::new([0u8; 512]);
         let scratch_slice = unsafe { from_raw_parts_mut(scratch_memory.as_mut_ptr(), 512) };
         let scratch_backing = match IoBufferBacking::new(

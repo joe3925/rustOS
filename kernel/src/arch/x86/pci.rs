@@ -30,6 +30,54 @@ fn pci_cfg1_addr(address: PciConfigAddress) -> Option<u32> {
 }
 
 impl PciConfigPlatform for X86Platform {
+    fn read_pci_config_u8(address: PciConfigAddress) -> Option<u8> {
+        let cfg_addr = pci_cfg1_addr(address)?;
+        let _guard = PCI_CFG1_LOCK.lock();
+        unsafe {
+            Port::<u32>::new(PCI_CFG1_ADDR).write(cfg_addr);
+            Some(Port::<u8>::new(PCI_CFG1_DATA + (address.offset & 3)).read())
+        }
+    }
+
+    fn write_pci_config_u8(address: PciConfigAddress, value: u8) -> bool {
+        let Some(cfg_addr) = pci_cfg1_addr(address) else {
+            return false;
+        };
+        let _guard = PCI_CFG1_LOCK.lock();
+        unsafe {
+            Port::<u32>::new(PCI_CFG1_ADDR).write(cfg_addr);
+            Port::<u8>::new(PCI_CFG1_DATA + (address.offset & 3)).write(value);
+        }
+        true
+    }
+
+    fn read_pci_config_u16(address: PciConfigAddress) -> Option<u16> {
+        if address.offset & 1 != 0 {
+            return None;
+        }
+        let cfg_addr = pci_cfg1_addr(address)?;
+        let _guard = PCI_CFG1_LOCK.lock();
+        unsafe {
+            Port::<u32>::new(PCI_CFG1_ADDR).write(cfg_addr);
+            Some(Port::<u16>::new(PCI_CFG1_DATA + (address.offset & 3)).read())
+        }
+    }
+
+    fn write_pci_config_u16(address: PciConfigAddress, value: u16) -> bool {
+        if address.offset & 1 != 0 {
+            return false;
+        }
+        let Some(cfg_addr) = pci_cfg1_addr(address) else {
+            return false;
+        };
+        let _guard = PCI_CFG1_LOCK.lock();
+        unsafe {
+            Port::<u32>::new(PCI_CFG1_ADDR).write(cfg_addr);
+            Port::<u16>::new(PCI_CFG1_DATA + (address.offset & 3)).write(value);
+        }
+        true
+    }
+
     fn read_pci_config_u32(address: PciConfigAddress) -> Option<u32> {
         let cfg_addr = pci_cfg1_addr(address)?;
         let _guard = PCI_CFG1_LOCK.lock();

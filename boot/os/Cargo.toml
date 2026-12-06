@@ -5,6 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+rustos_build_support = { path = "../../tooling/build_support" }
 bootloader = { version = "=0.11.17", default-features = false, features = ["uefi"] }
 fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 gpt = "3"

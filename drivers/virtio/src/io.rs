@@ -1,8 +1,6 @@
 use alloc::format;
 use alloc::sync::Arc;
-use core::future::poll_fn;
 use core::hint::{cold_path, unlikely};
-use core::task::Poll;
 use crate::{check_blk_status, drain_queue_completions, map_request_buffer, wait_completion_hybrid};
 use crate::blk::{
     BLK_MAX_DATA_SEGMENTS_PER_REQUEST, SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_FLUSH,
@@ -22,15 +20,15 @@ use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, IoBuff
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceFlush, DeviceRead, DeviceWrite};
 use kernel_api::pnp::DriverStep;
 use kernel_api::request::{DeviceControl, Flush, Read, Write};
-use kernel_api::runtime::task_cancellation_guard;
+use kernel_api::runtime::{task_cancellation_guard, yield_once};
 
 pub(crate) struct VirtioPdoIo;
 
 impl DeviceRead for VirtioPdoIo {
     #[request_handler]
-    async fn handler<'req, 'data, 'b>(
+    async fn handler<'data>(
         pdo: &Arc<DeviceObject>,
-        req: &'b mut Read<'data>,
+        req: &mut Read<'data>,
     ) -> Result<DriverStep, KernelError> {
         transfer_block_ops::<FromDevice>(pdo, req.iter_mut().map(|read| (read.offset, read.len, &mut read.buffer))).await
     }
@@ -38,9 +36,9 @@ impl DeviceRead for VirtioPdoIo {
 
 impl DeviceWrite for VirtioPdoIo {
     #[request_handler]
-    async fn handler<'req, 'data, 'b>(
+    async fn handler<'data>(
         pdo: &Arc<DeviceObject>,
-        req: &'b mut Write<'data>,
+        req: &mut Write<'data>,
     ) -> Result<DriverStep, KernelError> {
         transfer_block_ops::<ToDevice>(pdo, req.iter_mut().map(|write| (write.offset, write.len, &mut write.buffer))).await
     }
@@ -48,9 +46,9 @@ impl DeviceWrite for VirtioPdoIo {
 
 impl DeviceFlush for VirtioPdoIo {
     #[request_handler]
-    async fn handler<'req, 'b>(
+    async fn handler(
         pdo: &Arc<DeviceObject>,
-        req: &'b mut Flush,
+        req: &mut Flush,
     ) -> Result<DriverStep, KernelError> {
         virtio_pdo_flush_impl(pdo, req).await
     }
@@ -58,9 +56,9 @@ impl DeviceFlush for VirtioPdoIo {
 
 impl DeviceControlHandler for VirtioPdoIo {
     #[request_handler]
-    async fn handler<'req, 'data, 'b>(
+    async fn handler<'data>(
         pdo: &Arc<DeviceObject>,
-        req: &'b mut DeviceControl<'data>,
+        req: &mut DeviceControl<'data>,
     ) -> Result<DriverStep, KernelError> {
         Err(error(
             DriverErrorKind::NotImplemented,
@@ -260,23 +258,8 @@ impl PendingBlockCursor {
 }
 
 #[inline]
-fn notify_queue(inner: &DevExtInner, vq: &Virtqueue) {
-    unsafe { vq.notify(inner.notify_base, inner.notify_off_multiplier) };
-}
-
-async fn yield_once() {
-    let mut done = false;
-
-    poll_fn(|cx| {
-        if done {
-            Poll::Ready(())
-        } else {
-            done = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
+fn notify_queue(vq: &Virtqueue) {
+    unsafe { vq.notify() };
 }
 
 async fn wait_for_pending_op_slot<'pool, 'data, D>(
@@ -350,7 +333,6 @@ impl BlockDirection for ToDevice {
 }
 
 async fn submit_block_ops_to_queue<D>(
-    inner: &DevExtInner,
     qs: &QueueState,
     ops: &PendingOpBatch<'_, '_, D>,
 ) -> Result<(), KernelError>
@@ -440,7 +422,7 @@ where
                         drop(submitted_slot);
 
                         if submitted_any {
-                            notify_queue(inner, &vq);
+                            notify_queue(&vq);
                             drop(vq);
 
                             wait_submitted_batch(qs, &mut completions, operation).await?;
@@ -491,7 +473,7 @@ where
                         drop(submitted_slot);
 
                         if submitted_any {
-                            notify_queue(inner, &vq);
+                            notify_queue(&vq);
                             drop(vq);
 
                             wait_submitted_batch(qs, &mut completions, operation).await?;
@@ -508,7 +490,7 @@ where
             }
 
             if submitted_any || queue_or_slot_pressure {
-                notify_queue(inner, &vq);
+                notify_queue(&vq);
             }
         }
 
@@ -552,7 +534,7 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
 
     for (offset, len, buffer) in transfers {
         if pending.is_full() {
-            let result = submit_block_ops_to_queue(&inner, qs, &pending).await;
+            let result = submit_block_ops_to_queue(qs, &pending).await;
             pending.clear();
             result.with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
         }
@@ -567,7 +549,7 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
         let mut lease = match pool.alloc() {
             Some(lease) => lease,
             None if !pending.is_empty() => {
-                let result = submit_block_ops_to_queue(&inner, qs, &pending).await;
+                let result = submit_block_ops_to_queue(qs, &pending).await;
                 pending.clear();
                 result.with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
                 match pool.alloc() {
@@ -584,7 +566,7 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
         pending.push(lease);
     }
     if !pending.is_empty() {
-        submit_block_ops_to_queue(&inner, qs, &pending).await
+        submit_block_ops_to_queue(qs, &pending).await
             .with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
     }
     Ok(DriverStep::Complete)
@@ -611,7 +593,7 @@ pub(crate) async fn virtio_pdo_flush_impl(
                 match qs.arena.submit_request(&mut vq, VIRTIO_BLK_T_FLUSH, 0, core::iter::empty(), true) {
                     Ok(head) => {
                         qs.completion_slots.attach(head, &completion);
-                        notify_queue(&inner, &vq);
+                        notify_queue(&vq);
                         break completion;
                     }
                     Err(SubmitRequestError::QueueFull) => {}

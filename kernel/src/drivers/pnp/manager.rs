@@ -5,25 +5,24 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::transmute;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::println;
 use crate::drivers::pnp::device::DevNodeExt;
 use crate::error::error_with_message;
 use crate::executable::program::{PROGRAM_MANAGER, Program};
 use crate::object_manager::manager::{OBJECT_MANAGER, ObjRef, Object, ObjectPayload};
 use crate::registry::reg::{create_key, get_key, get_value, list_keys, set_value};
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
-use kernel_executor::runtime::runtime::spawn_detached;
+use crate::scheduling::runtime::KernelExecutorPlatform;
+use kernel_executor::runtime::spawn_detached;
 use kernel_routing::pnp::{send_down_stack, send_to_device};
 use kernel_types::ClassEventCallback;
 use kernel_types::device::{
-    DevNode, DevNodeState, DeviceInit, DeviceObject, DeviceStack, DriverObject, DriverPackage,
+    DevNode, DevNodeState, DeviceInit, DeviceObject, DriverObject, DriverPackage,
     DriverRuntime, DriverState, StackLayer,
 };
 use kernel_types::error::{DriverErrorKind, KernelError, ResultErrorContext};
-use kernel_types::fs::Path;
 use kernel_types::io::IoTarget;
-use kernel_types::object_manager::{ObjectTag, OmError};
+use kernel_types::object_manager::OmError;
 use kernel_types::pnp::{
     BootType, DeviceEvent, DeviceIds, DeviceRelationType, DriverRole, DriverStep, InitComplete,
     ProbeContext, ProbeOutcome, QueryDeviceRelations, RemoveDevice, StartDevice,
@@ -31,7 +30,9 @@ use kernel_types::pnp::{
 use kernel_types::status::Data;
 use lazy_static::lazy_static;
 use spin::{Mutex, RwLock};
-use super::driver_index::{HwIndex, build_hw_index, escape_key};
+use super::driver_index::{
+    FilterPosition, HwIndex, build_hw_index, class_key, escape_key, filter_key, read_driver_package,
+};
 
 #[derive(Clone)]
 struct FilterItem {
@@ -154,9 +155,7 @@ impl PnpManager {
             root.set_pdo(pdo.clone());
             let base = format!("\\Device\\{}", root.instance_path);
             let _ = OBJECT_MANAGER.mkdir_p(base.clone());
-            let object = Object::with_name(
-                ObjectTag::Device,
-                "PDO".to_string(),
+            let object = Object::with_name("PDO".to_string(),
                 ObjectPayload::Device(pdo),
             );
             let _ = OBJECT_MANAGER.link(format!("{base}\\PDO"), &object);
@@ -320,9 +319,7 @@ impl PnpManager {
         let base = format!("\\Device\\{}", dev_node.instance_path);
         let _ = OBJECT_MANAGER.mkdir_p("\\Device");
         let _ = OBJECT_MANAGER.mkdir_p(base.clone());
-        let pdo_obj = Object::with_name(
-            ObjectTag::Device,
-            "PDO".into(),
+        let pdo_obj = Object::with_name("PDO".into(),
             ObjectPayload::Device(pdo.clone()),
         );
         let _ = OBJECT_MANAGER.link(format!("{}\\PDO", base), &pdo_obj);
@@ -331,6 +328,14 @@ impl PnpManager {
     }
 
     pub async fn bind_and_start(&self, dn: &Arc<DevNode>) -> Result<(), KernelError> {
+        let state = dn.state();
+        if state == DevNodeState::Started {
+            return Ok(());
+        }
+        if !Self::can_rebind_state(state) {
+            return Err(error_with_message(DriverErrorKind::DeviceError,
+                format_args!("device node `{}` cannot bind from {state:?}", dn.instance_path)));
+        }
         let pdo = dn.get_pdo().ok_or_else(|| {
             error_with_message(
                 DriverErrorKind::NoSuchDevice,
@@ -338,7 +343,7 @@ impl PnpManager {
             )
         })?;
         if let Err(error) = Self::start_device_object(&pdo).await {
-            dn.set_state(DevNodeState::Faulted);
+            dn.set_state(DevNodeState::Faulted).expect("invalid device state transition");
             return Err(error.with_context(format!("starting PDO for `{}`", dn.instance_path)));
         }
         self.bind_device(dn).await?;
@@ -375,7 +380,7 @@ impl PnpManager {
 
     async fn bind_device(&self, dn: &Arc<DevNode>) -> Result<(), KernelError> {
         let Some(function_pkg) = self.select_function_package(dn).await? else {
-            dn.set_state(DevNodeState::Initialized);
+            dn.set_state(DevNodeState::Initialized).expect("invalid device state transition");
             return Ok(());
         };
 
@@ -396,7 +401,7 @@ impl PnpManager {
         let upper_layers = self.load_stack_layers(upper_pkgs).await?;
 
         Self::install_bound_stack(dn, function_layer, lower_layers, upper_layers);
-        dn.set_state(DevNodeState::DriversBound);
+        dn.set_state(DevNodeState::DriversBound).expect("invalid device state transition");
         Ok(())
     }
 
@@ -531,7 +536,7 @@ impl PnpManager {
             return Ok(None);
         };
 
-        let class_key = format!("SYSTEM/CurrentControlSet/Class/{}", class);
+        let class_key = class_key(class);
         let svc = match get_value(&class_key, "Class").await {
             Some(Data::Str(s)) if !s.is_empty() => s,
             _ => return Ok(None),
@@ -555,38 +560,25 @@ impl PnpManager {
         let mut bases = Vec::new();
 
         for id in ids {
-            let key = escape_key(id);
-            bases.push((
-                format!("SYSTEM/CurrentControlSet/Filters/hwid/{key}/lower"),
-                false,
-            ));
-            bases.push((
-                format!("SYSTEM/CurrentControlSet/Filters/hwid/{key}/upper"),
-                true,
-            ));
+            for position in [FilterPosition::Lower, FilterPosition::Upper] {
+                bases.push((filter_key("hwid", id, position), position));
+            }
         }
 
         if let Some(class) = class_opt {
-            let key = escape_key(class);
-            bases.push((
-                format!("SYSTEM/CurrentControlSet/Filters/class/{key}/lower"),
-                false,
-            ));
-            bases.push((
-                format!("SYSTEM/CurrentControlSet/Filters/class/{key}/upper"),
-                true,
-            ));
+            for position in [FilterPosition::Lower, FilterPosition::Upper] {
+                bases.push((filter_key("class", class, position), position));
+            }
 
-            let class_key = format!("SYSTEM/CurrentControlSet/Class/{class}");
-            for (list_name, target_vec) in
-                [("LowerFilters", &mut lowers), ("UpperFilters", &mut uppers)]
+            let class_key = class_key(class);
+            for (position, target_vec) in
+                [(FilterPosition::Lower, &mut lowers), (FilterPosition::Upper, &mut uppers)]
             {
-                let list_key = format!("{class_key}/{list_name}");
+                let list_key = format!("{class_key}/{}", position.class_list());
                 if let Some(k) = get_key(&list_key).await {
-                    let base_order = if list_name == "LowerFilters" {
-                        10_000
-                    } else {
-                        20_000
+                    let base_order = match position {
+                        FilterPosition::Lower => 10_000,
+                        FilterPosition::Upper => 20_000,
                     };
                     for i in 0..k.values.len() {
                         let idxs = format!("{}", i);
@@ -601,21 +593,15 @@ impl PnpManager {
             }
         }
 
-        let function_key = escape_key(function_service);
-        bases.push((
-            format!("SYSTEM/CurrentControlSet/Filters/driver/{function_key}/lower"),
-            false,
-        ));
-        bases.push((
-            format!("SYSTEM/CurrentControlSet/Filters/driver/{function_key}/upper"),
-            true,
-        ));
-        for (base, upper) in bases {
-            collect_filter_base(
-                &base,
-                if upper { &mut uppers } else { &mut lowers },
-            )
-            .await;
+        for position in [FilterPosition::Lower, FilterPosition::Upper] {
+            bases.push((filter_key("driver", function_service, position), position));
+        }
+        for (base, position) in bases {
+            let target = match position {
+                FilterPosition::Lower => &mut lowers,
+                FilterPosition::Upper => &mut uppers,
+            };
+            collect_filter_base(&base, target).await;
         }
 
         let lower_svcs = ordered_services(lowers);
@@ -643,42 +629,7 @@ impl PnpManager {
             return Some(p.clone());
         }
 
-        let key = format!("SYSTEM/CurrentControlSet/Services/{svc}");
-
-        let image = match get_value(&key, "ImagePath").await {
-            Some(Data::Str(s)) => Path::from_string(&s),
-            _ => return None,
-        };
-
-        let toml = match get_value(&key, "TomlPath").await {
-            Some(Data::Str(s)) => s,
-            _ => return None,
-        };
-
-        let start = match get_value(&key, "Start").await {
-            Some(Data::U32(v)) => match v {
-                0 => BootType::Boot,
-                1 => BootType::Demand,
-                2 => BootType::Disabled,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let role = match get_value(&key, "Role").await {
-            Some(Data::U32(0)) => DriverRole::Service,
-            Some(Data::U32(1)) => DriverRole::Function,
-            Some(Data::U32(2)) => DriverRole::Filter,
-            _ => return None,
-        };
-
-        Some(Arc::new(DriverPackage {
-            name: svc.to_string(),
-            image_path: image,
-            toml_path: toml,
-            start,
-            role,
-            hwids: Vec::new(),
-        }))
+        read_driver_package(svc).await
     }
 
     #[inline]
@@ -704,16 +655,16 @@ impl PnpManager {
             drop(m);
             match unsafe { entry(drv) } {
                 Ok(()) => {
-                    rt.set_state(DriverState::Started);
+                    rt.set_state(DriverState::Started).expect("invalid driver state transition");
                     Ok(())
                 }
                 Err(error) => {
-                    rt.set_state(DriverState::Failed);
+                    rt.set_state(DriverState::Failed).expect("invalid driver state transition");
                     Err(error.with_context(format!("initializing driver `{}`", drv.driver_name)))
                 }
             }
         } else {
-            rt.set_state(DriverState::Failed);
+            rt.set_state(DriverState::Failed).expect("invalid driver state transition");
             Err(error_with_message(
                 DriverErrorKind::DeviceError,
                 format_args!("driver `{}` does not export DriverEntry", drv.driver_name),
@@ -750,9 +701,7 @@ impl PnpManager {
         let _ = OBJECT_MANAGER.mkdir_p(stack_dir.clone());
         let uniq = (Arc::as_ptr(&devobj) as usize) as u64;
         let leaf = format!("{}-{:x}", drv.driver_name, uniq);
-        let obj = Object::with_name(
-            ObjectTag::Device,
-            leaf.clone(),
+        let obj = Object::with_name(leaf.clone(),
             ObjectPayload::Device(devobj.clone()),
         );
         let _ = OBJECT_MANAGER.link(format!("{}\\{}", stack_dir, leaf), &obj);
@@ -805,7 +754,7 @@ impl PnpManager {
         let pdo = match dn.get_pdo() {
             Some(p) => p,
             None => {
-                dn.set_state(DevNodeState::Faulted);
+                dn.set_state(DevNodeState::Faulted).expect("invalid device state transition");
                 return;
             }
         };
@@ -816,7 +765,7 @@ impl PnpManager {
             let stk = match guard.as_ref() {
                 Some(s) => s,
                 None => {
-                    dn.set_state(DevNodeState::Faulted);
+                    dn.set_state(DevNodeState::Faulted).expect("invalid device state transition");
                     return;
                 }
             };
@@ -970,9 +919,7 @@ impl PnpManager {
             let base = format!("\\Device\\{}", dn.instance_path);
             let _ = OBJECT_MANAGER.mkdir_p(base.clone());
             let _ = OBJECT_MANAGER.unlink(format!("{}\\Top", base));
-            let top_obj = Object::with_name(
-                ObjectTag::Device,
-                "Top".into(),
+            let top_obj = Object::with_name("Top".into(),
                 ObjectPayload::Device(top_device.clone()),
             );
             let _ = OBJECT_MANAGER.link(format!("{}\\Top", base), &top_obj);
@@ -997,13 +944,13 @@ impl PnpManager {
             }
             Self::finish_start(dn.clone(), result).await;
         } else {
-            dn.set_state(DevNodeState::Faulted);
+            dn.set_state(DevNodeState::Faulted).expect("invalid device state transition");
         }
     }
 
     async fn finish_start(dev_node: Arc<DevNode>, result: Result<(), KernelError>) {
         if result.is_ok() {
-            dev_node.set_state(DevNodeState::Started);
+            dev_node.set_state(DevNodeState::Started).expect("invalid device state transition");
             PNP_MANAGER.notify_class_listeners(&dev_node, DeviceEvent::Started);
 
             if let Some(top_device) = dev_node
@@ -1026,7 +973,7 @@ impl PnpManager {
                     dev_node.instance_path, error
                 );
             }
-            dev_node.set_state(DevNodeState::Stopped);
+            dev_node.set_state(DevNodeState::Stopped).expect("invalid device state transition");
             PNP_MANAGER.notify_class_listeners(&dev_node, DeviceEvent::Failed);
         }
     }
@@ -1090,26 +1037,17 @@ impl PnpManager {
         };
 
         let _ = OBJECT_MANAGER.mkdir_p("\\Modules");
-        let mod_obj = Object::with_name(
-            ObjectTag::Module,
-            pkg.name.clone(),
+        let mod_obj = Object::with_name(pkg.name.clone(),
             ObjectPayload::Module(module.clone()),
         );
         let _ = OBJECT_MANAGER.link(format!("\\Modules\\{}", pkg.name), &mod_obj);
 
-        let rt = Arc::new(DriverRuntime {
-            pkg: pkg.clone(),
-            module,
-            state: AtomicU8::new(DriverState::Loaded as u8),
-            refcnt: AtomicU32::new(0),
-        });
+        let rt = Arc::new(DriverRuntime::new(pkg.clone(), module, 0));
         let drv_obj = DriverObject::allocate(rt, pkg.name.clone());
 
         let _ = OBJECT_MANAGER.mkdir_p("\\Drivers");
         let any: ObjRef = drv_obj.clone();
-        let drv_om = Object::with_name(
-            ObjectTag::Generic,
-            pkg.name.clone(),
+        let drv_om = Object::with_name(pkg.name.clone(),
             ObjectPayload::Generic(any),
         );
         let _ = OBJECT_MANAGER.link(format!("\\Drivers\\{}", pkg.name), &drv_om);
@@ -1356,9 +1294,7 @@ impl PnpManager {
         let _ = OBJECT_MANAGER.mkdir_p("\\Device\\Control");
         let _ = OBJECT_MANAGER.mkdir_p(base.clone());
 
-        let obj = Object::with_name(
-            ObjectTag::Device,
-            "Device".to_string(),
+        let obj = Object::with_name("Device".to_string(),
             ObjectPayload::Device(dev.clone()),
         );
         let dev_path = format!("{}\\Device", base);

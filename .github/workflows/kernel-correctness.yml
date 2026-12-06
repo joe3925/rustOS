@@ -71,7 +71,7 @@ jobs:
           RUSTOS_DISK: ${{ runner.temp }}/rustos-ci-seed.img
           RUSTOS_DISK_FORMAT: raw
         run: |
-          cargo run --release -p xtask -- correctness \
+          cargo run --locked --release -p xtask -- correctness \
             --platform "${{ matrix.platform }}" \
             --launch "${{ matrix.launch }}" \
             --cpus 1,2,4 \

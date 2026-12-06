@@ -7,7 +7,7 @@ mod threaded {
     use core::pin::Pin;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
-    use crate::runtime::runtime::spawn_detached;
+    use crate::runtime::operations::spawn_detached;
     use crate::runtime::slab::config::SlabConfig;
     use crate::runtime::slab::ptr::enqueue_slab_task;
     use crate::runtime::slab::task_slab::get_task_table;

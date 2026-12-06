@@ -29,22 +29,22 @@ pub fn map_physical_pages_aligned(
     let _lock = MMIO_MAP_LOCK.lock();
 
     if size == 0 {
-        return Err(PageMapError::TranslationFailed());
+        return Err(PageMapError::TranslationFailed);
     }
 
     let base_page = base_page_size();
     if va_alignment < base_page || !va_alignment.is_power_of_two() || va_alignment % base_page != 0
     {
-        return Err(PageMapError::TranslationFailed());
+        return Err(PageMapError::TranslationFailed);
     }
 
     if phys.as_u64() % base_page != 0 || size % base_page != 0 {
-        return Err(PageMapError::TranslationFailed());
+        return Err(PageMapError::TranslationFailed);
     }
 
     let flags = PageFlags::PRESENT | PageFlags::WRITABLE;
     let reservation = reserve_auto_kernel_range_aligned(size, va_alignment)
-        .map_err(|_| PageMapError::NoMemory())?;
+        .map_err(|_| PageMapError::NoMemory)?;
     map_physical_into_reservation(reservation, 0, phys, size, flags, Some(cache))
         .map_err(|(_, err)| err)
 }

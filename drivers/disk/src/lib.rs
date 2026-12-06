@@ -22,8 +22,7 @@ use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::send_next_lower;
 use kernel_api::pnp::{
     DriverStep, InitComplete, PnpOp, PnpOps, QueryResources, RemoveDevice, StartDevice,
-    driver_set_evt_device_add,
-};
+    };
 use kernel_api::request::{DeviceControl, Flush, Read, Write};
 use kernel_api::request_handler;
 use kernel_api::util::panic_common;
@@ -242,7 +241,7 @@ async fn disk_init_complete<'req, 'data, 'b>(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    driver_set_evt_device_add(driver, disk_device_add);
+    driver.set_device_add(disk_device_add);
     Ok(())
 }
 

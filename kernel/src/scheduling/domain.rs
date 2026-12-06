@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::marker::PhantomData;
 use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::platform::MAX_CPUS;
@@ -329,8 +330,19 @@ pub struct DomainEntry {
 }
 
 impl DomainEntry {
-    pub fn new(id: DomainId, ops: Box<dyn DomainOps>) -> Self {
-        Self { id, ops }
+    pub fn with_binding<C: SchedulerClass>(id: DomainId, domain: Domain<C>) -> (Self, DomainBinding<C>) {
+        (Self { id, ops: Box::new(domain) }, DomainBinding { id, class: PhantomData })
+    }
+}
+
+pub struct DomainBinding<C: SchedulerClass> {
+    id: DomainId,
+    class: PhantomData<fn() -> C>,
+}
+
+impl<C: SchedulerClass> DomainBinding<C> {
+    pub fn bind(&self, state: C::TaskState) -> TaskSchedBinding {
+        TaskSchedBinding::new(self.id, state)
     }
 }
 
@@ -348,6 +360,9 @@ where
     A: DomainAlgorithm + Default,
 {
     pub fn new(domains: Box<[DomainEntry]>, cpu_count: usize) -> Self {
+        for (index, domain) in domains.iter().enumerate() {
+            assert!(!domains[..index].iter().any(|other| other.id == domain.id), "duplicate scheduler domain ID");
+        }
         let mut per_cpu_cursor = Vec::with_capacity(cpu_count);
         for _ in 0..cpu_count {
             per_cpu_cursor.push(DomainCursor(AtomicUsize::new(0)));
@@ -424,7 +439,7 @@ unsafe impl Send for TaskSchedBinding {}
 unsafe impl Sync for TaskSchedBinding {}
 
 impl TaskSchedBinding {
-    pub fn new<T: Send + Sync + 'static>(domain: DomainId, class_state: T) -> Self {
+    fn new<T: Send + Sync + 'static>(domain: DomainId, class_state: T) -> Self {
         #[cfg_attr(irq_check, irq::forbidden)]
         unsafe fn drop_state<T>(ptr: *mut ReclaimNode) {
             unsafe {

@@ -1,10 +1,10 @@
 use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
+use crate::sync::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 #[repr(C)]
 struct TreiberNode<T> {
@@ -54,7 +54,17 @@ unsafe impl<T: Send> Send for TreiberStack<T> {}
 unsafe impl<T: Send> Sync for TreiberStack<T> {}
 
 impl<T> TreiberStack<T> {
+    #[cfg(not(any(loom, feature = "loom")))]
     pub const fn new() -> Self {
+        Self {
+            head: AtomicPtr::new(null_mut()),
+            retired: AtomicPtr::new(null_mut()),
+            len: AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(any(loom, feature = "loom"))]
+    pub fn new() -> Self {
         Self {
             head: AtomicPtr::new(null_mut()),
             retired: AtomicPtr::new(null_mut()),
@@ -101,7 +111,7 @@ impl<T> TreiberStack<T> {
         self.len.fetch_sub(1, Ordering::AcqRel);
 
         let data = unsafe {
-            let data = (*(*node).data.get()).assume_init_read();
+            let data = (*node).data.with_mut(|value| (*value).assume_init_read());
             self.retire_node(node);
             data
         };
@@ -138,7 +148,7 @@ impl<T> TreiberStack<T> {
         while !node.is_null() {
             unsafe {
                 let next = (*node).next.load(Ordering::Relaxed);
-                detached.values.push((*(*node).data.get()).assume_init_read());
+                detached.values.push((*node).data.with_mut(|value| (*value).assume_init_read()));
                 self.retire_node(node);
                 node = next;
             }
@@ -190,7 +200,7 @@ impl<T> Drop for TreiberStack<T> {
     fn drop(&mut self) {
         while self.pop().is_some() {}
 
-        let mut node = *self.retired.get_mut();
+        let mut node = self.retired.load(Ordering::Relaxed);
         while !node.is_null() {
             unsafe {
                 let next = (*node).retired_next.load(Ordering::Relaxed);
@@ -291,7 +301,7 @@ impl<T> BoundedTreiberStack<T> {
         };
 
         unsafe {
-            (*self.nodes.get_unchecked(idx as usize).data.get()).write(data);
+            self.nodes.get_unchecked(idx as usize).data.with_mut(|value| (*value).write(data));
         }
 
         self.len.fetch_add(1, Ordering::Release);
@@ -314,7 +324,7 @@ impl<T> BoundedTreiberStack<T> {
         self.len.fetch_sub(1, Ordering::AcqRel);
 
         let data =
-            unsafe { (*self.nodes.get_unchecked(idx as usize).data.get()).assume_init_read() };
+            unsafe { self.nodes.get_unchecked(idx as usize).data.with_mut(|value| (*value).assume_init_read()) };
 
         self.push_index(&self.free, idx);
 
@@ -352,7 +362,7 @@ impl<T> BoundedTreiberStack<T> {
             let data = unsafe {
                 let node = self.nodes.get_unchecked(idx as usize);
                 reversed = node.next.load(Ordering::Relaxed);
-                (*node.data.get()).assume_init_read()
+                node.data.with_mut(|value| (*value).assume_init_read())
             };
 
             self.push_index(&self.free, idx);
@@ -375,8 +385,8 @@ impl<T> BoundedTreiberStack<T> {
                 let node = self.nodes.get_unchecked(idx as usize);
                 let next = node.next.load(Ordering::Relaxed);
 
-                if removed.is_none() && pred((*node.data.get()).assume_init_ref()) {
-                    let data = (*node.data.get()).assume_init_read();
+                if removed.is_none() && node.data.with(|value| pred((*value).assume_init_ref())) {
+                    let data = node.data.with_mut(|value| (*value).assume_init_read());
                     self.push_index(&self.free, idx);
                     removed = Some(data);
                 } else {

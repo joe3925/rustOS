@@ -14,9 +14,11 @@ use core::ptr::{drop_in_place, with_exposed_provenance_mut};
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use crate::cancellation::TaskCancellationGuard;
 use crate::future_allocation::FutureAllocation;
-use crate::global_async::{ExecutorDomain, ExecutorDomainId, GlobalAsyncExecutor};
+use crate::global_async::{
+    ExecutorDomain, ExecutorDomainId, GlobalAsyncExecutor, SpawnLocal, SpawnShared,
+};
 use crate::platform::{
-    ExecutorPlatform, ExecutorSuspendGuard, ExecutorThreadLocal, Job, current_executor_context,
+    ExecutorPlatform, ExecutorSuspendGuard, ExecutorThreadLocal, current_executor_context,
 };
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,17 +37,6 @@ use futures_core::task::__internal::AtomicWaker;
 
 pub use kernel_sync::completion::TaskOutcome;
 pub use super::blocking::{BlockingJoin, spawn_blocking, spawn_blocking_many};
-
-pub(crate) fn submit_blocking<E: ExecutorPlatform>(trampoline: extern "C" fn(usize), ctx: usize) {
-    E::submit_blocking(Job {
-        f: trampoline,
-        a: ctx,
-    });
-}
-
-pub(crate) fn submit_blocking_many<E: ExecutorPlatform>(jobs: &[Job]) {
-    E::submit_blocking_many(jobs);
-}
 
 pub fn yield_now<E: ExecutorPlatform>() {
     let _suspend = ExecutorSuspendGuard::<E>::enter();
@@ -379,8 +370,8 @@ where
         let storage = allocation.ptr.as_ptr().cast::<JoinStorage<T>>();
         let (shard_idx, local_idx, generation) = slot_handle.indices();
         unsafe { slot.init_joinable::<F, T>(domain.id(), allocation, storage) };
-        executor.enqueue_task::<true, false, false>(
-            domain, local, slot_handle.encoded_ptr(), slot,
+        executor.enqueue_task::<SpawnLocal>(
+            domain, local, slot,
         );
         OwnedJoinHandle {
             shard_idx: shard_idx as u8,
@@ -427,12 +418,11 @@ pub fn spawn_detached_in_executor_domain<E: ExecutorPlatform, F>(
     let _ = executor.with_active_executor_domain(domain.id(), |domain, local| {
             let domain_id = domain.id();
             let slab = executor.task_table.get().expect("task table not initialized");
-            let (allocation, slot_handle, slot) =
+            let (allocation, _, slot) =
                 reserve_future::<E, _>(slab, local, future, 2, Layout::new::<F>());
             unsafe { slot.init_detached::<F>(domain_id, allocation) };
 
-            let encoded = slot_handle.encoded_ptr();
-            executor.enqueue_task::<true, true, false>(domain, local, encoded, slot);
+            executor.enqueue_task::<SpawnShared>(domain, local, slot);
         });
 }
 
@@ -753,15 +743,15 @@ where
             unsafe { release_unpublished_future::<PortFuture<F, P, T>>(allocation) };
             return Err(SpawnToPortError::TaskAllocationFailed);
         };
-        let token = TaskToken::from_raw(handle.encoded_ptr()).expect("invalid reserved task token");
+        let token = handle.token();
         unsafe { (*allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>()).token = token.raw() };
         unsafe { slot.init_detached::<PortFuture<F, P, T>>(ExecutorDomainId::from_raw(0), allocation) };
         on_spawn(token);
             slot.domain_id.store(domain.id().raw(), Ordering::Release);
             if prefer_shared_queue {
-                executor.enqueue_task::<true, true, false>(domain, local, handle.encoded_ptr(), slot);
+                executor.enqueue_task::<SpawnShared>(domain, local, slot);
             } else {
-                executor.enqueue_task::<true, false, false>(domain, local, handle.encoded_ptr(), slot);
+                executor.enqueue_task::<SpawnLocal>(domain, local, slot);
             }
         Ok(token)
     })?

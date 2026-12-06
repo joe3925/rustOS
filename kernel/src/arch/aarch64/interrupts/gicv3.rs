@@ -1,21 +1,21 @@
-use aarch64_cpu::asm::barrier::{SY, dsb, isb};
-use core::arch::asm;
-use core::hint::spin_loop;
-use crate::arch::aarch64::cpu::current_hardware_id;
-use crate::machine::machine_info;
-use crate::memory::paging::mmio::map_physical_pages;
-use crate::platform::current_platform_cpu_id;
-use kernel_types::arch::PhysAddr;
-use kernel_types::irq::{MsiBindingRequest, MsiMessage, PlatformCpuId};
-use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
-use spin::Mutex;
 use super::controller::{
     PANIC_STOP_SGI, SCHEDULER_SGI, SPI_END, SPI_START, TASK_YIELD_SGI, TLB_SHOOTDOWN_SGI,
     VIRTUAL_TIMER_PPI,
 };
 use super::discovery::GicDescription;
 use super::entry::InterruptToken;
-use super::msi::MsiInterruptController;
+use super::msi::{MsiInterruptController, MsiRoute};
+use crate::arch::aarch64::cpu::current_hardware_id;
+use crate::machine::machine_info;
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::platform::current_platform_cpu_id;
+use aarch64_cpu::asm::barrier::{SY, dsb, isb};
+use core::arch::asm;
+use core::hint::spin_loop;
+use kernel_types::arch::PhysAddr;
+use kernel_types::irq::{MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use spin::Mutex;
 
 pub(crate) struct GicV3 {
     distributor_mapping: KernelMapping,
@@ -119,11 +119,7 @@ impl GicV3 {
         isb(SY);
         if let Some(msi) = &self.msi {
             let frame_phys = self.redistributor_phys + (frame - self.redistributor) as u64;
-            let _ = msi.init_cpu(
-                frame,
-                frame_phys,
-                current_platform_cpu_id(),
-            );
+            let _ = msi.init_cpu(frame, frame_phys, current_platform_cpu_id());
         }
     }
     pub(crate) fn acknowledge(&self) -> Option<InterruptToken> {
@@ -134,11 +130,11 @@ impl GicV3 {
             return None;
         }
 
-        let interrupt_id = self
-            .msi
-            .as_ref()
-            .and_then(|msi| msi.vector_for_interrupt(intid))
-            .unwrap_or(intid);
+        let interrupt_id = match self.msi.as_ref().map(|msi| msi.vector_for_interrupt(intid)) {
+            None | Some(MsiRoute::OutsideRange) => Some(intid),
+            Some(MsiRoute::Unbound) => None,
+            Some(MsiRoute::Vector(vector)) => Some(u32::from(vector)),
+        };
 
         Some(InterruptToken { raw, interrupt_id })
     }
@@ -146,7 +142,9 @@ impl GicV3 {
     pub(crate) fn end_interrupt(&self, token: InterruptToken) {
         unsafe { write_icc_eoir1_el1(token.raw) };
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-        unsafe { isb(SY) };
+        unsafe {
+            isb(SY)
+        };
     }
 
     pub(crate) fn send_ipi(&self, target: PlatformCpuId, vector: u8) -> bool {
@@ -173,7 +171,9 @@ impl GicV3 {
             | 1 << aff0;
         unsafe { write_icc_sgi1r_el1(value) };
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-        unsafe { isb(SY) };
+        unsafe {
+            isb(SY)
+        };
         true
     }
 
@@ -181,7 +181,9 @@ impl GicV3 {
         if vector < 16 {
             unsafe { write_icc_sgi1r_el1((vector as u64) << 24 | 1 << 40) };
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-            unsafe { isb(SY) };
+            unsafe {
+                isb(SY)
+            };
         }
     }
 
@@ -210,11 +212,7 @@ impl GicV3 {
         dsb(SY);
     }
 
-    pub(crate) fn bind_msi(
-        &self,
-        request: &MsiBindingRequest,
-        vector: u8,
-    ) -> Option<MsiMessage> {
+    pub(crate) fn bind_msi(&self, request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage> {
         let msi = self.msi.as_ref()?;
         let binding = msi.bind(request, vector)?;
         if let Some((intid, target)) = binding.spi {

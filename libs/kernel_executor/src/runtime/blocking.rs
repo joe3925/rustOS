@@ -1,297 +1,62 @@
-use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::future::Future;
-use core::mem::MaybeUninit;
-use core::pin::Pin;
-use core::ptr::null;
-use core::task::{Context, Poll, Waker};
+use crate::blocking_task::{BlockingMetadata, PreparedBlocking};
 use crate::domain::{ExecutorDomainId, ExecutorDomainState};
 use crate::global_async::GlobalAsyncExecutor;
 use crate::platform::{
     CurrentExecutorContext, CurrentExecutorContextGuard, ExecutorPlatform, Job,
     current_executor_context,
 };
-use crate::runtime::runtime::{submit_blocking, submit_blocking_many};
-use crate::sync::{Arc, Mutex};
-use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use kernel_sync::completion::TaskOutcome;
+#[cfg(miri)]
+use crate::sync::Mutex;
+use crate::sync::atomic::Ordering;
+use alloc::vec::Vec;
 
-const STATE_PENDING: u8 = 0;
-const STATE_COMPLETE: u8 = 1;
-const STATE_CONSUMED: u8 = 2;
-const STATE_RUNNING: u8 = 3;
-const STATE_CANCELLED: u8 = 4;
-
-pub struct SharedTaskHeader<R> {
-    result: UnsafeCell<MaybeUninit<R>>,
-    state: AtomicU8,
-    waker: Mutex<Option<Waker>>,
-    domain_id: AtomicU64,
-    registry_index: AtomicUsize,
-}
-
-impl<R> SharedTaskHeader<R> {
-    fn new() -> Self {
-        Self {
-            result: UnsafeCell::new(MaybeUninit::uninit()),
-            state: AtomicU8::new(STATE_PENDING),
-            waker: Mutex::new(None),
-            domain_id: AtomicU64::new(0),
-            registry_index: AtomicUsize::new(0),
-        }
-    }
-
-    fn store_result(&self, result: R) {
-        // SAFETY: Only the worker thread writes to result and it happens exactly once.
-        unsafe {
-            (*self.result.get()).write(result);
-        }
-        self.state.store(STATE_COMPLETE, Ordering::Release);
-    }
-
-    fn try_start_running(&self) -> bool {
-        self.state
-            .compare_exchange(
-                STATE_PENDING,
-                STATE_RUNNING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn take_result(&self) -> Option<TaskOutcome<R>> {
-        let state = self.state.load(Ordering::Acquire);
-        if state != STATE_COMPLETE && state != STATE_CANCELLED {
-            return None;
-        }
-
-        self.state.store(STATE_CONSUMED, Ordering::Release);
-        Some(if state == STATE_CANCELLED {
-            TaskOutcome::Cancelled
-        } else {
-            TaskOutcome::Completed(unsafe { (*self.result.get()).assume_init_read() })
-        })
-    }
-
-    fn register_waker(&self, waker: &Waker) {
-        let mut guard = self.waker.lock();
-        match guard.as_mut() {
-            Some(current) => current.clone_from(waker),
-            None => *guard = Some(waker.clone()),
-        }
-    }
-
-    fn take_waker(&self) -> Option<Waker> {
-        self.waker.lock().take()
-    }
-
-    fn drop_waker(&self) {
-        self.waker.lock().take();
-    }
-}
-
-#[repr(C)]
-struct SharedTask<F, R> {
-    header: SharedTaskHeader<R>,
-    future: UnsafeCell<Option<F>>,
-}
-
-impl<F, R> SharedTask<F, R> {
-    fn new(func: F) -> Self {
-        Self {
-            header: SharedTaskHeader::new(),
-            future: UnsafeCell::new(Some(func)),
-        }
-    }
-}
-
-unsafe impl<F: Send, R: Send> Send for SharedTask<F, R> {}
-unsafe impl<F: Send, R: Send> Sync for SharedTask<F, R> {}
-unsafe impl<R: Send> Send for SharedTaskHeader<R> {}
-unsafe impl<R: Send> Sync for SharedTaskHeader<R> {}
+pub use crate::blocking_task::BlockingJoin;
 
 pub(crate) struct BlockingEntry {
     pub(crate) domain_id: ExecutorDomainId,
-    ptr: *const (),
-    cancel: unsafe fn(*const ()),
+    _job: PreparedBlocking,
 }
 
-unsafe impl Send for BlockingEntry {}
-
-unsafe fn cancel_registered<E: ExecutorPlatform, F, R>(ptr: *const ()) {
-    let task = unsafe { Arc::from_raw(ptr.cast::<SharedTask<F, R>>()) };
-    if task.header.try_start_running() {
-        let raw = task.header.domain_id.load(Ordering::Acquire);
-        let _context = (raw != 0).then(|| {
-            CurrentExecutorContextGuard::<E>::enter(
-                CurrentExecutorContext {
-                    task_id: 0,
-                    domain_id: raw,
-                },
-            )
-        });
-        drop(unsafe { (*task.future.get()).take() });
-        task.header.state.store(STATE_CANCELLED, Ordering::Release);
-        if let Some(waker) = task.header.take_waker() {
-            waker.wake();
-        }
-    }
+pub(crate) struct BlockingRegistry {
+    pub(crate) entries: Vec<Option<BlockingEntry>>,
+    pub(crate) next_free: usize,
 }
 
 #[cfg(miri)]
-#[derive(Clone, Copy)]
-struct ErasedBlockingTaskPtr(*const ());
+static MIRI_BLOCKING_TASKS: Mutex<Vec<Option<PreparedBlocking>>> = Mutex::new(Vec::new());
 
-#[cfg(miri)]
-unsafe impl Send for ErasedBlockingTaskPtr {}
-
-#[cfg(miri)]
-static MIRI_BLOCKING_TASKS: Mutex<Vec<Option<ErasedBlockingTaskPtr>>> = Mutex::new(Vec::new());
-
-#[cfg(miri)]
-fn register_blocking_task<F, R>(task: Arc<SharedTask<F, R>>) -> usize {
-    let ptr = Arc::into_raw(task).cast::<()>();
-    let mut tasks = MIRI_BLOCKING_TASKS.lock();
-
-    for (idx, slot) in tasks.iter_mut().enumerate() {
-        if slot.is_none() {
-            *slot = Some(ErasedBlockingTaskPtr(ptr));
-            return idx + 1;
-        }
-    }
-
-    tasks.push(Some(ErasedBlockingTaskPtr(ptr)));
-    tasks.len()
-}
-
-#[cfg(miri)]
-unsafe fn take_blocking_task<F, R>(ctx: usize) -> Arc<SharedTask<F, R>> {
-    let Some(idx) = ctx.checked_sub(1) else {
-        panic!("blocking ctx passed is null handle");
-    };
-
-    let ptr = MIRI_BLOCKING_TASKS
+extern "C" fn blocking_trampoline<E: ExecutorPlatform>(ctx: usize) {
+    #[cfg(miri)]
+    let job = MIRI_BLOCKING_TASKS
         .lock()
-        .get_mut(idx)
+        .get_mut(ctx.checked_sub(1).expect("null blocking task handle"))
         .and_then(Option::take)
-        .expect("blocking ctx handle missing");
-
-    Arc::from_raw(ptr.0.cast::<SharedTask<F, R>>())
-}
-
-impl<R> Drop for SharedTaskHeader<R> {
-    fn drop(&mut self) {
-        if self.state.load(Ordering::Acquire) == STATE_COMPLETE {
-            // SAFETY: result was initialized if state == COMPLETE.
-            unsafe { (*self.result.get()).assume_init_drop() };
-        }
-        self.drop_waker();
-    }
-}
-
-fn drop_shared_task<F, R>(ptr: *const SharedTaskHeader<R>) {
-    // SAFETY: ptr was produced by Arc::into_raw on Arc<SharedTask<F, R>>.
-    unsafe {
-        drop(Arc::from_raw(ptr as *const SharedTask<F, R>));
-    }
-}
-
-pub struct BlockingJoin<R> {
-    ptr: *const SharedTaskHeader<R>,
-    drop_fn: fn(*const SharedTaskHeader<R>),
-}
-
-impl<R> BlockingJoin<R> {
-    fn new(ptr: *const SharedTaskHeader<R>, drop_fn: fn(*const SharedTaskHeader<R>)) -> Self {
-        Self { ptr, drop_fn }
-    }
-}
-
-impl<R> Drop for BlockingJoin<R> {
-    fn drop(&mut self) {
-        if self.ptr.is_null() {
-            return;
-        }
-        unsafe { (&*self.ptr).drop_waker() };
-        (self.drop_fn)(self.ptr);
-        self.ptr = null();
-    }
-}
-
-unsafe impl<R: Send + 'static> Send for BlockingJoin<R> {}
-unsafe impl<R: Send + 'static> Sync for BlockingJoin<R> {}
-
-impl<R: Send + 'static> Future for BlockingJoin<R> {
-    type Output = TaskOutcome<R>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let header = unsafe { &*self.ptr };
-        if let Some(res) = header.take_result() {
-            return Poll::Ready(res);
-        }
-
-        header.register_waker(cx.waker());
-
-        match header.take_result() { Some(res) => {
-            // Result arrived after we registered the waker. Clear any stored
-            // waker to avoid keeping an unnecessary ref alive.
-            header.drop_waker();
-            Poll::Ready(res)
-        } _ => {
-            Poll::Pending
-        }}
-    }
-}
-
-extern "C" fn blocking_trampoline<E: ExecutorPlatform, F, R>(ctx: usize)
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    #[cfg(miri)]
-    if ctx == 0 {
-        panic!("blocking ctx passed is null handle");
-    }
-
+        .expect("missing blocking task handle");
     #[cfg(not(miri))]
-    if ctx < 0x1000 {
-        panic!("blocking ctx passed is null ptr");
-    }
-
-    #[cfg(miri)]
-    let task = unsafe { take_blocking_task::<F, R>(ctx) };
-
-    #[cfg(not(miri))]
-    let task = unsafe { Arc::from_raw(ctx as *const SharedTask<F, R>) };
-    let raw = task.header.domain_id.load(Ordering::Acquire);
+    let job = unsafe { PreparedBlocking::from_raw(ctx as *mut BlockingMetadata) };
+    let raw = job.metadata().domain_id.load(Ordering::Acquire);
     let run = || {
-        let header = &task.header;
-        if !header.try_start_running() {
+        if !job.try_start_running() {
             return;
         }
-        let registry = header.registry_index.swap(0, Ordering::AcqRel);
+        let registry = job.metadata().registry_index.swap(0, Ordering::AcqRel);
         if registry != 0 {
-            let entry = GlobalAsyncExecutor::<E>::global().blocking_tasks.lock()[registry - 1].take();
-            if let Some(entry) = entry {
-                unsafe {
-                    (entry.cancel)(entry.ptr);
-                }
-            }
+            let entry = {
+                let mut tasks = GlobalAsyncExecutor::<E>::global().blocking_tasks.lock();
+                let index = registry - 1;
+                let entry = tasks.entries[index].take();
+                tasks.next_free = tasks.next_free.min(index);
+                entry
+            };
+            drop(entry);
         }
         let _context = (raw != 0).then(|| {
-            CurrentExecutorContextGuard::<E>::enter(
-                CurrentExecutorContext {
-                    task_id: 0,
-                    domain_id: raw,
-                },
-            )
+            CurrentExecutorContextGuard::<E>::enter(CurrentExecutorContext {
+                task_id: 0,
+                domain_id: raw,
+            })
         });
-        let f = unsafe { (*task.future.get()).take() }.expect("blocking func missing");
-        header.store_result(f());
-        if let Some(waker) = header.take_waker() {
-            waker.wake();
-        }
+        unsafe { job.run_claimed() };
     };
     if raw == 0 {
         run();
@@ -307,65 +72,89 @@ where
     }
 }
 
-fn prepare_blocking<E: ExecutorPlatform, F, R>(func: F) -> (BlockingJoin<R>, Option<Job>)
-where
-    F: FnOnce() -> R + Send + 'static,
-    R: Send + 'static,
-{
-    let task = Arc::new(SharedTask::<F, R>::new(func));
-    let join_ptr = Arc::into_raw(task.clone()) as *const SharedTaskHeader<R>;
-    let raw =
-        current_executor_context::<E>().map_or(0, |context| context.domain_id);
-    task.header.domain_id.store(raw, Ordering::Release);
-    let prepare = || {
-        if raw != 0 {
-            let entry = BlockingEntry {
-                domain_id: ExecutorDomainId::from_raw(raw),
-                ptr: Arc::into_raw(task.clone()).cast(),
-                cancel: cancel_registered::<E, F, R>,
-            };
-            let mut entries = GlobalAsyncExecutor::<E>::global().blocking_tasks.lock();
-            let index = entries
-                .iter()
-                .position(Option::is_none)
-                .unwrap_or(entries.len());
-            if index == entries.len() {
-                entries.push(Some(entry));
-            } else {
-                entries[index] = Some(entry);
-            }
-            task.header
-                .registry_index
-                .store(index + 1, Ordering::Release);
+#[inline(always)]
+fn register_blocking<E: ExecutorPlatform>(job: PreparedBlocking) -> Option<Job> {
+    let raw = current_executor_context::<E>().map_or(0, |context| context.domain_id);
+    job.metadata().domain_id.store(raw, Ordering::Release);
+    let accepted = raw == 0
+        || GlobalAsyncExecutor::<E>::global()
+            .with_executor_domain(
+                ExecutorDomainId::from_raw(raw),
+                #[inline(always)]
+                |domain, _| {
+                    if domain.state() == ExecutorDomainState::Dead {
+                        return false;
+                    }
+                    let entry = BlockingEntry {
+                        domain_id: ExecutorDomainId::from_raw(raw),
+                        _job: job.clone_owner(),
+                    };
+                    let mut tasks = GlobalAsyncExecutor::<E>::global().blocking_tasks.lock();
+                    let start = tasks.next_free;
+                    let index = tasks.entries[start..]
+                        .iter()
+                        .position(Option::is_none)
+                        .map_or(tasks.entries.len(), |offset| start + offset);
+                    if index == tasks.entries.len() {
+                        tasks.entries.push(Some(entry));
+                    } else {
+                        tasks.entries[index] = Some(entry);
+                    }
+                    tasks.next_free = index + 1;
+                    job.metadata()
+                        .registry_index
+                        .store(index + 1, Ordering::Release);
+                    true
+                },
+            )
+            .unwrap_or(false);
+    if !accepted {
+        let _context = CurrentExecutorContextGuard::<E>::enter(CurrentExecutorContext {
+            task_id: 0,
+            domain_id: raw,
+        });
+        drop(job);
+        return None;
+    }
+    #[cfg(miri)]
+    let ptr = {
+        let mut tasks = MIRI_BLOCKING_TASKS.lock();
+        let index = tasks
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(tasks.len());
+        if index == tasks.len() {
+            tasks.push(Some(job));
+        } else {
+            tasks[index] = Some(job);
         }
+        index + 1
     };
-    let accepted = if raw == 0 {
-        prepare();
-        true
-    } else {
-        GlobalAsyncExecutor::<E>::global()
-            .with_executor_domain(ExecutorDomainId::from_raw(raw), |domain, _| {
-                (domain.state() != ExecutorDomainState::Dead).then(prepare)
-            })
-            .flatten()
-            .is_some()
-    };
-    let job = if accepted {
-        #[cfg(miri)]
-        let ptr = register_blocking_task(task);
-        #[cfg(not(miri))]
-        let ptr = Arc::into_raw(task) as usize;
-        Some(Job {
-            f: blocking_trampoline::<E, F, R>,
-            a: ptr,
-        })
-    } else {
-        unsafe {
-            cancel_registered::<E, F, R>(Arc::into_raw(task).cast());
+    #[cfg(not(miri))]
+    let ptr = job.into_raw() as usize;
+    Some(Job {
+        f: blocking_trampoline::<E>,
+        a: ptr,
+    })
+}
+
+#[inline(always)]
+pub fn submit_prepared_blocking<E: ExecutorPlatform>(job: PreparedBlocking) {
+    if let Some(job) = register_blocking::<E>(job) {
+        E::submit_blocking(job);
+    }
+}
+
+pub fn submit_prepared_blocking_many<E: ExecutorPlatform>(jobs: Vec<PreparedBlocking>) {
+    let mut accepted = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if let Some(job) = register_blocking::<E>(job) {
+            accepted.push(job);
         }
-        None
-    };
-    (BlockingJoin::new(join_ptr, drop_shared_task::<F, R>), job)
+    }
+    if !accepted.is_empty() {
+        E::submit_blocking_many(&accepted);
+    }
 }
 
 pub fn spawn_blocking<E: ExecutorPlatform, F, R>(func: F) -> BlockingJoin<R>
@@ -373,10 +162,8 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let (join, job) = prepare_blocking::<E, _, _>(func);
-    if let Some(job) = job {
-        submit_blocking::<E>(job.f, job.a);
-    }
+    let (join, job) = PreparedBlocking::prepare(func);
+    submit_prepared_blocking::<E>(job);
     join
 }
 
@@ -385,29 +172,30 @@ where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    let count = funcs.len();
-    if count == 0 {
+    if funcs.is_empty() {
         return Vec::new();
     }
-
-    let mut joins = Vec::with_capacity(count);
-    let mut jobs = Vec::with_capacity(count);
-
+    let mut joins = Vec::with_capacity(funcs.len());
+    let mut jobs = Vec::with_capacity(funcs.len());
     for func in funcs {
-        let (join, job) = prepare_blocking::<E, _, _>(func);
-        if let Some(job) = job { jobs.push(job); }
+        let (join, job) = PreparedBlocking::prepare(func);
+        if let Some(job) = register_blocking::<E>(job) {
+            jobs.push(job);
+        }
         joins.push(join);
     }
-
-    submit_blocking_many::<E>(&jobs);
+    E::submit_blocking_many(&jobs);
     joins
 }
 
 #[cfg(all(test, not(any(loom, feature = "loom"))))]
 mod tests {
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use crate::test_support::TestExecutorPlatform;
     use super::*;
+    use crate::blocking_task::{SharedTask, SharedTaskHeader};
+    use crate::sync::Arc;
+    use crate::test_support::TestExecutorPlatform;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use kernel_sync::completion::TaskOutcome;
 
     fn run_same_blocking_task_twice<F>(
         task: Arc<SharedTask<F, usize>>,
@@ -418,8 +206,8 @@ mod tests {
         let ctx1 = Arc::into_raw(task.clone()) as usize;
         let ctx2 = Arc::into_raw(task) as usize;
 
-        blocking_trampoline::<TestExecutorPlatform, F, usize>(ctx1);
-        blocking_trampoline::<TestExecutorPlatform, F, usize>(ctx2);
+        blocking_trampoline::<TestExecutorPlatform>(ctx1);
+        blocking_trampoline::<TestExecutorPlatform>(ctx2);
 
         let header = unsafe { &*header };
         assert_eq!(header.take_result(), Some(TaskOutcome::Completed(321)));
@@ -442,94 +230,5 @@ mod tests {
         run_same_blocking_task_twice(task, header);
 
         assert_eq!(runs.load(Ordering::Acquire), 1);
-    }
-}
-
-#[cfg(all(test, any(loom, feature = "loom")))]
-mod loom_tests {
-    use core::task::Waker;
-    use crate::test_support::ModelWakeCounter;
-    use crate::sync::{Arc, exhaustive_model};
-    use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use loom::thread::spawn;
-    use std::sync;
-    use super::*;
-
-    // Models two execution paths racing to run the same blocking task. The
-    // PENDING -> RUNNING guard must allow exactly one path to store a result.
-    #[test]
-    fn loom_blocking_running_guard_allows_one_runner() {
-        exhaustive_model(|| {
-            let header = Arc::new(SharedTaskHeader::<usize>::new());
-            let runs = Arc::new(AtomicUsize::new(0));
-
-            let header_a = header.clone();
-            let runs_a = runs.clone();
-            let runner_a = spawn(move || {
-                if header_a.try_start_running() {
-                    runs_a.fetch_add(1, Ordering::AcqRel);
-                    header_a.store_result(11);
-                }
-            });
-
-            let header_b = header.clone();
-            let runs_b = runs.clone();
-            let runner_b = spawn(move || {
-                if header_b.try_start_running() {
-                    runs_b.fetch_add(1, Ordering::AcqRel);
-                    header_b.store_result(22);
-                }
-            });
-
-            runner_a.join().expect("runner A panicked");
-            runner_b.join().expect("runner B panicked");
-
-            assert_eq!(runs.load(Ordering::Acquire), 1);
-            assert!(matches!(header.take_result(), Some(TaskOutcome::Completed(11 | 22))));
-        });
-    }
-
-    // Models BlockingJoin::poll racing with worker completion. If the join side
-    // actually returns Pending, completion must have retained and woken its waker.
-    #[test]
-    fn loom_blocking_join_pending_poll_gets_completion_wake() {
-        exhaustive_model(|| {
-            let header = Arc::new(SharedTaskHeader::<usize>::new());
-            let counter = sync::Arc::new(ModelWakeCounter {
-                wakes: AtomicUsize::new(0),
-            });
-            let returned_pending = Arc::new(AtomicBool::new(false));
-            let waker = Waker::from(counter.clone());
-
-            let waiter_header = header.clone();
-            let waiter_pending = returned_pending.clone();
-            let waiter = spawn(move || {
-                if waiter_header.take_result().is_none() {
-                    waiter_header.register_waker(&waker);
-
-                    if waiter_header.take_result().is_some() {
-                        waiter_header.drop_waker();
-                    } else {
-                        waiter_pending.store(true, Ordering::Release);
-                    }
-                }
-            });
-
-            let worker_header = header.clone();
-            let worker = spawn(move || {
-                worker_header.store_result(33);
-                if let Some(waker) = worker_header.take_waker() {
-                    waker.wake();
-                }
-            });
-
-            waiter.join().expect("waiter panicked");
-            worker.join().expect("worker panicked");
-
-            if returned_pending.load(Ordering::Acquire) {
-                assert_eq!(counter.wakes.load(Ordering::Acquire), 1);
-                assert_eq!(header.take_result(), Some(TaskOutcome::Completed(33)));
-            }
-        });
     }
 }

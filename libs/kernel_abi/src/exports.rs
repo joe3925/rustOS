@@ -197,14 +197,15 @@ macro_rules! kernel_exports {
         stack_ptr: *const u64,
         stack_len: usize,
     ) -> ();
-    fn bench_kernel_span_begin(tag: ::kernel_types::benchmark::BenchTag, object_id: ::kernel_types::benchmark::BenchObjectId) -> Option<::kernel_types::benchmark::BenchSpanId>;
-    fn bench_kernel_span_end(span_id: ::kernel_types::benchmark::BenchSpanId, tag: ::kernel_types::benchmark::BenchTag, object_id: ::kernel_types::benchmark::BenchObjectId) -> ();
+    fn bench_kernel_span_begin(tag: ::kernel_types::benchmark::BenchTag) -> Option<::kernel_types::benchmark::BenchSpanId>;
+    fn bench_kernel_span_end(span_id: ::kernel_types::benchmark::BenchSpanId, tag: ::kernel_types::benchmark::BenchTag) -> ();
 
     fn kernel_spawn_joinable_abi(fut: ::kernel_types::async_ffi::AbiFuture<'static, ()>) -> ::kernel_types::async_ffi::AbiFuture<'static, bool>;
     fn kernel_spawn_detached_abi(fut: ::kernel_types::async_ffi::AbiFuture<'static, ()>) -> ();
     fn kernel_block_on_context() -> ::kernel_types::runtime::BlockOnContext;
     fn kernel_task_cancellation_guard() -> ::kernel_types::runtime::TaskCancellationGuard;
-    fn kernel_spawn_blocking_raw(trampoline: extern "C" fn(usize, bool), ctx: usize) -> ();
+    fn kernel_spawn_blocking_raw(job: ::kernel_types::runtime::PreparedBlocking) -> ();
+    fn kernel_spawn_blocking_many_raw(jobs: ::alloc::vec::Vec<::kernel_types::runtime::PreparedBlocking>) -> ();
 
     fn routing_resolve_path_to_device(path: &str) -> Option<::kernel_types::io::IoTarget>;
 

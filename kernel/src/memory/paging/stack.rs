@@ -83,7 +83,7 @@ pub fn allocate_kernel_stack(size: StackSize) -> Result<KernelStack, PageMapErro
     let reserve_total = kernel_stack_reservation_bytes();
 
     let map_bytes = {
-        let bytes = align_up(size.as_bytes(), base_page_size()).ok_or(PageMapError::NoMemory())?;
+        let bytes = align_up(size.as_bytes(), base_page_size()).ok_or(PageMapError::NoMemory)?;
         bytes.min(max_stack)
     };
 
@@ -93,7 +93,7 @@ pub fn allocate_kernel_stack(size: StackSize) -> Result<KernelStack, PageMapErro
         reserve_total,
         largest_mapping_size_for(max_stack, None),
     )
-    .map_err(|_| PageMapError::NoMemory())?;
+    .map_err(|_| PageMapError::NoMemory)?;
     let stack_top = reservation.end();
     let map_start = VirtAddr::new(stack_top.as_u64() - map_bytes);
 

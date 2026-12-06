@@ -16,16 +16,16 @@ use kernel_api::error::{
     error_with_message,
 };
 use kernel_api::fs::{FsOpenParams, notify_label_published, notify_label_unpublished};
-use kernel_api::kernel_types::fs::{OpenFlags, Path};
+use kernel_api::kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
 use kernel_api::kernel_types::pnp::DeviceEvent;
 use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::{resolve_target, send_down_stack};
 use kernel_api::pnp::{
-    DriverStep, pnp_add_class_listener, pnp_create_control_device_and_link,
-    pnp_create_device_symlink_top, pnp_create_symlink, pnp_remove_symlink,
-    pnp_set_preferred_function_driver,
+    DriverStep, add_class_listener, create_control_device_and_link,
+    create_device_symlink_top, create_symlink, remove_symlink,
+    set_preferred_function_driver,
 };
 use kernel_api::reg::{create_key, get_value, set_value, switch_to_vfs_async};
 use kernel_api::request::{DeviceControl, Fs, FsOpen, FsPayload};
@@ -105,12 +105,12 @@ extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &A
 pub extern "C" fn DriverEntry(_driver: &Arc<DriverObject>) -> Result<(), KernelError> {
     let mut init = DeviceInit::new();
     init.ops.register::<DeviceControlOp, MountMgrControl>();
-    let control = pnp_create_control_device_and_link(
+    let control = create_control_device_and_link(
         "mountmgr".to_string(),
         init,
         GLOBAL_CTRL_LINK.to_string(),
     );
-    pnp_add_class_listener("Volume".to_string(), volume_event, &control);
+    add_class_listener("Volume".to_string(), volume_event, &control);
     Ok(())
 }
 
@@ -153,7 +153,7 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
         ));
     }
 
-    pnp_set_preferred_function_driver(&node.instance_path, &driver_name)
+    set_preferred_function_driver(&node.instance_path, &driver_name)
         .await
         .with_context(|| {
             format!(
@@ -161,7 +161,7 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
                 node.instance_path
             )
         })?;
-    pnp_create_device_symlink_top(node.instance_path.clone(), stable_link.clone()).map_err(
+    create_device_symlink_top(node.instance_path.clone(), stable_link.clone()).map_err(
         |error| {
             error_with_message(
                 DriverErrorKind::DeviceError,
@@ -247,9 +247,8 @@ async fn fs_check_open(volume_link: &str, path: &str) -> Result<bool, KernelErro
     let mut request = Fs::<FsOpen> {
         payload: FsPayload {
             params: FsOpenParams {
-                flags: OpenFlags::Open.into(),
-                write_through: false,
-                path: Path::from_string(path),
+                flags: OpenFlagsMask::from(OpenFlags::Open).validate()?,
+                path: Path::from_string(path)?,
             },
             result: None,
             _marker: PhantomData,
@@ -368,7 +367,7 @@ async fn create_registry_key_if_missing(path: &str) -> Result<(), KernelError> {
 }
 
 fn remove_symlink_if_present(path: String) -> Result<(), KernelError> {
-    match pnp_remove_symlink(path.clone()) {
+    match remove_symlink(path.clone()) {
         Ok(()) | Err(DriverErrorKind::NoSuchDevice) => Ok(()),
         Err(kind) => Err(error_with_message(
             kind,
@@ -383,13 +382,13 @@ fn publish_label(label: &str, stable_id: &str, stable_link: &str) -> Result<(), 
     let colon = format!("\\GLOBAL\\StorageDevices\\{letter}:");
     remove_symlink_if_present(plain.clone())?;
     remove_symlink_if_present(colon.clone())?;
-    pnp_create_symlink(plain.clone(), stable_link.to_string()).map_err(|error| {
+    create_symlink(plain.clone(), stable_link.to_string()).map_err(|error| {
         error_with_message(
             DriverErrorKind::DeviceError,
             format_args!("publishing symlink `{plain}` failed: {error:?}"),
         )
     })?;
-    if let Err(cause) = pnp_create_symlink(colon.clone(), stable_link.to_string()) {
+    if let Err(cause) = create_symlink(colon.clone(), stable_link.to_string()) {
         remove_symlink_if_present(plain)?;
         return Err(error_with_message(
             DriverErrorKind::DeviceError,

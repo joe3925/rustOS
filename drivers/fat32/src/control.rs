@@ -8,6 +8,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::sync::Arc;
+use core::num::NonZeroU32;
 use core::sync::atomic::AtomicU64;
 use fatfs::{Error, FileSystem, FsOptions, IoKind, Read};
 use kernel_api::device::{
@@ -18,11 +19,10 @@ use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error}
 use kernel_api::kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_api::kernel_types::pnp::{ProbeContext, ProbeOutcome};
 use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
+use kernel_api::kernel_types::storage::PartitionGeometry;
 use kernel_api::pnp::io::send_down_stack;
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, RemoveDevice, StartDevice, driver_set_evt_device_add,
-    driver_set_evt_probe_device,
-};
+    DriverStep, PnpOp, PnpOps, RemoveDevice, StartDevice, };
 use kernel_api::request::Flush;
 use kernel_api::request_handler;
 use kernel_sync::locks::AsyncRwLock;
@@ -42,9 +42,6 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
         error(DriverErrorKind::InvalidParameter)
             .with_context("FAT32 volume partition information has no GPT entry")
     })?;
-    if info.disk.logical_block_size == 0 {
-        return Err(error(DriverErrorKind::InvalidParameter));
-    }
     let sector_size = u16::try_from(info.disk.logical_block_size)
         .map_err(|_| error(DriverErrorKind::InvalidParameter))
         .with_context(|| {
@@ -53,16 +50,14 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
                 info.disk.logical_block_size
             )
         })?;
-    let sectors = entry
-        .last_lba
-        .checked_sub(entry.first_lba)
-        .and_then(|count| count.checked_add(1))
-        .ok_or_else(|| {
-            error(DriverErrorKind::InvalidParameter).with_context(format!(
-                "invalid FAT32 GPT LBA range {}..={}",
-                entry.first_lba, entry.last_lba
-            ))
-        })?;
+    let sectors = PartitionGeometry::from_lbas(
+        entry.first_lba,
+        entry.last_lba,
+        NonZeroU32::new(info.disk.logical_block_size)
+            .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?,
+    )
+    .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?
+    .blocks();
     Ok((sector_size, sectors))
 }
 
@@ -249,7 +244,7 @@ async fn fat32_remove(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    driver_set_evt_probe_device(driver, fat32_probe);
-    driver_set_evt_device_add(driver, fat32_device_add);
+    driver.set_probe_device(fat32_probe);
+    driver.set_device_add(fat32_device_add);
     Ok(())
 }

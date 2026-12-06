@@ -1,22 +1,9 @@
 use kernel_abi::layout::boot_virtual_layout;
-use serde::Deserialize;
+use rustos_build_support::BootPackageManifest;
 use std::env::{var, var_os};
 use std::fs::{copy, create_dir_all, read, read_to_string, write};
 use std::path::{Path, PathBuf};
 use toml::from_str;
-
-#[derive(Deserialize)]
-struct PackageManifest {
-    schema: u32,
-    packages: Vec<PackageEntry>,
-}
-
-#[derive(Deserialize)]
-struct PackageEntry {
-    name: String,
-    configuration: PathBuf,
-    binary: PathBuf,
-}
 
 #[derive(Clone, Copy)]
 struct KernelPeTarget {
@@ -43,7 +30,9 @@ fn kernel_pe_target(target_arch: &str, image_base: u64, image_end_limit: u64) ->
             image_base,
             image_end_limit,
         },
-        _ => panic!("kernel_stub build does not have an implementation for target architecture `{target_arch}`"),
+        _ => panic!(
+            "kernel_stub build does not have an implementation for target architecture `{target_arch}`"
+        ),
     }
 }
 
@@ -62,7 +51,14 @@ fn main() {
     let Some(kernel_pe) = kernel_pe_path() else {
         return;
     };
-    validate_kernel_pe(&kernel_pe, kernel_pe_target(&target_arch, layout.kernel_image_base, layout.stub_image_base));
+    validate_kernel_pe(
+        &kernel_pe,
+        kernel_pe_target(
+            &target_arch,
+            layout.kernel_image_base,
+            layout.stub_image_base,
+        ),
+    );
     generate_boot_packages();
 
     println!("cargo:rerun-if-changed={}", kernel_pe.display());
@@ -93,12 +89,11 @@ fn generate_boot_packages() {
     println!("cargo:rerun-if-changed={}", manifest_path.display());
     let source = read_to_string(&manifest_path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", manifest_path.display()));
-    let manifest: PackageManifest = from_str(&source)
+    let manifest: BootPackageManifest = from_str(&source)
         .unwrap_or_else(|err| panic!("failed to parse {}: {err}", manifest_path.display()));
-    assert_eq!(
-        manifest.schema, 1,
-        "unsupported boot package manifest schema"
-    );
+    manifest
+        .validate()
+        .unwrap_or_else(|error| panic!("invalid boot package manifest: {error}"));
 
     let out_dir = PathBuf::from(var("OUT_DIR").unwrap());
     let package_dir = out_dir.join("boot_packages");
@@ -106,18 +101,6 @@ fn generate_boot_packages() {
     let mut generated =
         String::from("pub static EMBEDDED_BOOT_PACKAGES: &[kernel_abi::BootPackage] = &[\n");
     for (index, package) in manifest.packages.iter().enumerate() {
-        assert!(
-            !package.name.is_empty(),
-            "boot package name cannot be empty"
-        );
-        assert!(
-            package
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
-            "boot package name contains unsupported characters: {}",
-            package.name
-        );
         assert!(
             package.configuration.is_file(),
             "missing boot package configuration: {}",
@@ -200,8 +183,12 @@ fn validate_kernel_pe(path: &Path, target: KernelPeTarget) {
 }
 
 fn read_bytes<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
-    let end = offset.checked_add(N).expect("kernel PE field offset overflows");
-    bytes.get(offset..end)
+    let end = offset
+        .checked_add(N)
+        .expect("kernel PE field offset overflows");
+    bytes
+        .get(offset..end)
         .unwrap_or_else(|| panic!("kernel PE is truncated at offset 0x{offset:x}"))
-        .try_into().unwrap()
+        .try_into()
+        .unwrap()
 }

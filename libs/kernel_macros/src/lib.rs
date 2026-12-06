@@ -798,16 +798,6 @@ fn validate_function(sig: &Signature) -> syn::Result<()> {
                     continue;
                 }
 
-                if let Type::Reference(ty_ref) = &*pat_ty.ty {
-                    if type_is_arc(&ty_ref.elem) {
-                        continue;
-                    }
-                    return Err(Error::new_spanned(
-                        ty_ref,
-                        "#[request_handler] only permits &Arc<T>, &mut TypedRequest, and owned parameters",
-                    ));
-                }
-
                 if !matches!(*pat_ty.pat, Pat::Ident(_)) {
                     return Err(Error::new_spanned(
                         &pat_ty.pat,
@@ -838,7 +828,6 @@ fn transform_handler(
     body: &syn::Block,
 ) -> proc_macro2::TokenStream {
     let fn_ident = sig.ident.clone();
-    let obj_expr = choose_object_id_expr(sig);
     let original_output = match &sig.output {
         ReturnType::Type(_, ty) => ty.clone(),
         ReturnType::Default => unreachable!(),
@@ -867,48 +856,14 @@ fn transform_handler(
         #(#attrs)*
         #vis #sig {
             ::kernel_api::async_ffi::FutureExt::into_abi(async move {
-                let _bench_span = ::kernel_api::benchmark::span(
-                    stringify!(#fn_ident),
-                    ::kernel_api::kernel_types::benchmark::BenchObjectId(#obj_expr),
-                );
+                let _bench_span = ::kernel_api::benchmark::span(stringify!(#fn_ident));
                 #(#statements)*
             })
         }
     }
 }
 
-fn choose_object_id_expr(sig: &Signature) -> proc_macro2::TokenStream {
-    for arg in sig.inputs.iter() {
-        let FnArg::Typed(pat_ty) = arg else { continue };
-        let Pat::Ident(pat_ident) = &*pat_ty.pat else {
-            continue;
-        };
-        let ident = &pat_ident.ident;
 
-        if type_is_arc(&pat_ty.ty) {
-            return quote!(::kernel_api::alloc::sync::Arc::as_ptr(&#ident) as usize as u64);
-        }
-
-        return quote!(0u64);
-    }
-
-    quote!(0u64)
-}
-
-fn type_is_arc(ty: &Type) -> bool {
-    match ty {
-        Type::Reference(r) => type_is_arc(&r.elem),
-        Type::Path(p) => p
-            .path
-            .segments
-            .last()
-            .map(|s| s.ident == "Arc")
-            .unwrap_or(false),
-        Type::Paren(p) => type_is_arc(&p.elem),
-        Type::Group(g) => type_is_arc(&g.elem),
-        _ => false,
-    }
-}
 
 #[proc_macro_attribute]
 pub fn exception_handler(args: TokenStream, input: TokenStream) -> TokenStream {

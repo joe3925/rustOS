@@ -1,3 +1,15 @@
+use super::tables::{Format, Granule, MIN_TABLE_ARENA_SIZE, TableArena, TableMemory};
+use crate::arch::aarch64::cpu::clean_to_poc;
+use crate::idt::interrupt_impl::bind_wired_interrupt;
+use crate::machine::MachineInfo;
+use crate::memory::device_mmu::firmware::{RecordHeader, Records};
+use crate::memory::device_mmu::{
+    DeviceMmuAttachment, DeviceMmuBackend, DeviceMmuBackendInfo, DeviceMmuCapabilities,
+    DeviceMmuDeviceIdentity, DeviceMmuDiscoveryError, DeviceMmuDiscoveryResult, DeviceMmuDomain,
+    DeviceMmuDomainInfo, DeviceMmuError, DeviceMmuMapPermissions, DeviceMmuResult, DeviceMmuSystem,
+};
+use crate::memory::paging::mmio::map_physical_pages;
+use crate::println;
 use aarch64_vmsa::address::Level;
 use aarch64_vmsa::attrs::{
     AllocationHints, CachePolicy, Cacheability, D128Stage1AliasKind, DataRights, DeviceMemoryType,
@@ -12,34 +24,23 @@ use aarch64_vmsa::table::{RootTable, RootTableGeometry, TableFrameProvider, Tabl
 use aarch64_vmsa::translation::{WalkInputAddr, WalkOutputAddr};
 use acpi::AcpiTable;
 use acpi::sdt::{SdtHeader, Signature};
-use alloc::vec;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::vec;
 use core::hint::spin_loop;
 use core::mem::size_of;
 use core::ptr::{read_volatile, write_volatile};
 use core::slice::from_raw_parts;
 use core::sync::atomic::{Ordering, fence};
-use crate::println;
-use crate::arch::aarch64::cpu::clean_to_poc;
-use crate::idt::interrupt_impl::bind_wired_interrupt;
-use crate::machine::MachineInfo;
-use crate::memory::device_mmu::{
-    DeviceMmuAttachment, DeviceMmuBackend, DeviceMmuBackendInfo, DeviceMmuCapabilities,
-    DeviceMmuDeviceIdentity, DeviceMmuDiscoveryError, DeviceMmuDiscoveryResult, DeviceMmuDomain,
-    DeviceMmuDomainInfo, DeviceMmuError, DeviceMmuMapPermissions, DeviceMmuResult, DeviceMmuSystem,
-};
-use crate::memory::paging::mmio::map_physical_pages;
 use device_tree::Node;
 use kernel_types::arch::PhysAddr;
 use kernel_types::dma::{
     DMA_IOMMU_VENDOR_ARM_SMMU, DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity,
 };
-use kernel_types::irq::{HardwareInterruptId, IrqBorrowedHandle, IrqFrame, IrqHandle, IrqHandler};
+use kernel_types::irq::{HardwareInterruptId, IrqFrame, IrqHandle, IrqHandleRef, IrqHandler};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
-use super::tables::{Format, Granule, MIN_TABLE_ARENA_SIZE, TableArena, TableMemory};
 
 const PAGE_SIZE: u64 = 4096;
 const PAGE_SIZES: &[u64] = &[PAGE_SIZE];
@@ -298,10 +299,7 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
     if let Some(tables) = machine.firmware().acpi_tables() {
         if let Some(iort) = tables.find_table::<IortTable>() {
             let bytes = unsafe {
-                from_raw_parts(
-                    iort.virtual_start.as_ptr().cast::<u8>(),
-                    iort.region_length,
-                )
+                from_raw_parts(iort.virtual_start.as_ptr().cast::<u8>(), iort.region_length)
             };
             if bytes.len() < IORT_HEADER_SIZE {
                 return Err(DeviceMmuDiscoveryError::MalformedFirmware);
@@ -311,108 +309,75 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
                     .try_into()
                     .unwrap(),
             ) as usize;
-            let mut offset = u32::from_le_bytes(
+            let node_offset = u32::from_le_bytes(
                 bytes[IORT_NODE_OFFSET_OFFSET..IORT_NODE_OFFSET_OFFSET + 4]
                     .try_into()
                     .unwrap(),
             ) as usize;
-            for _ in 0..count {
-                if offset + IORT_NODE_HEADER_SIZE > bytes.len() {
-                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
-                }
-                let length = u16::from_le_bytes(
-                    bytes[offset + IORT_NODE_LENGTH_OFFSET..offset + IORT_NODE_LENGTH_OFFSET + 2]
-                        .try_into()
-                        .unwrap(),
-                ) as usize;
-                if length < IORT_NODE_HEADER_SIZE || offset + length > bytes.len() {
-                    return Err(DeviceMmuDiscoveryError::MalformedFirmware);
-                }
-                if bytes[offset + IORT_NODE_TYPE_OFFSET] == IORT_NODE_SMMU_V3 {
-                    if length < IORT_SMMU_V3_NODE_SIZE {
+            for node in Records::<IortNodeHeader>::counted(bytes, node_offset, count) {
+                let node = node?;
+                if node.header.node_type == IORT_NODE_SMMU_V3 {
+                    if node.bytes.len() < IORT_SMMU_V3_NODE_SIZE {
                         return Err(DeviceMmuDiscoveryError::MalformedFirmware);
                     }
                     let base = u64::from_le_bytes(
-                        bytes[offset + IORT_SMMU_V3_BASE_OFFSET
-                            ..offset + IORT_SMMU_V3_BASE_OFFSET + 8]
+                        node.bytes[IORT_SMMU_V3_BASE_OFFSET..IORT_SMMU_V3_BASE_OFFSET + 8]
                             .try_into()
                             .unwrap(),
                     );
                     let mut mappings = vec![None; MAX_ID_MAPPINGS].into_boxed_slice();
                     let mut mapping_index = 0;
-                    let mut source_offset = u32::from_le_bytes(
-                        bytes[IORT_NODE_OFFSET_OFFSET..IORT_NODE_OFFSET_OFFSET + 4]
-                            .try_into()
-                            .unwrap(),
-                    ) as usize;
-                    for _ in 0..count {
-                        if source_offset + IORT_NODE_HEADER_SIZE > bytes.len() {
-                            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
-                        }
-                        let source_length = u16::from_le_bytes(
-                            bytes[source_offset + IORT_NODE_LENGTH_OFFSET
-                                ..source_offset + IORT_NODE_LENGTH_OFFSET + 2]
-                                .try_into()
-                                .unwrap(),
-                        ) as usize;
-                        if source_length < IORT_NODE_HEADER_SIZE
-                            || source_offset + source_length > bytes.len()
-                        {
-                            return Err(DeviceMmuDiscoveryError::MalformedFirmware);
-                        }
-                        let mapping_count = u32::from_le_bytes(
-                            bytes[source_offset + IORT_NODE_MAPPING_COUNT_OFFSET
-                                ..source_offset + IORT_NODE_MAPPING_COUNT_OFFSET + 4]
-                                .try_into()
-                                .unwrap(),
-                        ) as usize;
-                        let mapping_offset = u32::from_le_bytes(
-                            bytes[source_offset + IORT_NODE_MAPPING_OFFSET_OFFSET
-                                ..source_offset + IORT_NODE_MAPPING_OFFSET_OFFSET + 4]
-                                .try_into()
-                                .unwrap(),
-                        ) as usize;
-                        for index in 0..mapping_count {
-                            let entry = source_offset
-                                .checked_add(mapping_offset)
-                                .and_then(|value| value.checked_add(index * IORT_ID_MAPPING_SIZE))
+                    for source_node in
+                        Records::<IortNodeHeader>::counted(bytes, node_offset, count)
+                    {
+                        let source_node = source_node?;
+                        for index in 0..source_node.header.mapping_count {
+                            let start = index
+                                .checked_mul(IORT_ID_MAPPING_SIZE)
+                                .and_then(|offset| {
+                                    source_node.header.mapping_offset.checked_add(offset)
+                                })
                                 .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
-                            if entry + IORT_ID_MAPPING_SIZE > source_offset + source_length {
-                                return Err(DeviceMmuDiscoveryError::MalformedFirmware);
-                            }
+                            let end = start
+                                .checked_add(IORT_ID_MAPPING_SIZE)
+                                .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+                            let entry = source_node
+                                .bytes
+                                .get(start..end)
+                                .ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
                             let output_reference = u32::from_le_bytes(
-                                bytes[entry + IORT_ID_MAPPING_OUTPUT_REFERENCE_OFFSET
-                                    ..entry + IORT_ID_MAPPING_OUTPUT_REFERENCE_OFFSET + 4]
+                                entry[IORT_ID_MAPPING_OUTPUT_REFERENCE_OFFSET
+                                    ..IORT_ID_MAPPING_OUTPUT_REFERENCE_OFFSET + 4]
                                     .try_into()
                                     .unwrap(),
                             ) as usize;
-                            if output_reference == offset {
+                            if output_reference == node.offset {
                                 if mapping_index == MAX_ID_MAPPINGS {
                                     return Err(DeviceMmuDiscoveryError::Unsupported);
                                 }
                                 let flags = u32::from_le_bytes(
-                                    bytes[entry + IORT_ID_MAPPING_FLAGS_OFFSET
-                                        ..entry + IORT_ID_MAPPING_FLAGS_OFFSET + 4]
+                                    entry[IORT_ID_MAPPING_FLAGS_OFFSET
+                                        ..IORT_ID_MAPPING_FLAGS_OFFSET + 4]
                                         .try_into()
                                         .unwrap(),
                                 );
                                 mappings[mapping_index] = Some(IdMapping {
                                     input_base: u32::from_le_bytes(
-                                        bytes[entry + IORT_ID_MAPPING_INPUT_BASE_OFFSET
-                                            ..entry + IORT_ID_MAPPING_INPUT_BASE_OFFSET + 4]
+                                        entry[IORT_ID_MAPPING_INPUT_BASE_OFFSET
+                                            ..IORT_ID_MAPPING_INPUT_BASE_OFFSET + 4]
                                             .try_into()
                                             .unwrap(),
                                     ),
                                     input_mask: u32::MAX,
                                     id_count: u32::from_le_bytes(
-                                        bytes[entry + IORT_ID_MAPPING_ID_COUNT_OFFSET
-                                            ..entry + IORT_ID_MAPPING_ID_COUNT_OFFSET + 4]
+                                        entry[IORT_ID_MAPPING_ID_COUNT_OFFSET
+                                            ..IORT_ID_MAPPING_ID_COUNT_OFFSET + 4]
                                             .try_into()
                                             .unwrap(),
                                     ),
                                     output_base: u32::from_le_bytes(
-                                        bytes[entry + IORT_ID_MAPPING_OUTPUT_BASE_OFFSET
-                                            ..entry + IORT_ID_MAPPING_OUTPUT_BASE_OFFSET + 4]
+                                        entry[IORT_ID_MAPPING_OUTPUT_BASE_OFFSET
+                                            ..IORT_ID_MAPPING_OUTPUT_BASE_OFFSET + 4]
                                             .try_into()
                                             .unwrap(),
                                     ),
@@ -421,20 +386,14 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
                                 mapping_index += 1;
                             }
                         }
-                        source_offset += source_length;
                     }
                     let read_gsiv = |field: usize| {
-                        u32::from_le_bytes(
-                            bytes[offset + field..offset + field + 4]
-                                .try_into()
-                                .unwrap(),
-                        )
+                        u32::from_le_bytes(node.bytes[field..field + 4].try_into().unwrap())
                     };
                     let description = FirmwareDescription {
                         base,
                         coherent: u32::from_le_bytes(
-                            bytes[offset + IORT_SMMU_V3_FLAGS_OFFSET
-                                ..offset + IORT_SMMU_V3_FLAGS_OFFSET + 4]
+                            node.bytes[IORT_SMMU_V3_FLAGS_OFFSET..IORT_SMMU_V3_FLAGS_OFFSET + 4]
                                 .try_into()
                                 .unwrap(),
                         ) & IORT_SMMU_V3_FLAGS_COHACC_OVERRIDE
@@ -453,11 +412,12 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
                     backend.bind_interrupts(&interrupts);
                     return Ok(Some(DeviceMmuSystem::new(backend)));
                 }
-                offset += length;
             }
         }
     }
-    let Some(tree) = machine.firmware().device_tree()
+    let Some(tree) = machine
+        .firmware()
+        .device_tree()
         .map_err(|_| DeviceMmuDiscoveryError::MalformedFirmware)?
     else {
         return Ok(None);
@@ -490,6 +450,37 @@ unsafe impl AcpiTable for IortTable {
 
     fn header(&self) -> &SdtHeader {
         &self.header
+    }
+}
+
+struct IortNodeHeader {
+    node_type: u8,
+    mapping_count: usize,
+    mapping_offset: usize,
+}
+
+impl RecordHeader for IortNodeHeader {
+    const SIZE: usize = IORT_NODE_HEADER_SIZE;
+
+    fn decode(bytes: &[u8]) -> (Self, usize) {
+        let length = u16::from_le_bytes([
+            bytes[IORT_NODE_LENGTH_OFFSET],
+            bytes[IORT_NODE_LENGTH_OFFSET + 1],
+        ]) as usize;
+        let header = Self {
+            node_type: bytes[IORT_NODE_TYPE_OFFSET],
+            mapping_count: u32::from_le_bytes(
+                bytes[IORT_NODE_MAPPING_COUNT_OFFSET..IORT_NODE_MAPPING_COUNT_OFFSET + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize,
+            mapping_offset: u32::from_le_bytes(
+                bytes[IORT_NODE_MAPPING_OFFSET_OFFSET..IORT_NODE_MAPPING_OFFSET_OFFSET + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize,
+        };
+        (header, length)
     }
 }
 
@@ -582,7 +573,9 @@ fn collect_fdt_mappings(
             if length == 0 {
                 continue;
             }
-            let slot = mappings.iter_mut().find(|slot| slot.is_none())
+            let slot = mappings
+                .iter_mut()
+                .find(|slot| slot.is_none())
                 .ok_or(DeviceMmuDiscoveryError::Unsupported)?;
             *slot = Some(IdMapping {
                 input_base: u32::from_be_bytes(entry[0..4].try_into().unwrap()),
@@ -940,7 +933,8 @@ impl SmmuV3 {
         let entry_bytes = (WORDS * size_of::<u64>()) as u64;
         while *consumer & pointer_mask != producer & pointer_mask {
             let index = *consumer & (entries - 1);
-            let address = self.stream_table.0.virtual_address(physical) + index as u64 * entry_bytes;
+            let address =
+                self.stream_table.0.virtual_address(physical) + index as u64 * entry_bytes;
             if !self.coherent {
                 clean_to_poc(address, entry_bytes as usize);
             }
@@ -951,7 +945,10 @@ impl SmmuV3 {
             handle(words)?;
             *consumer = consumer.wrapping_add(1) & pointer_mask;
         }
-        self.write32(consumer_register, *consumer | producer & QUEUE_PRODUCER_OVERFLOW);
+        self.write32(
+            consumer_register,
+            *consumer | producer & QUEUE_PRODUCER_OVERFLOW,
+        );
         Ok(())
     }
 
@@ -1002,9 +999,8 @@ impl SmmuV3 {
         }
         let l2_virtual = self.stream_table.0.virtual_address(l2);
         for index in 0..1u64 << STRTAB_SPLIT {
-            let word0 = unsafe {
-                read_volatile((l2_virtual + index * STE_BYTES + STE_0) as *const u64)
-            };
+            let word0 =
+                unsafe { read_volatile((l2_virtual + index * STE_BYTES + STE_0) as *const u64) };
             if word0 & STE_0_V != 0 {
                 return Ok(());
             }
@@ -1087,9 +1083,7 @@ impl SmmuV3 {
             if header & PCI_EXTENDED_CAPABILITY_ID_MASK == PCI_EXTENDED_CAPABILITY_ATS {
                 let control = config + offset + PCI_ATS_CAPABILITY_CONTROL_OFFSET;
                 let value = unsafe { read_volatile(control as *const u32) };
-                unsafe {
-                    write_volatile(control as *mut u32, value | PCI_ATS_CONTROL_ENABLE)
-                };
+                unsafe { write_volatile(control as *mut u32, value | PCI_ATS_CONTROL_ENABLE) };
                 self.ats_mappings.lock().insert(control, config_mapping);
                 return Ok(control);
             }
@@ -1195,9 +1189,7 @@ impl SmmuV3 {
     fn disable_ats(&self, control: u64) {
         if control != 0 {
             let value = unsafe { read_volatile(control as *const u32) };
-            unsafe {
-                write_volatile(control as *mut u32, value & !PCI_ATS_CONTROL_ENABLE)
-            };
+            unsafe { write_volatile(control as *mut u32, value & !PCI_ATS_CONTROL_ENABLE) };
             self.ats_mappings.lock().remove(&control);
         }
     }
@@ -1207,7 +1199,7 @@ extern "C" fn smmu_v3_interrupt(
     _interrupt_id: u32,
     _cpu: u32,
     _frame: &mut IrqFrame,
-    _handle: IrqBorrowedHandle,
+    _handle: IrqHandleRef<'_>,
     context: usize,
 ) -> bool {
     let smmu = unsafe { &*(context as *const SmmuV3) };

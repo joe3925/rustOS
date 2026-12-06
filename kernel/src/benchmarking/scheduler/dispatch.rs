@@ -8,9 +8,9 @@ use crate::platform::{
     current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
     timer_tick_count,
 };
-use crate::scheduling::domain::{KERNEL_DOMAIN_ID, TaskSchedBinding, USER_DOMAIN_ID};
+use crate::scheduling::domain::{KERNEL_DOMAIN_ID, USER_DOMAIN_ID};
 use crate::scheduling::fifo_scheduler::{FifoPriority, FifoTaskState};
-use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler};
 use crate::sync_platform::bounded_mpmc_channel;
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
@@ -95,13 +95,11 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                     let low = placement == Placement::Priority && index % 2 == 1;
                     let user = (placement == Placement::EqualDomains && index % 2 == 1)
                         || (placement == Placement::UnequalDomains && index == workers - 1);
-                    let binding = TaskSchedBinding::new(
-                        if user {
+                    let binding = scheduler().fifo_domain_binding(if user {
                             USER_DOMAIN_ID
                         } else {
                             KERNEL_DOMAIN_ID
-                        },
-                        FifoTaskState::new(if low {
+                        }).bind(FifoTaskState::new(if low {
                             FifoPriority::Low
                         } else if placement == Placement::Realtime {
                             FifoPriority::Realtime

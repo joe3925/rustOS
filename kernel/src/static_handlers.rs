@@ -3,7 +3,6 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
-use core::mem::ManuallyDrop;
 use core::slice::from_raw_parts;
 use core::str::from_utf8;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -37,20 +36,21 @@ use crate::platform::{
 use crate::registry::reg::{
     create_key, delete_key, delete_value, get_value, list_keys, list_values, set_value,
 };
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::Task;
 use crate::scheduling::tls::current_block_on_thread_state;
 use crate::util::boot_info;
-use kernel_executor::runtime::runtime::{
-    block_on_waker, spawn_blocking, spawn_detached, spawn, task_cancellation_guard,
+use kernel_executor::runtime::{
+    block_on_waker, spawn_detached, spawn, submit_prepared_blocking, submit_prepared_blocking_many,
+    task_cancellation_guard,
 };
 use kernel_sync::completion::TaskOutcome;
 use kernel_types::ClassEventCallback;
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
-    BenchCoreId, BenchMetricDirection, BenchMetricUnit, BenchObjectId, BenchRunHandle, BenchSpanId,
+    BenchCoreId, BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSpanId,
     BenchSuiteDescriptor, BenchTag, BenchWindowConfig, BenchWindowHandle,
 };
 use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
@@ -70,7 +70,7 @@ use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::object_manager::OmError;
 use kernel_types::pci::PciConfigAddress;
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
-use kernel_types::runtime::{BlockOnContext, TaskCancellationGuard};
+use kernel_types::runtime::{BlockOnContext, PreparedBlocking, TaskCancellationGuard};
 use kernel_types::status::{Data, PageMapError, TaskError};
 use spin::{Mutex, Once};
 #[cfg(feature = "kernel-bench")]
@@ -537,24 +537,14 @@ pub extern "C" fn kernel_task_cancellation_guard() -> TaskCancellationGuard {
     task_cancellation_guard::<KernelExecutorPlatform>()
 }
 
-struct RawBlockingJob {
-    trampoline: extern "C" fn(usize, bool),
-    ctx: usize,
-}
-
-impl Drop for RawBlockingJob {
-    fn drop(&mut self) {
-        (self.trampoline)(self.ctx, false);
-    }
+#[unsafe(no_mangle)]
+pub extern "C" fn kernel_spawn_blocking_raw(job: PreparedBlocking) {
+    submit_prepared_blocking::<KernelExecutorPlatform>(job);
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_spawn_blocking_raw(trampoline: extern "C" fn(usize, bool), ctx: usize) {
-    let job = RawBlockingJob { trampoline, ctx };
-    spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
-        let job = ManuallyDrop::new(job);
-        (job.trampoline)(job.ctx, true);
-    });
+pub extern "C" fn kernel_spawn_blocking_many_raw(jobs: Vec<PreparedBlocking>) {
+    submit_prepared_blocking_many::<KernelExecutorPlatform>(jobs);
 }
 
 static BENCH_WINDOWS: Once<Mutex<BTreeMap<u32, BenchWindow>>> = Once::new();
@@ -703,20 +693,13 @@ pub extern "C" fn bench_kernel_submit_rip_sample(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_span_begin(
-    tag: BenchTag,
-    object_id: BenchObjectId,
-) -> Option<BenchSpanId> {
-    bench_span_begin(tag, object_id.0).map(BenchSpanId)
+pub extern "C" fn bench_kernel_span_begin(tag: BenchTag) -> Option<BenchSpanId> {
+    bench_span_begin(tag).map(BenchSpanId)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_span_end(
-    span_id: BenchSpanId,
-    tag: BenchTag,
-    object_id: BenchObjectId,
-) {
-    bench_log_span_end(span_id.0, tag, object_id.0);
+pub extern "C" fn bench_kernel_span_end(span_id: BenchSpanId, tag: BenchTag) {
+    bench_log_span_end(span_id.0, tag);
 }
 
 #[unsafe(no_mangle)]
@@ -790,5 +773,5 @@ unsafe extern "C" fn drop_exported_file(inner: core::ptr::NonNull<()>) {
 }
 
 pub extern "C" fn kernel_yield_now() {
-    crate::scheduling::runtime::runtime::yield_now();
+    yield_now();
 }

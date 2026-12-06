@@ -21,10 +21,6 @@ impl InterfaceMask {
         self.bits
     }
 
-    pub const fn from_raw(class: ObjectTag, bits: u64) -> Self {
-        Self::new(class, bits)
-    }
-
     pub fn contains(self, other: Self) -> bool {
         self.class == other.class && (self.bits & other.bits) == other.bits
     }

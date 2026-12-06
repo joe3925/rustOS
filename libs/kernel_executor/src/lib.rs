@@ -4,24 +4,26 @@ extern crate alloc;
 #[cfg(any(test, loom, feature = "loom", feature = "hosted"))]
 extern crate std;
 
+#[cfg(feature = "blocking")]
+pub mod blocking_task;
 pub mod async_ffi;
 pub mod cancellation;
 pub mod thread_state;
 
 #[cfg(feature = "executor")]
 mod domain;
-pub mod future_allocation;
+mod future_allocation;
 #[cfg(feature = "executor")]
 pub mod global_async;
 #[cfg(feature = "executor")]
-pub mod growable_slab;
+pub(crate) mod growable_slab;
 #[cfg(feature = "executor")]
 pub mod platform;
 #[cfg(feature = "executor")]
 pub mod runtime;
 #[cfg(feature = "executor")]
 mod steal_queue;
-#[cfg(feature = "executor")]
+#[cfg(feature = "blocking")]
 mod sync;
 
 #[cfg(all(test, feature = "executor", not(any(loom, feature = "loom"))))]

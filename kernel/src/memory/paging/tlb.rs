@@ -9,7 +9,7 @@ use crate::platform::{
     interrupts_enabled, processor_count,
 };
 use kernel_types::arch::{AddressSpaceRoot, VirtAddr};
-use kernel_types::irq::{IrqBorrowedHandle, IrqFrame};
+use kernel_types::irq::{IrqHandleRef, IrqFrame};
 use spin::Mutex;
 use super::layout::base_page_size;
 use super::types::TlbShootdownRange;
@@ -49,7 +49,7 @@ pub extern "C" fn handle_remote_tlb_shootdown(
     _: u32,
     _: u32,
     _: &mut IrqFrame,
-    _: IrqBorrowedHandle,
+    _: IrqHandleRef<'_>,
     _: usize,
 ) -> bool {
     flush_current_tlb_shootdown_request();

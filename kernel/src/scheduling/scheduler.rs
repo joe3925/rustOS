@@ -15,21 +15,21 @@ use crate::platform::{
     restore_task_context, scheduler_ipi_vector, send_ipi, timer_tick_count,
 };
 use crate::scheduling::domain::{
-    CpuSet, DomainEntry, DomainMaster, EnqueueReason, KERNEL_DOMAIN_ID, RoundRobinDomainAlgorithm,
+    CpuSet, DomainBinding, DomainEntry, DomainId, DomainMaster, EnqueueReason, KERNEL_DOMAIN_ID, RoundRobinDomainAlgorithm,
     SwitchOutOutcome, TaskSchedBinding, USER_DOMAIN_ID,
 };
 use crate::scheduling::fifo_scheduler::{
-    FifoPriority, FifoTaskState, build_fifo_domain, fifo_task_sched_binding,
+    FifoClass, FifoPriority, FifoTaskState, build_fifo_domain, fifo_task_sched_binding,
 };
 use crate::scheduling::reclaim::{drain, has_pending};
-use crate::scheduling::runtime::runtime::yield_now;
+use crate::scheduling::runtime::yield_now;
 use crate::scheduling::state::{SchedState, State};
 use crate::scheduling::task::{Task, TaskError, TaskHandle, TaskTable, TaskUpdate};
 use crate::scheduling::tls::{CURRENT_PROCESS_ID, activate};
 use crate::structs::per_cpu::PerCpu;
 use crate::structs::stopwatch::Stopwatch;
 use crate::util::KERNEL_INITIALIZED;
-use kernel_types::irq::{IrqBorrowedHandle, IrqFrame, PlatformCpuId};
+use kernel_types::irq::{IrqHandleRef, IrqFrame, PlatformCpuId};
 use spin::{Mutex, MutexGuard, Once};
 #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
 use crate::benchmarking::scheduler_wake::{ORDER_SELECTED, ORDER_TASK};
@@ -47,10 +47,7 @@ pub(crate) fn kernel_task_sched_binding() -> TaskSchedBinding {
 }
 
 pub(crate) fn user_task_sched_binding() -> TaskSchedBinding {
-    TaskSchedBinding::new(
-        USER_DOMAIN_ID,
-        FifoTaskState::new(FifoPriority::Normal),
-    )
+    scheduler().fifo_domain_binding(USER_DOMAIN_ID).bind(FifoTaskState::new(FifoPriority::Normal))
 }
 
 #[derive(Debug)]
@@ -99,6 +96,8 @@ pub struct Scheduler {
     all_tasks: TaskTable,
     cores: [AtomicPtr<CoreScheduler>; MAX_CPUS],
     domains: DomainMaster<RoundRobinDomainAlgorithm>,
+    kernel_binding: DomainBinding<FifoClass>,
+    user_binding: DomainBinding<FifoClass>,
     next_task_id: AtomicU64,
     num_cores: AtomicUsize,
 }
@@ -143,25 +142,32 @@ pub fn scheduler() -> &'static Scheduler {
 
 impl Scheduler {
     pub(crate) fn new(cpu_count: usize) -> Self {
+        let (kernel_domain, kernel_binding) = DomainEntry::with_binding(
+            KERNEL_DOMAIN_ID, build_fifo_domain("kernel", CpuSet::all(), cpu_count),
+        );
+        let (user_domain, user_binding) = DomainEntry::with_binding(
+            USER_DOMAIN_ID, build_fifo_domain("user", CpuSet::all(), cpu_count),
+        );
         Self {
             all_tasks: TaskTable::new(TASK_TABLE_INITIAL_SLOTS),
             cores: [const { AtomicPtr::new(null_mut()) }; MAX_CPUS],
             domains: DomainMaster::new(
-                vec![
-                    DomainEntry::new(
-                        KERNEL_DOMAIN_ID,
-                        build_fifo_domain("kernel", CpuSet::all(), cpu_count),
-                    ),
-                    DomainEntry::new(
-                        USER_DOMAIN_ID,
-                        build_fifo_domain("user", CpuSet::all(), cpu_count),
-                    ),
-                ]
+                vec![kernel_domain, user_domain]
                 .into_boxed_slice(),
                 cpu_count,
             ),
+            kernel_binding,
+            user_binding,
             next_task_id: AtomicU64::new(1),
             num_cores: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn fifo_domain_binding(&self, id: DomainId) -> &DomainBinding<FifoClass> {
+        match id {
+            KERNEL_DOMAIN_ID => &self.kernel_binding,
+            USER_DOMAIN_ID => &self.user_binding,
+            _ => panic!("unknown FIFO scheduler domain"),
         }
     }
 
@@ -852,7 +858,7 @@ pub(crate) extern "C" fn ipi_handler(
     _: u32,
     _: u32,
     _: &mut IrqFrame,
-    _: IrqBorrowedHandle,
+    _: IrqHandleRef<'_>,
     _: usize,
 ) -> bool {
     current_percpu().soft_irq_kick_pending.store(false, Ordering::Relaxed);
@@ -869,7 +875,7 @@ pub(crate) extern "C" fn yield_interrupt(
     _: u32,
     _: u32,
     _: &mut IrqFrame,
-    _: IrqBorrowedHandle,
+    _: IrqHandleRef<'_>,
     _: usize,
 ) -> bool {
     if KERNEL_INITIALIZED.load(Ordering::Relaxed) {

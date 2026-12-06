@@ -1,10 +1,15 @@
 use cc::Build;
 use kernel_abi::layout::boot_virtual_layout;
 use std::io;
-use std::env::{split_paths, var, var_os};
+use std::env::{var, var_os};
+use rustos_build_support::find_tool_in_augmented_path;
 use std::error::Error;
+use std::fs::write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+
+#[path = "src/arch/tls_constants.rs"]
+mod tls_constants;
 
 struct MimallocTarget {
     clang_target: String,
@@ -36,6 +41,23 @@ fn compile_mimalloc(
     let include_dir = mimalloc_dir.join("include");
     let src_dir = mimalloc_dir.join("src");
 
+    println!("cargo:rerun-if-changed=src/arch/tls_constants.rs");
+    write(
+        out_dir.join("rustos_tls.h"),
+        format!(
+            concat!(
+                "#define RUSTOS_PERCPU_MIMALLOC_HEAP_OFFSET {}\n",
+                "#define RUSTOS_PERCPU_TLS_ARRAY_POINTER_OFFSET {}\n",
+                "#define RUSTOS_MIMALLOC_TLS_SLOT {}\n",
+                "#define RUSTOS_KERNEL_TLS_SLOT_COUNT {}\n",
+            ),
+            tls_constants::PERCPU_MIMALLOC_HEAP_OFFSET,
+            tls_constants::PERCPU_TLS_ARRAY_POINTER_OFFSET,
+            tls_constants::MIMALLOC_TLS_SLOT,
+            tls_constants::KERNEL_TLS_SLOT_COUNT,
+        ),
+    )?;
+
     println!(
         "cargo:rerun-if-changed={}",
         manifest_dir.join("c").display()
@@ -51,6 +73,7 @@ fn compile_mimalloc(
     build
         .compiler("clang")
         .include(&shim_include_dir)
+        .include(out_dir)
         .include(&include_dir)
         .include(&src_dir)
         .file(manifest_dir.join("c").join("mimalloc_static.c"))
@@ -165,54 +188,9 @@ fn main() {
 }
 
 fn tool_command(name: &str) -> Command {
-    find_tool(name)
+    find_tool_in_augmented_path(name)
         .map(Command::new)
         .unwrap_or_else(|| Command::new(name))
-}
-
-fn find_tool(name: &str) -> Option<PathBuf> {
-    if let Some(path) = find_tool_in_path(name) {
-        return Some(path);
-    }
-
-    let rustc = var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(rustc)
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-
-    let sysroot = String::from_utf8_lossy(&output.stdout);
-    let rustlib = PathBuf::from(sysroot.trim()).join("lib").join("rustlib");
-    let host = var("HOST").ok()?;
-    let bin = rustlib.join(host).join("bin");
-    let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    for directory in [bin.join("gcc-ld"), bin] {
-        for filename in [name, executable.as_str()] {
-            let candidate = directory.join(filename);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
-}
-
-fn find_tool_in_path(name: &str) -> Option<PathBuf> {
-    let path = var_os("PATH")?;
-    for dir in split_paths(&path) {
-        for filename in [name.to_string(), format!("{name}{}", std::env::consts::EXE_SUFFIX)] {
-            let candidate = dir.join(filename);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
 }
 
 fn emit_kernel_pe_link_args(target_os: &str, target_arch: &str) {

@@ -1,3 +1,5 @@
+pub(crate) mod firmware;
+
 use alloc::sync::Arc;
 use kernel_types::dma::DeviceMmuPlatformDeviceIdentity;
 use kernel_types::dma::DmaPciDeviceIdentity;

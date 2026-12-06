@@ -1,3 +1,5 @@
+use core::mem::MaybeUninit;
+use crate::runtime::slab::queued::QueuedTask;
 use alloc::boxed::Box;
 use core::array::from_fn;
 use core::ptr::eq;
@@ -7,15 +9,15 @@ use loom::cell::UnsafeCell;
 #[cfg(not(any(loom, feature = "loom")))]
 use core::cell::UnsafeCell;
 
-pub(crate) struct OverflowTasks<'a, const N: usize> {
-    queue: &'a StealQueue<N>,
+pub(crate) struct OverflowTasks<'a, const N: usize, T: Copy> {
+    queue: &'a StealQueue<N, T>,
     cursor: u32,
     remaining: usize,
-    last: Option<usize>,
+    last: Option<T>,
 }
 
-impl<const N: usize> Iterator for OverflowTasks<'_, N> {
-    type Item = usize;
+impl<const N: usize, T: Copy> Iterator for OverflowTasks<'_, N, T> {
+    type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining != 0 {
@@ -29,14 +31,14 @@ impl<const N: usize> Iterator for OverflowTasks<'_, N> {
     }
 }
 
-pub(crate) struct StealQueue<const N: usize> {
+pub(crate) struct StealQueue<const N: usize, T: Copy = QueuedTask> {
     head: AtomicU64,
     tail: AtomicU32,
-    slots: Box<[UnsafeCell<usize>; N]>,
+    slots: Box<[UnsafeCell<MaybeUninit<T>>; N]>,
 }
 
-unsafe impl<const N: usize> Send for StealQueue<N> {}
-unsafe impl<const N: usize> Sync for StealQueue<N> {}
+unsafe impl<const N: usize, T: Copy + Send> Send for StealQueue<N, T> {}
+unsafe impl<const N: usize, T: Copy + Send> Sync for StealQueue<N, T> {}
 
 #[inline]
 fn pack(steal: u32, real: u32) -> u64 {
@@ -48,32 +50,32 @@ fn unpack(head: u64) -> (u32, u32) {
     ((head >> 32) as u32, head as u32)
 }
 
-impl<const N: usize> StealQueue<N> {
+impl<const N: usize, T: Copy> StealQueue<N, T> {
     pub fn new() -> Self {
         assert!(N >= 2 && N.is_power_of_two() && N <= u32::MAX as usize / 2);
         Self {
             head: AtomicU64::new(0),
             tail: AtomicU32::new(0),
-            slots: Box::new(from_fn(|_| UnsafeCell::new(0))),
+            slots: Box::new(from_fn(|_| UnsafeCell::new(MaybeUninit::uninit()))),
         }
     }
 
     #[inline]
-    unsafe fn read(&self, position: u32) -> usize {
+    unsafe fn read(&self, position: u32) -> T {
         let slot = &self.slots[position as usize & (N - 1)];
         #[cfg(any(loom, feature = "loom"))]
-        { slot.with(|ptr| unsafe { *ptr }) }
+        { slot.with(|ptr| unsafe { (*ptr).assume_init() }) }
         #[cfg(not(any(loom, feature = "loom")))]
-        { unsafe { *slot.get() } }
+        { unsafe { (*slot.get()).assume_init() } }
     }
 
     #[inline]
-    unsafe fn write(&self, position: u32, task: usize) {
+    unsafe fn write(&self, position: u32, task: T) {
         let slot = &self.slots[position as usize & (N - 1)];
         #[cfg(any(loom, feature = "loom"))]
-        slot.with_mut(|ptr| unsafe { *ptr = task });
+        slot.with_mut(|ptr| unsafe { *ptr = MaybeUninit::new(task) });
         #[cfg(not(any(loom, feature = "loom")))]
-        unsafe { *slot.get() = task };
+        unsafe { *slot.get() = MaybeUninit::new(task) };
     }
 
     pub fn len(&self) -> usize {
@@ -90,7 +92,7 @@ impl<const N: usize> StealQueue<N> {
         N - self.tail.load(Ordering::Relaxed).wrapping_sub(steal) as usize
     }
 
-    pub unsafe fn push(&self, task: usize) -> bool {
+    pub unsafe fn push(&self, task: T) -> bool {
         let (steal, _) = unpack(self.head.load(Ordering::Acquire));
         let tail = self.tail.load(Ordering::Relaxed);
         if tail.wrapping_sub(steal) as usize >= N {
@@ -103,8 +105,8 @@ impl<const N: usize> StealQueue<N> {
 
     pub unsafe fn push_or_overflow(
         &self,
-        task: usize,
-        overflow: impl FnOnce(&mut OverflowTasks<'_, N>),
+        task: T,
+        overflow: impl FnOnce(&mut OverflowTasks<'_, N, T>),
     ) {
         loop {
             let head = self.head.load(Ordering::Acquire);
@@ -136,7 +138,7 @@ impl<const N: usize> StealQueue<N> {
         }
     }
 
-    pub unsafe fn pop(&self) -> Option<usize> {
+    pub unsafe fn pop(&self) -> Option<T> {
         let mut head = self.head.load(Ordering::Acquire);
         loop {
             let (steal, real) = unpack(head);
@@ -152,7 +154,7 @@ impl<const N: usize> StealQueue<N> {
         }
     }
 
-    pub unsafe fn steal<const COPY_FIRST: bool>(&self, destination: Option<&Self>) -> Option<usize> {
+    pub unsafe fn steal<const COPY_FIRST: bool>(&self, destination: Option<&Self>) -> Option<T> {
         debug_assert!(!COPY_FIRST || destination.is_some());
         let tail = if let Some(target) = destination {
             debug_assert!(!eq(self, target));
@@ -182,7 +184,7 @@ impl<const N: usize> StealQueue<N> {
                 Err(actual) => previous = actual,
             }
         };
-        let mut task = 0;
+        let mut task = unsafe { self.read(first) };
         for offset in 0..count {
             task = unsafe { self.read(first.wrapping_add(offset)) };
             if let Some(target) = destination {
@@ -218,7 +220,7 @@ mod tests {
 
     #[test]
     fn order_overflow_and_counter_wrap() {
-        let q = StealQueue::<4>::new();
+        let q = StealQueue::<4, usize>::new();
         q.head.store(pack(u32::MAX - 1, u32::MAX - 1), Ordering::Relaxed);
         q.tail.store(u32::MAX - 1, Ordering::Relaxed);
         unsafe {
@@ -239,7 +241,7 @@ mod tests {
     #[test]
     fn owner_and_four_thieves_execute_every_id_once() {
         const TASKS: usize = 100_000;
-        let q = Arc::new(StealQueue::<64>::new());
+        let q = Arc::new(StealQueue::<64, usize>::new());
         let done = Arc::new(AtomicBool::new(false));
         let thieves: Vec<_> = (0..4)
             .map(|_| {
@@ -294,7 +296,7 @@ mod loom_tests {
     #[test]
     fn last_item_race() {
         exhaustive_model(|| {
-            let q = Arc::new(StealQueue::<2>::new());
+            let q = Arc::new(StealQueue::<2, usize>::new());
             assert!(unsafe { q.push(1) });
             let other = q.clone();
             let thief = spawn(move || unsafe { [other.steal::<false>(None), other.steal::<false>(None)] });
@@ -315,7 +317,7 @@ mod loom_tests {
     #[test]
     fn slot_reuse_while_thief_reads() {
         exhaustive_model(|| {
-            let q = Arc::new(StealQueue::<2>::new());
+            let q = Arc::new(StealQueue::<2, usize>::new());
             assert!(unsafe { q.push(1) });
             assert!(unsafe { q.push(2) });
             let other = q.clone();

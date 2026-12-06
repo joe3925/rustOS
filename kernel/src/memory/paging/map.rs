@@ -18,9 +18,9 @@ pub(crate) fn allocate_auto_kernel_mapping(
     size: u64,
     flags: PageFlags,
 ) -> Result<KernelMapping, PageMapError> {
-    let aligned_size = align_up_to_base_page(size).ok_or(PageMapError::NoMemory())?;
+    let aligned_size = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
     let reservation =
-        reserve_auto_kernel_range(aligned_size).map_err(|_| PageMapError::NoMemory())?;
+        reserve_auto_kernel_range(aligned_size).map_err(|_| PageMapError::NoMemory)?;
     allocate_kernel_mapping(reservation, 0, aligned_size, flags).map_err(|(_, error)| error)
 }
 
@@ -28,22 +28,22 @@ pub(crate) fn allocate_auto_contiguous_kernel_mapping(
     size: u64,
     flags: PageFlags,
 ) -> Result<KernelMapping, PageMapError> {
-    let aligned_size = align_up_to_base_page(size).ok_or(PageMapError::NoMemory())?;
+    let aligned_size = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
     if aligned_size == 0 {
-        return Err(PageMapError::NoMemory());
+        return Err(PageMapError::NoMemory);
     }
 
-    let frame_count = frame_count_for_bytes(aligned_size).ok_or(PageMapError::NoMemory())?;
+    let frame_count = frame_count_for_bytes(aligned_size).ok_or(PageMapError::NoMemory)?;
     let mapping_size = largest_mapping_size_for(aligned_size, None);
-    let phys_align_frames = frame_count_for_bytes(mapping_size).ok_or(PageMapError::NoMemory())?;
+    let phys_align_frames = frame_count_for_bytes(mapping_size).ok_or(PageMapError::NoMemory)?;
 
     let reservation = reserve_auto_kernel_range_aligned(aligned_size, mapping_size)
-        .map_err(|_| PageMapError::NoMemory())?;
+        .map_err(|_| PageMapError::NoMemory)?;
     let addr = reservation.start();
 
     let phys_base =
         KernelFrameAllocator::allocate_contiguous_frames_aligned(frame_count, phys_align_frames)
-            .ok_or(PageMapError::NoMemory())?;
+            .ok_or(PageMapError::NoMemory)?;
 
     if let Err(err) = unsafe {
         map_contiguous_physical_range(
@@ -72,7 +72,7 @@ pub(crate) fn allocate_auto_contiguous_kernel_mapping(
             unsafe { unmap_kernel_range_unchecked(addr, aligned_size) };
             Err({
                 drop(reservation);
-                PageMapError::TranslationFailed()
+                PageMapError::TranslationFailed
             })
         }
     }
@@ -87,9 +87,9 @@ pub(crate) unsafe fn commit_heap_range(
     let end = addr
         .as_u64()
         .checked_add(size)
-        .ok_or(PageMapError::NoMemory())?;
+        .ok_or(PageMapError::NoMemory)?;
     if addr.as_u64() < heap_range_start().as_u64() || end > heap_range_end().as_u64() {
-        return Err(PageMapError::NoMemory());
+        return Err(PageMapError::NoMemory);
     }
     unsafe {
         map_range_inner(
@@ -109,9 +109,9 @@ pub(crate) unsafe fn decommit_heap_range(
     let end = addr
         .as_u64()
         .checked_add(size)
-        .ok_or(PageMapError::NoMemory())?;
+        .ok_or(PageMapError::NoMemory)?;
     if addr.as_u64() < heap_range_start().as_u64() || end > heap_range_end().as_u64() {
-        return Err(PageMapError::NoMemory());
+        return Err(PageMapError::NoMemory);
     }
     unsafe {
         unmap_range_with_disposition(
@@ -159,7 +159,7 @@ unsafe fn map_range_inner(
 ) -> Result<(), PageMapError> {
     unsafe {
         let mut virt = addr.as_u64();
-        let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory())?;
+        let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
         let mut mapped_bytes = 0u64;
         let mut allocator = KernelPageTableFrameAllocator;
 
@@ -232,7 +232,7 @@ unsafe fn map_range_inner(
                         );
                     }
                 }
-                return Err(PageMapError::NoMemory());
+                return Err(PageMapError::NoMemory);
             }
         }
 
@@ -250,7 +250,7 @@ pub(crate) unsafe fn map_contiguous_physical_range(
 ) -> Result<(), PageMapError> {
     let mut cur_virt = virt_base.as_u64();
     let mut cur_phys = phys_base.as_u64();
-    let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory())?;
+    let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
     let mut mapped_bytes = 0u64;
     let mut allocator = KernelPageTableFrameAllocator;
 
@@ -305,7 +305,7 @@ pub(crate) unsafe fn map_contiguous_physical_range(
                     UnmapFrameDisposition::KeepFrame,
                 );
             }
-            return Err(PageMapError::NoMemory());
+            return Err(PageMapError::NoMemory);
         }
     }
 
@@ -321,7 +321,7 @@ pub(crate) fn map_physical_into_reservation(
     cache: Option<PhysicalMappingCache>,
 ) -> Result<KernelMapping, (RangeReservation, PageMapError)> {
     if !reservation.contains(offset, size) {
-        return Err((reservation, PageMapError::TranslationFailed()));
+        return Err((reservation, PageMapError::TranslationFailed));
     }
     let virtual_address = VirtAddr::new(reservation.start().as_u64() + offset);
     if let Err(error) = unsafe {
@@ -340,7 +340,7 @@ pub(crate) fn map_physical_into_reservation(
         Ok(mapping) => Ok(mapping),
         Err(reservation) => {
             unsafe { unmap_kernel_range_keep_frames_unchecked(virtual_address, size) };
-            Err((reservation, PageMapError::TranslationFailed()))
+            Err((reservation, PageMapError::TranslationFailed))
         }
     }
 }
@@ -352,7 +352,7 @@ pub(crate) fn allocate_kernel_mapping(
     flags: PageFlags,
 ) -> Result<KernelMapping, (RangeReservation, PageMapError)> {
     if !reservation.contains(offset, size) {
-        return Err((reservation, PageMapError::TranslationFailed()));
+        return Err((reservation, PageMapError::TranslationFailed));
     }
     let virtual_address = VirtAddr::new(reservation.start().as_u64() + offset);
     if let Err(error) = unsafe { map_kernel_range(virtual_address, size, flags, false) } {
@@ -362,7 +362,7 @@ pub(crate) fn allocate_kernel_mapping(
         Ok(mapping) => Ok(mapping),
         Err(reservation) => {
             unsafe { unmap_kernel_range_unchecked(virtual_address, size) };
-            Err((reservation, PageMapError::TranslationFailed()))
+            Err((reservation, PageMapError::TranslationFailed))
         }
     }
 }
@@ -423,7 +423,7 @@ unsafe fn unmap_range_with_disposition(
     disposition: UnmapFrameDisposition,
 ) -> Result<(), PageMapError> {
     let mut virt = addr.as_u64();
-    let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory())?;
+    let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
 
     let mut allocator = KernelPageTableFrameAllocator;
     let mut leaf_reclaims = Vec::new();
@@ -442,10 +442,10 @@ unsafe fn unmap_range_with_disposition(
                 match unsafe {
                     leaf_reclaims
                         .try_reserve(1)
-                        .map_err(|_| PageMapError::NoMemory())?;
+                        .map_err(|_| PageMapError::NoMemory)?;
                     table_reclaims
                         .try_reserve(4)
-                        .map_err(|_| PageMapError::NoMemory())?;
+                        .map_err(|_| PageMapError::NoMemory)?;
                     <ActivePlatform as PagingPlatform>::unmap_leaf(
                         root,
                         &mut allocator,
@@ -476,7 +476,7 @@ unsafe fn unmap_range_with_disposition(
             }
 
             if !unmapped {
-                return Err(last_error.unwrap_or(PageMapError::TranslationFailed()));
+                return Err(last_error.unwrap_or(PageMapError::TranslationFailed));
             }
         }
         Ok(())
@@ -596,7 +596,7 @@ fn should_try_smaller_mapping(err: &PageMapError) -> bool {
             | PageMapError::Page1GiB(PageMapFailure::FrameAllocationFailed)
             | PageMapError::Page2MiB(PageMapFailure::PageAlreadyMapped)
             | PageMapError::Page1GiB(PageMapFailure::PageAlreadyMapped)
-            | PageMapError::NoMemory()
+            | PageMapError::NoMemory
     )
 }
 

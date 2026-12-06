@@ -1,9 +1,9 @@
+use crate::dma::DmaDeviceHandle;
 use core::cell::UnsafeCell;
 use core::fmt::{Debug, Formatter, Result};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
-use crate::dma::DmaDeviceHandle;
 use spin::Mutex;
 
 pub type IrqContextQuery = extern "C" fn() -> bool;
@@ -205,18 +205,38 @@ impl IrqHandle {
     }
 }
 
-pub type IrqBorrowedHandle = *const IrqHandleInner;
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct IrqHandleRef<'a>(&'a IrqHandleInner);
+
+impl<'a> IrqHandleRef<'a> {
+    pub fn new(inner: &'a IrqHandleInner) -> Self {
+        Self(inner)
+    }
+    pub fn signal_one(self, meta: IrqMeta) {
+        self.0.signal_one(meta);
+    }
+    pub fn signal_n(self, meta: IrqMeta, n: u32) {
+        self.0.signal_n(meta, n as usize);
+    }
+    pub fn signal_all(self, meta: IrqMeta) {
+        self.0.signal_all(meta);
+    }
+    pub fn ensure_signal_exactly_one(self, meta: IrqMeta) {
+        self.0.ensure_signal_exactly_one(meta);
+    }
+}
 
 #[repr(C)]
 pub struct IrqFrame {
     _private: [usize; 0],
 }
 
-pub type IrqIsrFn = extern "C" fn(
+pub type IrqIsrFn = for<'a> extern "C" fn(
     interrupt_id: u32,
     cpu: u32,
     frame: &mut IrqFrame,
-    handle: IrqBorrowedHandle,
+    handle: IrqHandleRef<'a>,
     ctx: usize,
 ) -> bool;
 
@@ -235,19 +255,19 @@ pub enum IrqAction {
     RunSoft,
 }
 
-pub type IrqTopFn = extern "C" fn(
+pub type IrqTopFn = for<'a> extern "C" fn(
     interrupt_id: u32,
     cpu: u32,
     frame: &mut IrqFrame,
-    handle: IrqBorrowedHandle,
+    handle: IrqHandleRef<'a>,
     ctx: usize,
 ) -> IrqAction;
 
-pub type IrqSoftFn = extern "C" fn(
+pub type IrqSoftFn = for<'a> extern "C" fn(
     interrupt_id: u32,
     cpu: u32,
     count: u32,
-    handle: IrqBorrowedHandle,
+    handle: IrqHandleRef<'a>,
     ctx: usize,
 );
 
@@ -594,7 +614,9 @@ impl WaiterSlot {
 
         let waker = {
             #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-            unsafe { (*self.waker.get()).clone() }
+            unsafe {
+                (*self.waker.get()).clone()
+            }
         };
 
         self.word
@@ -887,7 +909,8 @@ impl IrqHandleInner {
                 );
             }
             SignalPolicy::Count(n) if signaled < n => {
-                self.pending_signals.fetch_add(n - signaled, Ordering::AcqRel);
+                self.pending_signals
+                    .fetch_add(n - signaled, Ordering::AcqRel);
             }
             SignalPolicy::All if signaled == 0 => {
                 self.pending_signals.fetch_add(1, Ordering::AcqRel);

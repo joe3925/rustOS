@@ -12,35 +12,8 @@ no_default_features = true
 [drivers]
 target = "../drivers/aarch64-rustos-driver.json"
 
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/root/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/devicetree/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/acpi/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/pci/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/disk/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/partmgr/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/volmgr/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/mountmgr/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/fat32/Cargo.toml" }
-
-[[drivers.boot_packages]]
-source = { kind = "local-cargo", manifest = "../drivers/virtio/Cargo.toml" }
+package_catalog = "common/boot-packages.toml"
+boot_package_selection = ["root", "devicetree", "acpi", "pci", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "virtio"]
 
 [stub]
 manifest = "../boot/kernel_stub/Cargo.toml"

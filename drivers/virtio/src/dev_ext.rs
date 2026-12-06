@@ -1,25 +1,26 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use kernel_api::device::DeviceObject;
 use kernel_api::irq::IrqHandle;
 use kernel_api::kernel_types::dma::{FromDevice, ToDevice};
 use kernel_api::kernel_types::io::DiskInfo;
-use kernel_api::memory::VirtAddr;
-use kernel_api::memory::KernelMapping;
-use spin::{Mutex, Once, RwLock};
+use spin::{Once, RwLock};
 
 use crate::blk::BlkIoSlots;
 use crate::completion::CompletionTable;
 use crate::outstanding::{PendingOpPool, SubmittedCompletionPool};
 use crate::virtqueue::Virtqueue;
+use crate::pci::VirtioPciCaps;
+use crate::CompletionPollPolicy;
 
 pub struct QueueState {
     pub queue: RwLock<Virtqueue>,
     pub arena: BlkIoSlots,
     pub irq_handle: Once<IrqHandle>,
     pub completion_slots: CompletionTable,
+    pub completion_poll: Arc<CompletionPollPolicy>,
     pub read_ops: PendingOpPool<FromDevice>,
     pub write_ops: PendingOpPool<ToDevice>,
     pub submitted_completions: SubmittedCompletionPool,
@@ -41,18 +42,14 @@ impl QueueState {
 #[repr(C)]
 pub struct DevExt {
     pub inner: Once<Arc<DevExtInner>>,
-    pub enumerated: AtomicBool,
 }
 
 pub struct DevExtInner {
-    pub common_cfg: VirtAddr,
-    pub notify_base: VirtAddr,
-    pub notify_off_multiplier: u32,
+    pub caps: VirtioPciCaps,
     pub queues: Vec<QueueState>,
     pub rr_counter: AtomicUsize,
     pub capacity: u64,
     pub flush_supported: bool,
-    pub mapped_bars: Mutex<Vec<(u32, KernelMapping, u64)>>,
 }
 
 impl DevExtInner {
@@ -89,7 +86,6 @@ impl DevExt {
     pub fn new() -> Self {
         Self {
             inner: Once::new(),
-            enumerated: AtomicBool::new(false),
         }
     }
 }

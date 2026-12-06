@@ -11,26 +11,25 @@ use kernel_api::kernel_types::irq::{
     MsiBindingRequest, MsiRequester,
 };
 use kernel_api::kernel_types::pci::BarKind;
-use kernel_api::memory::{KernelMapping, PageMapError, PhysAddr, VirtAddr, base_page_size, map_mmio_region};
+use kernel_api::memory::{PageMapError, PhysAddr, base_page_size, map_mmio_region};
+use kernel_api::kernel_types::mmio::MmioRegion;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use core::arch::asm;
 
-fn map_mmio_window(physical: u64, length: u64) -> Result<(KernelMapping, VirtAddr), PageMapError> {
+fn map_mmio_window(physical: u64, length: u64) -> Result<MmioRegion, PageMapError> {
     let page_size = base_page_size();
     if length == 0 || !page_size.is_power_of_two() || physical.checked_add(length).is_none() {
-        return Err(PageMapError::TranslationFailed());
+        return Err(PageMapError::TranslationFailed);
     }
     let offset = physical & (page_size - 1);
     let mapped_length = offset.checked_add(length)
         .and_then(|length| length.checked_add(page_size - 1))
         .map(|length| length & !(page_size - 1))
-        .ok_or(PageMapError::TranslationFailed())?;
+        .ok_or(PageMapError::TranslationFailed)?;
     let mapped_base = physical - offset;
-    mapped_base.checked_add(mapped_length).ok_or(PageMapError::TranslationFailed())?;
+    mapped_base.checked_add(mapped_length).ok_or(PageMapError::TranslationFailed)?;
     let mapping = map_mmio_region(PhysAddr::new(mapped_base), mapped_length)?;
-    let address = mapping.address().as_u64().checked_add(offset)
-        .ok_or(PageMapError::TranslationFailed())?;
-    Ok((mapping, VirtAddr::new(address)))
+    MmioRegion::new(mapping, offset, length).ok_or(PageMapError::TranslationFailed)
 }
 
 #[inline]
@@ -58,20 +57,6 @@ unsafe fn write_mmio_u32(address: u64, value: u32) {
     unsafe {
         write_volatile(address as *mut u32, value)
     };
-}
-
-/// Read 16-bit value from config space.
-#[inline]
-unsafe fn cfg_read16(base: VirtAddr, offset: u16) -> u16 {
-    let ptr = (base.as_u64() + offset as u64) as *const u16;
-    unsafe { read_volatile(ptr) }
-}
-
-/// Write 16-bit value to config space.
-#[inline]
-unsafe fn cfg_write16(base: VirtAddr, offset: u16, value: u16) {
-    let ptr = (base.as_u64() + offset as u64) as *mut u16;
-    unsafe { write_volatile(ptr, value) }
 }
 
 /// Program MSI-X table and enable MSI-X capability.
@@ -188,7 +173,7 @@ pub extern "C" fn pci_setup_msix(
             )
         })?;
 
-    let (_table_mapping, table_va) =
+    let table =
         map_mmio_window(table_phys, table_bytes).map_err(|err| {
             error_with_message(
                 DriverErrorKind::InsufficientResources,
@@ -212,23 +197,39 @@ pub extern "C" fn pci_setup_msix(
             )
         })?;
 
-    let entry_va = table_va.as_u64().checked_add(entry_offset).ok_or_else(|| {
+    let entry = table.subregion(entry_offset, 16).ok_or_else(|| {
         error_with_message(
             DriverErrorKind::InvalidParameter,
-            format_args!(
-                "MSI-X table virtual address overflow: table VA {:#x}, entry offset {:#x}",
-                table_va.as_u64(),
-                entry_offset,
-            ),
+            format_args!("MSI-X table entry exceeds its mapped region"),
         )
     })?;
+    let address_low = entry.register::<u32>(0);
+    let address_high = entry.register::<u32>(4);
+    let message_data = entry.register::<u32>(8);
+    let vector_control = entry.register::<u32>(12);
+    let (Some(address_low), Some(address_high), Some(message_data), Some(vector_control)) =
+        (address_low, address_high, message_data, vector_control)
+    else {
+        return Err(error_with_message(
+            DriverErrorKind::InvalidParameter,
+            format_args!("MSI-X table entry is not aligned"),
+        ));
+    };
 
-    let (_config_mapping, cfg_va) = map_mmio_window(ext.cfg_phys, 4096).map_err(|err| {
+    let config = map_mmio_window(ext.cfg_phys, 4096).map_err(|err| {
         error_with_message(
             DriverErrorKind::InsufficientResources,
             format_args!("failed to map PCI configuration space for MSI-X: {err:?}"),
         )
     })?;
+    let command = config.register::<u16>(0x04);
+    let message_control = config.register::<u16>(u64::from(msix.cap_offset) + 2);
+    let (Some(command), Some(message_control)) = (command, message_control) else {
+        return Err(error_with_message(
+            DriverErrorKind::InvalidParameter,
+            format_args!("MSI-X configuration registers exceed their mapped region"),
+        ));
+    };
     let binding = match bind_msi_interrupt_raw(&request, handler, context) {
         Some(binding) => binding,
 
@@ -254,32 +255,30 @@ pub extern "C" fn pci_setup_msix(
     const VECTOR_CTRL_UNMASKED: u32 = 0;
 
     unsafe {
-        write_mmio_u32(entry_va + 12, VECTOR_CTRL_MASKED);
+        write_mmio_u32(vector_control.as_ptr() as u64, VECTOR_CTRL_MASKED);
 
-        write_mmio_u32(entry_va, binding.message.address_lo());
+        write_mmio_u32(address_low.as_ptr() as u64, binding.message.address_lo());
 
-        write_mmio_u32(entry_va + 4, binding.message.address_hi());
+        write_mmio_u32(address_high.as_ptr() as u64, binding.message.address_hi());
 
-        write_mmio_u32(entry_va + 8, binding.message.data);
+        write_mmio_u32(message_data.as_ptr() as u64, binding.message.data);
 
-        write_mmio_u32(entry_va + 12, VECTOR_CTRL_UNMASKED);
+        write_mmio_u32(vector_control.as_ptr() as u64, VECTOR_CTRL_UNMASKED);
     }
 
 
 
-    let cmd = unsafe { cfg_read16(cfg_va, 0x04) };
+    let cmd = unsafe { read_volatile(command.as_ptr()) };
 
     unsafe {
-        cfg_write16(cfg_va, 0x04, cmd | 0x06);
+        write_volatile(command.as_ptr(), cmd | 0x06);
     }
 
-    let msg_ctrl_offset = msix.cap_offset + 2;
-
-    let msg_ctrl = unsafe { cfg_read16(cfg_va, msg_ctrl_offset) };
+    let msg_ctrl = unsafe { read_volatile(message_control.as_ptr()) };
     let new_msg_ctrl = (msg_ctrl | (1 << 15)) & !(1 << 14);
 
     unsafe {
-        cfg_write16(cfg_va, msg_ctrl_offset, new_msg_ctrl);
+        write_volatile(message_control.as_ptr(), new_msg_ctrl);
     }
 
     Ok(binding.handle)

@@ -7,6 +7,7 @@ use std::{io, thread};
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::env::var_os;
+use std::ffi::{OsStr, OsString};
 use std::fs::{create_dir_all, read_to_string};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::thread::{available_parallelism, spawn};
-use super::{build_std_args, cargo};
+use super::{build_std_args, cargo, BuildContext};
 use super::pgo::configure;
 use toml::from_str;
 
@@ -24,9 +25,9 @@ struct CargoMetadata {
 }
 
 #[derive(Debug, Deserialize)]
-struct CargoPackage {
+pub struct CargoPackage {
     id: String,
-    name: String,
+    pub name: String,
     manifest_path: PathBuf,
     metadata: Value,
     targets: Vec<CargoTarget>,
@@ -36,6 +37,73 @@ struct CargoPackage {
 struct CargoTarget {
     name: String,
     crate_types: Vec<String>,
+}
+
+pub enum TargetKind {
+    Binary { name: String, extension: &'static str },
+    Driver,
+}
+
+pub struct ResolvedComponent {
+    pub manifest: PathBuf,
+    pub package: CargoPackage,
+    pub target_name: String,
+    target: OsString,
+    output_directory: PathBuf,
+    kind: TargetKind,
+}
+
+impl ResolvedComponent {
+    pub fn resolve(
+        manifest: &Path,
+        expected_package: Option<&str>,
+        target: &OsStr,
+        output_directory: PathBuf,
+        kind: TargetKind,
+        offline: bool,
+    ) -> Result<Self, String> {
+        let package = package_metadata(manifest, offline)?;
+        if let Some(expected) = expected_package {
+            if package.name != expected {
+                return Err(format!("Manifest {} contains package `{}`, expected `{expected}`", manifest.display(), package.name));
+            }
+        }
+        let (selected, crate_type) = match &kind {
+            TargetKind::Binary { name, .. } => (Some(name.as_str()), "bin"),
+            TargetKind::Driver => (package.metadata.get("rustos-driver")
+                .and_then(|meta| meta.get("target")).and_then(Value::as_str), "cdylib"),
+        };
+        let mut targets = package.targets.iter().filter(|target|
+            target.crate_types.iter().any(|kind| kind == crate_type)
+                && selected.is_none_or(|name| target.name == name));
+        let target_name = targets.next().ok_or_else(||
+            format!("Package `{}` has no selected {crate_type} target", package.name))?.name.clone();
+        if targets.next().is_some() {
+            return Err(format!("Package `{}` has more than one selected {crate_type} target", package.name));
+        }
+        Ok(Self { manifest: canonicalize(manifest).map_err(|error| error.to_string())?,
+            package, target_name, target: target.to_owned(), output_directory, kind })
+    }
+
+    pub fn command(&self, root: &Path, action: impl AsRef<OsStr>, release: bool, offline: bool) -> Command {
+        let mut command = cargo(root);
+        command.arg(action).arg("--manifest-path").arg(&self.manifest)
+            .args(["-p", &self.package.id, "--target"]).arg(&self.target)
+            .args(build_std_args()).env("CARGO_TARGET_DIR", &self.output_directory);
+        match self.kind {
+            TargetKind::Binary { .. } => { command.args(["--bin", &self.target_name]); }
+            TargetKind::Driver => { command.arg("--lib"); }
+        }
+        if self.manifest.starts_with(root.join("kernel"))
+            || self.manifest.starts_with(root.join("drivers"))
+            || self.manifest.starts_with(root.join("boot")) {
+            command.arg("--locked");
+        }
+        if release { command.arg("--release"); }
+        if offline { command.arg("--offline"); }
+        command
+    }
+
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +131,7 @@ pub fn cargo_manifest(root: &Path, source: &BootPackageSource, offline: bool) ->
 pub fn resolve_all(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     sdk: &KernelSdkArtifact,
     release: bool,
     offline: bool,
@@ -92,6 +161,7 @@ pub fn resolve_all(
                         BootPackageSource::LocalCargo { manifest } => build_cargo_driver(
                             root,
                             plan,
+                            context,
                             manifest,
                             sdk,
                             release,
@@ -120,6 +190,7 @@ pub fn resolve_all(
                             build_cargo_driver(
                                 root,
                                 plan,
+                                context,
                                 &local_manifest,
                                 sdk,
                                 release,
@@ -164,30 +235,10 @@ pub fn resolve_all(
     Ok(packages.into_iter().map(|(_, package)| package).collect())
 }
 
-pub fn cargo_command(
-    root: &Path,
-    plan: &BuildPlan,
-    manifest: &Path,
-    package_id: &str,
-    sdk: &KernelSdkArtifact,
-    action: &str,
-    release: bool,
-    offline: bool,
-) -> Command {
-    let mut command = cargo(root);
-    command.arg(action).arg("--manifest-path").arg(manifest)
-        .args(["-p", package_id, "--target"]).arg(&plan.drivers.target)
-        .args(build_std_args())
-        .env("CARGO_TARGET_DIR", cargo_target_dir(root, &plan.id, manifest))
-        .env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
-    if release { command.arg("--release"); }
-    if offline { command.arg("--offline"); }
-    command
-}
-
 fn build_cargo_driver(
     root: &Path,
     plan: &BuildPlan,
+    context: &BuildContext,
     manifest: &Path,
     sdk: &KernelSdkArtifact,
     release: bool,
@@ -196,7 +247,9 @@ fn build_cargo_driver(
     ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
     provenance: DriverProvenance,
 ) -> Result<DriverPackageArtifact, String> {
-    let package = package_metadata(manifest, offline)?;
+    let component = ResolvedComponent::resolve(manifest, None, plan.drivers.target.as_os_str(),
+        cargo_target_dir(root, &plan.id, manifest), TargetKind::Driver, offline)?;
+    let package = &component.package;
     let driver_meta = package.metadata.get("rustos-driver").ok_or_else(|| {
         format!(
             "driver package `{}` is missing [package.metadata.rustos-driver]",
@@ -219,34 +272,14 @@ fn build_cargo_driver(
             .join(configuration),
     )
     .map_err(|err| format!("failed to resolve driver configuration: {err}"))?;
-    let selected_target = driver_meta.get("target").and_then(Value::as_str);
-    let mut cdylibs = package
-        .targets
-        .iter()
-        .filter(|target| target.crate_types.iter().any(|kind| kind == "cdylib"))
-        .filter(|target| selected_target.is_none_or(|name| target.name == name));
-    let target = cdylibs.next().ok_or_else(|| {
-        format!(
-            "driver package `{}` has no selected cdylib target",
-            package.name
-        )
-    })?;
-    if cdylibs.next().is_some() {
-        return Err(format!(
-            "driver package `{}` has multiple cdylib targets; set rustos-driver.target",
-            package.name
-        ));
-    }
-
-    let mut command = cargo_command(root, plan, manifest, &package.id, sdk, "build", release, offline);
+    let mut command = component.command(root, "build", release, offline);
+    command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
     command.arg("--jobs").arg(jobs.to_string())
         .args(["--message-format", "json-render-diagnostics", "--color", "always"]);
-    configure(&mut command, &target.name, &plan.drivers.target)?;
+    configure(&mut command, &context.pgo, &component.target_name, &plan.drivers.target)?;
     let binary = cargo_artifact(
         command,
-        &package.id,
-        &target.name,
-        "dll",
+        &component,
         &format!("building driver `{}`", package.name),
         ide_output,
     )?;
@@ -310,11 +343,6 @@ fn package_metadata(manifest: &Path, offline: bool) -> Result<CargoPackage, Stri
         })
 }
 
-pub fn cargo_package_identity(manifest: &Path, offline: bool) -> Result<(String, String), String> {
-    let package = package_metadata(manifest, offline)?;
-    Ok((package.id, package.name))
-}
-
 fn resolve_files(
     configuration: &Path,
     binary: &Path,
@@ -372,12 +400,16 @@ fn resolve_files(
 
 pub fn cargo_artifact(
     mut command: Command,
-    package_id: &str,
-    target_name: &str,
-    extension: &str,
+    component: &ResolvedComponent,
     step: &str,
     ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
 ) -> Result<PathBuf, String> {
+    let package_id = component.package.id.as_str();
+    let target_name = component.target_name.as_str();
+    let extension = match component.kind {
+        TargetKind::Binary { extension, .. } => extension,
+        TargetKind::Driver => "dll",
+    };
     let mut observation = crate::ide::CargoOutput {
         args: command
             .get_args()

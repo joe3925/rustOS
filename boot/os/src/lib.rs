@@ -4,17 +4,18 @@ use gpt::GptConfig;
 use gpt::disk::LogicalBlockSize;
 use gpt::mbr::ProtectiveMBR;
 use gpt::partition_types::EFI;
+use rustos_build_support::path_with_rust_linkers;
 use serde::Deserialize;
 use serde_json::{Value, from_str};
+use std::env::var_os;
+use std::fmt::{self, Display, Formatter};
 use std::fs;
-use std::env::{join_paths, split_paths, var_os};
-use std::ffi::OsString;
 use std::fs::{File, OpenOptions, create_dir_all};
 use std::io::{Read, Seek, SeekFrom, copy};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
-use tempfile::NamedTempFile;
+use tempfile::{Builder, NamedTempFile};
 
 const AARCH64_BOOTLOADER_REPOSITORY: &str = "https://github.com/joe3925/aarch64-bootloader.git";
 const STUB_MANIFEST: &str = include_str!("../../kernel_stub/Cargo.toml");
@@ -27,17 +28,67 @@ const AARCH64_CONFIG_ENV: &str = "RUSTOS_BOOT_CONFIG_PATH";
 const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct BootloaderSpec {
-    pub provider: String,
-    pub firmware: String,
-    #[serde(default)]
-    pub config_path: String,
-    #[serde(default)]
-    pub payload_path: String,
-    #[serde(default)]
-    pub framebuffer_width: String,
-    #[serde(default)]
-    pub framebuffer_height: String,
+#[serde(tag = "provider", deny_unknown_fields)]
+pub enum BootloaderSpec {
+    #[serde(rename = "rust-osdev-x86_64")]
+    X86Uefi { firmware: Firmware },
+    #[serde(rename = "rustos-aarch64")]
+    Aarch64Uefi {
+        firmware: Firmware,
+        config_path: ImagePath,
+        payload_path: ImagePath,
+        framebuffer_width: Dimension,
+        framebuffer_height: Dimension,
+    },
+}
+
+impl BootloaderSpec {
+    pub fn provider(&self) -> &'static str {
+        match self {
+            Self::X86Uefi { .. } => "rust-osdev-x86_64",
+            Self::Aarch64Uefi { .. } => "rustos-aarch64",
+        }
+    }
+
+    pub fn firmware(&self) -> &'static str {
+        "uefi"
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Firmware {
+    Uefi,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "String")]
+pub enum Dimension {
+    Auto,
+    Pixels(NonZeroU32),
+}
+
+impl TryFrom<String> for Dimension {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value == "auto" {
+            Ok(Self::Auto)
+        } else {
+            value
+                .parse()
+                .map(Self::Pixels)
+                .map_err(|_| format!("invalid framebuffer dimension `{value}`"))
+        }
+    }
+}
+
+impl Display for Dimension {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => formatter.write_str("auto"),
+            Self::Pixels(value) => value.fmt(formatter),
+        }
+    }
 }
 
 pub struct ImageRequest<'a> {
@@ -59,41 +110,46 @@ pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, String> {
     }
     ensure_output_parent(request.output)?;
 
-    let output_parent = request.output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let output_parent = request
+        .output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let staged = NamedTempFile::new_in(output_parent)
         .map_err(|err| format!("failed to stage boot image: {err}"))?;
-    match request.bootloader.provider.as_str() {
-        "rust-osdev-x86_64" => {
-            require_uefi(&request.bootloader.firmware, "rust-osdev-x86_64")?;
+    match request.bootloader {
+        BootloaderSpec::X86Uefi { .. } => {
             create_x86_64_image(request.stub, staged.path())?;
         }
-        "rustos-aarch64" => {
-            require_uefi(&request.bootloader.firmware, "rustos-aarch64")?;
+        BootloaderSpec::Aarch64Uefi {
+            config_path,
+            payload_path,
+            framebuffer_width,
+            framebuffer_height,
+            ..
+        } => {
             let layout = Aarch64ImageLayout::new(
-                &request.bootloader.config_path,
-                &request.bootloader.payload_path,
-                &request.bootloader.framebuffer_width,
-                &request.bootloader.framebuffer_height,
+                config_path.clone(),
+                payload_path.clone(),
+                *framebuffer_width,
+                *framebuffer_height,
             )?;
             let bootloader = build_aarch64_bootloader(&request, &layout)?;
             create_aarch64_image(&bootloader, request.stub, staged.path(), &layout)?;
         }
-        provider => return Err(format!("unsupported bootloader provider `{provider}`")),
     }
 
-    staged.as_file().sync_all().map_err(|err| format!("failed to flush boot image: {err}"))?;
-    staged.persist(request.output).map_err(|err| format!("failed to publish boot image {}: {err}", request.output.display()))?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|err| format!("failed to flush boot image: {err}"))?;
+    staged.persist(request.output).map_err(|err| {
+        format!(
+            "failed to publish boot image {}: {err}",
+            request.output.display()
+        )
+    })?;
     Ok(request.output.to_path_buf())
-}
-
-fn require_uefi(firmware: &str, provider: &str) -> Result<(), String> {
-    if firmware == "uefi" {
-        Ok(())
-    } else {
-        Err(format!(
-            "bootloader provider `{provider}` does not support firmware `{firmware}`"
-        ))
-    }
 }
 
 fn ensure_output_parent(output: &Path) -> Result<(), String> {
@@ -119,37 +175,33 @@ fn create_x86_64_image(stub: &Path, output: &Path) -> Result<(), String> {
 struct Aarch64ImageLayout {
     config_path: ImagePath,
     payload_path: ImagePath,
-    framebuffer_width: String,
-    framebuffer_height: String,
+    framebuffer_width: Dimension,
+    framebuffer_height: Dimension,
 }
 
 impl Aarch64ImageLayout {
     fn new(
-        config_path: &str,
-        payload_path: &str,
-        framebuffer_width: &str,
-        framebuffer_height: &str,
+        config_path: ImagePath,
+        payload_path: ImagePath,
+        framebuffer_width: Dimension,
+        framebuffer_height: Dimension,
     ) -> Result<Self, String> {
-        let config_path = ImagePath::parse(config_path, "AArch64 boot config path")?;
-        let payload_path = ImagePath::parse(payload_path, "AArch64 stub payload path")?;
         let efi_path = ImagePath::parse(AARCH64_EFI_PATH, "AArch64 EFI path")?;
         let startup_path = ImagePath::parse(AARCH64_STARTUP_PATH, "AArch64 startup path")?;
         let paths = [&config_path, &payload_path, &efi_path, &startup_path];
         for (index, path) in paths.iter().enumerate() {
-            if paths[index + 1..].iter().any(|other| path.collides_with(other)) {
+            if paths[index + 1..]
+                .iter()
+                .any(|other| path.collides_with(other))
+            {
                 return Err("AArch64 boot image paths must not collide".to_string());
-            }
-        }
-        for dimension in [framebuffer_width, framebuffer_height] {
-            if dimension != "auto" && dimension.parse::<core::num::NonZeroU32>().is_err() {
-                return Err(format!("invalid framebuffer dimension `{dimension}`"));
             }
         }
         Ok(Self {
             config_path,
             payload_path,
-            framebuffer_width: framebuffer_width.to_string(),
-            framebuffer_height: framebuffer_height.to_string(),
+            framebuffer_width,
+            framebuffer_height,
         })
     }
 
@@ -164,10 +216,18 @@ impl Aarch64ImageLayout {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ImagePath {
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ImagePath {
     uefi: String,
     fat: String,
+}
+
+impl TryFrom<String> for ImagePath {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value, "boot image path")
+    }
 }
 
 impl ImagePath {
@@ -205,8 +265,13 @@ impl ImagePath {
     fn collides_with(&self, other: &Self) -> bool {
         let left = self.fat.to_ascii_lowercase();
         let right = other.fat.to_ascii_lowercase();
-        left == right || left.strip_prefix(&right).is_some_and(|tail| tail.starts_with('/'))
-            || right.strip_prefix(&left).is_some_and(|tail| tail.starts_with('/'))
+        left == right
+            || left
+                .strip_prefix(&right)
+                .is_some_and(|tail| tail.starts_with('/'))
+            || right
+                .strip_prefix(&left)
+                .is_some_and(|tail| tail.starts_with('/'))
     }
 }
 
@@ -216,66 +281,67 @@ fn build_aarch64_bootloader(
 ) -> Result<PathBuf, String> {
     let stub_manifest: toml::Value = toml::from_str(STUB_MANIFEST)
         .map_err(|err| format!("invalid kernel stub manifest: {err}"))?;
-    let revision = stub_manifest["target"]["cfg(target_arch = \"aarch64\")"]["dependencies"]["bootloader-api"]["rev"]
-        .as_str().ok_or("AArch64 bootloader API must pin a revision")?;
+    let revision =
+        stub_manifest["target"]["cfg(target_arch = \"aarch64\")"]["dependencies"]["bootloader-api"]
+            ["rev"]
+            .as_str()
+            .ok_or("AArch64 bootloader API must pin a revision")?;
     if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("AArch64 bootloader revision must be a full commit hash".to_string());
     }
-    let source_dir = request.workspace_root.join("target/bootloader-sources").join(revision);
-    if !source_dir.join(".git").is_dir() {
+    let source_dir = request
+        .workspace_root
+        .join("target/bootloader-sources")
+        .join(revision);
+    if source_dir.exists() {
+        verify_bootloader_source(&source_dir, revision)?;
+    } else {
         if request.offline {
             return Err(format!(
                 "AArch64 bootloader source is not available offline: {}",
                 source_dir.display()
             ));
         }
-        if let Some(parent) = source_dir.parent() {
-            create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create AArch64 bootloader source directory {}: {err}",
-                    parent.display()
-                )
-            })?;
-        }
+        let parent = source_dir
+            .parent()
+            .ok_or("bootloader cache has no parent")?;
+        create_dir_all(parent)
+            .map_err(|error| format!("cannot create bootloader cache: {error}"))?;
+        let staged = Builder::new()
+            .prefix("checkout-")
+            .tempdir_in(parent)
+            .map_err(|error| format!("cannot stage bootloader checkout: {error}"))?;
         let output = Command::new("git")
             .args(["clone", "--no-checkout", AARCH64_BOOTLOADER_REPOSITORY])
-            .arg(&source_dir)
+            .arg(staged.path())
             .output()
-            .map_err(|err| format!("failed to clone AArch64 bootloader: {err}"))?;
+            .map_err(|error| error.to_string())?;
         if !output.status.success() {
             return Err(format!(
-                "cloning AArch64 bootloader failed with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
+                "cloning AArch64 bootloader failed: {}",
+                String::from_utf8_lossy(&output.stderr)
             ));
         }
-    }
-    if !request.offline {
         let output = Command::new("git")
-            .current_dir(&source_dir)
-            .args(["fetch", "origin", revision])
+            .current_dir(staged.path())
+            .args(["checkout", "--detach", revision])
             .output()
-            .map_err(|err| format!("failed to fetch AArch64 bootloader: {err}"))?;
+            .map_err(|error| error.to_string())?;
         if !output.status.success() {
             return Err(format!(
-                "fetching AArch64 bootloader failed with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
+                "selecting AArch64 bootloader revision failed: {}",
+                String::from_utf8_lossy(&output.stderr)
             ));
         }
-    }
-    let output = Command::new("git")
-        .current_dir(&source_dir)
-        .args(["checkout", "--detach", "--force"])
-        .arg(revision)
-        .output()
-        .map_err(|err| format!("failed to select AArch64 bootloader revision: {err}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "selecting AArch64 bootloader revision failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        verify_bootloader_source(staged.path(), revision)?;
+        if let Err(error) = fs::rename(staged.path(), &source_dir) {
+            if !source_dir.exists() {
+                return Err(format!(
+                    "publishing AArch64 bootloader checkout failed: {error}"
+                ));
+            }
+            verify_bootloader_source(&source_dir, revision)?;
+        }
     }
     let manifest = source_dir.join("bootloader/Cargo.toml");
 
@@ -324,6 +390,31 @@ fn build_aarch64_bootloader(
     })
 }
 
+fn verify_bootloader_source(source: &Path, revision: &str) -> Result<(), String> {
+    let head = Command::new("git")
+        .current_dir(source)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    let status = Command::new("git")
+        .current_dir(source)
+        .args(["status", "--porcelain", "--untracked-files=all"])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !head.status.success()
+        || String::from_utf8_lossy(&head.stdout).trim() != revision
+        || !status.status.success()
+        || !status.stdout.is_empty()
+        || !source.join("bootloader/Cargo.toml").is_file()
+    {
+        return Err(format!(
+            "bootloader cache is incomplete, modified, or at the wrong revision: {}",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
 fn emit_cargo_diagnostics(stdout: &str) {
     for line in stdout.lines() {
         let Ok(message) = from_str::<Value>(line) else {
@@ -357,27 +448,6 @@ fn find_cargo_executable(stdout: &str, package: &str) -> Option<PathBuf> {
         })
 }
 
-pub fn path_with_rust_linkers() -> Option<OsString> {
-    static LINKER_PATHS: OnceLock<Option<Vec<PathBuf>>> = OnceLock::new();
-    let linker_paths = LINKER_PATHS.get_or_init(|| {
-        let rustc = var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let output = Command::new(&rustc).args(["--print", "sysroot"]).output().ok()?;
-        if !output.status.success() { return None; }
-        let version = Command::new(&rustc).arg("-vV").output().ok()?;
-        if !version.status.success() { return None; }
-        let version = String::from_utf8_lossy(&version.stdout);
-        let host = version.lines().find_map(|line| line.strip_prefix("host: "))?;
-        let sysroot = String::from_utf8_lossy(&output.stdout);
-        let bin = PathBuf::from(sysroot.trim()).join("lib/rustlib").join(host).join("bin");
-        let mut paths = Vec::new();
-        let gcc_ld = bin.join("gcc-ld");
-        if gcc_ld.is_dir() { paths.push(gcc_ld); }
-        if bin.is_dir() { paths.push(bin); }
-        Some(paths)
-    }).as_ref()?;
-    join_paths(linker_paths.iter().cloned().chain(split_paths(&var_os("PATH").unwrap_or_default()))).ok()
-}
-
 fn create_aarch64_image(
     bootloader: &Path,
     stub: &Path,
@@ -385,17 +455,26 @@ fn create_aarch64_image(
     layout: &Aarch64ImageLayout,
 ) -> Result<(), String> {
     let config = layout.config();
-    enum Input<'a> { Host(&'a Path), Bytes(&'a [u8]) }
+    enum Input<'a> {
+        Host(&'a Path),
+        Bytes(&'a [u8]),
+    }
     let entries = [
         (AARCH64_EFI_PATH, Input::Host(bootloader)),
         (AARCH64_STARTUP_PATH, Input::Bytes(AARCH64_STARTUP)),
         (layout.payload_path.as_fat_path(), Input::Host(stub)),
-        (layout.config_path.as_fat_path(), Input::Bytes(config.as_slice())),
+        (
+            layout.config_path.as_fat_path(),
+            Input::Bytes(config.as_slice()),
+        ),
     ];
-    let sizes: Result<Vec<_>, String> = entries.iter().map(|(_, source)| match source {
-        Input::Host(path) => file_len(path, "boot image input"),
-        Input::Bytes(bytes) => Ok(bytes.len() as u64),
-    }).collect();
+    let sizes: Result<Vec<_>, String> = entries
+        .iter()
+        .map(|(_, source)| match source {
+            Input::Host(path) => file_len(path, "boot image input"),
+            Input::Bytes(bytes) => Ok(bytes.len() as u64),
+        })
+        .collect();
     let partition_size = fat_partition_size(&sizes?)?;
     let fat_file = NamedTempFile::new()
         .map_err(|err| format!("failed to create temporary FAT image: {err}"))?;
@@ -416,7 +495,8 @@ fn create_aarch64_image(
         for (path, source) in entries {
             match source {
                 Input::Host(source) => {
-                    let file = File::open(source).map_err(|err| format!("failed to open {}: {err}", source.display()))?;
+                    let file = File::open(source)
+                        .map_err(|err| format!("failed to open {}: {err}", source.display()))?;
                     write_image_entry(&root, path, file)?;
                 }
                 Input::Bytes(bytes) => write_image_entry(&root, path, bytes)?,
@@ -455,7 +535,9 @@ fn write_image_entry<T: ReadWriteSeek>(
     mut source: impl Read,
 ) -> Result<(), String> {
     let mut destination = create_fat_file(root, image_path)?;
-    destination.truncate().map_err(|err| format!("failed to truncate FAT file {image_path}: {err}"))?;
+    destination
+        .truncate()
+        .map_err(|err| format!("failed to truncate FAT file {image_path}: {err}"))?;
     copy(&mut source, &mut destination)
         .map_err(|err| format!("failed to write FAT file {image_path}: {err}"))?;
     Ok(())

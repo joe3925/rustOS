@@ -6,7 +6,7 @@ use core::fmt::Formatter;
 use core::mem::take;
 use core::ops::BitOr;
 use crate::dma::{FromDevice, IoBuffer, ToDevice};
-use crate::error::KernelError;
+use crate::error::{FileErrorKind, KernelError};
 
 #[repr(C)]
 pub struct File {
@@ -31,36 +31,36 @@ impl Drop for File {
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum FileAttribute {
-    ReadOnly = 0x01,
-    Hidden = 0x02,
-    System = 0x04,
-    VolumeLabel = 0x08,
-    LFN = 0x0F,
-    Directory = 0x10,
-    Archive = 0x20,
-    Unknown = 0xFF,
+#[repr(transparent)]
+pub struct FileAttribute(u8);
+
+impl FileAttribute {
+    pub const READ_ONLY: Self = Self(0x01);
+    pub const HIDDEN: Self = Self(0x02);
+    pub const SYSTEM: Self = Self(0x04);
+    pub const VOLUME_LABEL: Self = Self(0x08);
+    pub const LFN: Self = Self(0x0F);
+    pub const DIRECTORY: Self = Self(0x10);
+    pub const ARCHIVE: Self = Self(0x20);
+
+    pub const fn contains(self, attributes: Self) -> bool {
+        self.0 & attributes.0 == attributes.0
+    }
 }
+
 impl From<FileAttribute> for u8 {
-    fn from(attribute: FileAttribute) -> Self {
-        attribute as u8
-    }
+    fn from(attributes: FileAttribute) -> Self { attributes.0 }
 }
+
 impl From<u8> for FileAttribute {
-    fn from(value: u8) -> Self {
-        match value {
-            0x01 => FileAttribute::ReadOnly,
-            0x02 => FileAttribute::Hidden,
-            0x04 => FileAttribute::System,
-            0x08 => FileAttribute::VolumeLabel,
-            0x0F => FileAttribute::LFN,
-            0x10 => FileAttribute::Directory,
-            0x20 => FileAttribute::Archive,
-            _ => FileAttribute::Unknown,
-        }
-    }
+    fn from(bits: u8) -> Self { Self(bits) }
 }
+
+impl BitOr for FileAttribute {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum OpenFlags {
@@ -76,9 +76,27 @@ pub enum OpenFlags {
 /// A bitmask of `OpenFlags` for passing multiple flags efficiently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(transparent)]
-pub struct OpenFlagsMask(pub u32);
+pub struct OpenFlagsMask(u32);
 
 impl OpenFlagsMask {
+    pub const fn from_bits(bits: u32) -> Self { Self(bits) }
+
+    pub fn validate(self) -> Result<OpenOptions, InvalidOpenOptions> {
+        const ACCESS: u32 = OpenFlags::ReadOnly as u32 | OpenFlags::WriteOnly as u32 | OpenFlags::ReadWrite as u32;
+        const CREATION: u32 = OpenFlags::Create as u32 | OpenFlags::CreateNew as u32 | OpenFlags::Open as u32;
+        const KNOWN: u32 = ACCESS | CREATION | OpenFlags::WriteThrough as u32;
+        if self.0 & !KNOWN != 0 {
+            return Err(InvalidOpenOptions::UnknownBits);
+        }
+        if (self.0 & ACCESS).count_ones() > 1 {
+            return Err(InvalidOpenOptions::ConflictingAccess);
+        }
+        if (self.0 & CREATION).count_ones() > 1 {
+            return Err(InvalidOpenOptions::ConflictingCreation);
+        }
+        Ok(OpenOptions(self))
+    }
+
     pub const fn new() -> Self {
         Self(0)
     }
@@ -93,6 +111,29 @@ impl OpenFlagsMask {
 
     pub const fn from_flag(flag: OpenFlags) -> Self {
         Self(flag as u32)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidOpenOptions {
+    UnknownBits,
+    ConflictingAccess,
+    ConflictingCreation,
+}
+
+impl From<InvalidOpenOptions> for KernelError {
+    fn from(_: InvalidOpenOptions) -> Self {
+        Self::from_parts(FileErrorKind::BadPath.into(), None, None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct OpenOptions(OpenFlagsMask);
+
+impl OpenOptions {
+    pub const fn contains(self, flag: OpenFlags) -> bool {
+        self.0.contains(flag)
     }
 }
 
@@ -141,8 +182,7 @@ impl BitOr<OpenFlags> for OpenFlagsMask {
 #[repr(C)]
 #[derive(Debug, Clone, kernel_macros::RequestPayload)]
 pub struct FsOpenParams {
-    pub flags: OpenFlagsMask,
-    pub write_through: bool,
+    pub flags: OpenOptions,
     pub path: Path,
 }
 
@@ -359,6 +399,19 @@ pub struct Span {
     pub end: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathError {
+    InvalidSymlink,
+    InvalidComponent,
+    MissingBase,
+}
+
+impl From<PathError> for KernelError {
+    fn from(_: PathError) -> Self {
+        Self::from_parts(FileErrorKind::BadPath.into(), None, None)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(C)]
 pub struct Path {
@@ -376,19 +429,29 @@ impl Path {
         &self.components
     }
 
-    pub fn from_symlink(d: char) -> Self {
+    pub fn from_symlink(d: char) -> Result<Self, PathError> {
         if !d.is_ascii_alphabetic() {
-            panic!("Invalid symlink {}", d);
+            return Err(PathError::InvalidSymlink);
         }
 
-        Self::empty_with_symlink(Some(d))
+        Ok(Self::empty_with_symlink(Some(d)))
     }
 
-    pub fn from_string(raw: &str) -> Self {
+    pub fn from_string(raw: &str) -> Result<Self, PathError> {
         Self::from_string_owned(raw.to_string())
     }
 
-    pub fn from_string_owned(raw: String) -> Self {
+    pub fn from_string_owned(raw: String) -> Result<Self, PathError> {
+        if raw.contains('\0') {
+            return Err(PathError::InvalidComponent);
+        }
+        if raw.contains(':')
+            && !(raw.as_bytes().get(1) == Some(&b':')
+                && raw.as_bytes()[0].is_ascii_alphabetic()
+                && !raw[2..].contains(':'))
+        {
+            return Err(PathError::InvalidSymlink);
+        }
         let mut bytes = raw.into_bytes();
         let symlink = (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
             .then(|| bytes[0] as char);
@@ -427,14 +490,17 @@ impl Path {
             write += length;
         }
         bytes.truncate(write);
-        Self {
+        Ok(Self {
             symlink,
             components,
             raw: String::from_utf8(bytes).expect("path normalization preserves UTF-8"),
-        }
+        })
     }
 
-    pub fn parse(raw: &str, base: Option<&Self>) -> Self {
+    pub fn parse(raw: &str, base: Option<&Self>) -> Result<Self, PathError> {
+        if raw.contains('\0') {
+            return Err(PathError::InvalidComponent);
+        }
         let bytes = raw.as_bytes();
 
         if bytes.len() >= 2 && bytes[1] == b':' && (bytes[0] as char).is_ascii_alphabetic() {
@@ -451,22 +517,25 @@ impl Path {
                 out.set_symlink(Some(drive));
                 out.join(&raw[2..])
             } else {
-                panic!("Relative path {} given with no base", raw);
+                Err(PathError::MissingBase)
             }
         } else if bytes.first() == Some(&b'\\') || bytes.first() == Some(&b'/') {
             if let Some(base) = base {
                 Self::empty_with_symlink(base.symlink).join(&raw[1..])
             } else {
-                panic!("Root-relative {} given with no base drive", raw);
+                Err(PathError::MissingBase)
             }
         } else if let Some(base) = base {
             base.clone().join(raw)
         } else {
-            panic!("Relative path {} given with no base", raw);
+            Err(PathError::MissingBase)
         }
     }
 
-    pub fn join(mut self, rel: &str) -> Self {
+    pub fn join(mut self, rel: &str) -> Result<Self, PathError> {
+        if rel.contains(['\0', ':']) {
+            return Err(PathError::InvalidComponent);
+        }
         for comp in rel.split(['\\', '/']) {
             match comp {
                 "" | "." => {}
@@ -479,27 +548,28 @@ impl Path {
             }
         }
 
-        self
+        Ok(self)
     }
 
-    pub fn push(&mut self, comp: &str) {
+    pub fn push(&mut self, comp: &str) -> Result<(), PathError> {
         if comp.is_empty() {
-            return;
+            return Ok(());
         }
 
         if comp == "." || comp == ".." {
-            panic!("Invalid path component '{}'", comp);
+            return Err(PathError::InvalidComponent);
         }
 
         if comp
             .as_bytes()
             .iter()
-            .any(|&byte| byte == b'/' || byte == b'\\')
+            .any(|&byte| matches!(byte, b'/' | b'\\' | b':' | 0))
         {
-            panic!("Path::push expects a single component, got '{}'", comp);
+            return Err(PathError::InvalidComponent);
         }
 
         self.push_in_place(comp);
+        Ok(())
     }
 
     pub fn pop(&mut self) -> Option<String> {
@@ -530,9 +600,12 @@ impl Path {
         self.components.last().copied().map(|span| self.span_str(span))
     }
 
-    pub fn with_symlink(mut self, symlink: Option<char>) -> Self {
+    pub fn with_symlink(mut self, symlink: Option<char>) -> Result<Self, PathError> {
+        if symlink.is_some_and(|drive| !drive.is_ascii_alphabetic()) {
+            return Err(PathError::InvalidSymlink);
+        }
         self.set_symlink(symlink);
-        self
+        Ok(self)
     }
 
     pub fn normalize(&mut self) {

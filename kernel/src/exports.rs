@@ -3,16 +3,17 @@ use crate::error::{kernel_capture_error_backtrace, kernel_resolve_error_context_
 use crate::export;
 use crate::get_rva;
 use crate::idt::interrupt_impl::*;
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::static_handlers::*;
 use crate::util::panic_common;
 use crate::util::random_number;
 use crate::vec;
 use alloc::string::String;
 use alloc::vec::Vec;
+use kernel_executor::runtime;
 #[allow(non_upper_case_globals)]
 const try_steal_blocking_one: extern "C" fn() -> bool =
-    kernel_executor::runtime::runtime::try_steal_blocking_one::<KernelExecutorPlatform>;
+    runtime::try_steal_blocking_one::<KernelExecutorPlatform>;
 
 
 macro_rules! define_exports {

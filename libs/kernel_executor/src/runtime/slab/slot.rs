@@ -1,3 +1,5 @@
+use super::queued::QueuedLink;
+use kernel_sync::completion::TaskToken;
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -6,7 +8,7 @@ use core::pin::Pin;
 use core::ptr::drop_in_place;
 use core::task::{Context, Poll, Waker};
 use crate::future_allocation::FutureAllocation;
-use crate::global_async::{ExecutorDomainId, GlobalAsyncExecutor};
+use crate::global_async::{ExecutorDomainId, GlobalAsyncExecutor, Yield};
 use crate::platform::{
     CurrentExecutorContext, CurrentExecutorContextGuard, ExecutorPlatform, POLL_NOTIFIED,
     PollContextGuard, with_executor_local,
@@ -16,7 +18,7 @@ use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use kernel_sync::completion::TaskOutcome;
 use super::ptr::encode_slab_task_ptr;
 use super::storage::drop_future;
-use super::super::runtime::JoinStorage;
+use super::super::operations::JoinStorage;
 use super::super::task::{STATE_COMPLETED, STATE_IDLE, STATE_NOTIFIED, STATE_POLLING, STATE_QUEUED};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,7 +81,7 @@ pub struct TaskSlot {
     pub(crate) task_id: AtomicU64,
     pub(super) poll_fn: UnsafeCell<Option<TaskPollFn>>,
     pub(super) future: UnsafeCell<Option<FutureAllocation>>,
-    pub(crate) ready_next: AtomicUsize,
+    pub(crate) ready_next: QueuedLink,
     pub(super) retired_next: AtomicUsize,
     pub(super) drop_fn: UnsafeCell<Option<TaskDropFn>>,
     pub(super) cancel_fn: UnsafeCell<Option<TaskCancelFn>>,
@@ -92,19 +94,13 @@ pub struct TaskSlot {
 unsafe impl Sync for TaskSlot {}
 
 impl TaskSlot {
-    #[inline]
-    pub(crate) unsafe fn from_queued_pointer(pointer: usize) -> (usize, Option<&'static Self>) {
-        let slot = unsafe { &*(pointer as *const Self) };
-        (slot.task_id.load(Ordering::Relaxed) as usize, Some(slot))
-    }
-
     pub(super) fn new() -> Self {
         Self {
             gen_ref: AtomicU64::new(0),
             state: AtomicU8::new(STATE_IDLE),
             control: AtomicU8::new(0),
             waker_state: AtomicU8::new(WAKER_NONE),
-            ready_next: AtomicUsize::new(0),
+            ready_next: QueuedLink::new(),
             retired_next: AtomicUsize::new(0),
             task_id: AtomicU64::new(0),
             domain_id: AtomicU64::new(0),
@@ -144,7 +140,7 @@ impl TaskSlot {
         write_poll_fn(&self.poll_fn, None);
         self.result_ptr.store(RESULT_ABANDONED, Ordering::Release);
         self.state.store(STATE_IDLE, Ordering::Release);
-        self.ready_next.store(0, Ordering::Relaxed);
+        self.ready_next.store(None, Ordering::Relaxed);
         self.retired_next.store(0, Ordering::Relaxed);
         self.control.store(0, Ordering::Relaxed);
         self.domain_id.store(0, Ordering::Release);
@@ -284,7 +280,7 @@ impl TaskSlot {
                 self.state.store(STATE_QUEUED, Ordering::Release);
                 let encoded = encode_slab_task_ptr(shard_idx as u8, local_idx as u32, generation);
                 GlobalAsyncExecutor::<E>::global()
-                    .enqueue_task_to_executor_domain::<true>(domain_id, encoded, self);
+                    .enqueue_task_to_executor_domain::<Yield>(domain_id, TaskToken::from_raw(encoded).expect("invalid task token"), self);
                 return PollResult::Requeued;
             }
             PollResult::Pending

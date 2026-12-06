@@ -4,18 +4,24 @@ use core::mem::take;
 use crate::{error, println};
 use crate::benchmarking::used_memory;
 use crate::file_system::file_provider;
-use crate::file_system::file_provider::Provider;
+use crate::file_system::file_provider::{BOOTSTRAP_PROVIDER, Provider};
 use crate::memory::paging::frame_alloc::used_bytes;
 use crate::registry::rebind_and_persist_after_provider_switch;
-use crate::scheduling::runtime::runtime::KernelExecutorPlatform;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::util::TOTAL_TIME;
-use kernel_executor::runtime::runtime::{spawn, spawn_detached};
-use kernel_executor::runtime::runtime::TaskOutcome;
+use kernel_executor::runtime::{spawn, spawn_detached};
+use kernel_executor::runtime::TaskOutcome;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{ErrorKind, FileErrorKind, KernelError};
 use kernel_types::fs::{FsSeekWhence, OpenFlags, OpenFlagsMask, Path};
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
+
+#[derive(Debug)]
+pub struct FileTransferError {
+    pub transferred: usize,
+    pub error: KernelError,
+}
 
 #[derive(Debug)]
 pub struct File {
@@ -93,9 +99,9 @@ impl File {
         path: &Path,
         flags: impl Into<OpenFlagsMask>,
     ) -> Result<Self, KernelError> {
-        let flags = flags.into();
+        let flags = flags.into().validate()?;
         let write_through = flags.contains(OpenFlags::WriteThrough);
-        let res = provider.open_path(path, flags, write_through).await?;
+        let res = provider.open_path(path, flags).await?;
         if let Some(e) = res.error {
             return Err(e);
         }
@@ -143,12 +149,12 @@ impl File {
             return Ok(());
         }
 
-        let mut cur_path = Path::from_symlink(drive);
+        let mut cur_path = Path::from_symlink(drive)?;
         let raw = path.as_str();
 
         for sp in path.components() {
             let comp = &raw[sp.start..sp.end];
-            cur_path.push(comp);
+            cur_path.push(comp)?;
 
             let r = file_provider::provider().make_dir_path(&cur_path).await?;
 
@@ -173,25 +179,24 @@ impl File {
         let len = buf.len();
         let buffer = unsafe { IoBuffer::from_virt_from_device(buf.as_mut_ptr() as usize, len) };
 
-        self.read_iobuffer_at(offset, buffer).await
+        self.read_iobuffer_at(offset, buffer).await.map_err(|failure| failure.error)
     }
 
     pub async fn read_iobuffer_at<'buffer>(
         &self,
         offset: u64,
         buffer: IoBuffer<'buffer, 'buffer, FromDevice>,
-    ) -> Result<usize, KernelError> {
+    ) -> Result<usize, FileTransferError> {
         if buffer.is_empty() {
             return Ok(0);
         }
 
-        let res = self
-            .provider
+        let result = self.provider
             .read_iobuffer_at(self.fs_file_id, offset, buffer)
-            .await?;
-        match res.error {
-            None => Ok(res.bytes_read),
-            Some(e) => Err(e),
+            .await.map_err(|error| FileTransferError { transferred: 0, error })?;
+        match result.error {
+            None => Ok(result.bytes_read),
+            Some(error) => Err(FileTransferError { transferred: result.bytes_read, error }),
         }
     }
 
@@ -203,28 +208,27 @@ impl File {
         let len = data.len();
         let buffer = unsafe { IoBuffer::from_virt_to_device(data.as_ptr() as usize, len) };
 
-        self.write_iobuffer_at(offset, buffer).await
+        self.write_iobuffer_at(offset, buffer).await.map_err(|failure| failure.error)
     }
 
     pub async fn write_iobuffer_at<'buffer>(
         &mut self,
         offset: u64,
         buffer: IoBuffer<'buffer, 'buffer, ToDevice>,
-    ) -> Result<usize, KernelError> {
+    ) -> Result<usize, FileTransferError> {
         if buffer.is_empty() {
             return Ok(0);
         }
 
-        let wr = self
-            .provider
+        let result = self.provider
             .write_iobuffer_at(self.fs_file_id, offset, buffer, self.write_through)
-            .await?;
-        match wr.error {
-            None => {
-                self.size = self.size.max(offset.saturating_add(wr.written as u64));
-                Ok(wr.written)
-            }
-            Some(e) => Err(e),
+            .await.map_err(|error| FileTransferError { transferred: 0, error })?;
+        if result.written != 0 {
+            self.size = self.size.max(offset.saturating_add(result.written as u64));
+        }
+        match result.error {
+            None => Ok(result.written),
+            Some(error) => Err(FileTransferError { transferred: result.written, error }),
         }
     }
 
@@ -254,13 +258,28 @@ impl File {
         Ok(())
     }
 
-    pub async fn move_no_copy(&self, dst: &Path) -> Result<(), KernelError> {
-        let r = self.provider.rename_path(&self.path, dst).await?;
-        match r.error {
-            None => Ok(()),
-            Some(e) => Err(e),
+    pub async fn rename(&mut self, dst: &Path) -> Result<(), KernelError> {
+        let result = self.provider.rename_path(&self.path, dst).await?;
+        if let Some(error) = result.error {
+            return Err(error);
+        }
+        self.path = dst.clone();
+        Ok(())
+    }
+
+    pub fn link_boot_image(&self, dst: &Path) -> Result<bool, KernelError> {
+        match self.provider {
+            Provider::Bootstrap => {
+                let result = BOOTSTRAP_PROVIDER.link_boot_image(self.path.as_str(), dst.as_str());
+                if let Some(error) = result.error {
+                    return Err(error);
+                }
+                Ok(true)
+            }
+            Provider::Vfs => Ok(false),
         }
     }
+
     pub async fn seek(
         &self,
         offset: i64,
