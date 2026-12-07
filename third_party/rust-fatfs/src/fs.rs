@@ -574,10 +574,10 @@ impl<IO: Read + Write + Seek, TP: TimeProvider, OCC: OemCpConverter> FileSystem<
     ///
     /// `Error::Io` will be returned if the underlying storage object returned an I/O error.
     pub async fn unmount(self) -> Result<(), Error<IO::Error>> {
-        self.unmount_internal().await
+        self.flush_metadata().await
     }
 
-    async fn unmount_internal(&self) -> Result<(), Error<IO::Error>> {
+    pub async fn flush_metadata(&self) -> Result<(), Error<IO::Error>> {
         self.flush_fs_info().await?;
         self.set_dirty_flag(false).await?;
         Ok(())

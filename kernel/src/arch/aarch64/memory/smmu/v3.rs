@@ -10,6 +10,8 @@ use crate::memory::device_mmu::{
 };
 use crate::memory::paging::mmio::map_physical_pages;
 use crate::println;
+use crate::memory::dma::faults;
+use kernel_types::pnp::{DeviceFaultClass, IommuFaultRecord};
 use aarch64_vmsa::address::Level;
 use aarch64_vmsa::attrs::{
     AllocationHints, CachePolicy, Cacheability, D128Stage1AliasKind, DataRights, DeviceMemoryType,
@@ -32,7 +34,7 @@ use core::hint::spin_loop;
 use core::mem::size_of;
 use core::ptr::{read_volatile, write_volatile};
 use core::slice::from_raw_parts;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 use device_tree::Node;
 use kernel_types::arch::PhysAddr;
 use kernel_types::dma::{
@@ -171,7 +173,7 @@ const CMDQ_DWORDS: u64 = 2;
 const CMDQ_BYTES: u64 = CMDQ_DWORDS * 8;
 const CMDQ_0_OP_CFGI_STE: u64 = 0x03;
 const CMDQ_0_OP_CFGI_ALL: u64 = 0x04;
-const CMDQ_0_OP_PRI_RESP: u64 = 0x21;
+const CMDQ_0_OP_PRI_RESP: u64 = 0x41;
 const CMDQ_0_OP_TLBI_S12_VMALL: u64 = 0x28;
 const CMDQ_0_OP_TLBI_S2_IPA: u64 = 0x2a;
 const CMDQ_0_OP_ATC_INV: u64 = 0x40;
@@ -205,7 +207,9 @@ const PRIQ_DWORDS: u64 = 2;
 const PRIQ_BYTES: u64 = PRIQ_DWORDS * 8;
 const PRIQ_0_SID_MASK: u64 = 0xffff_ffff;
 const PRIQ_1_GROUP_ID_MASK: u64 = 0x1ff;
-const PRIQ_1_LAST: u64 = 1 << 9;
+const PRIQ_0_LAST: u64 = 1 << 62;
+const PRIQ_0_SSID_VALID: u64 = 1 << 63;
+const PRIQ_0_SSID_MASK: u64 = 0xfffff << 32;
 const QUEUE_PRODUCER_OVERFLOW: u32 = 1 << 31;
 
 const GERROR: usize = 0x0060;
@@ -283,9 +287,12 @@ pub struct SmmuV3 {
     event_queue_phys: u64,
     event_queue_log2size: u32,
     event_consumer: Mutex<u32>,
+    reported_global: AtomicU32,
+    fault_service: Mutex<()>,
     pri_queue_phys: Option<u64>,
     pri_queue_log2size: u32,
     pri_consumer: Mutex<u32>,
+    interrupt_enable: AtomicU32,
     interrupt_handles: Mutex<[Option<IrqHandle>; SMMU_INTERRUPT_COUNT]>,
     command_producer: Mutex<u32>,
     ats_mappings: Mutex<BTreeMap<u64, KernelMapping>>,
@@ -687,9 +694,12 @@ impl SmmuV3 {
             event_queue_phys,
             event_queue_log2size,
             event_consumer: Mutex::new(0),
+            reported_global: AtomicU32::new(0),
+            fault_service: Mutex::new(()),
             pri_queue_phys,
             pri_queue_log2size,
             pri_consumer: Mutex::new(0),
+            interrupt_enable: AtomicU32::new(0),
             interrupt_handles: Mutex::new([None; SMMU_INTERRUPT_COUNT]),
             command_producer: Mutex::new(0),
             ats_mappings: Mutex::new(BTreeMap::new()),
@@ -788,6 +798,7 @@ impl SmmuV3 {
         if interrupts[2] != 0 {
             enable |= IRQ_CTRL_GERROR_IRQEN;
         }
+        self.interrupt_enable.store(enable, Ordering::Release);
         self.write32(IRQ_CTRL, enable);
         let _ = self.wait32(IRQ_CTRLACK, u32::MAX, enable);
     }
@@ -875,11 +886,19 @@ impl SmmuV3 {
     }
 
     fn service_queues(&self) -> DeviceMmuResult<()> {
+        let _service = self.fault_service.lock();
         let error = self.read32(GERROR);
         let acknowledged = self.read32(GERRORN);
-        if error != acknowledged {
-            self.write32(GERRORN, error);
-            return Err(DeviceMmuError::HardwareError);
+        let active = error ^ acknowledged;
+        let previous = self.reported_global.swap(active, Ordering::AcqRel);
+        if active & !previous != 0 {
+            faults::report(0, None, DeviceFaultClass::TranslationUnit,
+                IommuFaultRecord::ArmGlobal { active, error, acknowledged, command_consumer: self.read32(CMDQ_CONS) });
+        }
+        let fatal = active & ((1 << 0) | (1 << 8) | (1 << 9) | (1 << 10));
+        if active & !fatal != 0 {
+            self.write32(GERRORN, acknowledged ^ (active & !fatal));
+            self.reported_global.store(fatal, Ordering::Release);
         }
         self.service_queue::<4>(
             self.event_queue_phys,
@@ -890,12 +909,29 @@ impl SmmuV3 {
             |[word0, word1, word2, word3]| {
                 let event_id = word0 & EVTQ_0_ID_MASK;
                 let sid = (word0 & EVTQ_0_SID_MASK) >> EVTQ_0_SID_SHIFT;
-                println!(
-                    "SMMUv3 event {event_id:#x} stream {sid:#x} words [{word0:#018x}, {word1:#018x}, {word2:#018x}, {word3:#018x}]"
-                );
+                if event_id == 0x24 { return Ok(()); }
+                let class = match event_id {
+                    0x01 | 0x02 | 0x04..=0x08 | 0x0a => DeviceFaultClass::Configuration,
+                    0x03 | 0x09 | 0x0b | 0x25 => DeviceFaultClass::Hardware,
+                    0x10 => DeviceFaultClass::Translation,
+                    0x11 => DeviceFaultClass::AddressSize,
+                    0x12 => DeviceFaultClass::Access,
+                    0x13 => DeviceFaultClass::Permission,
+                    0x20 | 0x21 => DeviceFaultClass::TranslationUnit,
+                    _ => DeviceFaultClass::Unknown,
+                };
+                let requester = if matches!(class, DeviceFaultClass::TranslationUnit | DeviceFaultClass::Unknown) {
+                    None
+                } else { Some(sid as u32) };
+                faults::report(0, requester, class,
+                    IommuFaultRecord::ArmEvent { code: event_id as u8, words: [word0, word1, word2, word3] });
+                if matches!(event_id, 0x10..=0x13) && word1 & (1 << 31) != 0 && fatal == 0 {
+                    self.issue_command(0x44 | (sid << CMDQ_0_SID_SHIFT), word1 & 0xffff)?;
+                }
                 Ok(())
             },
         )?;
+        if fatal != 0 { return Err(DeviceMmuError::HardwareError); }
         if let Some(physical) = self.pri_queue_phys {
             self.service_queue::<2>(
                 physical,
@@ -904,9 +940,13 @@ impl SmmuV3 {
                 PRIQ_CONS,
                 &self.pri_consumer,
                 |[word0, word1]| {
-                    if word1 & PRIQ_1_LAST != 0 {
+                    let stop_marker = word0 & PRIQ_0_SSID_VALID != 0 && word0 & (3 << 60) == 0;
+                    if word0 & PRIQ_0_LAST != 0 && !stop_marker {
+                        let substream = if word0 & PRIQ_0_SSID_VALID != 0 {
+                            (1 << 11) | ((word0 & PRIQ_0_SSID_MASK) >> 20)
+                        } else { 0 };
                         self.issue_command(
-                            CMDQ_0_OP_PRI_RESP | ((word0 & PRIQ_0_SID_MASK) << CMDQ_0_SID_SHIFT),
+                            CMDQ_0_OP_PRI_RESP | substream | ((word0 & PRIQ_0_SID_MASK) << CMDQ_0_SID_SHIFT),
                             word1 & PRIQ_1_GROUP_ID_MASK | CMDQ_1_PRI_RESP_DENY,
                         )?;
                     }
@@ -930,6 +970,10 @@ impl SmmuV3 {
         let pointer_mask = entries * 2 - 1;
         let mut consumer = consumer.lock();
         let producer = self.read32(producer_register);
+        if (producer ^ self.read32(consumer_register)) & QUEUE_PRODUCER_OVERFLOW != 0 {
+            faults::report(0, None, DeviceFaultClass::QueueOverflow,
+                IommuFaultRecord::QueueOverflow { register: producer_register as u64, producer: producer as u64, consumer: *consumer as u64 });
+        }
         let entry_bytes = (WORDS * size_of::<u64>()) as u64;
         while *consumer & pointer_mask != producer & pointer_mask {
             let index = *consumer & (entries - 1);
@@ -942,8 +986,12 @@ impl SmmuV3 {
             let words = core::array::from_fn(|index| unsafe {
                 read_volatile((address as *const u64).add(index))
             });
-            handle(words)?;
+            let result = handle(words);
             *consumer = consumer.wrapping_add(1) & pointer_mask;
+            if let Err(error) = result {
+                self.write32(consumer_register, *consumer | producer & QUEUE_PRODUCER_OVERFLOW);
+                return Err(error);
+            }
         }
         self.write32(
             consumer_register,
@@ -1203,10 +1251,18 @@ extern "C" fn smmu_v3_interrupt(
     context: usize,
 ) -> bool {
     let smmu = unsafe { &*(context as *const SmmuV3) };
-    smmu.service_queues().is_ok()
+    smmu.write32(IRQ_CTRL, 0);
+    faults::wake();
+    true
 }
 
 impl DeviceMmuBackend for SmmuV3 {
+    fn service_faults(&self) {
+        if self.service_queues().is_ok() {
+            self.write32(IRQ_CTRL, self.interrupt_enable.load(Ordering::Acquire));
+        }
+    }
+
     fn info(&self) -> DeviceMmuBackendInfo {
         let input_bits = self.output_bits.min(48);
         DeviceMmuBackendInfo {
@@ -1273,44 +1329,23 @@ impl DeviceMmuBackend for SmmuV3 {
         })
     }
 
-    fn destroy_domain(&self, domain: &DeviceMmuDomain) {
+    fn destroy_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<()> {
         loop {
-            let attached = {
-                let mut state = self.state.lock();
-                state
-                    .attached
-                    .iter_mut()
-                    .find(|slot| {
-                        slot.is_some_and(|attached| attached.domain_id == domain.domain_id())
-                    })
-                    .and_then(Option::take)
-            };
-            let Some(attached) = attached else {
-                break;
-            };
-            if attached.ats_control != 0 {
-                let _ = self.issue_command_and_sync(
-                    CMDQ_0_OP_ATC_INV | (attached.sid as u64) << CMDQ_0_SID_SHIFT,
-                    CMDQ_1_ATC_INV_SIZE_ALL,
-                );
-                self.disable_ats(attached.ats_control);
-            }
-            if let Ok(Some(ste)) = self.stream_entry(attached.sid, false) {
-                unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
-                self.publish(ste, STE_BYTES);
-                let _ = self.invalidate_stream(attached.sid);
-                let _ = self.reclaim_stream_block(attached.sid);
-            }
+            let attached = self.state.lock().attached.iter().flatten()
+                .find(|attached| attached.domain_id == domain.domain_id()).copied();
+            let Some(attached) = attached else { break; };
+            self.detach_device(domain, DeviceMmuAttachment {
+                attachment_id: attached.sid as u64,
+                domain_id: domain.domain_id(), translation_unit_index: 0, reserved: 0,
+            })?;
         }
-        let raw = self.state.lock().domains.remove(&domain.domain_id());
-        if let Some(raw) = raw {
-            let _ = self.issue_command_and_sync(
-                CMDQ_0_OP_TLBI_S12_VMALL | (raw.vmid as u64) << CMDQ_0_VMID_SHIFT,
-                0,
-            );
-            drop(raw.mapper.lock());
-            self.stream_table.0.reclaim_translation_tree(raw.root);
-        }
+        let raw = self.raw_domain(domain)?;
+        self.issue_command_and_sync(CMDQ_0_OP_TLBI_S12_VMALL | (raw.vmid as u64) << CMDQ_0_VMID_SHIFT, 0)?;
+        self.service_queues()?;
+        self.state.lock().domains.remove(&domain.domain_id());
+        drop(raw.mapper.lock());
+        self.stream_table.0.reclaim_translation_tree(raw.root);
+        Ok(())
     }
 
     fn attach_device(
@@ -1387,15 +1422,6 @@ impl DeviceMmuBackend for SmmuV3 {
         if let Err(error) = self.invalidate_stream(sid) {
             unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
             self.publish(ste, STE_BYTES);
-            self.disable_ats(ats_control);
-            let mut state = self.state.lock();
-            if let Some(slot) = state
-                .attached
-                .iter_mut()
-                .find(|slot| slot.is_some_and(|attached| attached.sid == sid))
-            {
-                *slot = None;
-            }
             return Err(error);
         }
         Ok(DeviceMmuAttachment {
@@ -1406,33 +1432,26 @@ impl DeviceMmuBackend for SmmuV3 {
         })
     }
 
-    fn detach_device(&self, _domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) {
+    fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) -> DeviceMmuResult<()> {
+        if attachment.domain_id != domain.domain_id() { return Err(DeviceMmuError::InvalidDomain); }
         let sid = attachment.attachment_id as u32;
-        let ats_control = {
-            let mut state = self.state.lock();
-            let Some(slot) = state
-                .attached
-                .iter_mut()
-                .find(|slot| slot.is_some_and(|attached| attached.sid == sid))
-            else {
-                return;
-            };
-            slot.take().unwrap().ats_control
-        };
-        if ats_control != 0 {
-            let _ = self.issue_command_and_sync(
-                CMDQ_0_OP_ATC_INV | (sid as u64) << CMDQ_0_SID_SHIFT,
-                CMDQ_1_ATC_INV_SIZE_ALL,
-            );
-            self.disable_ats(ats_control);
-        }
-        let Ok(Some(ste)) = self.stream_entry(attachment.attachment_id as u32, false) else {
-            return;
-        };
+        let attached = self.state.lock().attached.iter().flatten()
+            .find(|attached| attached.sid == sid && attached.domain_id == domain.domain_id()).copied();
+        let Some(attached) = attached else { return Ok(()); };
+        let ste = self.stream_entry(sid, false)?.ok_or(DeviceMmuError::InvalidDevice)?;
         unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
         self.publish(ste, STE_BYTES);
-        let _ = self.invalidate_stream(attachment.attachment_id as u32);
-        let _ = self.reclaim_stream_block(attachment.attachment_id as u32);
+        self.invalidate_stream(sid)?;
+        if attached.ats_control != 0 {
+            self.issue_command_and_sync(CMDQ_0_OP_ATC_INV | (sid as u64) << CMDQ_0_SID_SHIFT, CMDQ_1_ATC_INV_SIZE_ALL)?;
+            self.disable_ats(attached.ats_control);
+        }
+        self.service_queues()?;
+        let mut state = self.state.lock();
+        if let Some(slot) = state.attached.iter_mut().find(|slot| slot.is_some_and(|entry| entry.sid == sid && entry.domain_id == domain.domain_id())) {
+            *slot = None;
+        }
+        Ok(())
     }
 
     fn map_range(

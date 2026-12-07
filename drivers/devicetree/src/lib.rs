@@ -13,7 +13,8 @@ use kernel_api::request_handler;
 use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::fdt::FdtHeader;
-use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
+use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
     QueryResources, ResourceDescriptor, ResourceSet, StartDevice, get_device_tree_blob, create_child_with_init,
@@ -58,6 +59,8 @@ pub extern "C" fn devicetree_device_add(
     dev_init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
+    pnp.remove = Some(remove);
+    pnp.force_remove = Some(force_remove);
     pnp.start_device.set(devicetree_start);
     pnp.query_device_relations.set(devicetree_query_devrels);
     dev_init.set_dev_ext_default::<DevTreeExt>();
@@ -106,7 +109,7 @@ pub async fn devicetree_query_devrels(
         return Ok(DriverStep::Continue);
     }
 
-    let Some(parent_dn) = device.dev_node.get().and_then(|dn| dn.upgrade()) else {
+    let Some(parent_dn) = device.devnode() else {
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
@@ -119,19 +122,14 @@ pub async fn devicetree_query_devrels(
     };
 
     for child in node.children.iter() {
-        create_dt_child(&parent_dn, &tree, &path, node, child);
+        create_dt_child(device, &tree, &path, node, child)?;
     }
 
     Ok(DriverStep::Complete)
 }
 
 fn has_lower_dt_pdo(device: &Arc<DeviceObject>) -> bool {
-    device
-        .lower_device
-        .read()
-        .as_ref()
-        .and_then(|lower| lower.try_devext::<DtPdoExt>().ok())
-        .is_some()
+    device.lower().is_some_and(|lower| lower.try_devext::<DtPdoExt>().is_ok())
 }
 
 fn enumeration_context(device: &Arc<DeviceObject>) -> Option<(Arc<DeviceTree>, String)> {
@@ -141,8 +139,7 @@ fn enumeration_context(device: &Arc<DeviceObject>) -> Option<(Arc<DeviceTree>, S
         }
     }
 
-    let lower = device.lower_device.read();
-    let lower = lower.as_ref()?;
+    let lower = device.lower()?;
     let pdo = lower.try_devext::<DtPdoExt>().ok()?;
     Some((pdo.tree.clone(), pdo.path.clone()))
 }
@@ -167,12 +164,12 @@ fn fdt_blob() -> Option<&'static [u8]> {
 }
 
 fn create_dt_child(
-    parent_dn: &Arc<DevNode>,
+    parent_dn: &Arc<DeviceObject>,
     tree: &Arc<DeviceTree>,
     parent_path: &str,
     parent_node: &Node,
     node: &Node,
-) {
+) -> Result<(), KernelError> {
     let path = join_path(parent_path, &node.name);
     let instance_path = instance_path_for(&path);
 
@@ -180,6 +177,8 @@ fn create_dt_child(
     let resources = resources_for_node(tree, parent_node, node, &path);
 
     let mut pnp = PnpOps::new();
+    pnp.remove = Some(remove);
+    pnp.force_remove = Some(force_remove);
     pnp.query_id.set(dt_pdo_query_id);
     pnp.query_resources.set(dt_pdo_query_resources);
     pnp.query_device_relations.set(dt_pdo_query_devrels);
@@ -199,7 +198,8 @@ fn create_dt_child(
         ids,
         None,
         init,
-    );
+    )?;
+    Ok(())
 }
 
 #[request_handler]
@@ -239,7 +239,7 @@ pub async fn dt_pdo_query_devrels(
     let Ok(ext) = dev.try_devext::<DtPdoExt>() else {
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
-    let Some(parent_dn) = dev.dev_node.get().and_then(|dn| dn.upgrade()) else {
+    let Some(parent_dn) = dev.devnode() else {
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
     let Some(node) = ext.tree.find(&ext.path) else {
@@ -247,7 +247,7 @@ pub async fn dt_pdo_query_devrels(
     };
 
     for child in node.children.iter() {
-        create_dt_child(&parent_dn, &ext.tree, &ext.path, node, child);
+        create_dt_child(dev, &ext.tree, &ext.path, node, child)?;
     }
 
     Ok(DriverStep::Complete)
@@ -446,4 +446,14 @@ fn read_cells(raw: &[u8], offset: usize, cells: usize) -> Option<u64> {
         value = (value << 32) | part as u64;
     }
     Some(value)
+}
+
+#[lifecycle_handler]
+async fn remove(_device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn force_remove(_device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    Ok(())
 }

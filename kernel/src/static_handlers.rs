@@ -1,3 +1,7 @@
+use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, RemovalCause, RemovalReport};
+use crate::drivers::pnp::tasks::{BlockingTaskOwner, CodeTask, DeviceTask};
+use crate::executable::program::PROGRAM_MANAGER;
+use kernel_types::device::{DriverObject, ProtocolBinding, ProtocolId};
 use alloc::collections::btree_map::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -59,6 +63,7 @@ use kernel_types::dma::{
     DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBufferBacking,
 };
 use kernel_types::error::{DriverErrorKind, KernelError};
+use kernel_types::pnp::DriverUnloadResult;
 use kernel_types::fdt::FdtHeader;
 use kernel_types::fs::{OpenFlagsMask, Path};
 use kernel_types::io::IoTarget;
@@ -323,13 +328,40 @@ pub extern "C" fn get_device_tree_blob() -> Option<*const FdtHeader> {
     machine_info().firmware().fdt_header()
 }
 
+pub extern "C" fn pnp_raise_device_error(
+    device: &Arc<DeviceObject>,
+    error: KernelError,
+    source: DeviceErrorSource,
+    handling: DeviceErrorHandling,
+) -> Result<u64, DriverErrorKind> {
+    PNP_MANAGER.submit_device_error(device, error, source, handling)
+}
+
+pub extern "C" fn pnp_restart_devices(instance_paths: Vec<String>) -> AbiFuture<'static, Result<(), KernelError>> {
+    async move { PNP_MANAGER.restart_devices(instance_paths).await }.into_abi()
+}
+
+pub extern "C" fn pnp_request_driver_unload(name: String) -> AbiFuture<'static, Result<DriverUnloadResult, KernelError>> {
+    PNP_MANAGER.request_driver_unload(name)
+}
+
+pub extern "C" fn pnp_request_removal(node: &Arc<DevNode>) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
+    PNP_MANAGER.request_removal(node, None)
+}
+
+pub extern "C" fn pnp_open_protocol(
+    consumer: &Arc<DeviceObject>, node: Option<&Arc<DevNode>>, id: ProtocolId, public: bool,
+) -> Result<ProtocolBinding, DriverErrorKind> {
+    PNP_MANAGER.open_protocol(consumer, node, id, public)
+}
+
 pub extern "C" fn pnp_create_pdo(
-    parent_devnode: &Arc<DevNode>,
+    parent_devnode: &Arc<DeviceObject>,
     name: String,
     instance_path: String,
     ids: DeviceIds,
     class: Option<String>,
-) -> (Arc<DevNode>, Arc<DeviceObject>) {
+) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
     PNP_MANAGER.create_child_devnode_and_pdo(parent_devnode, name, instance_path, ids, class)
 }
 
@@ -366,13 +398,13 @@ pub extern "C" fn get_rsdp() -> u64 {
 }
 
 pub extern "C" fn pnp_create_child_devnode_and_pdo_with_init(
-    parent: &Arc<DevNode>,
+    parent: &Arc<DeviceObject>,
     name: String,
     instance_path: String,
     ids: DeviceIds,
     class: Option<String>,
     init: DeviceInit,
-) -> (Arc<DevNode>, Arc<DeviceObject>) {
+) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
     PNP_MANAGER.create_child_devnode_and_pdo_with_init(
         parent,
         name,
@@ -390,10 +422,7 @@ pub extern "C" fn pnp_invalidate_device_relations(
 ) -> AbiFuture<'static, Result<(), KernelError>> {
     let device = device.clone();
     async move {
-        let Some(dn) = device.dev_node.get() else {
-            return Err(error(DriverErrorKind::NoSuchDevice));
-        };
-        let Some(up) = dn.upgrade() else {
+        let Some(up) = device.devnode() else {
             return Err(error(DriverErrorKind::NoSuchDevice));
         };
         PNP_MANAGER
@@ -436,20 +465,22 @@ pub extern "C" fn pnp_remove_symlink(link_path: String) -> Result<(), DriverErro
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn pnp_create_control_device_with_init(
+    driver: &Arc<DriverObject>,
     name: String,
     init: DeviceInit,
 ) -> Arc<DeviceObject> {
-    let (dev, _) = PNP_MANAGER.create_control_device_with_init(name, init);
+    let (dev, _) = PNP_MANAGER.create_control_device_with_init(driver, name, init);
     dev
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pnp_create_control_device_and_link(
+    driver: &Arc<DriverObject>,
     name: String,
     init: DeviceInit,
     link_path: String,
 ) -> Arc<DeviceObject> {
-    PNP_MANAGER.create_control_device_and_link(name, init, link_path)
+    PNP_MANAGER.create_control_device_and_link(driver, name, init, link_path)
 }
 
 #[unsafe(no_mangle)]
@@ -508,8 +539,19 @@ pub extern "C" fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn kernel_spawn_device_task(context: &Arc<DeviceObject>, future: AbiFuture<'static, ()>) -> Result<(), DriverErrorKind> {
+    let modules = PROGRAM_MANAGER.get(0).ok_or(DriverErrorKind::DeviceNotReady)?.read()
+        .retain_code(&future.code_addresses()).map_err(|_| DriverErrorKind::DeviceRemoving)?;
+    let state = unsafe { context.register_task() }?;
+    spawn_detached::<KernelExecutorPlatform, _>(DeviceTask { future: Some(future), state, device: Some(Arc::clone(context)), modules });
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<'static, ()>) -> AbiFuture<'static, bool> {
-    let handle = spawn::<KernelExecutorPlatform, _, _>(fut);
+    let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
+        .retain_code(&fut.code_addresses()) else { return async { false }.into_abi(); };
+    let handle = spawn::<KernelExecutorPlatform, _, _>(CodeTask { future: fut, modules });
     async move {
         matches!(
             handle.await,
@@ -521,7 +563,9 @@ pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<'static, ()>) -> AbiF
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_detached_abi(fut: AbiFuture<'static, ()>) {
-    spawn_detached::<KernelExecutorPlatform, _>(fut);
+    let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
+        .retain_code(&fut.code_addresses()) else { return; };
+    spawn_detached::<KernelExecutorPlatform, _>(CodeTask { future: fut, modules });
 }
 
 #[unsafe(no_mangle)]
@@ -538,12 +582,30 @@ pub extern "C" fn kernel_task_cancellation_guard() -> TaskCancellationGuard {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn kernel_spawn_device_blocking_raw(device: &Arc<DeviceObject>, job: PreparedBlocking) -> Result<(), DriverErrorKind> {
+    let modules = PROGRAM_MANAGER.get(0).ok_or(DriverErrorKind::DeviceNotReady)?.read()
+        .retain_code(&job.code_addresses()).map_err(|_| DriverErrorKind::DeviceRemoving)?;
+    let state = unsafe { device.register_task() }?;
+    job.retain_code(Arc::new(BlockingTaskOwner { device: Some(device.clone()), state, modules }));
+    submit_prepared_blocking::<KernelExecutorPlatform>(job);
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_blocking_raw(job: PreparedBlocking) {
+    let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
+        .retain_code(&job.code_addresses()) else { return; };
+    job.retain_code(Arc::new(modules));
     submit_prepared_blocking::<KernelExecutorPlatform>(job);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_blocking_many_raw(jobs: Vec<PreparedBlocking>) {
+    for job in &jobs {
+        let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
+            .retain_code(&job.code_addresses()) else { return; };
+        job.retain_code(Arc::new(modules));
+    }
     submit_prepared_blocking_many::<KernelExecutorPlatform>(jobs);
 }
 

@@ -263,6 +263,8 @@ pub struct MappingRecord {
 }
 
 pub trait DeviceMmuBackend: Send + Sync {
+    fn service_faults(&self);
+
     fn info(&self) -> DeviceMmuBackendInfo;
 
     fn create_domain(
@@ -270,7 +272,7 @@ pub trait DeviceMmuBackend: Send + Sync {
         identity: DeviceMmuDeviceIdentity,
     ) -> DeviceMmuResult<DeviceMmuDomainInfo>;
 
-    fn destroy_domain(&self, domain: &DeviceMmuDomain);
+    fn destroy_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<()>;
 
     fn attach_device(
         &self,
@@ -278,7 +280,7 @@ pub trait DeviceMmuBackend: Send + Sync {
         identity: DeviceMmuDeviceIdentity,
     ) -> DeviceMmuResult<DeviceMmuAttachment>;
 
-    fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment);
+    fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) -> DeviceMmuResult<()>;
 
     fn map_range(
         &self,
@@ -323,6 +325,8 @@ pub struct DeviceMmuSystem {
 }
 
 impl DeviceMmuSystem {
+    pub fn service_faults(&self) { self.backend.service_faults(); }
+
     pub fn new(backend: Arc<<ActivePlatform as DeviceMmuPlatform>::Backend>) -> Self {
         Self { backend }
     }
@@ -349,8 +353,8 @@ impl DeviceMmuSystem {
         Ok(Arc::new(DeviceMmuDomain::new(info)?))
     }
 
-    pub fn destroy_domain(&self, domain: &DeviceMmuDomain) {
-        self.backend.destroy_domain(domain);
+    pub fn destroy_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<()> {
+        self.backend.destroy_domain(domain)
     }
 
     pub fn attach_device(
@@ -361,8 +365,8 @@ impl DeviceMmuSystem {
         self.backend.attach_device(domain, identity)
     }
 
-    pub fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) {
-        self.backend.detach_device(domain, attachment);
+    pub fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) -> DeviceMmuResult<()> {
+        self.backend.detach_device(domain, attachment)
     }
 
     pub fn map_range(

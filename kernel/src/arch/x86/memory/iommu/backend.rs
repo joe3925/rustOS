@@ -228,6 +228,13 @@ impl X86DeviceMmu {
 }
 
 impl DeviceMmuBackend for X86DeviceMmu {
+    fn service_faults(&self) {
+        match self {
+            Self::Intel { backend, .. } => backend.service_faults(),
+            Self::Amd { backend, .. } => backend.service_faults(),
+        }
+    }
+
     fn info(&self) -> DeviceMmuBackendInfo {
         match self {
             Self::Intel { .. } => DeviceMmuBackendInfo {
@@ -253,8 +260,14 @@ impl DeviceMmuBackend for X86DeviceMmu {
         }
     }
 
-    fn destroy_domain(&self, domain: &DeviceMmuDomain) {
-        let _ = self.remove_raw_domain(domain);
+    fn destroy_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<()> {
+        let raw = self.raw_domain(domain)?;
+        match self {
+            Self::Intel { backend, .. } => backend.detach(&raw)?,
+            Self::Amd { backend, .. } => backend.detach(&raw)?,
+        }
+        self.remove_raw_domain(domain);
+        Ok(())
     }
 
     fn attach_device(
@@ -296,7 +309,14 @@ impl DeviceMmuBackend for X86DeviceMmu {
         }
     }
 
-    fn detach_device(&self, _domain: &DeviceMmuDomain, _attachment: DeviceMmuAttachment) {}
+    fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) -> DeviceMmuResult<()> {
+        if attachment.domain_id != domain.domain_id() { return Err(DeviceMmuError::InvalidDomain); }
+        let raw = self.raw_domain(domain)?;
+        match self {
+            Self::Intel { backend, .. } => backend.detach(&raw),
+            Self::Amd { backend, .. } => backend.detach(&raw),
+        }
+    }
 
     fn map_range(
         &self,
@@ -333,8 +353,8 @@ impl DeviceMmuBackend for X86DeviceMmu {
         let raw = self.raw_domain(domain)?;
 
         match self {
-            Self::Intel { backend, .. } => backend.invalidate(&raw, iova, len),
-            Self::Amd { backend, .. } => backend.invalidate(&raw, iova, len),
+            Self::Intel { backend, .. } => backend.invalidate(&raw, iova, len)?,
+            Self::Amd { backend, .. } => backend.invalidate(&raw, iova, len)?,
         }
 
         Ok(())
@@ -344,8 +364,8 @@ impl DeviceMmuBackend for X86DeviceMmu {
         let raw = self.raw_domain(domain)?;
 
         match self {
-            Self::Intel { backend, .. } => backend.invalidate(&raw, 0, 0),
-            Self::Amd { backend, .. } => backend.invalidate(&raw, 0, 0),
+            Self::Intel { backend, .. } => backend.invalidate(&raw, 0, 0)?,
+            Self::Amd { backend, .. } => backend.invalidate(&raw, 0, 0)?,
         }
 
         Ok(())

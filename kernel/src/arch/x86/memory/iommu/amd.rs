@@ -5,8 +5,11 @@
 
 use alloc::vec::Vec;
 use core::hint::spin_loop;
+use core::sync::atomic::{fence, Ordering};
 use core::ptr::{read_volatile, write_volatile};
 use crate::println;
+use crate::memory::dma::faults;
+use kernel_types::pnp::{DeviceFaultClass, IommuFaultRecord};
 use crate::memory::paging::mmio::map_physical_pages;
 use kernel_types::dma::{DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
@@ -44,7 +47,6 @@ const STATUS_EVENT_LOG_INT: u64 = 1 << 1;
 const STATUS_COM_WAIT_INT: u64 = 1 << 2;
 const STATUS_EVENT_LOG_RUN: u64 = 1 << 3;
 const STATUS_CMD_BUF_RUN: u64 = 1 << 4;
-const STATUS_RW1C_MASK: u64 = STATUS_EVENT_OVERFLOW | STATUS_EVENT_LOG_INT | STATUS_COM_WAIT_INT;
 
 const DEV_TABLE_PAGES: usize = 512;
 const CMD_ENTRY_COUNT: u32 = 256;
@@ -62,6 +64,7 @@ struct AmdInner {
 }
 
 struct AmdUnit {
+    index: u32,
     register_mapping: KernelMapping,
     dev_table_mapping: KernelMapping,
     cmd_buf_mapping: KernelMapping,
@@ -73,6 +76,7 @@ struct AmdUnit {
     evt_log_va: *mut u8,
     cmd_tail: u32,
     evt_head: u32,
+    skip_guest_event: bool,
     iova_end: u64,
     segment: u16,
     device_entries: Vec<AmdIvhdDeviceEntry>,
@@ -84,6 +88,11 @@ unsafe impl Send for AmdInner {}
 unsafe impl Sync for AmdInner {}
 
 impl AmdViBackend {
+    pub fn service_faults(&self) {
+        let Some(mut inner) = self.inner.try_lock() else { return; };
+        for unit in &mut inner.units { drain_event_log(unit); }
+    }
+
     pub fn init(info: &AmdPlatformIommuInfo) -> Result<Self, IommuError> {
         let mut units = Vec::with_capacity(info.remapper_units.len());
         let iova_end = calc_iova_end(info.virtual_address_size);
@@ -144,6 +153,7 @@ impl AmdViBackend {
             );
 
             units.push(AmdUnit {
+                index: units.len() as u32,
                 register_mapping,
                 dev_table_va: dev_table_mapping.address().as_mut_ptr::<u64>(),
                 cmd_buf_va: cmd_buf_mapping.address().as_mut_ptr::<u8>(),
@@ -155,6 +165,7 @@ impl AmdViBackend {
                 reg_base_va: reg_va,
                 cmd_tail: 0,
                 evt_head: 0,
+                skip_guest_event: false,
                 iova_end,
                 segment: unit.segment,
                 device_entries: unit.device_entries.clone(),
@@ -286,18 +297,28 @@ impl AmdViBackend {
         result
     }
 
-    pub fn invalidate(&self, domain: &IommuDomain, _iova: u64, _len: u64) {
+    pub fn detach(&self, domain: &IommuDomain) -> Result<(), IommuError> {
         let mut inner = self.inner.lock();
-        let Some(unit) = inner.units.get_mut(domain.remapper_index as usize) else {
-            return;
-        };
-        if let Err(err) = submit_serialized(unit, &[invalidate_pages_cmd(domain.domain_id)]) {
-            println!(
-                "iommu: AMD-Vi invalidate failed for segment {} requester {:#06x}: {:?}",
-                domain.segment, domain.requester_id, err
-            );
+        let unit = inner.units.get_mut(domain.remapper_index as usize).ok_or(IommuError::InvalidDomain)?;
+        if unit.segment != domain.segment { return Err(IommuError::InvalidDomain); }
+        for requester in 0..=u16::MAX {
+            let entry = unsafe { unit.dev_table_va.add(requester as usize * 4) };
+            let first = unsafe { entry.read_volatile() };
+            let second = unsafe { entry.add(1).read_volatile() };
+            if first & PTE_P != 0 && second as u16 == domain.domain_id {
+                unsafe { entry.write_volatile(first & !(AMD_IR | AMD_IW)); }
+                submit_serialized(unit, &[invalidate_dte_cmd(requester)])?;
+            }
         }
+        submit_serialized(unit, &[invalidate_pages_cmd(domain.domain_id)])
     }
+
+    pub fn invalidate(&self, domain: &IommuDomain, _iova: u64, _len: u64) -> Result<(), IommuError> {
+        let mut inner = self.inner.lock();
+        let unit = inner.units.get_mut(domain.remapper_index as usize).ok_or(IommuError::InvalidDomain)?;
+        submit_serialized(unit, &[invalidate_pages_cmd(domain.domain_id)])
+    }
+
 }
 
 impl AmdInner {
@@ -480,14 +501,31 @@ fn wait_for_completion(unit: &mut AmdUnit) -> Result<(), IommuError> {
 
 fn recover_command_path(unit: &mut AmdUnit) {
     drain_event_log(unit);
-    clear_status_bits(unit.reg_base_va, STATUS_RW1C_MASK);
-    unsafe {
-        write_reg64(unit.reg_base_va, CONTROL_REG, CTRL_COMMON);
-    }
+    let (status, head, tail) = unsafe {
+        (read_reg64(unit.reg_base_va, STATUS_REG), read_reg64(unit.reg_base_va, CMD_HEAD), read_reg64(unit.reg_base_va, CMD_TAIL))
+    };
+    faults::report(unit.index, None, DeviceFaultClass::CommandQueue,
+        IommuFaultRecord::AmdCommand { status, head, tail });
 }
 
 fn drain_event_log(unit: &mut AmdUnit) {
+    let status = unsafe { read_reg64(unit.reg_base_va, STATUS_REG) };
+    if status & STATUS_EVENT_OVERFLOW != 0 {
+        faults::report(unit.index, None, DeviceFaultClass::QueueOverflow,
+            IommuFaultRecord::QueueOverflow { register: STATUS_REG as u64, producer: status, consumer: unit.evt_head as u64 });
+    }
+    let features = unsafe { read_reg64(unit.reg_base_va, EXT_FEATURE_REG) };
+    if features & (1 << 8) != 0 {
+        let hardware_status = unsafe { read_reg64(unit.reg_base_va, 0x50) };
+        if hardware_status & 1 != 0 {
+            let words = unsafe { [read_reg64(unit.reg_base_va, 0x40), read_reg64(unit.reg_base_va, 0x48)] };
+            faults::report(unit.index, None, DeviceFaultClass::Hardware,
+                IommuFaultRecord::AmdHardware { words, status: hardware_status });
+            unsafe { write_reg64(unit.reg_base_va, 0x50, hardware_status & 3); }
+        }
+    }
     let tail = unsafe { read_reg64(unit.reg_base_va, EVT_TAIL) };
+    fence(Ordering::Acquire);
     let tail_slot = ((tail / EVT_ENTRY_SIZE as u64) % EVT_ENTRY_COUNT as u64) as u32;
 
     while unit.evt_head != tail_slot {
@@ -496,19 +534,57 @@ fn drain_event_log(unit: &mut AmdUnit) {
             let entry = unit.evt_log_va.add(offset) as *const u64;
             (entry.read_volatile(), entry.add(1).read_volatile())
         };
-        println!(
-            "iommu: AMD-Vi event at {:#x}: {:#018x} {:#018x}",
-            unit.register_base, word0, word1
-        );
+        if unit.skip_guest_event {
+            unit.skip_guest_event = false;
+            unit.evt_head = (unit.evt_head + 1) % EVT_ENTRY_COUNT;
+            continue;
+        }
+        let kind = (word0 >> 60) as u8;
+        if kind == 0x0a {
+            unit.evt_head = (unit.evt_head + 1) % EVT_ENTRY_COUNT;
+            continue;
+        }
+        let class = match kind {
+            1 | 8 => DeviceFaultClass::Configuration,
+            2 if word0 & (1 << 51) != 0 => DeviceFaultClass::InterruptRemapping,
+            2 if word0 & ((1 << 52) | (1 << 55)) == ((1 << 52) | (1 << 55)) => DeviceFaultClass::Configuration,
+            2 if word0 & ((1 << 52) | (1 << 54)) == ((1 << 52) | (1 << 54)) => DeviceFaultClass::Permission,
+            2 => DeviceFaultClass::Translation,
+            3 | 4 | 0x0c | 0x0e => DeviceFaultClass::Hardware,
+            5 | 6 | 7 | 0x0b => DeviceFaultClass::CommandQueue,
+            9 => DeviceFaultClass::PageRequest,
+            0x0d => DeviceFaultClass::Permission,
+            _ => DeviceFaultClass::Unknown,
+        };
+        unit.skip_guest_event = kind == 0x0b;
+        let requester = if matches!(kind, 1 | 2 | 8 | 0x0d) {
+            Some((word0 & 0xffff) as u32)
+        } else { None };
+        faults::report(unit.index, requester, class,
+            IommuFaultRecord::Amd { code: kind, words: [word0, word1], status });
         unit.evt_head = (unit.evt_head + 1) % EVT_ENTRY_COUNT;
     }
 
+    fence(Ordering::Release);
     unsafe {
         write_reg64(
             unit.reg_base_va,
             EVT_HEAD,
             (unit.evt_head as u64) * EVT_ENTRY_SIZE as u64,
         );
+    }
+    clear_status_bits(unit.reg_base_va, status & STATUS_EVENT_LOG_INT);
+    if status & STATUS_EVENT_OVERFLOW != 0 && status & STATUS_EVENT_LOG_RUN == 0 {
+        unsafe {
+            let control = read_reg64(unit.reg_base_va, CONTROL_REG);
+            write_reg64(unit.reg_base_va, CONTROL_REG, control & !CTRL_EVT_LOG_EN);
+            write_reg64(unit.reg_base_va, EVT_HEAD, 0);
+            write_reg64(unit.reg_base_va, EVT_TAIL, 0);
+            unit.evt_head = 0;
+            unit.skip_guest_event = false;
+            clear_status_bits(unit.reg_base_va, STATUS_EVENT_OVERFLOW);
+            write_reg64(unit.reg_base_va, CONTROL_REG, control);
+        }
     }
 }
 

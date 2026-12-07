@@ -56,7 +56,7 @@ pub struct DmaDeviceState {
     pub registered: u8,
     pub activated: u8,
     pub iommu_vendor: u8,
-    pub reserved0: u8,
+    pub quiesced: u8,
     pub remapper_index: u32,
     pub active_mappings: u32,
     pub reserved1: u32,

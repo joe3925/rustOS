@@ -15,10 +15,11 @@ use kernel_api::error::{
     DriverErrorKind, ErrorKind, FileErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
     error_with_message,
 };
-use kernel_api::fs::{FsOpenParams, notify_label_published, notify_label_unpublished};
+use kernel_api::fs::{FsCloseParams, FsOpenParams, notify_label_published, notify_label_unpublished};
 use kernel_api::kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
-use kernel_api::kernel_types::pnp::DeviceEvent;
+use kernel_api::kernel_types::pnp::{DeviceEvent, PnpOps, RemovalCause, RemovalError};
+use kernel_api::lifecycle_handler;
 use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::{resolve_target, send_down_stack};
@@ -28,8 +29,8 @@ use kernel_api::pnp::{
     set_preferred_function_driver,
 };
 use kernel_api::reg::{create_key, get_value, set_value, switch_to_vfs_async};
-use kernel_api::request::{DeviceControl, Fs, FsOpen, FsPayload};
-use kernel_api::runtime::spawn_detached;
+use kernel_api::request::{DeviceControl, Fs, FsClose, FsOpen, FsPayload};
+use kernel_api::runtime::spawn_owned;
 use kernel_api::status::Data;
 use kernel_api::util::panic_common;
 use kernel_api::{
@@ -89,9 +90,9 @@ impl DeviceControlHandler for MountMgrControl {
 }
 
 extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &Arc<DeviceObject>) {
-    spawn_detached(async move {
+    let result = spawn_owned(_listener, move |context| async move {
         let result: Result<(), KernelError> = match event {
-            DeviceEvent::Started => handle_started(node).await,
+            DeviceEvent::Started => handle_started(&context, node).await,
             DeviceEvent::Stopped | DeviceEvent::Removed => handle_removed(&node.instance_path),
             DeviceEvent::Created | DeviceEvent::Failed => Ok(()),
         };
@@ -99,13 +100,15 @@ extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &A
             println!("mountmgr volume event failed: {error}");
         }
     });
+    if let Err(kind) = result { println!("mountmgr event task rejected: {kind:?}"); }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DriverEntry(_driver: &Arc<DriverObject>) -> Result<(), KernelError> {
-    let mut init = DeviceInit::new();
+    let mut init = DeviceInit::with_pnp(Some(PnpOps { remove: Some(mountmgr_remove), force_remove: Some(mountmgr_force_remove), ..PnpOps::new() }));
     init.ops.register::<DeviceControlOp, MountMgrControl>();
     let control = create_control_device_and_link(
+        _driver,
         "mountmgr".to_string(),
         init,
         GLOBAL_CTRL_LINK.to_string(),
@@ -114,17 +117,17 @@ pub extern "C" fn DriverEntry(_driver: &Arc<DriverObject>) -> Result<(), KernelE
     Ok(())
 }
 
-async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
+async fn handle_started(context: &Arc<DeviceObject>, node: Arc<DevNode>) -> Result<(), KernelError> {
     if MOUNTED.read().contains_key(&node.instance_path) {
         return Ok(());
     }
-    let protocol = open_public_protocol::<VolumeProtocol>(&node).map_err(|kind| {
+    let protocol = open_public_protocol::<VolumeProtocol>(context, &node).map_err(|kind| {
         error_with_message(
             kind,
             format_args!("opening volume protocol for `{}`", node.instance_path),
         )
     })?;
-    let info = (protocol.partition_info)(protocol.provider()).with_context(|| {
+    let info = protocol.partition_info().with_context(|| {
         format!(
             "querying partition information for `{}`",
             node.instance_path
@@ -181,7 +184,7 @@ async fn handle_started(node: Arc<DevNode>) -> Result<(), KernelError> {
     if VFS_ACTIVE.load(Ordering::Acquire) {
         assign_label(&node.instance_path, false).await?;
     } else {
-        start_boot_probe(node.instance_path.clone(), stable_id, stable_link);
+        start_boot_probe(context, node.instance_path.clone(), stable_id, stable_link)?;
     }
     Ok(())
 }
@@ -207,8 +210,8 @@ fn guid_id(guid: &[u8; 16]) -> String {
     id
 }
 
-fn start_boot_probe(instance_path: String, stable_id: String, stable_link: String) {
-    spawn_detached(async move {
+fn start_boot_probe(device: &Arc<DeviceObject>, instance_path: String, stable_id: String, stable_link: String) -> Result<(), KernelError> {
+    spawn_owned(device, move |_device| async move {
         let has_boot_tree = match async {
             Ok::<bool, KernelError>(
                 fs_check_open(&stable_link, "system/mod").await?
@@ -240,7 +243,7 @@ fn start_boot_probe(instance_path: String, stable_id: String, stable_link: Strin
             }
             Err(error) => panic!("VFS transition failed:\n\n{error}"),
         }
-    });
+    }).map_err(kernel_api::error::error)
 }
 
 async fn fs_check_open(volume_link: &str, path: &str) -> Result<bool, KernelError> {
@@ -260,7 +263,7 @@ async fn fs_check_open(volume_link: &str, path: &str) -> Result<bool, KernelErro
             format_args!("volume target `{volume_link}` could not be resolved"),
         ));
     };
-    send_down_stack(target, &mut request)
+    send_down_stack(target.clone(), &mut request)
         .await
         .with_context(|| format!("probing `{path}` on `{volume_link}`"))?;
     let result = request.payload.result.ok_or_else(|| {
@@ -270,7 +273,15 @@ async fn fs_check_open(volume_link: &str, path: &str) -> Result<bool, KernelErro
         )
     })?;
     match result.error {
-        None => Ok(true),
+        None => {
+            let mut close = Fs::<FsClose> { payload: FsPayload {
+                params: FsCloseParams { fs_file_id: result.fs_file_id }, result: None, _marker: PhantomData,
+            } };
+            send_down_stack(target, &mut close).await?;
+            let result = close.payload.result.ok_or_else(|| error_with_message(DriverErrorKind::DeviceError, format_args!("filesystem probe close returned no result")))?;
+            if let Some(error) = result.error { return Err(error); }
+            Ok(true)
+        }
         Some(error) if matches!(error.kind(), ErrorKind::File(FileErrorKind::PathNotFound)) => {
             Ok(false)
         }
@@ -442,4 +453,24 @@ fn filesystem_blob() -> Vec<u8> {
         .collect::<Vec<_>>()
         .join("\n")
         .into_bytes()
+}
+
+#[lifecycle_handler]
+async fn mountmgr_remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    device.join_tasks().await;
+    let instances: Vec<_> = MOUNTED.read().keys().cloned().collect();
+    for instance in instances {
+        handle_removed(&instance).map_err(RemovalError::Incomplete)?;
+    }
+    remove_symlink_if_present(GLOBAL_CTRL_LINK.to_string()).map_err(RemovalError::Incomplete)?;
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn mountmgr_force_remove(device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    device.join_tasks().await;
+    let instances: Vec<_> = MOUNTED.read().keys().cloned().collect();
+    for instance in instances { handle_removed(&instance)?; }
+    remove_symlink_if_present(GLOBAL_CTRL_LINK.to_string())?;
+    Ok(())
 }

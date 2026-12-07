@@ -29,9 +29,23 @@ use kernel_api::memory::{
 };
 use kernel_api::println;
 use kernel_api::request::{Read, Write};
-use kernel_api::runtime::{spawn, spawn_detached};
+use kernel_api::device::DeviceObject;
+use kernel_api::runtime::spawn_owned;
+#[cfg(test)]
+use kernel_api::runtime::spawn_detached;
 use kernel_sync::locks::AsyncRwLockReadGuard;
 use spin::Mutex;
+
+fn spawn_cache_work<F: Future<Output = ()> + Send + 'static>(owner: Option<Arc<DeviceObject>>, work: F) -> bool {
+    if let Some(owner) = owner {
+        spawn_owned(&owner, move |_device| work).is_ok()
+    } else {
+        #[cfg(test)]
+        { spawn_detached(work); true }
+        #[cfg(not(test))]
+        panic!("volume cache lost its task owner");
+    }
+}
 
 const FLUSH_WRITE_CHAIN: usize = MAX_WRITE_CHAIN;
 const CACHE_GRANULE: usize = 1024;
@@ -151,8 +165,10 @@ impl ReadAhead {
             let Some(range) = range else {
                 continue;
             };
+            let cache_for_rejection = Arc::clone(cache);
             let cache = Arc::clone(cache);
-            spawn_detached(async move {
+            let owner = cache.pages.backend.task_owner();
+            if !spawn_cache_work(owner, async move {
                 let stream_start = cache.read_ahead.state.lock().start;
                 let stream_start = (range.start.saturating_sub(stream_start)
                     >= cache.cfg.capacity_blocks as u64)
@@ -263,7 +279,11 @@ impl ReadAhead {
                 cache.read_ahead.state.lock().pending[slot] = None;
                 cache.read_ahead.active.fetch_sub(1, Ordering::Release);
                 cache.writeback.writeback_notifier.notify_all();
-            });
+            }) {
+                cache_for_rejection.read_ahead.state.lock().pending[slot] = None;
+                cache_for_rejection.read_ahead.active.fetch_sub(1, Ordering::Release);
+                cache_for_rejection.writeback.writeback_notifier.notify_all();
+            }
         }
     }
 }
@@ -770,7 +790,8 @@ where
 
         let cache = Arc::clone(cache);
 
-        spawn_detached(async move {
+        let task_owner = cache.pages.backend.task_owner();
+        spawn_cache_work(task_owner, async move {
             if let Err(err) = cache
                 .writeback
                 .flush_internal_owner_to_backend(&cache, owner)
@@ -783,8 +804,13 @@ where
 
     pub async fn close_and_flush(self: &Arc<Self>) -> Result<(), CacheError<B::Error>> {
         self.writeback.flush_internal_all(self).await?;
-        self.closed.store(true, Ordering::Release);
+        self.close();
         Ok(())
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.writeback.writeback_notifier.notify_all();
     }
 
     fn direct_write_miss_len(cache: &Arc<Self>, offset: u64, remaining_len: usize) -> usize {
@@ -1248,7 +1274,8 @@ where
 
         let cache = Arc::clone(self);
 
-        spawn_detached(async move {
+        let task_owner = cache.pages.backend.task_owner();
+        spawn_cache_work(task_owner, async move {
             if let Err(err) = cache.writeback.flush_internal_all(&cache).await {
                 Writeback::report_background_writeback_error::<B>(&err);
             }
@@ -2646,7 +2673,7 @@ impl Writeback {
             workers.len().saturating_mul(16),
         )));
         let completed = Arc::new(Mutex::new(Vec::with_capacity(workers.len())));
-        let mut joins = Vec::with_capacity(workers.len());
+        let mut tasks = Vec::with_capacity(workers.len());
         for mut worker in workers {
             let cache = Arc::clone(cache);
             let key_cursor = Arc::clone(&key_cursor);
@@ -2758,15 +2785,21 @@ impl Writeback {
                 completed.lock().push(result.map(|()| total_flushed));
                 cache.writeback.writeback_notifier.notify_all();
             };
-            let mut task = Box::pin(task);
-            let ready = poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx).is_ready())).await;
-            if !ready {
-                joins.push(spawn(task));
+            tasks.push(Some(Box::pin(task)));
+        }
+        poll_fn(|cx| {
+            let mut pending = false;
+            for task in &mut tasks {
+                if let Some(future) = task.as_mut() {
+                    if future.as_mut().poll(cx).is_ready() {
+                        *task = None;
+                    } else {
+                        pending = true;
+                    }
+                }
             }
-        }
-        for join in joins {
-            join.await;
-        }
+            if pending { Poll::Pending } else { Poll::Ready(()) }
+        }).await;
         let mut total_flushed = 0usize;
         let mut first_error = None;
         for result in completed.lock().drain(..) {
@@ -3043,7 +3076,8 @@ impl Writeback {
         let low_watermark = pressure_low_watermark.unwrap_or(cache.cfg.dirty_low_watermark_blocks);
         let cache_for_task = Arc::clone(cache);
 
-        spawn_detached(async move {
+        let owner = cache_for_task.pages.backend.task_owner();
+        if !spawn_cache_work(owner, async move {
             let writeback_succeeded = match cache_for_task
                 .writeback
                 .background_writeback_loop(&cache_for_task, low_watermark)
@@ -3071,7 +3105,8 @@ impl Writeback {
             {
                 let cache_for_followup = Arc::clone(&cache_for_task);
 
-                spawn_detached(async move {
+                let owner = cache_for_followup.pages.backend.task_owner();
+                if !spawn_cache_work(owner, async move {
                     if let Err(err) = cache_for_followup
                         .writeback
                         .background_writeback_loop(&cache_for_followup, low_watermark)
@@ -3083,8 +3118,14 @@ impl Writeback {
                         .writeback
                         .background_writeback_active
                         .store(false, Ordering::Release);
-                });
+                }) {
+                    cache_for_task.writeback.background_writeback_active.store(false, Ordering::Release);
+                    cache_for_task.writeback.writeback_notifier.notify_all();
+                }
             }
-        });
+        }) {
+            cache.writeback.background_writeback_active.store(false, Ordering::Release);
+            cache.writeback.writeback_notifier.notify_all();
+        }
     }
 }

@@ -1,3 +1,4 @@
+use crate::irq::IrqHandle;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -8,6 +9,8 @@ use crate::{
     EvtPnpSurpriseRemoval,
 };
 use crate::device::DevNode;
+use crate::device::{DeviceObject, StackRole};
+use crate::async_ffi::AbiFuture;
 use crate::dma::IoBufferBacking;
 use crate::error::{DriverErrorKind, KernelError};
 use crate::io::{HandlerSlot, IoHandler, IoTarget};
@@ -87,6 +90,9 @@ macro_rules! define_pnp_ops {
         #[derive(Debug)]
         pub struct PnpOps {
             $(pub $field: $slot,)+
+            pub device_error: Option<for<'a> extern "C" fn(&'a Arc<DeviceObject>, &'a DeviceError) -> AbiFuture<'a, Result<DeviceErrorOutcome, KernelError>>>,
+            pub remove: Option<for<'a> extern "C" fn(&'a Arc<DeviceObject>) -> AbiFuture<'a, Result<(), RemovalError>>>,
+            pub force_remove: Option<for<'a> extern "C" fn(&'a Arc<DeviceObject>, &'a RemovalCause) -> AbiFuture<'a, Result<(), KernelError>>>,
         }
 
         pub trait PnpOpHandlerRegistration<Op, H> {
@@ -97,6 +103,9 @@ macro_rules! define_pnp_ops {
             pub const fn new() -> Self {
                 Self {
                     $($field: PnpSlot::empty(),)+
+                    device_error: None,
+                    remove: None,
+                    force_remove: None,
                 }
             }
 
@@ -185,6 +194,127 @@ pub struct RemoveDevice;
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct StopDevice;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceErrorOutcome {
+    Recovered,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceErrorHandling {
+    Recover,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultRequirement {
+    RecoveryAllowed,
+    Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceFaultClass {
+    Translation,
+    Permission,
+    Configuration,
+    CommandQueue,
+    QueueOverflow,
+    TranslationUnit,
+    AddressSize,
+    Access,
+    Hardware,
+    InterruptRemapping,
+    PageRequest,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum InterruptFaultReason {
+    WaiterExhausted = 1,
+    InvalidWaiterState,
+    MissingWaker,
+    SignalOverflow,
+    InvalidWaiterSlot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterruptFault {
+    pub handle: IrqHandle,
+    pub reason: InterruptFaultReason,
+    pub slot: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IommuFaultRecord {
+    Intel { reason: u8, low: u64, high: u64, status: u32 },
+    IntelStatus { status: u32, queue_error: u64, queue_head: u64 },
+    Amd { code: u8, words: [u64; 2], status: u64 },
+    AmdHardware { words: [u64; 2], status: u64 },
+    AmdCommand { status: u64, head: u64, tail: u64 },
+    ArmEvent { code: u8, words: [u64; 4] },
+    ArmGlobal { active: u32, error: u32, acknowledged: u32, command_consumer: u32 },
+    QueueOverflow { register: u64, producer: u64, consumer: u64 },
+    Software { domain: u64 },
+    Mapping { domain: u64, iova: u64, physical: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IommuFault {
+    pub class: DeviceFaultClass,
+    pub unit: u32,
+    pub requester: Option<u32>,
+    pub record: IommuFaultRecord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceErrorSource {
+    Interrupt(InterruptFault),
+    Iommu(IommuFault),
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceError {
+    pub error: KernelError,
+    pub requirement: FaultRequirement,
+    pub source: DeviceErrorSource,
+    pub incident: u64,
+    pub generation: u64,
+    pub dropped_records: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum RemovalError {
+    Refused(KernelError),
+    Incomplete(KernelError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovalCause {
+    Requested,
+    Disconnected,
+    DeviceFault,
+    ParentRemoved,
+    DependencyLost,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemovedLayer {
+    pub instance_path: String,
+    pub role: StackRole,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RemovalReport {
+    pub completed: Vec<RemovedLayer>,
+    pub refused: Option<(String, KernelError)>,
+    pub incomplete: Vec<(String, KernelError)>,
+    pub retained: Vec<String>,
+    pub mandatory: bool,
+}
 
 pub type PnpHandler<T> = IoHandler<T>;
 pub type PnpSlot<T> = HandlerSlot<T>;
@@ -360,8 +490,8 @@ impl FromStr for DriverRole {
 }
 
 #[repr(C)]
-#[derive(Clone)]
 pub struct ProbeContext {
+    pub owner: Arc<DeviceObject>,
     pub devnode: Arc<DevNode>,
     pub lower_target: IoTarget,
     pub generation: u64,
@@ -383,4 +513,29 @@ pub enum DeviceEvent {
     Stopped,
     Removed,
     Failed,
+}
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriverUnloadPolicy {
+    #[default]
+    Pinned = 0,
+    Explicit = 1,
+}
+
+#[derive(Debug, Clone)]
+pub enum DriverUnloadBlocker {
+    Device(String),
+    DriverReferences(usize),
+    RuntimeReferences(usize),
+    ModuleReferences(usize),
+    ImportedBy(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum DriverUnloadResult {
+    Unloaded,
+    NotLoaded,
+    Pinned,
+    Busy(Vec<DriverUnloadBlocker>),
 }

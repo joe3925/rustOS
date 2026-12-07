@@ -1,3 +1,4 @@
+use crate::idt::interrupt_impl::start_fault_worker;
 use alloc::{format, vec};
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -17,7 +18,7 @@ use crate::file_system::file_provider::{
     ProviderKind, initialize_bootstrap_provider, install_file_provider,
 };
 use crate::machine::{MACHINE_INFO, MachineInfo, machine_info};
-use crate::memory::dma::init_dma_manager;
+use crate::memory::dma::{faults, init_dma_manager};
 use crate::memory::heap::heap::{enable_mimalloc, init_heap};
 use crate::memory::paging::address_space::{
     init_kernel_address_space_root, kernel_address_space_root, switch_address_space_root,
@@ -146,6 +147,7 @@ pub extern "C" fn kernel_main(ctx: usize) {
     program.main_thread = Some(scheduler().get_current_task(current_cpu_id()).unwrap());
 
     program.modules = RwLock::new(vec![Arc::new(RwLock::new(Module {
+        registrations_closed: false,
         title: "kernel.exe".into(),
         image_path: Path::from_string("").expect("valid built-in path"),
         parent_pid: 0,
@@ -157,6 +159,8 @@ pub extern "C" fn kernel_main(ctx: usize) {
     let _pid = PROGRAM_MANAGER.add_program(program);
 
     spawn_detached::<KernelExecutorPlatform, _>(async move {
+        faults::start_worker();
+        start_fault_worker();
         registry::init().await.expect("Failed to init registry");
         install_prepacked_drivers()
             .await

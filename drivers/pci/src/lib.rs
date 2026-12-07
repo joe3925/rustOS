@@ -21,7 +21,8 @@ use kernel_api::kernel_types::dma::{
     DmaPciDeviceIdentity,
 };
 use kernel_api::kernel_types::pci::{Bar, MsixInfo};
-use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
+use kernel_api::lifecycle_handler;
 use kernel_api::kernel_types::protocol::pci::{PciProtocol, PciProtocolVTable};
 use kernel_api::memory::KernelMapping;
 use kernel_api::pnp::{
@@ -29,7 +30,7 @@ use kernel_api::pnp::{
     QueryResources, ResourceSet, StartDevice, create_child_with_init,
 };
 use kernel_api::pnp::pnp::send_next_lower;
-use kernel_api::runtime::{TaskOutcome, spawn_blocking};
+use kernel_api::runtime::{TaskOutcome, spawn_blocking_owned};
 use msix::pci_setup_msix;
 use spin::Once;
 #[cfg(not(test))]
@@ -44,43 +45,43 @@ mod msix;
 
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
 
-extern "C" fn pci_proto_get_bar(dev: &Arc<DeviceObject>, index: u8) -> Option<Bar> {
-    let ext = dev.try_devext::<PciPdoExt>().ok()?;
-    ext.bars.get(index as usize).copied()
+extern "C" fn pci_proto_get_bar(dev: &Arc<DeviceObject>, index: u8) -> Result<Option<Bar>, KernelError> {
+    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    Ok(ext.bars.get(index as usize).copied())
 }
 
-extern "C" fn pci_proto_get_config_space_phys(dev: &Arc<DeviceObject>) -> Option<(u64, u64)> {
-    let ext = dev.try_devext::<PciPdoExt>().ok()?;
-    (ext.cfg_phys != 0).then_some((ext.cfg_phys, 4096))
+extern "C" fn pci_proto_get_config_space_phys(dev: &Arc<DeviceObject>) -> Result<Option<(u64, u64)>, KernelError> {
+    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    Ok((ext.cfg_phys != 0).then_some((ext.cfg_phys, 4096)))
 }
 
-extern "C" fn pci_proto_get_gsi(dev: &Arc<DeviceObject>) -> Option<u16> {
-    let ext = dev.try_devext::<PciPdoExt>().ok()?;
-    ext.irq_gsi
+extern "C" fn pci_proto_get_gsi(dev: &Arc<DeviceObject>) -> Result<Option<u16>, KernelError> {
+    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    Ok(ext.irq_gsi)
 }
 
-extern "C" fn pci_proto_get_interrupt_line(dev: &Arc<DeviceObject>) -> Option<u8> {
-    let ext = dev.try_devext::<PciPdoExt>().ok()?;
-    if ext.irq_line == 0 || ext.irq_line == 0xFF {
+extern "C" fn pci_proto_get_interrupt_line(dev: &Arc<DeviceObject>) -> Result<Option<u8>, KernelError> {
+    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    Ok(if ext.irq_line == 0 || ext.irq_line == 0xFF {
         None
     } else {
         Some(ext.irq_line)
-    }
+    })
 }
 
-extern "C" fn pci_proto_get_msix(dev: &Arc<DeviceObject>) -> Option<MsixInfo> {
-    let ext = dev.try_devext::<PciPdoExt>().ok()?;
-    ext.msix
+extern "C" fn pci_proto_get_msix(dev: &Arc<DeviceObject>) -> Result<Option<MsixInfo>, KernelError> {
+    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    Ok(ext.msix)
 }
 
-static PCI_PROTO_VTABLE: PciProtocolVTable = PciProtocolVTable {
-    get_bar: pci_proto_get_bar,
-    get_config_space_phys: pci_proto_get_config_space_phys,
-    get_gsi: pci_proto_get_gsi,
-    get_interrupt_line: pci_proto_get_interrupt_line,
-    get_msix: pci_proto_get_msix,
-    setup_msix_raw: pci_setup_msix,
-};
+static PCI_PROTO_VTABLE: PciProtocolVTable = PciProtocolVTable::new(
+    pci_proto_get_bar,
+    pci_proto_get_config_space_phys,
+    pci_proto_get_gsi,
+    pci_proto_get_interrupt_line,
+    pci_proto_get_msix,
+    pci_setup_msix,
+);
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -101,6 +102,8 @@ pub extern "C" fn bus_driver_device_add(
     dev_init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     let mut vt = PnpOps::new();
+    vt.remove = Some(remove);
+    vt.force_remove = Some(force_remove);
     vt.start_device.set(pci_bus_pnp_start);
     vt.query_device_relations.set(pci_bus_pnp_query_devrels);
     dev_init.pnp_ops = Some(vt);
@@ -123,7 +126,7 @@ pub async fn pci_bus_pnp_start(
         resources: ResourceSet::default(),
     };
 
-    match send_next_lower(device.clone(), &mut query_handle).await {
+    match send_next_lower(Arc::clone(device), &mut query_handle).await {
         Ok(_) => {
             let blob = match query_handle.resources {
                 ResourceSet::Encoded(blob) => blob,
@@ -191,7 +194,7 @@ struct BusWork {
 }
 
 pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError> {
-    let devnode = match device.dev_node.get().unwrap().upgrade() {
+    let devnode = match device.devnode() {
         Some(dn) => dn,
         None => {
             println!("[PCI] PDO missing DevNode");
@@ -220,9 +223,9 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
 
         println!("[PCI] No ECAM segments; scanning through platform PCI config access.");
         for bus in 0u8..=255 {
-            for mut device in scan_platform_bus(bus) {
-                resolve_gsi(&mut device, prt_arc.as_ref());
-                make_pdo_for_function(&devnode, &device);
+            for mut function in scan_platform_bus(bus) {
+                resolve_gsi(&mut function, prt_arc.as_ref());
+                make_pdo_for_function(device, &function)?;
             }
         }
         return Ok(());
@@ -264,7 +267,7 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
     for w in work {
         let prt_copy = prt_arc.clone();
 
-        joins.push(spawn_blocking(move || {
+        joins.push(spawn_blocking_owned(device, move || {
             let bus_base = ecam_bus_base_from_segment(&w.mapping, w.first_bus, w.bus);
             let mut devices = unsafe { scan_ecam_bus_mapped(&w.seg, w.bus, bus_base) };
 
@@ -275,21 +278,21 @@ pub async fn enumerate_bus(device: &Arc<DeviceObject>) -> Result<(), KernelError
             }
 
             devices
-        }));
+        }).map_err(error)?);
     }
     for join in joins {
         let TaskOutcome::Completed(devices) = join.await else {
             continue;
         };
         for p in devices {
-            make_pdo_for_function(&devnode, &p);
+            make_pdo_for_function(device, &p)?;
         }
     }
 
     Ok(())
 }
 
-fn make_pdo_for_function(parent: &Arc<DevNode>, p: &PciPdoExt) {
+fn make_pdo_for_function(parent: &Arc<DeviceObject>, p: &PciPdoExt) -> Result<(), KernelError> {
     let (hardware, compatible, class_tag) = hwids_for(p);
     let ids = DeviceIds {
         hardware,
@@ -297,6 +300,8 @@ fn make_pdo_for_function(parent: &Arc<DevNode>, p: &PciPdoExt) {
     };
 
     let mut vt = PnpOps::new();
+    vt.remove = Some(remove);
+    vt.force_remove = Some(force_remove);
     vt.query_id.set(pci_pdo_query_id);
 
     vt.start_device.set(pci_pdo_start);
@@ -315,7 +320,7 @@ fn make_pdo_for_function(parent: &Arc<DevNode>, p: &PciPdoExt) {
         ids,
         Some(class_tag),
         child_init,
-    );
+    )?;
 
     let mut flags = DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE;
     if (p.command & (1 << 2)) != 0 {
@@ -342,6 +347,7 @@ fn make_pdo_for_function(parent: &Arc<DevNode>, p: &PciPdoExt) {
             p.seg, p.bus, p.dev, p.func, error
         );
     }
+    Ok(())
 }
 
 #[request_handler]
@@ -360,9 +366,7 @@ pub async fn pci_pdo_start(
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let dn = _dev
-        .dev_node
-        .get()
-        .and_then(|node| node.upgrade())
+        .devnode()
         .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
     register_protocol::<PciProtocol>(_dev, &PCI_PROTO_VTABLE)
         .map_err(error)
@@ -380,4 +384,14 @@ pub async fn pci_pdo_query_devrels(
     _req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
+}
+
+#[lifecycle_handler]
+async fn remove(_device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn force_remove(_device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    Ok(())
 }

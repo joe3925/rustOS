@@ -18,7 +18,7 @@ use crate::{
     EvtFsZeroRange, for_each_fs_operation,
 };
 use crate::async_ffi::AbiFuture;
-use crate::device::DeviceObject;
+use crate::device::{DeviceObject};
 use crate::dma::{FromDevice, IoBuffer, ToDevice};
 use crate::fs::{
     FsAppendParams, FsAppendResult, FsCloseParams, FsCloseResult, FsCreateParams, FsCreateResult,

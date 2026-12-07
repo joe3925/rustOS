@@ -11,7 +11,7 @@ use kernel_types::error::{
     DriverErrorKind, KernelError, ResultErrorContext,
 };
 use kernel_types::fs::{OpenFlags, Path};
-use kernel_types::pnp::{BootType, DriverRole};
+use kernel_types::pnp::{BootType, DriverRole, DriverUnloadPolicy};
 use kernel_types::status::Data;
 use toml::Spanned;
 use toml::de::{DeInteger, DeTable};
@@ -38,6 +38,7 @@ pub struct FilterSpec {
 #[derive(Debug)]
 pub struct DriverToml {
     pub image: String,
+    pub unload: DriverUnloadPolicy,
     pub start: BootType,
     pub hwids: Vec<String>,         // function-only
     pub role: DriverRole,           // default Function
@@ -97,6 +98,12 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
                 format_args!("driver manifest has an invalid `start` value"),
             )
         })?;
+
+    let unload = match tbl.get("unload").map(|value| inner(value).as_str()) {
+        None | Some(Some("pinned")) => DriverUnloadPolicy::Pinned,
+        Some(Some("explicit")) => DriverUnloadPolicy::Explicit,
+        _ => return Err(invalid_manifest("unload")),
+    };
 
     let has_filter_tbl = match tbl.get("filter") {
         Some(value) if inner(value).as_table().is_some() => true,
@@ -227,6 +234,7 @@ pub async fn parse_driver_toml(path: &Path) -> Result<DriverToml, KernelError> {
     }
 
     Ok(DriverToml {
+        unload,
         image,
         start,
         hwids,
@@ -366,6 +374,7 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
         DriverRole::Filter => 2,
     };
     set_value(&key_path, "Role", Data::U32(role_u32)).await?;
+    set_value(&key_path, "UnloadPolicy", Data::U32(driver.unload as u32)).await?;
 
     match driver.role {
         DriverRole::Function => {

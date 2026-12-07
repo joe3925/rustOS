@@ -43,6 +43,7 @@ pub enum DriverErrorKind {
     Unsuccessful,
     DeviceError,
     Timeout,
+    DeviceRemoving,
 }
 
 #[repr(C)]

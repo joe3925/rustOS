@@ -21,7 +21,7 @@ pub use kernel_routing;
 pub use kernel_types;
 
 pub use acpi;
-pub use kernel_macros::request_handler;
+pub use kernel_macros::{lifecycle_handler, request_handler};
 pub mod benchmark;
 pub mod device;
 pub mod dma;

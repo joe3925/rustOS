@@ -2,7 +2,7 @@ use alloc::vec;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kernel_types::device::{DevNode, DevNodeState, DeviceObject};
+use kernel_types::device::{AttachedLayer, DevNode, DevNodeState, DeviceObject, StackRole};
 use kernel_types::pnp::DeviceIds;
 
 pub trait DevNodeExt {
@@ -59,11 +59,18 @@ impl DevNodeExt for DevNode {
     }
 
     fn set_pdo(&self, pdo: Arc<DeviceObject>) {
-        *self.pdo.write() = Some(pdo);
+        let mut stack = self.stack.write();
+        let stack = stack.as_mut().expect("device stack missing during PDO publication");
+        unsafe {
+            stack.attach(AttachedLayer { role: StackRole::Pdo, device: pdo, driver: None })
+                .expect("invalid PDO publication");
+        }
     }
 
     fn get_pdo(&self) -> Option<Arc<DeviceObject>> {
-        self.pdo.read().clone()
+        self.stack.read().as_ref()?.snapshot().first()
+            .filter(|layer| layer.role == StackRole::Pdo)
+            .map(|layer| layer.device.clone())
     }
 
     fn get_state(&self) -> DevNodeState {

@@ -7,6 +7,8 @@ use core::cmp::min;
 use core::hint::spin_loop;
 use core::ptr::{null_mut, read_volatile, write_volatile};
 use crate::println;
+use crate::memory::dma::faults;
+use kernel_types::pnp::{DeviceFaultClass, IommuFaultRecord};
 use crate::memory::paging::mmio::map_physical_pages;
 use kernel_types::dma::{DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
@@ -78,6 +80,8 @@ struct VtdUnit {
     agaw: u64,
     page_table_levels: u32,
     inv_queue_va: *mut u64,
+    inv_queue_phys: u64,
+    failed: bool,
     inv_queue_mapping: Option<KernelMapping>,
     inv_queue_tail: u16,
     queued_invalidation: bool,
@@ -87,12 +91,58 @@ unsafe impl Send for VtdInner {}
 unsafe impl Sync for VtdInner {}
 
 impl IntelVtdBackend {
+    pub fn service_faults(&self) {
+        let Some(mut inner) = self.inner.try_lock() else { return; };
+        for (index, unit) in inner.units.iter_mut().enumerate() {
+            let cap = unsafe { read_reg64(unit.reg_base_va, CAP_REG) };
+            let offset = (((cap >> 24) & 0x3ff) * 16) as usize;
+            let count = (((cap >> 40) & 0xff) + 1) as usize;
+            let status = unsafe { read_reg32(unit.reg_base_va, FSTS_REG) };
+            for slot in 0..count {
+                let address = offset + slot * 16;
+                let high = unsafe { read_reg64(unit.reg_base_va, address + 8) };
+                if high & (1 << 63) == 0 { continue; }
+                let low = unsafe { read_reg64(unit.reg_base_va, address) };
+                let reason = (high >> 32) as u8;
+                let class = match reason {
+                    0x04 | 0x73 | 0x80 | 0x81 => DeviceFaultClass::AddressSize,
+                    0x05 | 0x06 | 0x74 | 0x75 | 0x84 | 0x85 | 0x86 | 0xa4 | 0xa5 => DeviceFaultClass::Permission,
+                    0x07..=0x09 | 0x38 | 0x40 | 0x50 | 0x58 | 0x70 | 0x78 | 0x7b | 0xa0 | 0xa2 => DeviceFaultClass::Hardware,
+                    0x20..=0x2b => DeviceFaultClass::InterruptRemapping,
+                    0x71 | 0x79 | 0xa3 => DeviceFaultClass::Translation,
+                    0x90 | 0x91 => DeviceFaultClass::Access,
+                    0x01..=0x03 | 0x0a..=0x0e | 0x30..=0x34 | 0x39..=0x3a |
+                    0x41..=0x49 | 0x51..=0x52 | 0x59..=0x60 | 0x72 | 0x76..=0x77 |
+                    0x7a | 0x7c..=0x7d | 0x83 | 0x87 | 0x89 | 0xa1 => DeviceFaultClass::Configuration,
+                    _ => DeviceFaultClass::Unknown,
+                };
+                let requester = if class == DeviceFaultClass::Unknown { None } else { Some((high & 0xffff) as u32) };
+                faults::report(index as u32, requester, class,
+                    IommuFaultRecord::Intel { reason, low, high, status });
+                unsafe { write_reg64(unit.reg_base_va, address + 8, 1 << 63); }
+            }
+            if status & 0x71 != 0 {
+                let queue_error = unsafe { read_reg64(unit.reg_base_va, 0xb0) };
+                let queue_head = unsafe { read_reg64(unit.reg_base_va, IQH_REG) };
+                if status & 0x70 != 0 { unit.failed = true; }
+                for bit in [1, 0x10, 0x20, 0x40] {
+                    if status & bit == 0 { continue; }
+                    faults::report(index as u32, None,
+                        if bit == 1 { DeviceFaultClass::QueueOverflow } else { DeviceFaultClass::CommandQueue },
+                        IommuFaultRecord::IntelStatus { status: bit, queue_error, queue_head });
+                }
+                unsafe { write_reg32(unit.reg_base_va, FSTS_REG, status & 0x71); }
+            }
+
+        }
+    }
+
     pub fn init(info: &IntelPlatformIommuInfo) -> Result<Self, IommuError> {
         let mut units = Vec::with_capacity(info.remapper_units.len());
         for unit in &info.remapper_units {
             let register_mapping = map_physical_pages(
                 PhysAddr::new(unit.register_base).into(),
-                0x1000,
+                0x5000,
                 PhysicalMappingCache::Uncached,
             )
             .map_err(|_| IommuError::HardwareError)?;
@@ -123,7 +173,7 @@ impl IntelVtdBackend {
             let root_phys = alloc_root_table()?;
             let queued_invalidation = (ver >> 4) >= 6;
             let (inv_queue_phys, inv_queue_va, inv_queue_mapping) = if queued_invalidation {
-                let (phys, mapping) = alloc_zeroed_pages_contiguous(1)?;
+                let (phys, mapping) = alloc_zeroed_pages_contiguous(2)?;
                 let address = mapping.address().as_mut_ptr::<u64>();
                 (phys.as_u64(), address, Some(mapping))
             } else {
@@ -148,27 +198,29 @@ impl IntelVtdBackend {
                     submit_queued_invalidation(
                         reg_va,
                         inv_queue_va,
+                        inv_queue_phys + 4096,
                         &mut inv_queue_tail,
                         0x11,
                         0,
-                    );
+                    ).expect("VT-d initialization invalidation failed");
                     submit_queued_invalidation(
                         reg_va,
                         inv_queue_va,
+                        inv_queue_phys + 4096,
                         &mut inv_queue_tail,
                         0xd2,
                         0,
-                    );
+                    ).expect("VT-d initialization invalidation failed");
                 } else {
                     write_reg64(reg_va, CCMD_REG, CCMD_ICC | CCMD_CIRG_GLOBAL);
-                    wait_bit_clear64(reg_va, CCMD_REG, CCMD_ICC);
+                    wait_bit_clear64(reg_va, CCMD_REG, CCMD_ICC).expect("VT-d initialization invalidation failed");
 
                     write_reg64(
                         reg_va,
                         iotlb_reg_off,
                         IOTLB_IVT | IOTLB_IIRG_GLOBAL | IOTLB_DW | IOTLB_DR,
                     );
-                    wait_bit_clear64(reg_va, iotlb_reg_off, IOTLB_IVT);
+                    wait_bit_clear64(reg_va, iotlb_reg_off, IOTLB_IVT).expect("VT-d initialization invalidation failed");
                 }
 
                 gcmd_issue(reg_va, GCMD_TE);
@@ -198,6 +250,8 @@ impl IntelVtdBackend {
                 agaw,
                 page_table_levels,
                 inv_queue_va,
+                inv_queue_phys,
+                failed: false,
                 inv_queue_mapping,
                 inv_queue_tail,
                 queued_invalidation,
@@ -276,8 +330,8 @@ impl IntelVtdBackend {
         }
 
         attach_source_id(unit, domain, domain.requester_id)?;
-        invalidate_context_domain(unit, domain.domain_id);
-        invalidate_domain_iotlb(unit, domain.domain_id);
+        invalidate_context_domain(unit, domain.domain_id)?;
+        invalidate_domain_iotlb(unit, domain.domain_id)?;
         Ok(())
     }
 
@@ -300,8 +354,8 @@ impl IntelVtdBackend {
             attach_source_id(unit, domain, source_id as u16)?;
         }
 
-        invalidate_context_domain(unit, domain.domain_id);
-        invalidate_domain_iotlb(unit, domain.domain_id);
+        invalidate_context_domain(unit, domain.domain_id)?;
+        invalidate_domain_iotlb(unit, domain.domain_id)?;
         Ok(())
     }
 
@@ -320,16 +374,32 @@ impl IntelVtdBackend {
                 levels: domain.page_table_levels,
             },
         );
-        self.invalidate(domain, 0, 0);
+        self.invalidate(domain, 0, 0)?;
         result
     }
 
-    pub fn invalidate(&self, domain: &IommuDomain, _iova: u64, _len: u64) {
+    pub fn detach(&self, domain: &IommuDomain) -> Result<(), IommuError> {
         let mut inner = self.inner.lock();
-        let Some(unit) = inner.units.get_mut(domain.remapper_index as usize) else {
-            return;
-        };
-        invalidate_domain_iotlb(unit, domain.domain_id);
+        let unit = inner.units.get_mut(domain.remapper_index as usize).ok_or(IommuError::InvalidDomain)?;
+        if unit.failed || unit.segment != domain.segment { return Err(IommuError::HardwareError); }
+        for table in unit.context_table_phys.iter().copied().filter(|table| *table != 0) {
+            for devfn in 0..256 {
+                let entry = unsafe { phys_to_mut::<u64>(table).add(devfn * 2) };
+                let first = unsafe { entry.read_volatile() };
+                let second = unsafe { entry.add(1).read_volatile() };
+                if first & 1 != 0 && (second >> 8) as u16 == domain.domain_id {
+                    unsafe { entry.write_volatile(first & !1); }
+                }
+            }
+        }
+        invalidate_context_domain(unit, domain.domain_id)?;
+        invalidate_domain_iotlb(unit, domain.domain_id)
+    }
+
+    pub fn invalidate(&self, domain: &IommuDomain, _iova: u64, _len: u64) -> Result<(), IommuError> {
+        let mut inner = self.inner.lock();
+        let unit = inner.units.get_mut(domain.remapper_index as usize).ok_or(IommuError::InvalidDomain)?;
+        invalidate_domain_iotlb(unit, domain.domain_id)
     }
 }
 
@@ -433,26 +503,31 @@ fn ensure_context_table(unit: &mut VtdUnit, bus: u8) -> Result<u64, IommuError> 
     Ok(new_ctx)
 }
 
-fn invalidate_context_domain(unit: &mut VtdUnit, domain_id: u16) {
+fn invalidate_context_domain(unit: &mut VtdUnit, domain_id: u16) -> Result<(), IommuError> {
+    if unit.failed { return Err(IommuError::HardwareError); }
     if unit.queued_invalidation {
         let descriptor = 0x21 | ((domain_id as u64) << 16);
-        unsafe {
+        let result = unsafe {
             submit_queued_invalidation(
                 unit.reg_base_va,
                 unit.inv_queue_va,
+                unit.inv_queue_phys + 4096,
                 &mut unit.inv_queue_tail,
                 descriptor,
                 0,
-            );
-        }
-        return;
+            )
+        };
+        if result.is_err() { unit.failed = true; }
+        return result;
     }
 
-    let ccmd = CCMD_ICC | CCMD_CIRG_DOMAIN | ((domain_id as u64) << 16);
-    unsafe {
+    let ccmd = CCMD_ICC | CCMD_CIRG_DOMAIN | domain_id as u64;
+    let result = unsafe {
         write_reg64(unit.reg_base_va, CCMD_REG, ccmd);
-        wait_bit_clear64(unit.reg_base_va, CCMD_REG, CCMD_ICC);
-    }
+        wait_bit_clear64(unit.reg_base_va, CCMD_REG, CCMD_ICC)
+    };
+    if result.is_err() { unit.failed = true; }
+    result
 }
 
 fn unit_has_platform_route(unit: &VtdUnit, identity: DeviceMmuPlatformDeviceIdentity) -> bool {
@@ -462,26 +537,31 @@ fn unit_has_platform_route(unit: &VtdUnit, identity: DeviceMmuPlatformDeviceIden
 }
 
 #[inline]
-fn invalidate_domain_iotlb(unit: &mut VtdUnit, domain_id: u16) {
+fn invalidate_domain_iotlb(unit: &mut VtdUnit, domain_id: u16) -> Result<(), IommuError> {
+    if unit.failed { return Err(IommuError::HardwareError); }
     if unit.queued_invalidation {
         let descriptor = 0xe2 | ((domain_id as u64) << 16);
-        unsafe {
+        let result = unsafe {
             submit_queued_invalidation(
                 unit.reg_base_va,
                 unit.inv_queue_va,
+                unit.inv_queue_phys + 4096,
                 &mut unit.inv_queue_tail,
                 descriptor,
                 0,
-            );
-        }
-        return;
+            )
+        };
+        if result.is_err() { unit.failed = true; }
+        return result;
     }
 
     let iotlb = IOTLB_IVT | IOTLB_IIRG_DOMAIN | IOTLB_DW | IOTLB_DR | ((domain_id as u64) << 32);
-    unsafe {
+    let result = unsafe {
         write_reg64(unit.reg_base_va, unit.iotlb_reg_off, iotlb);
-        wait_bit_clear64(unit.reg_base_va, unit.iotlb_reg_off, IOTLB_IVT);
-    }
+        wait_bit_clear64(unit.reg_base_va, unit.iotlb_reg_off, IOTLB_IVT)
+    };
+    if result.is_err() { unit.failed = true; }
+    result
 }
 
 fn scope_matches_device(scope: &IntelDeviceScope, identity: DmaPciDeviceIdentity) -> bool {
@@ -692,21 +772,28 @@ unsafe fn wait_bit_set32(base: *mut u8, off: usize, bit: u32) {
 unsafe fn submit_queued_invalidation(
     reg_base: *mut u8,
     queue: *mut u64,
+    completion_phys: u64,
     tail: &mut u16,
     low: u64,
     high: u64,
-) {
-    let index = *tail as usize * 2;
-    unsafe {
-        queue.add(index).write_volatile(low);
-        queue.add(index + 1).write_volatile(high);
+) -> Result<(), IommuError> {
+    let completion = unsafe { queue.add(512) as *mut u32 };
+    unsafe { completion.write_volatile(0); }
+    for (low, high) in [(low, high), ((1u64 << 32) | (1 << 6) | (1 << 5) | 5, completion_phys)] {
+        let index = *tail as usize * 2;
+        unsafe {
+            queue.add(index).write_volatile(low);
+            queue.add(index + 1).write_volatile(high);
+        }
+        *tail = (*tail + 1) & 0xff;
     }
-    *tail = (*tail + 1) & 0xff;
-    let byte_tail = (*tail as u64) * 16;
-    unsafe { write_reg64(reg_base, IQT_REG, byte_tail) };
-    while unsafe { read_reg64(reg_base, IQH_REG) } & 0xfff != byte_tail {
+    unsafe { write_reg64(reg_base, IQT_REG, (*tail as u64) * 16); }
+    for _ in 0..1_000_000 {
+        if unsafe { completion.read_volatile() } == 1 { return Ok(()); }
+        if unsafe { read_reg32(reg_base, FSTS_REG) } & 0x70 != 0 { return Err(IommuError::HardwareError); }
         spin_loop();
     }
+    Err(IommuError::HardwareError)
 }
 
 #[inline]
@@ -723,10 +810,12 @@ unsafe fn gcmd_issue(base: *mut u8, cmd_bit: u32) {
 }
 
 #[inline]
-unsafe fn wait_bit_clear64(base: *mut u8, off: usize, bit: u64) {
-    while unsafe { read_reg64(base, off) } & bit != 0 {
+unsafe fn wait_bit_clear64(base: *mut u8, off: usize, bit: u64) -> Result<(), IommuError> {
+    for _ in 0..1_000_000 {
+        if unsafe { read_reg64(base, off) } & bit == 0 { return Ok(()); }
         spin_loop();
     }
+    Err(IommuError::HardwareError)
 }
 
 fn write_table_pair(

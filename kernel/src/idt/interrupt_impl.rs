@@ -1,4 +1,17 @@
+use alloc::sync::{Arc, Weak};
+use core::future::poll_fn;
+use core::task::Waker;
+use kernel_types::device::DeviceObject;
+use kernel_types::error::DriverErrorKind;
+use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, InterruptFault, InterruptFaultReason};
+use kernel_executor::runtime::spawn_detached;
+use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::scheduling::runtime::KernelExecutorPlatform;
+use crate::error::error_with_message;
+use crate::println;
 use crate::platform;
+use crate::executable::program::PROGRAM_MANAGER;
+use kernel_types::device::ModuleHandle;
 use crate::platform::{
     ActivePlatform, InterruptPlatform, MAX_CPUS, bind_msi, current_cpu_id, current_is_in_interrupt,
     current_percpu, current_platform_cpu_id, disable_interrupts, dynamic_vector_range,
@@ -83,6 +96,84 @@ pub extern "C" fn irq_handle_create(drop_hook: DropHook) -> IrqHandle {
             inner,
         )
         .unwrap_or_else(null_handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn irq_handle_set_device(handle: &IrqHandle, device: &Arc<DeviceObject>) -> Result<(), DriverErrorKind> {
+    let _dispatch = unsafe { device.acquire_dispatch()? };
+    let mut entry = irq_manager().id_map.load(Ordering::Acquire);
+    while let Some(current) = unsafe { entry.as_ref() } {
+        if current.id.load(Ordering::Acquire) == 0 || current.access.load(Ordering::Acquire) & SLOT_CLOSED != 0 {
+            entry = current.next.map_or(null_mut(), |entry| from_ref(entry).cast_mut());
+            continue;
+        }
+        if let Some(registration) = current.try_read() {
+            if registration.id == handle.id && registration.generation == handle.generation {
+                let owner = registration.device.call_once(|| Arc::downgrade(device));
+                if owner.as_ptr() != Arc::as_ptr(device) { return Err(DriverErrorKind::InvalidParameter); }
+                if registration.inner.fault.load(Ordering::Acquire) != 0 { wake_fault_worker(); }
+                return Ok(());
+            }
+        }
+        entry = current.next.map_or(null_mut(), |entry| from_ref(entry).cast_mut());
+    }
+    Err(DriverErrorKind::NoSuchDevice)
+}
+
+static FAULT_WAKER: Once<Waker> = Once::new();
+static FAULT_PENDING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn wake_fault_worker() {
+    FAULT_PENDING.store(true, Ordering::Release);
+    if let Some(waker) = FAULT_WAKER.get() { waker.wake_by_ref(); }
+}
+
+fn submit_interrupt_fault(device: &Arc<DeviceObject>, handle: IrqHandle, packed: usize) {
+    let reason = match packed & 0xff {
+        1 => InterruptFaultReason::WaiterExhausted,
+        2 => InterruptFaultReason::InvalidWaiterState,
+        3 => InterruptFaultReason::MissingWaker,
+        4 => InterruptFaultReason::SignalOverflow,
+        _ => InterruptFaultReason::InvalidWaiterSlot,
+    };
+    let fault = InterruptFault { handle, reason, slot: (packed >> 8).checked_sub(1) };
+    let error = error_with_message(DriverErrorKind::DeviceError,
+        format_args!("interrupt wait failed: {:?}, handle {:?}, slot {:?}", reason, handle, fault.slot));
+    let _ = PNP_MANAGER.submit_device_error(device, error,
+        DeviceErrorSource::Interrupt(fault), DeviceErrorHandling::Recover);
+}
+
+pub(crate) fn start_fault_worker() {
+    spawn_detached::<KernelExecutorPlatform, _>(async {
+        loop {
+            poll_fn(|cx| {
+                FAULT_WAKER.call_once(|| cx.waker().clone());
+                if FAULT_PENDING.swap(false, Ordering::AcqRel) { Poll::Ready(()) } else { Poll::Pending }
+            }).await;
+            let mut entry = irq_manager().id_map.load(Ordering::Acquire);
+            while let Some(current) = unsafe { entry.as_ref() } {
+                if current.id.load(Ordering::Acquire) == 0 || current.access.load(Ordering::Acquire) & SLOT_CLOSED != 0 {
+                    entry = current.next.map_or(null_mut(), |entry| from_ref(entry).cast_mut());
+                    continue;
+                }
+                let incident = if let Some(registration) = current.try_read() {
+                    let fault = registration.inner.fault.load(Ordering::Acquire);
+                    if fault == 0 || registration.fault_reported.load(Ordering::Acquire) { None }
+                    else if let Some(device) = registration.device.get().and_then(Weak::upgrade) {
+                        registration.fault_reported.store(true, Ordering::Release);
+                        Some((device, IrqHandle { id: registration.id, generation: registration.generation }, fault))
+                    } else {
+                        println!("[IRQ] Unowned interrupt wait failure: handle {}, fault {}", registration.id, fault);
+                        None
+                    }
+                } else { None };
+                if let Some((device, handle, fault)) = incident {
+                    submit_interrupt_fault(&device, handle, fault);
+                }
+                entry = current.next.map_or(null_mut(), |entry| from_ref(entry).cast_mut());
+            }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -186,7 +277,8 @@ fn try_consume_pending(handle: &IrqHandleInner) -> Option<IrqWaitResult> {
 
 fn poll_slot(handle: &IrqHandleInner, slot_index: usize, cx: &Context<'_>) -> Poll<IrqWaitResult> {
     let Some(slot) = handle.waiters.get(slot_index) else {
-        return Poll::Ready(IrqWaitResult::closed());
+        handle.record_fault(InterruptFaultReason::InvalidWaiterSlot, Some(slot_index));
+        return Poll::Ready(IrqWaitResult::failed());
     };
 
     if let Some(result) = slot.take_signaled() {
@@ -200,30 +292,34 @@ fn poll_slot(handle: &IrqHandleInner, slot_index: usize, cx: &Context<'_>) -> Po
                 return Poll::Ready(IrqWaitResult::closed());
             }
 
-            if handle.pending_signals.load(Ordering::Acquire) == 0 {
-                return Poll::Pending;
-            }
-
             if !slot.try_withdraw_waiting() {
+                cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
         }
 
-        WAITER_CLAIMED => return Poll::Pending,
+        WAITER_CLAIMED => { cx.waker().wake_by_ref(); return Poll::Pending; },
 
         WAITER_SIGNALED => {
             if let Some(result) = slot.take_signaled() {
                 return Poll::Ready(result);
             }
 
+            cx.waker().wake_by_ref();
             return Poll::Pending;
         }
 
-        WAITER_FREE => return Poll::Ready(IrqWaitResult::rescue()),
+        WAITER_FREE => {
+            handle.record_fault(InterruptFaultReason::InvalidWaiterState, Some(slot_index));
+            return Poll::Ready(IrqWaitResult::failed());
+        },
 
         WAITER_PREPARING => {}
 
-        _ => return Poll::Ready(IrqWaitResult::rescue()),
+        _ => {
+            handle.record_fault(InterruptFaultReason::InvalidWaiterState, Some(slot_index));
+            return Poll::Ready(IrqWaitResult::failed());
+        },
     }
 
     unsafe {
@@ -260,6 +356,8 @@ fn poll_slot(handle: &IrqHandleInner, slot_index: usize, cx: &Context<'_>) -> Po
 pub(crate) fn create_irq_handle_inner(drop_hook: DropHook) -> Box<IrqHandleInner> {
     assert!(!current_is_in_interrupt());
     Box::new(IrqHandleInner {
+        fault: AtomicUsize::new(0),
+        fault_notify: wake_fault_worker,
         drop_hook: Mutex::new(Some(drop_hook)),
         closed: AtomicBool::new(false),
         user_ctx: AtomicUsize::new(0),
@@ -291,6 +389,9 @@ impl Future for IrqWaitFuture {
         let this = self.get_mut();
 
         let Some(poll) = irq_manager().with_handle(this.handle, |handle| {
+            if handle.fault.load(Ordering::Acquire) != 0 {
+                return Poll::Ready(IrqWaitResult::failed());
+            }
             if handle.is_closed() {
                 return Poll::Ready(IrqWaitResult::closed());
             }
@@ -302,7 +403,8 @@ impl Future for IrqWaitFuture {
                         return Poll::Ready(result);
                     }
                     let Some(slot) = alloc_waiter_slot(handle) else {
-                        return Poll::Ready(IrqWaitResult::rescue());
+                        handle.record_fault(InterruptFaultReason::WaiterExhausted, None);
+                        return Poll::Ready(IrqWaitResult::failed());
                     };
                     this.slot = Some(slot);
                     slot
@@ -346,6 +448,9 @@ struct IrqReg {
     ctx: usize,
     owner_cpu: usize,
     inner: Box<IrqHandleInner>,
+    modules: Vec<ModuleHandle>,
+    device: Once<Weak<DeviceObject>>,
+    fault_reported: AtomicBool,
     #[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
     before_dispatch: Option<unsafe extern "C" fn(*mut State)>,
 }
@@ -636,6 +741,14 @@ impl IrqManager {
             }
             _ => return None,
         };
+        let descriptor = handler.descriptor();
+        let hook = inner.drop_hook.lock().as_ref().map(|hook| hook.func as usize).unwrap_or(0);
+        let addresses = [descriptor.hard.map(|callback| callback as usize).unwrap_or(0),
+            descriptor.top.map(|callback| callback as usize).unwrap_or(0),
+            descriptor.soft.map(|callback| callback as usize).unwrap_or(0), hook];
+        let modules = if let Some(program) = PROGRAM_MANAGER.get(0) {
+            program.read().retain_code(&addresses).ok()?
+        } else { Vec::new() };
         let mut entries = self.entries.lock();
         let slot = if vector == NO_VECTOR {
             None
@@ -728,6 +841,9 @@ impl IrqManager {
                 ctx,
                 owner_cpu,
                 inner,
+                modules,
+                device: Once::new(),
+                fault_reported: AtomicBool::new(false),
                 #[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
                 before_dispatch: _entry_options.before_dispatch,
             });
@@ -842,6 +958,10 @@ impl IrqManager {
             }
         }
         registration.inner.close();
+        let fault = registration.inner.fault.load(Ordering::Acquire);
+        let fault_owner = if fault != 0 && !registration.fault_reported.swap(true, Ordering::AcqRel) {
+            registration.device.get().and_then(Weak::upgrade)
+        } else { None };
         let hook = registration.inner.drop_hook.lock().take();
         if let Some(hook) = hook {
             hook.invoke();
@@ -857,7 +977,9 @@ impl IrqManager {
         drop(registration);
         let _entries = self.entries.lock();
         entry.id.store(0, Ordering::Release);
+        drop(_entries);
         drop(lifecycle);
+        if let Some(device) = fault_owner { submit_interrupt_fault(&device, handle, fault); }
     }
 }
 
@@ -1163,10 +1285,11 @@ pub(crate) unsafe extern "C" fn queue_softirq(entry: *mut IdMapEntry) {
     let registration = IrqReadGuard { entry: current };
     assert_eq!(registration.owner_cpu, current_cpu_id());
     let pending = unsafe { &mut *current.soft_pending.get() };
-    pending.count = pending
-        .count
-        .checked_add(1)
-        .expect("soft IRQ count overflow");
+    let Some(count) = pending.count.checked_add(1) else {
+        registration.inner.record_fault(InterruptFaultReason::SignalOverflow, None);
+        return;
+    };
+    pending.count = count;
     if pending.state == SoftState::Idle {
         pending.state = SoftState::Queued;
         unsafe { current_percpu().soft_irq_queue.push_back(entry) };

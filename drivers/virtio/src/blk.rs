@@ -22,6 +22,7 @@ pub const VIRTIO_STATUS_DRIVER: u8 = 2;
 pub const VIRTIO_STATUS_FEATURES_OK: u8 = 8;
 pub const VIRTIO_STATUS_DRIVER_OK: u8 = 4;
 pub const VIRTIO_STATUS_FAILED: u8 = 128;
+pub const VIRTIO_STATUS_DEVICE_NEEDS_RESET: u8 = 64;
 
 pub const VIRTIO_BLK_T_IN: u32 = 0;
 pub const VIRTIO_BLK_T_OUT: u32 = 1;

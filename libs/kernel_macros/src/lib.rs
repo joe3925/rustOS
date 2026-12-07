@@ -721,7 +721,7 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let input2 = proc_macro2::TokenStream::from(input);
     if let Ok(mut func) = parse2::<ItemFn>(input2.clone()) {
-        if let Err(e) = validate_function(&func.sig) {
+        if let Err(e) = validate_function(&func.sig, true) {
             return e.to_compile_error().into();
         }
 
@@ -729,7 +729,7 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
     }
 
     if let Ok(mut func) = parse2::<ImplItemFn>(input2) {
-        if let Err(e) = validate_function(&func.sig) {
+        if let Err(e) = validate_function(&func.sig, true) {
             return e.to_compile_error().into();
         }
 
@@ -744,6 +744,18 @@ pub fn request_handler(args: TokenStream, input: TokenStream) -> TokenStream {
     .into()
 }
 
+#[proc_macro_attribute]
+pub fn lifecycle_handler(args: TokenStream, input: TokenStream) -> TokenStream {
+    if !args.is_empty() {
+        return Error::new(Span::call_site(), "#[lifecycle_handler] does not accept arguments").to_compile_error().into();
+    }
+    let mut function = parse_macro_input!(input as ItemFn);
+    if let Err(error) = validate_function(&function.sig, false) {
+        return error.to_compile_error().into();
+    }
+    transform_handler(&function.attrs, &function.vis, &mut function.sig, &function.block).into()
+}
+
 fn type_is_mut_ref(ty: &Type) -> bool {
     match ty {
         Type::Reference(r) => r.mutability.is_some(),
@@ -753,7 +765,7 @@ fn type_is_mut_ref(ty: &Type) -> bool {
     }
 }
 
-fn validate_function(sig: &Signature) -> syn::Result<()> {
+fn validate_function(sig: &Signature, request: bool) -> syn::Result<()> {
     if sig.asyncness.is_none() {
         return Err(Error::new_spanned(
             sig.fn_token,
@@ -775,7 +787,7 @@ fn validate_function(sig: &Signature) -> syn::Result<()> {
         ));
     }
 
-    if !sig.inputs.iter().any(|arg| match arg {
+    if request && !sig.inputs.iter().any(|arg| match arg {
         FnArg::Typed(pat_ty) => type_is_mut_ref(&pat_ty.ty),
         FnArg::Receiver(_) => false,
     }) {

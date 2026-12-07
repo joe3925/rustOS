@@ -5,9 +5,11 @@
 #![feature(likely_unlikely)]
 #![allow(async_fn_in_trait)]
 
+use kernel_api::lifecycle_handler;
+use kernel_api::pnp::{RemovalCause, RemovalError};
 use crate::cache_core::core::VolumeCache;
 use crate::cache_traits::{CacheConfig, CacheError, VolumeCacheBackend};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::{format, vec};
 use core::cmp::min;
 use core::future::Future;
@@ -156,14 +158,16 @@ impl DeviceFlushOwner for VolPdoIo {
 }
 
 struct CacheBackend {
+    owner: Weak<DeviceObject>,
     target: IoTarget,
     /// Total addressable bytes for the volume (computed from partition info).
     volume_bytes: u64,
 }
 
 impl CacheBackend {
-    fn new(target: IoTarget, volume_bytes: u64) -> Self {
+    fn new(owner: &Arc<DeviceObject>, target: IoTarget, volume_bytes: u64) -> Self {
         Self {
+            owner: Arc::downgrade(owner),
             target,
             volume_bytes,
         }
@@ -192,6 +196,8 @@ impl CacheBackend {
 }
 
 impl VolumeCacheBackend for CacheBackend {
+    fn task_owner(&self) -> Option<Arc<DeviceObject>> { self.owner.upgrade() }
+
     type Error = KernelError;
 
     fn volume_len(&self) -> u64 {
@@ -568,6 +574,8 @@ pub extern "C" fn vol_device_add(
 ) -> Result<DriverStep, KernelError> {
     let mut pnp_ops = PnpOps::new();
     pnp_ops.init_complete.set(vol_init_complete);
+    pnp_ops.remove = Some(vol_remove);
+    pnp_ops.force_remove = Some(vol_force_remove);
     pnp_ops.query_device_relations.set(vol_enumerate_devices);
 
     dev_init.set_dev_ext_default::<VolExt>();
@@ -581,8 +589,8 @@ pub async fn vol_init_complete<'req, 'data, 'b>(
     _op: PnpOp,
     _req: &'b mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
-    let devnode = dev.dev_node.get().unwrap().upgrade().unwrap();
-    let proto = match open_public_protocol::<PartitionInfoProtocol>(&devnode) {
+    let devnode = dev.devnode().unwrap();
+    let proto = match open_public_protocol::<PartitionInfoProtocol>(dev, &devnode) {
         Ok(p) => p,
         Err(e) => {
             cold_path();
@@ -590,7 +598,7 @@ pub async fn vol_init_complete<'req, 'data, 'b>(
                 .with_context(|| "opening the public partition-info protocol in volmgr");
         }
     };
-    let pi = match (proto.query)(&proto.provider()) {
+    let pi = match proto.query() {
         Ok(pi) => pi,
         Err(e) => {
             cold_path();
@@ -624,7 +632,7 @@ pub async fn vol_enumerate_devices<'a, 'b>(
         return Ok(DriverStep::Continue);
     }
 
-    let parent_dn = if let Some(dn) = device.dev_node.get().unwrap().upgrade() {
+    let parent_dn = if let Some(dn) = device.devnode() {
         dn
     } else {
         return Err(error(DriverErrorKind::NoSuchDevice))
@@ -653,7 +661,8 @@ pub async fn vol_enumerate_devices<'a, 'b>(
 
     let mut pnp_ops = PnpOps::new();
     pnp_ops.start_device.set(vol_pdo_start);
-    pnp_ops.remove_device.set(vol_pdo_remove_device);
+    pnp_ops.remove = Some(vol_pdo_remove_device);
+    pnp_ops.force_remove = Some(vol_force_remove);
     pnp_ops
         .register_dma_backing
         .set(vol_pdo_register_dma_backing);
@@ -676,7 +685,7 @@ pub async fn vol_enumerate_devices<'a, 'b>(
             .with_context("calculating volume length from GPT partition information")
     })?;
 
-    let backend = Arc::new(CacheBackend::new(tgt, vol_len));
+    let backend = Arc::new(CacheBackend::new(device, tgt, vol_len));
     // TODO: set this based on system memory and maybe volume size
     let cfg = CacheConfig::new(CACHE_CAPACITY_BYTES / BLOCK_SIZE, 50, 25);
     let cache = VolCache::new(backend, cfg)
@@ -688,13 +697,13 @@ pub async fn vol_enumerate_devices<'a, 'b>(
         len_bytes: vol_len,
     });
     create_child_with_init(
-        &parent_dn,
+        device,
         name,
         inst,
         ids,
         Some("Volume".into()),
         init,
-    );
+    )?;
     *enumerated = true;
 
     Ok(DriverStep::Continue)
@@ -787,7 +796,7 @@ async fn vol_pdo_start<'req, 'data, 'b>(
     _op: PnpOp,
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
-    if let Some(dn) = dev.dev_node.get().and_then(|node| node.upgrade()) {
+    if let Some(dn) = dev.devnode() {
         register_protocol::<VolumeProtocol>(dev, &VOLMGR_INFO_VTABLE)
             .map_err(error)
             .with_context(|| "registering the volmgr volume protocol")?;
@@ -798,22 +807,24 @@ async fn vol_pdo_start<'req, 'data, 'b>(
     Ok(DriverStep::Continue)
 }
 
-#[request_handler]
-pub async fn vol_pdo_remove_device<'req, 'data, 'b>(
-    dev: &Arc<DeviceObject>,
-    _op: PnpOp,
-    _req: &'b mut RemoveDevice,
-) -> Result<DriverStep, KernelError> {
+#[lifecycle_handler]
+pub async fn vol_pdo_remove_device(dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {
     let dx = ext::<VolPdoExt>(dev);
-
     dx.cache.close_and_flush().await.map_err(|err| {
-        cache_error(
-            "closing and flushing the volume cache during device removal",
-            err,
-        )
+        RemovalError::Incomplete(cache_error("closing and flushing the volume cache during device removal", err))
     })?;
+    Ok(())
+}
 
-    Ok(DriverStep::Complete)
+#[lifecycle_handler]
+async fn vol_remove(_dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn vol_force_remove(dev: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    if let Ok(extension) = dev.try_devext::<VolPdoExt>() { extension.cache.close(); }
+    Ok(())
 }
 
 #[request_handler]
@@ -829,6 +840,4 @@ extern "C" fn vol_partition_info(device: &Arc<DeviceObject>) -> Result<Partition
     let dx = ext::<VolPdoExt>(device);
     Ok(dx.part.clone())
 }
-const VOLMGR_INFO_VTABLE: VolumeProtocolVTable = VolumeProtocolVTable {
-    partition_info: vol_partition_info,
-};
+const VOLMGR_INFO_VTABLE: VolumeProtocolVTable = VolumeProtocolVTable::new(vol_partition_info);

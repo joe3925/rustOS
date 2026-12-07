@@ -1,6 +1,7 @@
 use alloc::format;
 use alloc::sync::Arc;
 use core::hint::{cold_path, unlikely};
+use core::sync::atomic::Ordering;
 use crate::{check_blk_status, drain_queue_completions, map_request_buffer, wait_completion_hybrid};
 use crate::blk::{
     BLK_MAX_DATA_SEGMENTS_PER_REQUEST, SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_FLUSH,
@@ -67,6 +68,7 @@ impl DeviceControlHandler for VirtioPdoIo {
     }
 }
 
+
 fn get_parent_inner(
     pdo: &Arc<DeviceObject>,
 ) -> Result<(Arc<DeviceObject>, Arc<DevExtInner>), DriverErrorKind> {
@@ -81,8 +83,7 @@ fn get_parent_inner(
         .try_devext::<DevExt>()
         .map_err(|_| DriverErrorKind::NoSuchDevice)?;
     let inner = dx
-        .inner
-        .get()
+        .inner()
         .ok_or(DriverErrorKind::DeviceNotReady)?
         .clone();
 
@@ -357,6 +358,7 @@ where
 
         {
             let mut vq = qs.queue.write();
+            if qs.closed.load(Ordering::Acquire) { return Err(error(DriverErrorKind::DeviceRemoving)); }
 
             while !cursor.done(ops) && completions.len() < VIRTIO_QUEUE_BATCH_LIMIT {
                 if vq.num_free == 0 {
@@ -370,7 +372,7 @@ where
                     break;
                 };
 
-                let completion = match qs.completion_slots.alloc() {
+                let completion = match qs.completion_slots.alloc(qs) {
                     Some(completion) => completion,
                     None => {
                         cold_path();
@@ -446,6 +448,7 @@ where
                 {
                     Ok(head) => {
                         qs.completion_slots.attach(head, &completion);
+                        if qs.polling.load(Ordering::Acquire) { qs.wake_drain(); }
                         submitted_slot.write(SubmittedCompletion {
                             completion,
                             byte_len: chunk_len,
@@ -577,7 +580,7 @@ pub(crate) async fn virtio_pdo_flush_impl(
     pdo: &Arc<DeviceObject>,
     _req: &mut Flush,
 ) -> Result<DriverStep, KernelError> {
-    let (_parent, inner) = get_parent_inner(pdo).map_err(error)?;
+    let (parent, inner) = get_parent_inner(pdo).map_err(error)?;
     if !inner.flush_supported {
         return Err(error(DriverErrorKind::NotImplemented));
     }
@@ -589,10 +592,12 @@ pub(crate) async fn virtio_pdo_flush_impl(
         }
         {
             let mut vq = qs.queue.write();
-            if let Some(completion) = qs.completion_slots.alloc() {
+            if qs.closed.load(Ordering::Acquire) { return Err(error(DriverErrorKind::DeviceRemoving)); }
+            if let Some(completion) = qs.completion_slots.alloc(qs) {
                 match qs.arena.submit_request(&mut vq, VIRTIO_BLK_T_FLUSH, 0, core::iter::empty(), true) {
                     Ok(head) => {
                         qs.completion_slots.attach(head, &completion);
+                        if qs.polling.load(Ordering::Acquire) { qs.wake_drain(); }
                         notify_queue(&vq);
                         break completion;
                     }

@@ -1,9 +1,11 @@
+use kernel_types::async_ffi::AbiFuture;
 use acpi::AcpiTables;
 use alloc::string::String;
 use alloc::sync::Arc;
-use kernel_sys::{KernelAcpiHandler, pnp_create_pdo};
+use alloc::vec::Vec;
+use kernel_sys::{KernelAcpiHandler, pnp_create_pdo, pnp_raise_device_error};
 use kernel_types::ClassEventCallback;
-use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
+use kernel_types::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
 use kernel_types::error::{DriverErrorKind, KernelError};
 use kernel_types::fdt::FdtHeader;
 use kernel_types::io::IoTarget;
@@ -11,11 +13,32 @@ use kernel_types::object_manager::OmError;
 
 pub use kernel_types::pnp::*;
 
+pub fn raise_device_error(
+    device: &Arc<DeviceObject>,
+    error: KernelError,
+    source: DeviceErrorSource,
+    handling: DeviceErrorHandling,
+) -> Result<u64, DriverErrorKind> {
+    unsafe { pnp_raise_device_error(device, error, source, handling) }
+}
+
+pub fn restart_devices(instance_paths: Vec<String>) -> AbiFuture<'static, Result<(), KernelError>> {
+    unsafe { kernel_sys::pnp_restart_devices(instance_paths) }
+}
+
+pub fn request_driver_unload(name: String) -> AbiFuture<'static, Result<DriverUnloadResult, KernelError>> {
+    unsafe { kernel_sys::pnp_request_driver_unload(name) }
+}
+
+pub fn request_removal(node: &Arc<DevNode>) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
+    unsafe { kernel_sys::pnp_request_removal(node) }
+}
+
 pub fn query_stored_device_id(
     device: &Arc<DeviceObject>,
     request: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
-    let node = device.dev_node.get().and_then(|node| node.upgrade())
+    let node = device.devnode()
         .ok_or_else(|| crate::error::error(DriverErrorKind::NoSuchDevice))?;
     request.ids.clear();
     match request.id_type {
@@ -44,23 +67,23 @@ pub mod pnp {
 }
 
 pub fn create_child(
-    parent: &Arc<DevNode>,
+    parent: &Arc<DeviceObject>,
     name: String,
     instance_path: String,
     ids: DeviceIds,
     class: Option<String>,
-) -> (Arc<DevNode>, Arc<DeviceObject>) {
+) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
     unsafe { pnp_create_pdo(parent, name, instance_path, ids, class) }
 }
 
 pub fn create_child_with_init(
-    parent: &Arc<DevNode>,
+    parent: &Arc<DeviceObject>,
     name: String,
     instance_path: String,
     ids: DeviceIds,
     class: Option<String>,
     init: DeviceInit,
-) -> (Arc<DevNode>, Arc<DeviceObject>) {
+) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
     unsafe {
         kernel_sys::pnp_create_child_devnode_and_pdo_with_init(
             parent,
@@ -88,16 +111,17 @@ pub async fn set_preferred_function_driver(
     unsafe { kernel_sys::pnp_set_preferred_function_driver(instance_path, driver_name).await }
 }
 
-pub fn create_control_device_with_init(name: String, init: DeviceInit) -> Arc<DeviceObject> {
-    unsafe { kernel_sys::pnp_create_control_device_with_init(name, init) }
+pub fn create_control_device_with_init(driver: &Arc<DriverObject>, name: String, init: DeviceInit) -> Arc<DeviceObject> {
+    unsafe { kernel_sys::pnp_create_control_device_with_init(driver, name, init) }
 }
 
 pub fn create_control_device_and_link(
+    driver: &Arc<DriverObject>,
     name: String,
     init: DeviceInit,
     link: String,
 ) -> Arc<DeviceObject> {
-    unsafe { kernel_sys::pnp_create_control_device_and_link(name, init, link) }
+    unsafe { kernel_sys::pnp_create_control_device_and_link(driver, name, init, link) }
 }
 
 pub fn create_symlink(

@@ -261,6 +261,7 @@ impl PELoader {
         }
 
         let module = Module {
+            registrations_closed: false,
             title,
             image_path: self.path.clone(),
             parent_pid: program.pid,

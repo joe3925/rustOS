@@ -4,12 +4,12 @@ use alloc::vec::Vec;
 use core::any::type_name;
 use crate::arch::VirtAddr;
 use crate::device::{
-    DevExtError, DeviceInit, DeviceObject, DeviceStack, DriverObject, DriverPackage, DriverRuntime,
-    DriverState, StackLayer,
+    AttachedLayer, DevExtError, DevNode, DeviceInit, DeviceObject, DeviceStack, DriverObject, DriverPackage, DriverRuntime,
+    DriverState, StackRole,
 };
 use crate::fs::Path;
 use crate::memory::Module;
-use crate::pnp::{BootType, DriverRole};
+use crate::pnp::{BootType, DeviceIds, DriverRole};
 use spin::RwLock;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -25,9 +25,11 @@ fn runtime(name: &str) -> Arc<DriverRuntime> {
             toml_path: String::from("C:/drivers/test.toml"),
             start: BootType::Demand,
             role: DriverRole::Function,
+            unload: Default::default(),
             hwids: Vec::new(),
         }),
         Arc::new(RwLock::new(Module {
+            registrations_closed: false,
             title: name.into(),
             image_path: Path::from_string("C:/drivers/test.dll").unwrap(),
             parent_pid: 0,
@@ -81,55 +83,41 @@ fn device_init_can_install_default_extension() {
 fn device_object_links_lower_and_upper_devices_once() {
     let upper = DeviceObject::new(DeviceInit::new());
     let lower = DeviceObject::new(DeviceInit::new());
-
-    DeviceObject::set_lower_upper(&upper, lower.clone());
-
-    assert!(Arc::ptr_eq(
-        upper.lower_device.read().as_ref().unwrap(),
-        &lower
-    ));
-    assert!(Arc::ptr_eq(
-        &lower
-            .upper_device
-            .read()
-            .as_ref()
-            .unwrap()
-            .upgrade()
-            .unwrap(),
-        &upper
-    ));
+    let node = DevNode::new("stack".into(), "stack".into(),
+        DeviceIds { hardware: Vec::new(), compatible: Vec::new() }, None, None);
+    upper.attach_devnode(&node);
+    lower.attach_devnode(&node);
+    {
+        let mut stack = node.stack.write();
+        let stack = stack.as_mut().unwrap();
+        unsafe {
+            stack.attach(AttachedLayer { role: StackRole::Pdo, device: lower.clone(), driver: None }).unwrap();
+            stack.attach(AttachedLayer { role: StackRole::Function, device: upper.clone(), driver: None }).unwrap();
+        }
+    }
+    assert!(Arc::ptr_eq(&upper.lower().unwrap(), &lower));
+    assert!(Arc::ptr_eq(&node.stack.read().as_ref().unwrap().get_top_device_object().unwrap(), &upper));
 }
 
 #[test]
 fn device_stack_prefers_upper_then_function_then_lower() {
     let runtime = runtime("stack");
-    let mk_layer = |name: &str| StackLayer {
-        driver: DriverObject::allocate(runtime.clone(), name.into()),
-        devobj: Some(DeviceObject::new(DeviceInit::new())),
+    let mk_layer = |name: &str, role| AttachedLayer {
+        role,
+        driver: Some(DriverObject::allocate(runtime.clone(), name.into())),
+        device: DeviceObject::new(DeviceInit::new()),
     };
-
     let mut stack = DeviceStack::new();
     assert!(stack.get_top_device_object().is_none());
-
-    let lower = mk_layer("lower");
-    let function = mk_layer("function");
-    let upper = mk_layer("upper");
-
-    stack.lower.push(lower.clone());
-    assert!(Arc::ptr_eq(
-        &stack.get_top_device_object().unwrap(),
-        lower.devobj.as_ref().unwrap()
-    ));
-
-    stack.function = Some(function.clone());
-    assert!(Arc::ptr_eq(
-        &stack.get_top_device_object().unwrap(),
-        function.devobj.as_ref().unwrap()
-    ));
-
-    stack.upper.push(upper.clone());
-    assert!(Arc::ptr_eq(
-        &stack.get_top_device_object().unwrap(),
-        upper.devobj.as_ref().unwrap()
-    ));
+    let pdo = mk_layer("pdo", StackRole::Pdo);
+    let lower = mk_layer("lower", StackRole::LowerFilter);
+    let function = mk_layer("function", StackRole::Function);
+    let upper = mk_layer("upper", StackRole::UpperFilter);
+    unsafe { stack.attach(pdo).unwrap(); }
+    unsafe { stack.attach(lower.clone()).unwrap(); }
+    assert!(Arc::ptr_eq(&stack.get_top_device_object().unwrap(), &lower.device));
+    unsafe { stack.attach(function.clone()).unwrap(); }
+    assert!(Arc::ptr_eq(&stack.get_top_device_object().unwrap(), &function.device));
+    unsafe { stack.attach(upper.clone()).unwrap(); }
+    assert!(Arc::ptr_eq(&stack.get_top_device_object().unwrap(), &upper.device));
 }

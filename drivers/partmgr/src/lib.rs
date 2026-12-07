@@ -3,6 +3,8 @@
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
 #![feature(likely_unlikely)]
+use kernel_api::lifecycle_handler;
+use kernel_api::pnp::{RemovalCause, RemovalError};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -70,6 +72,8 @@ pub extern "C" fn partmgr_device_add(
     init.set_dev_ext_default::<PartMgrExt>();
 
     let mut pnp = PnpOps::new();
+    pnp.remove = Some(part_remove);
+    pnp.force_remove = Some(part_force_remove);
     pnp.init_complete.set(partmgr_init_complete);
     pnp.query_device_relations.set(partmgr_pnp_query_devrels);
     init.pnp_ops = Some(pnp);
@@ -243,9 +247,7 @@ async fn partmgr_pdo_start<'req, 'data, 'b>(
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let dn = dev
-        .dev_node
-        .get()
-        .and_then(|node| node.upgrade())
+        .devnode()
         .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
     register_protocol::<PartitionInfoProtocol>(dev, &PARTITION_INFO_VTABLE)
         .map_err(error)
@@ -276,8 +278,8 @@ pub async fn partmgr_init_complete<'req, 'data, 'b>(
 ) -> Result<DriverStep, KernelError> {
     let dx = ext::<PartMgrExt>(&dev);
 
-    let devnode = dev.dev_node.get().unwrap().upgrade().unwrap();
-    let proto = match open_public_protocol::<DiskInfoProtocol>(&devnode) {
+    let devnode = dev.devnode().unwrap();
+    let proto = match open_public_protocol::<DiskInfoProtocol>(dev, &devnode) {
         Ok(p) => p,
         Err(kind) => {
             cold_path();
@@ -285,7 +287,7 @@ pub async fn partmgr_init_complete<'req, 'data, 'b>(
         }
     };
 
-    let di = match (proto.query)(&proto.provider()) {
+    let di = match proto.query() {
         Ok(di) => di,
         Err(e) => {
             cold_path();
@@ -322,7 +324,7 @@ async fn read_from_lower_async(
                 .map_err(|_| error(DriverErrorKind::InsufficientResources))?,
         ),
     );
-    let result = send_next_lower(dev.clone(), &mut child_req)
+    let result = send_next_lower(Arc::clone(dev), &mut child_req)
         .await
         .with_context(|| "reading partition metadata from the lower disk");
 
@@ -373,7 +375,7 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
         .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
     let hdr = header.raw;
 
-    let parent_dn = match device.dev_node.get().unwrap().upgrade() {
+    let parent_dn = match device.devnode() {
         Some(dn) => dn,
         None => {
             return Err(error(DriverErrorKind::DeviceNotReady));
@@ -402,6 +404,8 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
             .register::<DeviceFlushDirtyOp, PartitionPdoIo>();
 
         let mut pnp_vt = PnpOps::new();
+        pnp_vt.remove = Some(part_remove);
+        pnp_vt.force_remove = Some(part_force_remove);
         pnp_vt.start_device.set(partmgr_pdo_start);
         pnp_vt
             .register_dma_backing
@@ -431,13 +435,13 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
         };
 
         create_child_with_init(
-            &parent_dn,
+            device,
             name,
             inst,
             ids,
             Some("DiskPartition".into()),
             child_init,
-        );
+        )?;
     }
     *enumerated = true;
     Ok(DriverStep::Continue)
@@ -449,6 +453,14 @@ extern "C" fn part_partition_info(
     let dx = ext::<PartDevExt>(device);
     Ok(dx.part.clone())
 }
-const PARTITION_INFO_VTABLE: PartitionInfoProtocolVTable = PartitionInfoProtocolVTable {
-    query: part_partition_info,
-};
+const PARTITION_INFO_VTABLE: PartitionInfoProtocolVTable = PartitionInfoProtocolVTable::new(part_partition_info);
+
+#[lifecycle_handler]
+async fn part_remove(_dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn part_force_remove(_dev: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    Ok(())
+}

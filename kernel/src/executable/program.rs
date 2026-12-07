@@ -7,6 +7,7 @@ use core::fmt;
 use core::fmt::{Debug, Formatter};
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::executable::pe_loadable::PELoader;
+use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
 use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
 use crate::memory::paging::layout::align_up_to_base_page;
 use crate::memory::user_pins::UserMemoryPins;
@@ -634,11 +635,24 @@ impl Program {
 
     fn rollback_module_load(&mut self, modules: &[ModuleHandle]) {
         for module in modules.iter().rev() {
-            let _ = self.unload_module(module);
+            let _ = self.release_module(module);
         }
     }
 
     pub fn unload_module(&mut self, target: &ModuleHandle) -> Result<(), LoadError> {
+        if self.address_space_root == kernel_address_space_root() {
+            return Err(LoadError::UnloadPinned);
+        }
+        self.release_module(target)
+    }
+
+    pub(crate) fn unload_driver(&mut self, permit: DriverUnloadPermit) -> Result<(), LoadError> {
+        let module = permit.into_module();
+        if Arc::strong_count(&module) != 3 { return Err(LoadError::UnloadBusy); }
+        self.release_module(&module)
+    }
+
+    fn release_module(&mut self, target: &ModuleHandle) -> Result<(), LoadError> {
         let index = self
             .modules
             .read()
@@ -650,13 +664,13 @@ impl Program {
             (module.image_base, module.image_size)
         };
         let _guard = self.user_memory.lock();
-        self.modules.write().remove(index);
-        unsafe { self.tracker.dealloc(base.as_u64(), size) };
         unsafe {
             _guard
                 .unmap_range(base.into(), size)
                 .map_err(LoadError::from)?;
         }
+        unsafe { self.tracker.dealloc(base.as_u64(), size) };
+        self.modules.write().remove(index);
         Ok(())
     }
 
@@ -686,6 +700,7 @@ impl Program {
             let have = strip_ext(&m.title);
 
             if have.eq_ignore_ascii_case(want) {
+                if m.registrations_closed { return Err(LoadError::UnloadBusy); }
                 if let Some((_, rva)) = m.exports.iter().find(|(name, _)| name == symbol_name) {
                     return Ok((m.image_base + *rva as u64).into());
                 }
@@ -702,6 +717,21 @@ impl Program {
             .read()
             .iter()
             .any(|m| strip_ext(&m.read().title).eq_ignore_ascii_case(want))
+    }
+
+    pub(crate) fn retain_code(&self, addresses: &[usize]) -> Result<Vec<ModuleHandle>, LoadError> {
+        let modules = self.modules.read();
+        let mut retained = Vec::new();
+        for address in addresses.iter().copied().filter(|address| *address != 0) {
+            let module = modules.iter().find(|module| {
+                let image = module.read();
+                address >= image.image_base.as_u64() as usize
+                    && address - (image.image_base.as_u64() as usize) < image.image_size as usize
+            }).ok_or(LoadError::NoFile)?;
+            if module.read().registrations_closed { return Err(LoadError::UnloadPinned); }
+            if !retained.iter().any(|other| Arc::ptr_eq(other, module)) { retained.push(module.clone()); }
+        }
+        Ok(retained)
     }
 
     pub fn module_containing(&self, address: VirtAddr) -> Option<ModuleHandle> {

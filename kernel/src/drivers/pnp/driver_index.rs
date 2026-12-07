@@ -7,7 +7,7 @@ use crate::registry::reg::{get_value, get_values, list_keys};
 use kernel_types::device::DriverPackage;
 use kernel_types::error::KernelError;
 use kernel_types::fs::Path;
-use kernel_types::pnp::{BootType, DriverRole};
+use kernel_types::pnp::{BootType, DriverRole, DriverUnloadPolicy};
 use kernel_types::status::Data;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,6 +180,10 @@ pub async fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
         Data::U32(2) => DriverRole::Filter,
         _ => return None,
     };
+    let unload = match get_value(&key, "UnloadPolicy").await {
+        Some(Data::U32(1)) => DriverUnloadPolicy::Explicit,
+        _ => DriverUnloadPolicy::Pinned,
+    };
     let mut hwids = Vec::new();
     for (_, value) in get_values(&format!("{key}/Hwids")).unwrap_or_default() {
         match value {
@@ -188,7 +192,7 @@ pub async fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
         }
     }
     Some(Arc::new(DriverPackage {
-        name: service.to_string(), image_path, toml_path, start, role, hwids,
+        name: service.to_string(), image_path, toml_path, start, role, unload, hwids,
     }))
 }
 

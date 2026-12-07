@@ -1,3 +1,5 @@
+use kernel_api::lifecycle_handler;
+use kernel_api::pnp::{RemovalCause, RemovalError};
 use crate::block_dev::BlockDev;
 use crate::reader_pool::{ReaderPool, ReaderSlot};
 use crate::volume::{
@@ -17,6 +19,7 @@ use kernel_api::device::{
 };
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_api::kernel_types::io::IoTarget;
 use kernel_api::kernel_types::pnp::{ProbeContext, ProbeOutcome};
 use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
 use kernel_api::kernel_types::storage::PartitionGeometry;
@@ -36,7 +39,7 @@ pub fn ext_mut<'a, T: 'static>(dev: &'a Arc<DeviceObject>) -> &'a T {
 }
 
 fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u64), KernelError> {
-    let info = (protocol.partition_info)(protocol.provider())
+    let info = protocol.partition_info()
         .with_context(|| "querying FAT32 volume partition information")?;
     let entry = info.gpt_entry.ok_or_else(|| {
         error(DriverErrorKind::InvalidParameter)
@@ -61,13 +64,12 @@ fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u6
     Ok((sector_size, sectors))
 }
 
-extern "C" fn fat32_probe(
+extern "C" fn fat32_probe<'a>(
     _driver: &Arc<DriverObject>,
-    context: &ProbeContext,
-) -> AbiFuture<'static, ProbeOutcome> {
-    let context = context.clone();
+    context: &'a ProbeContext,
+) -> AbiFuture<'a, ProbeOutcome> {
     async move {
-        let protocol = match open_public_protocol::<VolumeProtocol>(&context.devnode) {
+        let protocol = match open_public_protocol::<VolumeProtocol>(&context.owner, &context.devnode) {
             Ok(protocol) => protocol,
             Err(kind) => {
                 return ProbeOutcome::Error(
@@ -112,7 +114,7 @@ extern "C" fn fat32_probe(
             return ProbeOutcome::NoMatch;
         }
         let block = match BlockDev::new(
-            context.lower_target,
+            context.lower_target.clone(),
             sector_size,
             sectors,
             METADATA_OWNER_ID,
@@ -145,7 +147,8 @@ pub extern "C" fn fat32_device_add(
 ) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
     pnp.start_device.set(fat32_start);
-    pnp.remove_device.set(fat32_remove);
+    pnp.remove = Some(fat32_remove);
+    pnp.force_remove = Some(fat32_force_remove);
     init.pnp_ops = Some(pnp);
     init.ops.fs.register::<Fat32Fs>();
     init.set_dev_ext_default::<VolCtrlDevExt>();
@@ -166,10 +169,11 @@ async fn fat32_start(
         }
     };
     let (sector_size, sectors) = volume_geometry(&protocol)?;
-    let Some(volume_target) = device.lower_device.read().clone() else {
+    let Some(volume_target) = device.lower() else {
         return Err(error(DriverErrorKind::NoSuchDevice))
             .with_context(|| "starting FAT32 without a lower volume target");
     };
+    let volume_target = IoTarget::from(volume_target);
 
     let block = BlockDev::new(
         volume_target.clone(),
@@ -228,18 +232,23 @@ async fn fat32_start(
     Ok(DriverStep::Complete)
 }
 
-#[request_handler]
-async fn fat32_remove(
-    device: &Arc<DeviceObject>,
-    _op: PnpOp,
-    _request: &mut RemoveDevice,
-) -> Result<DriverStep, KernelError> {
+#[lifecycle_handler]
+async fn fat32_remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
     if device.is_started() {
         let vdx = ext_mut::<VolCtrlDevExt>(device);
+        if !vdx.handles.lock().is_empty() {
+            return Err(RemovalError::Refused(error(DriverErrorKind::DeviceNotReady)));
+        }
+        vdx.fs.flush_metadata().await.map_err(|_| RemovalError::Incomplete(error(DriverErrorKind::DeviceError)))?;
         let mut request = Flush { should_block: true };
-        send_down_stack(vdx.volume_target.clone(), &mut request).await?;
+        send_down_stack(vdx.volume_target.clone(), &mut request).await.map_err(RemovalError::Incomplete)?;
     }
-    Ok(DriverStep::Complete)
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn fat32_force_remove(_device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    Ok(())
 }
 
 #[unsafe(no_mangle)]

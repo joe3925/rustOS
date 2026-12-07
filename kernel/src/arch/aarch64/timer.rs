@@ -1,3 +1,4 @@
+use crate::memory::dma::faults;
 use aarch64_cpu::asm::barrier::{SY, isb};
 use core::arch::asm;
 use core::hint::spin_loop;
@@ -69,6 +70,7 @@ pub(crate) extern "C" fn timer_interrupt(
     }
 
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
+    faults::tick();
     current_percpu()
         .timer_reschedule_pending
         .store(true, Ordering::Relaxed);

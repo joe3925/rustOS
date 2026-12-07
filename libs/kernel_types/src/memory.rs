@@ -464,6 +464,7 @@ pub enum PePdbFormat {
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub struct Module {
+    pub registrations_closed: bool,
     pub title: String,
     pub image_path: Path,
     pub parent_pid: u64,

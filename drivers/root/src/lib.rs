@@ -7,7 +7,8 @@ use alloc::sync::Arc;
 use kernel_api::request_handler;
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
-use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
+use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice,
     get_device_tree_blob, get_rsdp,
@@ -38,6 +39,8 @@ pub extern "C" fn root_device_add(
     dev_init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
+    pnp.remove = Some(remove);
+    pnp.force_remove = Some(force_remove);
     pnp.start_device.set(root_start);
     pnp.query_device_relations.set(root_query_devrels);
     dev_init.pnp_ops = Some(pnp);
@@ -63,7 +66,7 @@ pub async fn root_query_devrels(
         return Ok(DriverStep::Continue);
     }
 
-    let Some(root_dn) = device.dev_node.get().and_then(|dn| dn.upgrade()) else {
+    let Some(root_dn) = device.devnode() else {
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
@@ -79,14 +82,24 @@ pub async fn root_query_devrels(
             compatible: compatible.into_iter().map(ToString::to_string).collect(),
         };
         let _ = create_child_with_init(
-            &root_dn,
+            device,
             name.to_string(),
             instance.to_string(),
             ids,
             None,
-            DeviceInit::with_pnp(Some(PnpOps::new())),
-        );
+            DeviceInit::with_pnp(Some(PnpOps { remove: Some(remove), force_remove: Some(force_remove), ..PnpOps::new() })),
+        )?;
     }
 
     Ok(DriverStep::Complete)
+}
+
+#[lifecycle_handler]
+async fn remove(_device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn force_remove(_device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    Ok(())
 }

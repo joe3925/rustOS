@@ -1,4 +1,5 @@
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::Ordering;
@@ -54,7 +55,7 @@ macro_rules! println {
 }
 
 pub trait RoutedOperation: Sized {
-    fn invoke_at<'a>(
+    unsafe fn invoke_at<'a>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Self,
     ) -> impl Future<Output = Option<Result<DriverStep, KernelError>>> + Send + 'a;
@@ -104,7 +105,7 @@ async fn invoke_io_handler<K: IoRequest>(
 where
     K::Handler: Sync,
 {
-    let handler = K::handler(&dev.ops)?;
+    let handler = K::handler(unsafe { dev.handlers() }.0)?;
     if handler.depth == 0 {
         return Some(K::call(handler.handler, dev, req).await);
     }
@@ -122,7 +123,7 @@ async fn invoke_pnp_handler<K: PnpRequest>(
 where
     K::Handler: Sync,
 {
-    let ops = dev.pnp_ops.as_ref()?;
+    let ops = unsafe { dev.handlers() }.1?;
     let handler = K::handler(ops)?;
     Some(K::call(handler.handler, dev, K::OP, req).await)
 }
@@ -155,7 +156,7 @@ macro_rules! impl_io_request {
 
         impl $($generics)* RoutedOperation for $ty {
             #[inline]
-            fn invoke_at<'a>(
+            unsafe fn invoke_at<'a>(
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Self,
             ) -> impl Future<Output = Option<Result<DriverStep, KernelError>>> + Send + 'a {
@@ -229,7 +230,7 @@ where
     for<'any> O::Params<'any>: Send,
     O::Result: Send,
 {
-    fn invoke_at<'a>(
+    unsafe fn invoke_at<'a>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Self,
     ) -> impl Future<Output = Option<Result<DriverStep, KernelError>>> + Send + 'a {
@@ -264,7 +265,7 @@ macro_rules! impl_pnp_request {
         }
 
         impl $($generics)* RoutedOperation for $ty {
-            fn invoke_at<'a>(
+            unsafe fn invoke_at<'a>(
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Self,
             ) -> impl Future<Output = Option<Result<DriverStep, KernelError>>> + Send + 'a {
@@ -337,7 +338,8 @@ async fn call_one_device<K: RoutedOperation>(
     dev: &Arc<DeviceObject>,
     req: &mut K,
 ) -> Result<DriverStep, KernelError> {
-    match K::invoke_at(dev, req).await {
+    let _dispatch = dev.acquire_dispatch().map_err(routing_error)?;
+    match unsafe { K::invoke_at(dev, req) }.await {
         Some(result) => match result? {
             DriverStep::Complete => Ok(DriverStep::Complete),
             DriverStep::Continue => req.default_result_for_unhandled(),
@@ -347,21 +349,28 @@ async fn call_one_device<K: RoutedOperation>(
 }
 
 async fn call_down_stack<K: RoutedOperation>(
-    mut dev: Arc<DeviceObject>,
+    dev: Arc<DeviceObject>,
     req: &mut K,
 ) -> Result<DriverStep, KernelError> {
-    loop {
-        match K::invoke_at(&dev, req).await {
+    let snapshot = dev.devnode()
+        .and_then(|node| node.stack.read().as_ref().map(|stack| stack.snapshot()));
+    let Some(snapshot) = snapshot else {
+        return call_one_device(&dev, req).await;
+    };
+    let Some(index) = snapshot.iter().position(|layer| Arc::ptr_eq(&layer.device, &dev)) else {
+        return Err(routing_error(DriverErrorKind::NoSuchDevice));
+    };
+    let mut dispatches = Vec::with_capacity(index + 1);
+    for layer in snapshot[..=index].iter().rev() {
+        let dev = &layer.device;
+        dispatches.push(dev.acquire_dispatch().map_err(routing_error)?);
+        match unsafe { K::invoke_at(dev, req) }.await {
             Some(Err(error)) => return Err(error),
             Some(Ok(DriverStep::Complete)) => return Ok(DriverStep::Complete),
             Some(Ok(DriverStep::Continue)) | None => {}
         }
-        let lower = dev.lower_device.read().clone();
-        let Some(next) = lower else {
-            return req.default_result_for_unhandled();
-        };
-        dev = next;
     }
+    req.default_result_for_unhandled()
 }
 
 macro_rules! routing_api {
@@ -370,24 +379,26 @@ macro_rules! routing_api {
             use super::*;
 
             pub async fn send_to_device<K: $bound>(
-                target: IoTarget,
+                target: impl Into<IoTarget> + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
+                let target = unsafe { target.into().resolve() }.map_err(routing_error)?;
                 call_one_device(&target, req).await
             }
 
-            pub fn send_down_stack<K: $bound>(
-                target: IoTarget,
+            pub async fn send_down_stack<K: $bound>(
+                target: impl Into<IoTarget> + Send,
                 req: &mut K,
-            ) -> impl Future<Output = Result<DriverStep, KernelError>> + '_ {
-                call_down_stack(target, req)
+            ) -> Result<DriverStep, KernelError> {
+                let target = unsafe { target.into().resolve() }.map_err(routing_error)?;
+                call_down_stack(target, req).await
             }
 
             pub async fn send_next_lower<K: $bound>(
                 from: Arc<DeviceObject>,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                let Some(target) = from.lower_device.read().clone() else {
+                let Some(target) = from.lower() else {
                     return Err(routing_error(DriverErrorKind::NoSuchDevice));
                 };
                 call_down_stack(target, req).await
@@ -398,8 +409,7 @@ macro_rules! routing_api {
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
                 match dev_node_weak.upgrade().and_then(|node| {
-                    let top = node.stack.read().as_ref().and_then(|stack| stack.get_top_device_object());
-                    top.or_else(|| node.pdo.read().clone())
+                    node.stack.read().as_ref().and_then(|stack| stack.get_top_device_object())
                 }) {
                     Some(target) => call_down_stack(target, req).await,
                     None => Err(routing_error(DriverErrorKind::NoSuchDevice)),

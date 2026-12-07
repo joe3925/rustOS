@@ -1,38 +1,27 @@
-use crate::device::{DeviceObject, Protocol, ProtocolId};
+use alloc::sync::Arc;
+use crate::device::{DeviceObject, Protocol, ProtocolHandle, ProtocolId};
 use crate::error::KernelError;
 use crate::irq::{IrqHandle, IrqHandler, IrqHandlerDescriptor, MsiRequest};
 use crate::pci::{Bar, MsixInfo};
-use alloc::sync::Arc;
 
-#[repr(C)]
-pub struct PciProtocolVTable {
-    pub get_bar: extern "C" fn(&Arc<DeviceObject>, u8) -> Option<Bar>,
-    pub get_config_space_phys: extern "C" fn(&Arc<DeviceObject>) -> Option<(u64, u64)>,
-    pub get_gsi: extern "C" fn(&Arc<DeviceObject>) -> Option<u16>,
-    pub get_interrupt_line: extern "C" fn(&Arc<DeviceObject>) -> Option<u8>,
-    pub get_msix: extern "C" fn(&Arc<DeviceObject>) -> Option<MsixInfo>,
-    pub setup_msix_raw: extern "C" fn(
-        &Arc<DeviceObject>,
-        MsiRequest,
-        &IrqHandlerDescriptor,
-        usize,
-    ) -> Result<IrqHandle, KernelError>,
-}
+checked_protocol!(PciProtocol, PciProtocolVTable, 0x10000000000000000000000000000006, {
+    get_bar(index: u8) -> Option<Bar>,
+    get_config_space_phys() -> Option<(u64, u64)>,
+    get_gsi() -> Option<u16>,
+    get_interrupt_line() -> Option<u8>,
+    get_msix() -> Option<MsixInfo>,
+    setup_msix_raw(request: MsiRequest, handler: &IrqHandlerDescriptor, ctx: usize) -> IrqHandle,
+});
 
-impl PciProtocolVTable {
+impl ProtocolHandle<PciProtocol> {
     pub fn setup_msix(
         &self,
-        dev: &Arc<DeviceObject>,
         request: MsiRequest,
         handler: IrqHandler,
         ctx: usize,
     ) -> Result<IrqHandle, KernelError> {
-        (self.setup_msix_raw)(dev, request, &handler.descriptor(), ctx)
+        let _dispatch = self.acquire()?;
+        let context = Arc::clone(&self.provider);
+        (self.vtable.setup_msix_raw)(&context, request, &handler.descriptor(), ctx)
     }
-}
-
-pub enum PciProtocol {}
-unsafe impl Protocol for PciProtocol {
-    const ID: ProtocolId = ProtocolId(0x10000000000000000000000000000006);
-    type VTable = PciProtocolVTable;
 }

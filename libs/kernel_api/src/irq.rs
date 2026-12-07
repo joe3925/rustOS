@@ -1,4 +1,3 @@
-use crate::println;
 use alloc::vec::Vec;
 use kernel_sys::{
     irq_handle_get_user_ctx, irq_handle_is_closed, irq_handle_set_user_ctx, irq_handle_unregister,
@@ -6,15 +5,19 @@ use kernel_sys::{
     kernel_platform_cpu_ids,
 };
 use kernel_types::async_ffi::AbiFuture;
-use kernel_types::irq::{IRQ_RESCUE_WAKEUP, PlatformCpuId};
+use kernel_types::irq::PlatformCpuId;
+use alloc::sync::Arc;
+use kernel_types::device::DeviceObject;
+use kernel_types::error::DriverErrorKind;
 
 pub use kernel_types::irq::{
-    HardwareInterruptId, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqHandle,
+    HardwareInterruptId, IRQ_WAIT_FAILED, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqHandle,
     IrqHandleRef, IrqHandler, IrqHandlerDescriptor, IrqIsrFn, IrqMeta, IrqSoftFn, IrqTopFn,
     IrqWaitResult, MsiBinding, MsiBindingRequest, MsiMessage, MsiRequest, MsiRequester, MsiTarget,
 };
 
 pub trait IrqHandleExt {
+    fn set_device(&self, device: &Arc<DeviceObject>) -> Result<(), DriverErrorKind>;
     fn unregister(&self);
     fn is_closed(&self) -> bool;
     fn set_user_ctx(&self, v: usize);
@@ -23,6 +26,10 @@ pub trait IrqHandleExt {
 }
 
 impl IrqHandleExt for IrqHandle {
+    fn set_device(&self, device: &Arc<DeviceObject>) -> Result<(), DriverErrorKind> {
+        unsafe { kernel_sys::irq_handle_set_device(self, device) }
+    }
+
     #[inline]
     fn unregister(&self) {
         unsafe { irq_handle_unregister(self) };
@@ -98,17 +105,7 @@ pub fn platform_cpu_ids() -> Vec<PlatformCpuId> {
 
 #[inline]
 pub fn irq_wait_ok(r: IrqWaitResult) -> bool {
-    if r.code == IRQ_RESCUE_WAKEUP {
-        return irq_rescue_wakeup_ok();
-    }
-
     r.code == IRQ_WAIT_OK
-}
-
-#[cold]
-fn irq_rescue_wakeup_ok() -> bool {
-    println!("saved by rescue wakeup");
-    true
 }
 
 #[inline]

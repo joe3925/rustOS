@@ -17,6 +17,7 @@ struct BlockingVtable {
 #[repr(C)]
 pub(crate) struct BlockingMetadata {
     vtable: &'static BlockingVtable,
+    code_owner: Mutex<Option<Arc<dyn Send + Sync>>>,
     state: AtomicU8,
     pub(crate) domain_id: AtomicU64,
     pub(crate) registry_index: AtomicUsize,
@@ -29,6 +30,14 @@ unsafe impl Send for PreparedBlocking {}
 unsafe impl Sync for PreparedBlocking {}
 
 impl PreparedBlocking {
+    pub fn code_addresses(&self) -> [usize; 2] {
+        [self.metadata().vtable.run as usize, self.metadata().vtable.cancel as usize]
+    }
+
+    pub fn retain_code(&self, owner: Arc<dyn Send + Sync>) {
+        *self.metadata().code_owner.lock() = Some(owner);
+    }
+
     #[inline(always)]
     pub fn prepare<F, R>(function: F) -> (BlockingJoin<R>, Self)
     where
@@ -63,8 +72,10 @@ impl PreparedBlocking {
     }
 
     pub(crate) unsafe fn run_claimed(self) {
+        let code_owner = self.metadata().code_owner.lock().clone();
         let run = self.metadata().vtable.run;
         unsafe { run(self.into_raw()) };
+        drop(code_owner);
     }
 
     pub(crate) fn into_raw(self) -> *mut BlockingMetadata {
@@ -78,9 +89,11 @@ impl PreparedBlocking {
 
 impl Drop for PreparedBlocking {
     fn drop(&mut self) {
+        let code_owner = self.metadata().code_owner.lock().clone();
         unsafe {
             (self.metadata().vtable.cancel)(self.0.as_ptr());
         }
+        drop(code_owner);
     }
 }
 
@@ -130,6 +143,7 @@ impl<R> SharedTaskHeader<R> {
             result: UnsafeCell::new(MaybeUninit::uninit()),
             metadata: BlockingMetadata {
                 vtable,
+                code_owner: Mutex::new(None),
                 state: AtomicU8::new(STATE_PENDING),
                 domain_id: AtomicU64::new(0),
                 registry_index: AtomicUsize::new(0),

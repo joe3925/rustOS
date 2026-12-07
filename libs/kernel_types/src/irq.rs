@@ -1,6 +1,8 @@
+use crate::pnp::InterruptFaultReason;
 use crate::dma::DmaDeviceHandle;
 use core::cell::UnsafeCell;
-use core::fmt::{Debug, Formatter, Result};
+use core::fmt::{Debug, Formatter};
+use core::fmt;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
@@ -354,7 +356,7 @@ pub const IRQ_WAIT_OK: u32 = 0;
 pub const IRQ_WAIT_CLOSED: u32 = 1;
 pub const IRQ_WAIT_NULL: u32 = 2;
 pub const IRQ_WAIT_TIMEOUT: u32 = 3;
-pub const IRQ_RESCUE_WAKEUP: u32 = 4;
+pub const IRQ_WAIT_FAILED: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -405,9 +407,9 @@ impl IrqWaitResult {
         }
     }
 
-    pub const fn rescue() -> Self {
+    pub const fn failed() -> Self {
         Self {
-            code: IRQ_RESCUE_WAKEUP,
+            code: IRQ_WAIT_FAILED,
             count: 0,
             meta: IrqMeta::new(),
         }
@@ -484,6 +486,7 @@ pub const WAITER_PREPARING: usize = 1;
 pub const WAITER_WAITING: usize = 2;
 pub const WAITER_CLAIMED: usize = 3;
 pub const WAITER_SIGNALED: usize = 4;
+pub const WAITER_ABANDONED: usize = 5;
 
 pub const WAITER_STATE_MASK: usize = 0b111;
 pub const WAITER_TICKET_SHIFT: usize = 3;
@@ -507,7 +510,6 @@ pub const fn waiter_ticket(word: usize) -> usize {
 #[repr(C)]
 pub struct WaiterSlot {
     word: AtomicUsize,
-    abandoned: AtomicBool,
     result: UnsafeCell<MaybeUninit<IrqWaitResult>>,
     waker: UnsafeCell<Option<Waker>>,
 }
@@ -519,7 +521,6 @@ impl WaiterSlot {
     pub const fn new() -> Self {
         Self {
             word: AtomicUsize::new(waiter_word(WAITER_FREE, 0)),
-            abandoned: AtomicBool::new(false),
             result: UnsafeCell::new(MaybeUninit::uninit()),
             waker: UnsafeCell::new(None),
         }
@@ -579,20 +580,19 @@ impl WaiterSlot {
     }
 
     #[inline]
-    pub fn try_claim_for_signal(&self) -> Option<usize> {
+    pub fn try_claim_for_signal(&self) -> Result<Option<usize>, InterruptFaultReason> {
         let word = self.word.load(Ordering::Acquire);
 
-        if waiter_state(word) != WAITER_WAITING {
-            return None;
-        }
+        if waiter_state(word) > WAITER_ABANDONED { return Err(InterruptFaultReason::InvalidWaiterState); }
+        if waiter_state(word) != WAITER_WAITING { return Ok(None); }
 
         let ticket = waiter_ticket(word);
 
         if ticket == 0 {
-            return None;
+            return Err(InterruptFaultReason::InvalidWaiterState);
         }
 
-        self.word
+        Ok(self.word
             .compare_exchange(
                 word,
                 waiter_word(WAITER_CLAIMED, ticket),
@@ -600,14 +600,14 @@ impl WaiterSlot {
                 Ordering::Acquire,
             )
             .ok()
-            .map(waiter_ticket)
+            .map(waiter_ticket))
     }
 
     #[inline]
     /// # Safety
     /// The caller must have transitioned this exact ticket from WAITING to
     /// CLAIMED and must be the only signaler completing it.
-    pub unsafe fn complete_claimed(&self, ticket: usize, result: IrqWaitResult) -> Option<Waker> {
+    pub unsafe fn complete_claimed(&self, ticket: usize, result: IrqWaitResult) -> Result<Option<Waker>, InterruptFaultReason> {
         unsafe {
             (*self.result.get()).write(result);
         }
@@ -619,19 +619,23 @@ impl WaiterSlot {
             }
         };
 
-        self.word
-            .store(waiter_word(WAITER_SIGNALED, ticket), Ordering::Release);
-
-        if self.abandoned.swap(false, Ordering::AcqRel) {
-            unsafe { self.cleanup_signaled(ticket) };
-            #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-            unsafe {
-                drop(waker);
+        match self.word.compare_exchange(
+            waiter_word(WAITER_CLAIMED, ticket),
+            waiter_word(WAITER_SIGNALED, ticket),
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => waker.map(Some).ok_or(InterruptFaultReason::MissingWaker),
+            Err(word) if word == waiter_word(WAITER_ABANDONED, ticket) => {
+                unsafe {
+                    let _ = (*self.result.get()).assume_init_read();
+                    let _ = (*self.waker.get()).take();
+                }
+                self.word.store(waiter_word(WAITER_FREE, 0), Ordering::Release);
+                Ok(None)
             }
-            return None;
+            Err(_) => Err(InterruptFaultReason::InvalidWaiterState),
         }
-
-        waker
     }
 
     #[inline]
@@ -753,22 +757,19 @@ impl WaiterSlot {
                 }
 
                 WAITER_CLAIMED => {
-                    self.abandoned.store(true, Ordering::Release);
-
-                    let after = self.word.load(Ordering::Acquire);
-
-                    if waiter_state(after) == WAITER_SIGNALED {
-                        unsafe { self.cleanup_signaled(waiter_ticket(after)) };
-                    }
-
+                    if self.word.compare_exchange(
+                        word, waiter_word(WAITER_ABANDONED, waiter_ticket(word)),
+                        Ordering::AcqRel, Ordering::Acquire,
+                    ).is_err() { continue; }
                     return;
                 }
 
                 WAITER_SIGNALED => {
-                    self.abandoned.store(true, Ordering::Release);
                     unsafe { self.cleanup_signaled(waiter_ticket(word)) };
                     return;
                 }
+
+                WAITER_ABANDONED => return,
 
                 _ => return,
             }
@@ -778,6 +779,8 @@ impl WaiterSlot {
 
 #[repr(C)]
 pub struct IrqHandleInner {
+    pub fault: AtomicUsize,
+    pub fault_notify: extern "C" fn(),
     pub drop_hook: Mutex<Option<DropHook>>,
     pub closed: AtomicBool,
     pub user_ctx: AtomicUsize,
@@ -808,7 +811,7 @@ impl DropHook {
 }
 
 impl Debug for DropHook {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("DropHook")
             .field("func", &(self.func as usize))
             .field("arg", &self.arg)
@@ -823,6 +826,13 @@ enum SignalPolicy {
 }
 
 impl IrqHandleInner {
+    pub fn record_fault(&self, reason: InterruptFaultReason, slot: Option<usize>) {
+        let value = (slot.map_or(0, |slot| slot + 1) << 8) | reason as usize;
+        if self.fault.compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            (self.fault_notify)();
+        }
+    }
+
     #[inline]
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
@@ -836,13 +846,17 @@ impl IrqHandleInner {
 
         self.pending_signals.store(0, Ordering::Release);
 
-        for slot in &self.waiters {
-            let Some(ticket) = slot.try_claim_for_signal() else {
-                continue;
+        for (index, slot) in self.waiters.iter().enumerate() {
+            let ticket = match slot.try_claim_for_signal() {
+                Ok(Some(ticket)) => ticket,
+                Ok(None) => continue,
+                Err(reason) => { self.record_fault(reason, Some(index)); continue; }
             };
 
-            if let Some(waker) = unsafe { slot.complete_claimed(ticket, IrqWaitResult::closed()) } {
-                waker.wake_by_ref();
+            match unsafe { slot.complete_claimed(ticket, IrqWaitResult::closed()) } {
+                Ok(Some(waker)) => waker.wake_by_ref(),
+                Ok(None) => {},
+                Err(reason) => self.record_fault(reason, Some(index)),
             }
         }
     }
@@ -882,21 +896,19 @@ impl IrqHandleInner {
         self.signal_active.fetch_add(1, Ordering::AcqRel);
         self.signal_phase.fetch_add(1, Ordering::AcqRel);
         let mut signaled = 0;
-        for slot in &self.waiters {
+        for (index, slot) in self.waiters.iter().enumerate() {
             if signaled == limit {
                 break;
             }
-            let Some(ticket) = slot.try_claim_for_signal() else {
-                continue;
+            let ticket = match slot.try_claim_for_signal() {
+                Ok(Some(ticket)) => ticket,
+                Ok(None) => continue,
+                Err(reason) => { self.record_fault(reason, Some(index)); continue; }
             };
-            if let Some(waker) =
-                unsafe { slot.complete_claimed(ticket, IrqWaitResult::ok_n(meta, 1)) }
-            {
-                #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-                unsafe {
-                    waker.wake_by_ref();
-                    drop(waker);
-                }
+            match unsafe { slot.complete_claimed(ticket, IrqWaitResult::ok_n(meta, 1)) } {
+                Ok(Some(waker)) => waker.wake_by_ref(),
+                Ok(None) => {},
+                Err(reason) => self.record_fault(reason, Some(index)),
             }
             signaled += 1;
         }
@@ -909,11 +921,16 @@ impl IrqHandleInner {
                 );
             }
             SignalPolicy::Count(n) if signaled < n => {
-                self.pending_signals
-                    .fetch_add(n - signaled, Ordering::AcqRel);
+                if self.pending_signals.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                    |pending| pending.checked_add(n - signaled)).is_err() {
+                    self.record_fault(InterruptFaultReason::SignalOverflow, None);
+                }
             }
             SignalPolicy::All if signaled == 0 => {
-                self.pending_signals.fetch_add(1, Ordering::AcqRel);
+                if self.pending_signals.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                    |pending| pending.checked_add(1)).is_err() {
+                    self.record_fault(InterruptFaultReason::SignalOverflow, None);
+                }
             }
             _ => {}
         }

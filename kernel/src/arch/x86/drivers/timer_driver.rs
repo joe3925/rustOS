@@ -1,3 +1,4 @@
+use crate::memory::dma::faults;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::platform::current_percpu;
 use crate::scheduling::state::State;
@@ -44,6 +45,7 @@ pub(crate) extern "C" fn timer_interrupt(
         return true;
     }
     TIMER.fetch_add(1, Ordering::Relaxed);
+    faults::tick();
     current_percpu()
         .timer_reschedule_pending
         .store(true, Ordering::Relaxed);

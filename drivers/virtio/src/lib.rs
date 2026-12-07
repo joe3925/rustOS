@@ -3,18 +3,23 @@
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
 #![feature(likely_unlikely)]
+use kernel_api::lifecycle_handler;
+use kernel_api::pnp::{DeviceError, DeviceErrorOutcome, DeviceErrorSource, FaultRequirement, RemovalCause, RemovalError};
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::task::Poll;
 use alloc::{format, vec};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use blk::{
     BlkIoSlots, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FAILED, init_device, reset_device, set_driver_ok,
+    VIRTIO_STATUS_FAILED, VIRTIO_STATUS_DEVICE_NEEDS_RESET, init_device, reset_device, set_driver_ok,
 };
 use completion::{CompletionError, CompletionTable, CompletionToken};
 use core::hint::{cold_path, likely, spin_loop, unlikely};
 use core::panic::PanicInfo;
 use core::ptr::read_volatile;
-use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering, fence};
 use core::time::Duration;
 use dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
 use io::VirtioPdoIo;
@@ -36,7 +41,7 @@ use kernel_api::kernel_types::io::{
     DeviceControlOp, DeviceFlushOp, DeviceReadOp, DeviceWriteOp, DiskInfo, ReadSlot,
 };
 use kernel_api::kernel_types::irq::{
-    IRQ_RESCUE_WAKEUP, IrqFrame, IrqMeta, MsiBindingRequest, MsiTarget,
+    IRQ_WAIT_FAILED, IrqFrame, IrqMeta, MsiBindingRequest, MsiTarget,
 };
 use kernel_api::kernel_types::pci::BarKind;
 use kernel_api::kernel_types::mmio::MmioRegion;
@@ -50,7 +55,7 @@ use kernel_api::pnp::{
     create_child_with_init,
 };
 use kernel_api::request::DeviceControl;
-use kernel_api::runtime::{KernelStopwatch, cycle_counter, spawn_detached, yield_once};
+use kernel_api::runtime::{KernelStopwatch, cycle_counter, spawn_owned, yield_once};
 use kernel_api::util::panic_common;
 use outstanding::{PendingOpPool, SubmittedCompletionPool};
 use pci::{
@@ -98,6 +103,10 @@ fn cleanup_failed_queue_init(
     line_irq_handle: &mut Option<IrqHandle>,
     common_cfg: VirtAddr,
 ) {
+    unsafe { reset_device(common_cfg); }
+    while unsafe { common_read_u8(common_cfg, COMMON_DEVICE_STATUS) } != 0 {
+        spin_loop();
+    }
     for state in queue_states {
         if let Some(handle) = state.irq_handle.get() {
             handle.unregister();
@@ -119,9 +128,6 @@ fn cleanup_failed_queue_init(
     current.destroy();
     for mut queue in remaining {
         queue.destroy();
-    }
-    unsafe {
-        reset_device(common_cfg);
     }
 }
 
@@ -256,7 +262,10 @@ pub(crate) async fn wait_completion_hybrid(
                 (ns as u128 * poll_timer.cycle_counter_frequency_hz() as u128)
                     .div_ceil(1_000_000_000) as u64
             });
-            qs.queue.read().set_interrupts(false);
+            {
+                let queue = qs.queue.read();
+                if !qs.closed.load(Ordering::Acquire) { queue.set_interrupts(false); }
+            }
             loop {
                 drain_queue_completions(qs);
                 if completion.is_ready() {
@@ -271,7 +280,12 @@ pub(crate) async fn wait_completion_hybrid(
                 }
                 spin_loop();
             }
-            qs.queue.read().set_interrupts(true);
+            {
+                let queue = qs.queue.write();
+                if !qs.closed.load(Ordering::Acquire) && !qs.polling.load(Ordering::Acquire) {
+                    queue.set_interrupts(true);
+                }
+            }
             drain_queue_completions(qs);
         }
     }
@@ -336,8 +350,10 @@ pub extern "C" fn virtio_device_add(
 ) -> Result<DriverStep, KernelError> {
     let mut pnp_vt = PnpOps::new();
     pnp_vt.start_device.set(virtio_pnp_start);
+    pnp_vt.device_error = Some(virtio_device_error);
     pnp_vt.init_complete.set(virtio_init_complete);
-    pnp_vt.remove_device.set(virtio_pnp_remove);
+    pnp_vt.remove = Some(virtio_pnp_remove);
+    pnp_vt.force_remove = Some(virtio_force_remove);
     pnp_vt.query_device_relations.set(virtio_pnp_query_devrels);
 
     let init = DeviceInit::with_pnp(Some(pnp_vt));
@@ -385,7 +401,6 @@ fn setup_msix_via_pci(
     let proto = open_protocol_to_next_lower::<PciProtocol>(dev)
         .map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
     let handle = proto.setup_msix(
-        &proto.provider(),
         request,
         IrqHandler::Soft(virtio_signal_interrupt),
         0,
@@ -420,11 +435,11 @@ async fn virtio_init_complete(
         }
     };
 
-    let msix_cap = (proto.get_msix)(&proto.provider());
+    let msix_cap = proto.get_msix()?;
 
     let mut mapped_bars = Vec::new();
     for i in 0..6 {
-        if let Some(bar) = (proto.get_bar)(&proto.provider(), i) {
+        if let Some(bar) = proto.get_bar(i)? {
             if bar.kind == BarKind::Mem32 || bar.kind == BarKind::Mem64 {
                 if bar.size > 0 {
                     if let Ok(va) = map_mmio_region(PhysAddr::new(bar.base), bar.size) {
@@ -444,10 +459,10 @@ async fn virtio_init_complete(
             format_args!("virtio-blk: no memory BARs found"),
         ));
     }
-    let gsi = (proto.get_gsi)(&proto.provider());
-    let int_line = (proto.get_interrupt_line)(&proto.provider());
+    let gsi = proto.get_gsi()?;
+    let int_line = proto.get_interrupt_line()?;
 
-    let (cfg_phys, cfg_len) = match (proto.get_config_space_phys)(&proto.provider()) {
+    let (cfg_phys, cfg_len) = match proto.get_config_space_phys()? {
         Some(v) => v,
         None => {
             println!("virtio-blk: no PCI config space resource");
@@ -562,6 +577,11 @@ async fn virtio_init_complete(
                         break;
                     }
 
+                    if let Err(error) = handle.set_device(dev) {
+                        handle.unregister();
+                        println!("virtio-blk: cannot register MSI-X owner: {error:?}");
+                        break;
+                    }
                     msix_allocations.push(Some((handle, table_index)));
                 }
 
@@ -607,6 +627,9 @@ async fn virtio_init_complete(
                 },
                 caps.isr_cfg.address().as_u64() as usize,
             );
+            let handle = handle.filter(|handle| {
+                if handle.set_device(dev).is_ok() { true } else { handle.unregister(); false }
+            });
             if handle.is_none() {
                 println!("virtio-blk: failed to bind INTx GSI {g}; using polling");
             }
@@ -767,6 +790,9 @@ async fn virtio_init_complete(
         }
 
         queue_states.push(QueueState {
+            closed: AtomicBool::new(false),
+            polling: AtomicBool::new(false),
+            drain_waker: Mutex::new(None),
             queue: RwLock::new(vq),
             arena,
             irq_handle: irq_handle_once,
@@ -797,6 +823,9 @@ async fn virtio_init_complete(
             status
         );
         unsafe { reset_device(caps.common_cfg.address()) };
+        while unsafe { common_read_u8(caps.common_cfg.address(), COMMON_DEVICE_STATUS) } != 0 {
+            yield_once().await;
+        }
         for qs in queue_states.iter() {
             if let Some(h) = qs.irq_handle.get() {
                 h.unregister();
@@ -813,27 +842,23 @@ async fn virtio_init_complete(
     }
 
     let dx = dev.try_devext::<DevExt>().expect("virtio: DevExt missing");
-    dx.inner.call_once(|| {
-        Arc::new(DevExtInner {
-            caps,
-            queues: queue_states,
-            rr_counter: AtomicUsize::new(0),
-            capacity: init_result.capacity,
-            flush_supported: init_result.flush_supported,
-        })
+    dx.initialize(DevExtInner {
+        caps,
+        queues: queue_states,
+        rr_counter: AtomicUsize::new(0),
+        capacity: init_result.capacity,
+        flush_supported: init_result.flush_supported,
     });
-
-    // Spawn one drain task per queue. Each task owns a clone of its IrqHandle;
-    // when pnp_remove unregisters the handle the wait returns IRQ_WAIT_CLOSED
-    // and the task exits cleanly.
-    if let Some(inner) = dx.inner.get().cloned() {
+    if let Some(inner) = dx.inner() {
         for queue_idx in 0..inner.queues.len() {
-            let irq = inner.queues[queue_idx].irq_handle.get().cloned();
-            if let Some(handle) = irq {
-                let inner_clone = inner.clone();
-                spawn_detached(async move {
-                    queue_drain_loop(inner_clone, queue_idx, handle).await;
-                });
+            if let Some(handle) = inner.queues[queue_idx].irq_handle.get().copied() {
+                spawn_owned(dev, move |context| async move {
+                    if let Ok(state) = context.try_devext::<DevExt>() {
+                        if let Some(inner) = state.inner() {
+                            queue_drain_loop(inner, queue_idx, handle).await;
+                        }
+                    }
+                }).map_err(error)?;
             }
         }
     }
@@ -841,35 +866,94 @@ async fn virtio_init_complete(
     Ok(DriverStep::Complete)
 }
 
-#[request_handler]
-async fn virtio_pnp_remove(
+#[lifecycle_handler]
+async fn virtio_device_error(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
-    req: &mut RemoveDevice,
-) -> Result<DriverStep, KernelError> {
+    fault: &DeviceError,
+) -> Result<DeviceErrorOutcome, KernelError> {
+    println!("virtio-blk: device error incident={} generation={} requirement={:?} source={:?} dropped={}: {}",
+        fault.incident, fault.generation, fault.requirement, fault.source, fault.dropped_records, fault.error);
+    if fault.requirement != FaultRequirement::RecoveryAllowed {
+        return Ok(DeviceErrorOutcome::Remove);
+    }
+    let DeviceErrorSource::Interrupt(interrupt) = fault.source else {
+        return Ok(DeviceErrorOutcome::Remove);
+    };
+    let dx = dev.try_devext::<DevExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    let inner = dx.inner().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
+    let Some((index, queue)) = inner.queues.iter().enumerate()
+        .find(|(_, queue)| queue.irq_handle.get() == Some(&interrupt.handle)) else {
+        println!("virtio-blk: interrupt error does not match a queue; removing device");
+        return Ok(DeviceErrorOutcome::Remove);
+    };
+    let status = unsafe { common_read_u8(inner.caps.common_cfg.address(), COMMON_DEVICE_STATUS) };
+    if status & VIRTIO_STATUS_DRIVER_OK == 0
+        || status & (VIRTIO_STATUS_FAILED | VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0 {
+        println!("virtio-blk: cannot recover interrupt delivery with device status {status:#x}");
+        return Ok(DeviceErrorOutcome::Remove);
+    }
+    {
+        let vq = queue.queue.write();
+        if queue.closed.load(Ordering::Acquire) { return Ok(DeviceErrorOutcome::Remove); }
+        queue.polling.store(true, Ordering::Release);
+        vq.set_interrupts(false);
+    }
+    queue.wake_drain();
+    drain_queue_completions(queue);
+    println!("virtio-blk: recovered queue {index} interrupt failure {:?}; using completion polling", interrupt.reason);
+    Ok(DeviceErrorOutcome::Recovered)
+}
+
+#[lifecycle_handler]
+async fn virtio_pnp_remove(dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {
     if let Ok(dx) = dev.try_devext::<DevExt>() {
-        if let Some(inner) = dx.inner.get().cloned() {
+        if let Some(inner) = dx.inner() {
             unsafe { reset_device(inner.caps.common_cfg.address()) };
-
-            for qs in inner.queues.iter() {
-                // Unregistering closes the handle, causing the drain task's
-                // irq_handle.wait() to return IRQ_WAIT_CLOSED so it exits.
-                if let Some(h) = qs.irq_handle.get() {
-                    h.unregister();
-                }
-
-                // Acquire write lock to wait for any in-progress drain to finish
-                // before unmapping the queue's DMA memory.
-                qs.queue.write().destroy();
-
-                // Cancel pending completions so in-flight submitters do not hang.
-                qs.completion_slots.cancel_all();
+            while unsafe { common_read_u8(inner.caps.common_cfg.address(), COMMON_DEVICE_STATUS) } != 0 {
+                yield_once().await;
             }
-
+            for queue in &inner.queues {
+                let _queue = queue.queue.write();
+                queue.closed.store(true, Ordering::Release);
+                queue.wake_drain();
+                if let Some(handle) = queue.irq_handle.get() { handle.unregister(); }
+            }
+            dev.join_tasks().await;
+            for queue in &inner.queues {
+                queue.queue.write().destroy();
+                queue.completion_slots.cancel_all();
+            }
         }
     }
 
-    Ok(DriverStep::Complete)
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn virtio_force_remove(dev: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    let controller = match dev.try_devext::<ChildExt>() {
+        Ok(child) => child.parent_device.upgrade().ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?,
+        Err(_) => dev.clone(),
+    };
+    let dx = controller.try_devext::<DevExt>().map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
+    let Some(inner) = dx.inner() else { return Ok(()); };
+    if !kernel_api::dma::query_device_state(&controller).is_some_and(|state| state.quiesced != 0) {
+        return Err(error(DriverErrorKind::DeviceNotReady));
+    }
+    for queue in &inner.queues {
+        let _queue = queue.queue.write();
+        queue.closed.store(true, Ordering::Release);
+        queue.wake_drain();
+        queue.completion_slots.cancel_all();
+    }
+    if Arc::ptr_eq(dev, &controller) {
+        for queue in &inner.queues {
+            if let Some(handle) = queue.irq_handle.get() { handle.unregister(); }
+        }
+        dev.join_tasks().await;
+        for queue in &inner.queues { queue.queue.write().destroy(); }
+    }
+    Ok(())
 }
 
 #[request_handler]
@@ -880,21 +964,21 @@ async fn virtio_pnp_query_devrels(
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
     if relation == DeviceRelationType::BusRelations {
-        create_child_pdo(&dev);
+        create_child_pdo(dev)?;
         return Ok(DriverStep::Complete);
     }
     Ok(DriverStep::Continue)
 }
 
-fn create_child_pdo(parent: &Arc<DeviceObject>) {
+fn create_child_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
     let dx = match parent.try_devext::<DevExt>() {
         Ok(x) => x,
-        Err(_) => return,
+        Err(_) => return Err(error(DriverErrorKind::DeviceNotReady)),
     };
 
-    let Some(inner) = dx.inner.get() else { return; };
+    let Some(inner) = dx.inner() else { return Err(error(DriverErrorKind::DeviceNotReady)); };
     let capacity = inner.capacity;
-    let Some(total_bytes) = capacity.checked_mul(512) else { return; };
+    let Some(total_bytes) = capacity.checked_mul(512) else { return Err(error(DriverErrorKind::DeviceNotReady)); };
 
     let ids = DeviceIds {
         hardware: vec!["VirtIO\\Disk".into(), "GenDisk".into()],
@@ -903,6 +987,8 @@ fn create_child_pdo(parent: &Arc<DeviceObject>) {
 
     let mut pnp_vt = PnpOps::new();
     pnp_vt.query_id.set(virtio_pdo_query_id);
+    pnp_vt.remove = Some(virtio_pnp_remove);
+    pnp_vt.force_remove = Some(virtio_force_remove);
 
     pnp_vt.start_device.set(virtio_pdo_start);
     pnp_vt
@@ -927,15 +1013,16 @@ fn create_child_pdo(parent: &Arc<DeviceObject>) {
         disk_info,
     });
 
-    let parent_dn = parent.dev_node.get().unwrap().upgrade().unwrap();
+    let parent_dn = parent.devnode().unwrap();
     let (devnode, pdo) = create_child_with_init(
-        &parent_dn,
+        parent,
         "VirtIO_Disk_0".into(),
-        "VirtIO\\Disk_0".into(),
+        format!("{}\\VirtIO\\Disk_0", parent_dn.instance_path),
         ids,
         Some("disk".into()),
         child_init,
-    );
+    )?;
+    Ok(())
 }
 
 /// Tracks concurrent submitters on a queue so only the last one kicks.
@@ -947,6 +1034,7 @@ pub(crate) fn drain_queue_completions(qs: &QueueState) -> usize {
 
     let mut drained = 0usize;
     let mut vq = qs.queue.write();
+    if qs.closed.load(Ordering::Acquire) { return 0; }
     while let Some((head, _len)) = vq.pop_used() {
         if unlikely(head as usize >= qs.completion_slots.len()) {
             cold_path();
@@ -973,7 +1061,7 @@ pub(crate) fn drain_queue_completions(qs: &QueueState) -> usize {
 /// Waits for an IRQ, drains the entire used ring under the write lock,
 /// frees descriptor chains, and delivers completion results via the per-head
 /// completion slots. Exits when the IRQ handle is closed (device removal).
-async fn queue_drain_loop(inner: Arc<DevExtInner>, queue_idx: usize, irq_handle: IrqHandle) {
+async fn queue_drain_loop(inner: &DevExtInner, queue_idx: usize, irq_handle: IrqHandle) {
     let meta = IrqMeta {
         tag: 0,
         data: [0; 3],
@@ -981,19 +1069,49 @@ async fn queue_drain_loop(inner: Arc<DevExtInner>, queue_idx: usize, irq_handle:
     let qs = &inner.queues[queue_idx];
 
     loop {
-        let result = irq_handle.wait(meta).await;
-
-        if unlikely(irq_wait_closed(result)) {
-            cold_path();
-            break;
+        if qs.closed.load(Ordering::Acquire) { break; }
+        if qs.polling.load(Ordering::Acquire) {
+            poll_fn(|cx| {
+                let queue = qs.queue.read();
+                let mut wake = qs.drain_waker.lock();
+                if qs.closed.load(Ordering::Acquire) || queue.num_free != queue.size {
+                    *wake = None;
+                    return Poll::Ready(());
+                }
+                if wake.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
+                    *wake = Some(cx.waker().clone());
+                }
+                Poll::Pending
+            }).await;
+            if qs.closed.load(Ordering::Acquire) { break; }
+            drain_queue_completions(qs);
+            yield_once().await;
+            continue;
         }
-        if unlikely(result.code == IRQ_RESCUE_WAKEUP) {
-            cold_path();
-            panic!("virtio: rescue IRQ wakeup on queue {queue_idx}");
-        }
-
-        drain_queue_completions(qs);
+        let mut wait = pin!(irq_handle.wait(meta));
+        let mut failed = false;
+        let result = poll_fn(|cx| {
+            let mut wake = qs.drain_waker.lock();
+            if qs.closed.load(Ordering::Acquire) || qs.polling.load(Ordering::Acquire) {
+                *wake = None;
+                return Poll::Ready(None);
+            }
+            if wake.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
+                *wake = Some(cx.waker().clone());
+            }
+            if failed { return Poll::Pending; }
+            match wait.as_mut().poll(cx) {
+                Poll::Ready(result) if result.code == IRQ_WAIT_FAILED || irq_wait_closed(result) => {
+                    failed = true;
+                    Poll::Pending
+                }
+                Poll::Ready(result) => { *wake = None; Poll::Ready(Some(result)) }
+                Poll::Pending => Poll::Pending,
+            }
+        }).await;
+        if result.is_some() { drain_queue_completions(qs); }
     }
+    qs.drain_waker.lock().take();
 }
 
 #[request_handler]
@@ -1002,15 +1120,13 @@ pub async fn virtio_pdo_start(
     _op: PnpOp,
     req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
-    if let Some(dn) = _dev.dev_node.get() {
-        if let Some(dn) = dn.upgrade() {
+    if let Some(dn) = _dev.devnode() {
             register_protocol::<DiskInfoProtocol>(_dev, &VIRTIO_DISK_INFO_VTABLE)
                 .map_err(error)
                 .with_context(|| "registering the virtio disk-info protocol")?;
             publish_stack_protocol::<DiskInfoProtocol>(&dn)
                 .map_err(error)
                 .with_context(|| "publishing the virtio disk-info protocol")?;
-        }
     }
     Ok(DriverStep::Complete)
 }
@@ -1030,22 +1146,8 @@ pub async fn virtio_pdo_register_dma_backing<'data>(
     _op: PnpOp,
     req: &mut RegisterDmaBacking<'data>,
 ) -> Result<DriverStep, KernelError> {
-    let cdx = match pdo.try_devext::<ChildExt>() {
-        Ok(cdx) => cdx,
-        Err(_) => {
-            return Err(error(DriverErrorKind::NoSuchDevice))
-                .with_context(|| "registering DMA backing for a virtio PDO without child state");
-        }
-    };
-
-    let parent = match cdx.parent_device.upgrade() {
-        Some(parent) => parent,
-        None => {
-            return Err(error(DriverErrorKind::NoSuchDevice)).with_context(
-                || "registering DMA backing after the virtio controller was removed",
-            );
-        }
-    };
+    let child = pdo.try_devext::<ChildExt>().map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
+    let parent = child.parent_device.upgrade().ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
 
     let backing = req.backing;
 
@@ -1062,6 +1164,4 @@ extern "C" fn virtio_disk_info(device: &Arc<DeviceObject>) -> Result<DiskInfo, K
         .with_context(|| "querying disk geometry from a virtio PDO without child state")?;
     Ok(ext.disk_info)
 }
-const VIRTIO_DISK_INFO_VTABLE: DiskInfoProtocolVTable = DiskInfoProtocolVTable {
-    query: virtio_disk_info,
-};
+const VIRTIO_DISK_INFO_VTABLE: DiskInfoProtocolVTable = DiskInfoProtocolVTable::new(virtio_disk_info);

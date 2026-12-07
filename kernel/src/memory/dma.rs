@@ -1,5 +1,9 @@
+#[path = "dma_faults.rs"]
+pub(crate) mod faults;
+use kernel_types::pnp::IommuFaultRecord;
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::array::from_fn;
 use crate::drivers::pnp::device::DevNodeExt;
 use crate::machine::machine_info;
@@ -10,16 +14,18 @@ use crate::memory::device_mmu::{
 use crate::platform::discover_required_device_mmu;
 use kernel_types::device::DeviceObject;
 use kernel_types::dma::{
-    DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE, DeviceMmuPlatformDeviceIdentity, DmaBufferView,
+    DMA_IOMMU_VENDOR_ARM_SMMU, DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE, DeviceMmuPlatformDeviceIdentity, DmaBufferView,
     DmaDeviceHandle, DmaDeviceState, DmaMapError, DmaMappedBuffer, DmaMappingStrategy,
     DmaPciDeviceIdentity, IoBufferBacking, IoBufferDmaMappingLayout, PhysicalFrameExtent,
 };
 use kernel_types::error::DriverErrorKind;
+use kernel_types::pnp::DeviceFaultClass;
 use spin::{Mutex, Once};
 
 static DMA_MANAGER: Once<DmaManager> = Once::new();
 
 pub fn init_dma_manager() {
+    faults::init();
     let _ = DMA_MANAGER.call_once(DmaManager::new);
 }
 pub fn get_info() -> DeviceMmuBackendInfo {
@@ -50,6 +56,58 @@ pub(crate) fn map_persistent_mmio(
 
 pub fn query_device_state(device: &Arc<DeviceObject>) -> Option<DmaDeviceState> {
     manager().query_device_state(device)
+}
+
+pub(crate) struct DmaQuiesced {
+    device: Arc<DeviceObject>,
+    generation: u64,
+}
+
+impl DmaQuiesced {
+    pub(crate) fn covers(&self, device: &Arc<DeviceObject>) -> bool {
+        Arc::ptr_eq(&self.device, device) && self.generation == device.generation()
+    }
+}
+
+pub(crate) fn quiesce_device(device: &Arc<DeviceObject>) -> Result<Option<DmaQuiesced>, DriverErrorKind> {
+    let Some(manager) = DMA_MANAGER.get() else { return Ok(None); };
+    let pdo = resolve_hardware_pdo(device)?;
+    let entry = manager.state.lock().devices.get(&device_key(&pdo)).cloned();
+    let Some(entry) = entry else { return Ok(None); };
+    let isolated = (|| -> Result<(), DriverErrorKind> {
+        let mut runtime = entry.runtime.lock();
+    if !runtime.quiesced {
+        let domain = if let Some(domain) = &runtime.domain { domain.clone() } else {
+            manager.ensure_domain(&entry, &mut runtime).map_err(|_| DriverErrorKind::DeviceError)?
+        };
+        runtime.unregistering = true;
+        if let Some(attachment) = runtime.attachment {
+            manager.device_mmu.detach_device(&domain, attachment).map_err(|_| DriverErrorKind::DeviceError)?;
+            runtime.attachment = None;
+        } else {
+            manager.device_mmu.destroy_domain(&domain).map_err(|_| DriverErrorKind::DeviceError)?;
+            runtime.domain = None;
+        }
+        runtime.quiesced = true;
+    }
+        Ok(())
+    })();
+    if isolated.is_err() {
+        let entries: Vec<_> = manager.state.lock().devices.values().cloned().collect();
+        for other in entries {
+            if Arc::ptr_eq(&other, &entry) { continue; }
+            let mut runtime = other.runtime.lock();
+            runtime.unregistering = true;
+            if let (Some(domain), Some(attachment)) = (runtime.domain.clone(), runtime.attachment) {
+                if manager.device_mmu.detach_device(&domain, attachment).is_ok() {
+                    runtime.attachment = None;
+                    runtime.quiesced = true;
+                }
+            }
+        }
+        panic!("DMA isolation failed after wider containment; all device resources remain reserved");
+    }
+    Ok(Some(DmaQuiesced { generation: pdo.generation(), device: pdo }))
 }
 
 pub fn unregister_device(device: &Arc<DeviceObject>) -> Result<(), DriverErrorKind> {
@@ -665,7 +723,21 @@ fn rollback_mappings(
     records: &PendingMappingRecords,
 ) {
     for rec in records.as_slice() {
-        let _ = device_mmu.unmap_record(domain, *rec);
+        if device_mmu.unmap_range(domain, rec.iova_base, rec.page_count).is_err() {
+            let registration = {
+                let state = manager().state.lock();
+                state.devices.values().find(|entry| entry.runtime.lock().domain.as_ref().is_some_and(|candidate| Arc::ptr_eq(candidate, domain))).cloned()
+            }.expect("DMA rollback lost domain ownership");
+            quiesce_device(&registration.pdo).expect("DMA rollback lost hardware device ownership");
+            manager().state.lock().retained_mappings.push((domain.clone(), records.clone()));
+            faults::report(domain.translation_unit_index(), None, DeviceFaultClass::TranslationUnit, IommuFaultRecord::Software { domain: domain.domain_id() });
+            return;
+        }
+    }
+    for rec in records.as_slice() {
+        if !rec.is_identity {
+            domain.free_iova(rec.iova_base, rec.page_count as u64 * domain.device_page_size());
+        }
     }
 }
 
@@ -724,11 +796,19 @@ impl DmaManager {
         let key = device_key(pdo);
         let mut state = self.state.lock();
 
+        if let Some(existing) = state.devices.get(&key) {
+            if let DeviceMmuDeviceIdentity::Pci(previous) = existing.identity {
+                if previous.segment == identity.segment && previous.requester_id == identity.requester_id
+                    && previous.config_space_phys == identity.config_space_phys { return Ok(()); }
+            }
+            return Err(DriverErrorKind::InvalidParameter);
+        }
         state.devices.insert(
             key,
             Arc::new(RegisteredDmaDevice {
-                pdo: Arc::downgrade(pdo),
+                pdo: pdo.clone(),
                 identity: DeviceMmuDeviceIdentity::Pci(identity),
+                fault_epoch: faults::next_epoch(),
                 runtime: Mutex::new(RegisteredDmaRuntime::new()),
             }),
         );
@@ -747,11 +827,16 @@ impl DmaManager {
         let key = device_key(pdo);
         let mut state = self.state.lock();
 
+        if let Some(existing) = state.devices.get(&key) {
+            return if existing.identity == DeviceMmuDeviceIdentity::Platform(identity) { Ok(()) }
+                else { Err(DriverErrorKind::InvalidParameter) };
+        }
         state.devices.insert(
             key,
             Arc::new(RegisteredDmaDevice {
-                pdo: Arc::downgrade(pdo),
+                pdo: pdo.clone(),
                 identity: DeviceMmuDeviceIdentity::Platform(identity),
+                fault_epoch: faults::next_epoch(),
                 runtime: Mutex::new(RegisteredDmaRuntime::new()),
             }),
         );
@@ -770,7 +855,7 @@ impl DmaManager {
             return Err(DriverErrorKind::NoSuchDevice);
         };
 
-        if entry.pdo.upgrade().is_some() {
+        if !entry.pdo.is_removed() {
             Ok(DmaDeviceHandle(key as u64))
         } else {
             Err(DriverErrorKind::NoSuchDevice)
@@ -783,7 +868,7 @@ impl DmaManager {
         let state = self.state.lock();
         let entry = state.devices.get(&key)?.clone();
 
-        if entry.pdo.upgrade().is_none() {
+        if entry.pdo.is_removed() {
             return None;
         }
 
@@ -794,7 +879,7 @@ impl DmaManager {
             registered: 1,
             activated: if domain.is_some() { 1 } else { 0 },
             iommu_vendor: self.device_mmu.public_vendor_code(),
-            reserved0: 0,
+            quiesced: runtime.quiesced as u8,
             remapper_index: domain
                 .map(|domain| domain.translation_unit_index())
                 .unwrap_or(u32::MAX),
@@ -810,62 +895,26 @@ impl DmaManager {
     }
 
     fn unregister_device(&self, device: &Arc<DeviceObject>) -> Result<(), DriverErrorKind> {
-        let Ok(pdo) = resolve_hardware_pdo(device) else {
-            return Err(DriverErrorKind::NoSuchDevice);
-        };
-
+        let pdo = resolve_hardware_pdo(device)?;
         let key = device_key(&pdo);
-
-        let removed = {
-            let mut state = self.state.lock();
-
-            let Some(entry) = state.devices.get(&key).cloned() else {
-                return Err(DriverErrorKind::NoSuchDevice);
-            };
-
-            {
-                let mut runtime = entry.runtime.lock();
-
-                if runtime.unregistering || runtime.in_flight_operations != 0 {
-                    return Err(DriverErrorKind::InvalidParameter);
-                }
-
-                if state
-                    .pending_unmaps
-                    .iter()
-                    .filter_map(|slot| slot.as_ref())
-                    .any(|pending| pending.device_key == key)
-                {
-                    return Err(DriverErrorKind::InvalidParameter);
-                }
-
-                runtime.unregistering = true;
-            }
-
-            state.devices.remove(&key)
-        };
-
-        let Some(entry) = removed else {
-            return Err(DriverErrorKind::NoSuchDevice);
-        };
-
-        let (domain, attachment) = {
-            let mut runtime = entry.runtime.lock();
-
-            let attachment = runtime.attachment.take();
-            let domain = runtime.domain.take();
-
-            (domain, attachment)
-        };
-
-        if let Some(domain) = domain {
-            if let Some(attachment) = attachment {
-                self.device_mmu.detach_device(&domain, attachment);
-            }
-
-            self.device_mmu.destroy_domain(&domain);
+        let mut state = self.state.lock();
+        let entry = state.devices.get(&key).cloned().ok_or(DriverErrorKind::NoSuchDevice)?;
+        let mut runtime = entry.runtime.lock();
+        runtime.unregistering = true;
+        if runtime.in_flight_operations != 0 || state.pending_unmaps.iter().flatten().any(|pending| pending.device_key == key) {
+            return Err(DriverErrorKind::DeviceNotReady);
         }
-
+        if let Some(domain) = runtime.domain.clone() {
+            if let Some(attachment) = runtime.attachment {
+                self.device_mmu.detach_device(&domain, attachment).map_err(|_| DriverErrorKind::DeviceError)?;
+                runtime.attachment = None;
+            }
+            self.device_mmu.destroy_domain(&domain).map_err(|_| DriverErrorKind::DeviceError)?;
+            runtime.domain = None;
+            state.retained_mappings.retain(|(retained, _)| !Arc::ptr_eq(retained, &domain));
+        }
+        drop(runtime);
+        state.devices.remove(&key);
         Ok(())
     }
 
@@ -885,16 +934,28 @@ impl DmaManager {
         let identity = registration.identity;
         let domain = self.device_mmu.create_domain(identity)?;
 
+        self.device_mmu.service_faults();
         let attachment = match self.device_mmu.attach_device(&domain, identity) {
             Ok(attachment) => attachment,
             Err(err) => {
-                self.device_mmu.destroy_domain(&domain);
+                if self.device_mmu.destroy_domain(&domain).is_err() {
+                    runtime.domain = Some(domain);
+                    runtime.unregistering = true;
+                }
                 return Err(err);
             }
         };
 
         runtime.domain = Some(domain.clone());
         runtime.attachment = Some(attachment);
+        let (first, count) = match identity {
+            DeviceMmuDeviceIdentity::Platform(identity) if self.device_mmu.public_vendor_code() != DMA_IOMMU_VENDOR_ARM_SMMU => (identity.iommu_id_base, identity.iommu_id_count),
+            _ => (attachment.attachment_id as u32, 1),
+        };
+        if faults::publish_owner(registration, attachment.translation_unit_index, first, count).is_err() {
+            runtime.unregistering = true;
+            return Err(DeviceMmuError::NoBackingFrame);
+        }
 
         Ok(domain)
     }
@@ -918,12 +979,13 @@ impl DmaManager {
                 .ok_or(DeviceMmuError::InvalidDevice)?
         };
 
-        if registration.pdo.upgrade().is_none() {
+        if registration.pdo.is_removed() {
             return Err(DeviceMmuError::InvalidDevice);
         }
 
         let mut runtime = registration.runtime.lock();
         let domain = self.ensure_domain(&registration, &mut runtime)?;
+        if !faults::unit_available(domain.translation_unit_index()) { return Err(DeviceMmuError::HardwareError); }
         let page_size = domain.device_page_size();
 
         let phys_page = physical_address & !(page_size - 1);
@@ -958,7 +1020,14 @@ impl DmaManager {
             page_size,
             DeviceMmuMapPermissions::Write,
         ) {
-            domain.free_iova(iova_page, page_size);
+            if self.device_mmu.unmap_range(&domain, iova_page, 1).is_ok() {
+                domain.free_iova(iova_page, page_size);
+            } else {
+                runtime.persistent_mmio[slot] = Some(PersistentMmioMapping { phys_page, iova_page });
+                runtime.unregistering = true;
+                faults::report(domain.translation_unit_index(), None,
+                    DeviceFaultClass::TranslationUnit, IommuFaultRecord::Mapping { domain: domain.domain_id(), iova: iova_page, physical: phys_page });
+            }
             return Err(err);
         }
 
@@ -982,12 +1051,14 @@ impl DmaManager {
                 .ok_or(DmaMapError::NoIommu)?
         };
 
-        let pdo = registration.pdo.upgrade().ok_or(DmaMapError::NoIommu)?;
+        let pdo = registration.pdo.clone();
+        if pdo.is_removed() { return Err(DmaMapError::NoIommu); }
         let domain = {
             let mut runtime = registration.runtime.lock();
             let domain = self
                 .ensure_domain(&registration, &mut runtime)
                 .map_err(map_device_mmu_error)?;
+            if !faults::unit_available(domain.translation_unit_index()) { return Err(DmaMapError::NoIommu); }
 
             runtime.in_flight_operations = runtime
                 .in_flight_operations
@@ -1010,6 +1081,7 @@ impl DmaManager {
 struct DmaManagerState {
     devices: BTreeMap<usize, Arc<RegisteredDmaDevice>>,
     pending_unmaps: [Option<PendingUnmap>; MAX_PENDING_UNMAPS],
+    retained_mappings: Vec<(Arc<DeviceMmuDomain>, PendingMappingRecords)>,
 }
 
 const MAX_PENDING_UNMAPS: usize = 256;
@@ -1019,6 +1091,7 @@ impl DmaManagerState {
         Self {
             devices: BTreeMap::new(),
             pending_unmaps: from_fn(|_| None),
+            retained_mappings: Vec::new(),
         }
     }
 
@@ -1039,8 +1112,9 @@ impl DmaManagerState {
 }
 
 struct RegisteredDmaDevice {
-    pdo: Weak<DeviceObject>,
+    pdo: Arc<DeviceObject>,
     identity: DeviceMmuDeviceIdentity,
+    fault_epoch: u64,
     runtime: Mutex<RegisteredDmaRuntime>,
 }
 
@@ -1057,6 +1131,7 @@ struct RegisteredDmaRuntime {
     attachment: Option<DeviceMmuAttachment>,
     persistent_mmio: [Option<PersistentMmioMapping>; MAX_PERSISTENT_MMIO_MAPPINGS],
     unregistering: bool,
+    quiesced: bool,
     in_flight_operations: usize,
 }
 
@@ -1067,6 +1142,7 @@ impl RegisteredDmaRuntime {
             attachment: None,
             persistent_mmio: [None; MAX_PERSISTENT_MMIO_MAPPINGS],
             unregistering: false,
+            quiesced: false,
             in_flight_operations: 0,
         }
     }
@@ -1227,11 +1303,7 @@ struct PendingUnmap {
 }
 
 fn resolve_hardware_pdo(device: &Arc<DeviceObject>) -> Result<Arc<DeviceObject>, DriverErrorKind> {
-    let Some(devnode_weak) = device.dev_node.get() else {
-        return Err(DriverErrorKind::NoSuchDevice);
-    };
-
-    let Some(devnode) = devnode_weak.upgrade() else {
+    let Some(devnode) = device.devnode() else {
         return Err(DriverErrorKind::NoSuchDevice);
     };
 

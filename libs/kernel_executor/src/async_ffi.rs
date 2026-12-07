@@ -51,6 +51,10 @@ pub struct AbiFuture<'a, T> {
 unsafe impl<T: Send> Send for AbiFuture<'_, T> {}
 
 impl<T> AbiFuture<'_, T> {
+    pub fn code_addresses(&self) -> [usize; 2] {
+        [self.poll_fn as usize, self.drop_fn as usize]
+    }
+
     pub fn is_live(&self) -> bool {
         self.live
     }

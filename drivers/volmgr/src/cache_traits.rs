@@ -1,3 +1,5 @@
+use alloc::sync::Arc;
+use kernel_api::device::DeviceObject;
 use core::fmt::Debug;
 use core::future::Future;
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferBacking, IoBufferError};
@@ -79,6 +81,8 @@ pub enum CacheError<E> {
 }
 
 pub trait VolumeCacheBackend: Send + Sync + 'static {
+    fn task_owner(&self) -> Option<Arc<DeviceObject>> { None }
+
     type Error: Send + Sync + Debug + 'static;
 
     /// Exclusive byte limit for requests to this volume.

@@ -8,11 +8,11 @@ use crate::{io, pnp};
 use crate::io::{send_down_stack, send_to_device};
 use kernel_types::arch::{PhysAddr, VirtAddr};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
-use kernel_types::device::{DeviceInit, DeviceObject};
+use kernel_types::device::{AttachedLayer, DevNode, DeviceInit, DeviceObject, StackRole};
 use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
 use kernel_types::error::{DriverErrorKind, ErrorKind, KernelError};
 use kernel_types::io::{DeviceOps, DeviceRead, DeviceReadOp};
-use kernel_types::pnp::{DriverStep, PnpOps, QueryId, QueryIdType, StartDevice};
+use kernel_types::pnp::{DeviceIds, DriverStep, PnpOps, QueryId, QueryIdType, StartDevice};
 use kernel_types::request::Read;
 
 extern crate std;
@@ -103,7 +103,7 @@ fn typed_read_updates_buffer() {
         .unwrap();
         let buffer = backing.create_from_device(0, 1).unwrap();
         let mut request = Read::new(0, 7, false, Some(buffer));
-        block_on_ready(send_to_device(device, &mut request))
+        block_on_ready(send_to_device(&device, &mut request))
     };
     assert!(matches!(status, Ok(DriverStep::Complete)));
     assert_eq!(out, [7]);
@@ -117,7 +117,18 @@ fn continue_traverses_to_lower_device() {
     let mut lower_ops = DeviceOps::empty();
     lower_ops.register::<DeviceReadOp, TestRead>();
     let lower = device_with_ops(lower_ops);
-    DeviceObject::set_lower_upper(&upper, lower);
+    let node = DevNode::new("stack".into(), "stack".into(),
+        DeviceIds { hardware: Vec::new(), compatible: Vec::new() }, None, None);
+    upper.attach_devnode(&node);
+    lower.attach_devnode(&node);
+    {
+        let mut stack = node.stack.write();
+        let stack = stack.as_mut().unwrap();
+        unsafe {
+            stack.attach(AttachedLayer { role: StackRole::Pdo, device: lower, driver: None }).unwrap();
+            stack.attach(AttachedLayer { role: StackRole::Function, device: upper.clone(), driver: None }).unwrap();
+        }
+    }
 
     let mut out = [0u8; 1];
     let status = {
@@ -151,7 +162,7 @@ fn typed_pnp_uses_operation_default_when_unhandled() {
         resources: Vec::new(),
     };
     assert!(matches!(
-        block_on_ready(pnp::send_down_stack(device, &mut start)),
+        block_on_ready(pnp::send_down_stack(&device, &mut start)),
         Ok(DriverStep::Complete)
     ));
 }

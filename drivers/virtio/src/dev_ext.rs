@@ -1,12 +1,13 @@
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
-
 use kernel_api::device::DeviceObject;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+
 use kernel_api::irq::IrqHandle;
 use kernel_api::kernel_types::dma::{FromDevice, ToDevice};
 use kernel_api::kernel_types::io::DiskInfo;
-use spin::{Once, RwLock};
+use spin::{Mutex, Once, RwLock};
+use core::task::Waker;
 
 use crate::blk::BlkIoSlots;
 use crate::completion::CompletionTable;
@@ -16,6 +17,9 @@ use crate::pci::VirtioPciCaps;
 use crate::CompletionPollPolicy;
 
 pub struct QueueState {
+    pub closed: AtomicBool,
+    pub polling: AtomicBool,
+    pub drain_waker: Mutex<Option<Waker>>,
     pub queue: RwLock<Virtqueue>,
     pub arena: BlkIoSlots,
     pub irq_handle: Once<IrqHandle>,
@@ -32,8 +36,15 @@ unsafe impl Send for QueueState {}
 unsafe impl Sync for QueueState {}
 
 impl QueueState {
+    pub fn wake_drain(&self) {
+        let waker = self.drain_waker.lock().take();
+        if let Some(waker) = waker { waker.wake(); }
+    }
+
     #[inline]
     pub fn has_pending_used(&self) -> bool {
+        let _queue = self.queue.read();
+        if self.closed.load(Ordering::Acquire) { return false; }
         let used_idx = unsafe { (*self.used_idx).load(Ordering::Acquire) };
         used_idx != self.last_drained_used_idx.load(Ordering::Acquire)
     }
@@ -41,7 +52,7 @@ impl QueueState {
 
 #[repr(C)]
 pub struct DevExt {
-    pub inner: Once<Arc<DevExtInner>>,
+    inner: Once<Arc<DevExtInner>>,
 }
 
 pub struct DevExtInner {
@@ -83,6 +94,14 @@ unsafe impl Send for ChildExt {}
 unsafe impl Sync for ChildExt {}
 
 impl DevExt {
+    pub fn inner(&self) -> Option<&Arc<DevExtInner>> {
+        self.inner.get()
+    }
+
+    pub fn initialize(&self, inner: DevExtInner) {
+        self.inner.call_once(|| Arc::new(inner));
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Once::new(),

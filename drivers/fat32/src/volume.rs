@@ -192,6 +192,10 @@ pub(crate) struct FileHandleTable {
 }
 
 impl FileHandleTable {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.iter().all(|slot| slot.ctx.is_none())
+    }
+
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         let mut slots = Vec::with_capacity(capacity);
         for index in 0..capacity {

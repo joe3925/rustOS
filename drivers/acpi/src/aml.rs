@@ -1,3 +1,4 @@
+use crate::{remove, force_remove};
 use alloc::vec;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -358,17 +359,17 @@ fn read_uid(ctx: &mut AmlContext, dev: &AmlName) -> Option<String> {
 
 pub fn create_pnp_bus_from_acpi(
     ctx_lock: &Arc<RwLock<AmlContext>>,
-    parent_dev_node: &Arc<DevNode>,
+    parent_dev_node: &Arc<DeviceObject>,
     dev_name: AmlName,
-) -> bool {
+) -> Result<bool, KernelError> {
     let mut ctx = ctx_lock.write();
     if !sta_present(&mut ctx, &dev_name) {
-        return false;
+        return Ok(false);
     }
 
     let (hid_opt, mut cids) = read_ids(&mut ctx, &dev_name);
     let Some(hid_raw) = hid_opt else {
-        return false;
+        return Ok(false);
     };
     let hid = hid_raw.to_ascii_uppercase();
 
@@ -379,7 +380,7 @@ pub fn create_pnp_bus_from_acpi(
         *cid = cid.to_ascii_uppercase();
     }
     if !BUS_HIDS.contains(&hid.as_str()) && !cids.iter().any(|c| BUS_HIDS.contains(&c.as_str())) {
-        return false;
+        return Ok(false);
     }
 
     let device_ids = DeviceIds {
@@ -399,6 +400,8 @@ pub fn create_pnp_bus_from_acpi(
     };
 
     let mut vt = PnpOps::new();
+    vt.remove = Some(remove);
+    vt.force_remove = Some(force_remove);
     vt.query_resources.set(acpi_pdo_query_resources);
     vt.query_id.set(acpi_pdo_query_id);
     vt.start_device.set(acpi_pdo_start);
@@ -444,10 +447,10 @@ pub fn create_pnp_bus_from_acpi(
         device_ids,
         None,
         init,
-    );
+    )?;
 
     drop(ctx);
-    true
+    Ok(true)
 }
 
 pub fn pnp_id_from_u32(id: u32) -> String {

@@ -11,7 +11,8 @@ use i8042::probe_i8042;
 use kernel_api::request_handler;
 use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
-use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
+use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
     StartDevice, create_child_with_init,
@@ -46,6 +47,8 @@ pub extern "C" fn ps2_device_add(
     dev_init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
+    pnp.remove = Some(remove);
+    pnp.force_remove = Some(force_remove);
     pnp.start_device.set(ps2_start);
     pnp.query_device_relations.set(ps2_query_devrels);
 
@@ -85,7 +88,7 @@ pub async fn ps2_query_devrels(
         ));
     }
 
-    let devnode: Arc<DevNode> = match device.dev_node.get().unwrap().upgrade() {
+    let devnode: Arc<DevNode> = match device.devnode() {
         Some(dn) => dn,
         None => {
             return Err(error(
@@ -106,36 +109,36 @@ pub async fn ps2_query_devrels(
     let &(have_kbd, have_mouse) = ext.ports.get().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
     if have_kbd {
         make_child_pdo(
-            &devnode,
+            device,
             "I8042\\PNP0303",
             &["PS2\\Keyboard"],
             &["INPUT\\Keyboard", "INPUT\\GenericKbd"],
             "\\I8042\\Kbd0",
             "\\Device\\Ps2Keyboard",
-        );
+        )?;
     }
     if have_mouse {
         make_child_pdo(
-            &devnode,
+            device,
             "I8042\\PNP0F13",
             &["PS2\\Mouse"],
             &["INPUT\\Pointer", "INPUT\\GenericMouse"],
             "\\I8042\\Mouse0",
             "\\Device\\Ps2Mouse",
-        );
+        )?;
     }
 
     Ok(DriverStep::Complete)
 }
 
 fn make_child_pdo(
-    parent: &Arc<DevNode>,
+    parent: &Arc<DeviceObject>,
     hw_primary: &str,
     hw_extra: &[&str],
     compat: &[&str],
     instance_id: &str,
     name: &str,
-) {
+) -> Result<(), KernelError> {
     let ids = DeviceIds {
         hardware: {
             let mut v = Vec::with_capacity(1 + hw_extra.len());
@@ -149,6 +152,8 @@ fn make_child_pdo(
     };
 
     let mut vt = PnpOps::new();
+    vt.remove = Some(remove);
+    vt.force_remove = Some(force_remove);
     vt.query_id.set(ps2_child_query_id);
     vt.start_device.set(ps2_child_start);
 
@@ -161,7 +166,8 @@ fn make_child_pdo(
         ids,
         None,
         child_init,
-    );
+    )?;
+    Ok(())
 }
 
 #[request_handler]
@@ -180,4 +186,14 @@ async fn ps2_child_start(
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
+}
+
+#[lifecycle_handler]
+async fn remove(_device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn force_remove(_device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    Ok(())
 }

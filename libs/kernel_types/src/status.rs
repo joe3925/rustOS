@@ -19,6 +19,8 @@ pub enum LoadError {
     NoMainThread,
     NoSuchSymbol(String),
     PageError(PageMapError),
+    UnloadPinned,
+    UnloadBusy,
 }
 
 impl From<PageMapError> for LoadError {

@@ -3,6 +3,8 @@
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
 #![feature(likely_unlikely)]
+use kernel_api::lifecycle_handler;
+use kernel_api::pnp::{RemovalCause, RemovalError};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::{cold_path, unlikely};
@@ -110,7 +112,7 @@ impl DeviceRead for DiskIo {
             return Ok(DriverStep::Complete);
         }
 
-        send_next_lower(dev.clone(), req)
+        send_next_lower(Arc::clone(dev), req)
             .await
             .with_context(|| "forwarding disk read to the lower device")
     }
@@ -156,7 +158,7 @@ impl DeviceWrite for DiskIo {
             return Ok(DriverStep::Complete);
         }
 
-        send_next_lower(dev.clone(), req)
+        send_next_lower(Arc::clone(dev), req)
             .await
             .with_context(|| "forwarding disk write to the lower device")
     }
@@ -167,7 +169,7 @@ impl DeviceFlush for DiskIo {
         _dev: &Arc<DeviceObject>,
         _req: &'b mut Flush,
     ) -> Result<DriverStep, KernelError> {
-        send_next_lower(_dev.clone(), _req)
+        send_next_lower(Arc::clone(_dev), _req)
             .await
             .with_context(|| "forwarding disk flush to the lower device")
     }
@@ -183,17 +185,17 @@ impl DeviceControlHandler for DiskIo {
 
         match code {
             IOCTL_DRIVE_IDENTIFY => {
-                let devnode = dev.dev_node.get().unwrap().upgrade().unwrap();
-                let proto = open_public_protocol::<DiskInfoProtocol>(&devnode)
+                let devnode = dev.devnode().unwrap();
+                let proto = open_public_protocol::<DiskInfoProtocol>(dev, &devnode)
                     .map_err(error)
                     .with_context(|| "opening the disk information protocol")?;
-                let info = (proto.query)(&proto.provider())
+                let info = proto.query()
                     .with_context(|| "querying disk identification information")?;
 
                 req.set_data_t::<DiskInfo>(info);
                 Ok(DriverStep::Complete)
             }
-            _ => send_next_lower(dev.clone(), req)
+            _ => send_next_lower(Arc::clone(dev), req)
                 .await
                 .with_context(|| "forwarding an unsupported disk control request"),
         }
@@ -218,9 +220,7 @@ async fn disk_pnp_start<'req, 'data, 'b>(
     _op: PnpOp,
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
-    dev.dev_node
-        .get()
-        .and_then(|node| node.upgrade())
+    dev.devnode()
         .ok_or_else(|| error(DriverErrorKind::Unsuccessful))?;
 
     Ok(DriverStep::Continue)
@@ -257,20 +257,22 @@ pub extern "C" fn disk_device_add(
     let mut pnp_vt = PnpOps::new();
     pnp_vt.start_device.set(disk_pnp_start);
     pnp_vt.init_complete.set(disk_init_complete);
-    pnp_vt.remove_device.set(disk_pnp_remove);
+    pnp_vt.remove = Some(disk_pnp_remove);
+    pnp_vt.force_remove = Some(disk_force_remove);
     dev_init.pnp_ops = Some(pnp_vt);
 
     dev_init.set_dev_ext_default::<DiskExt>();
     Ok(DriverStep::Complete)
 }
 
-#[request_handler]
-async fn disk_pnp_remove<'req, 'data, 'b>(
-    _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
-    _req: &'b mut RemoveDevice,
-) -> Result<DriverStep, KernelError> {
-    Ok(DriverStep::Continue)
+#[lifecycle_handler]
+async fn disk_pnp_remove(_dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    Ok(())
+}
+
+#[lifecycle_handler]
+async fn disk_force_remove(_dev: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    Ok(())
 }
 
 #[inline]
@@ -286,7 +288,7 @@ fn query_props_sync(dev: &Arc<DeviceObject>) -> Result<(), KernelError> {
             return Err(error(kind));
         }
     };
-    let di = (proto.query)(&proto.provider()).with_context(|| "querying lower-disk properties")?;
+    let di = proto.query().with_context(|| "querying lower-disk properties")?;
 
     if di.logical_block_size == 0 {
         return Err(error(DriverErrorKind::InvalidParameter));

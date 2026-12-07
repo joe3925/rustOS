@@ -1,3 +1,5 @@
+use alloc::sync::Arc;
+use kernel_types::device::DeviceObject;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
 use core::task::Poll;
@@ -12,11 +14,22 @@ use kernel_sys::{
 };
 use kernel_types::arch::{Platform, PlatformInfo};
 use kernel_types::async_ffi::FutureExt;
+use kernel_types::error::DriverErrorKind;
 use kernel_types::runtime::{BlockOnContext, BlockOnThreadState, TaskCancellationGuard};
 
 extern crate alloc;
 
 pub use kernel_sync::completion::TaskOutcome;
+
+pub fn spawn_owned<F, R>(context: &Arc<DeviceObject>, run: F) -> Result<(), DriverErrorKind>
+where
+    F: FnOnce(Arc<DeviceObject>) -> R + Send + 'static,
+    R: Future<Output = ()> + Send + 'static,
+{
+    let owned = Arc::clone(context);
+    let future = async move { run(owned).await };
+    unsafe { kernel_sys::kernel_spawn_device_task(context, future.into_abi()) }
+}
 pub async fn yield_once() {
     let mut yielded = false;
     poll_fn(|cx| {
@@ -89,6 +102,16 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
             unsafe { kernel_yield_now() };
         }
     })
+}
+
+pub fn spawn_blocking_owned<F, R>(device: &Arc<DeviceObject>, func: F) -> Result<BlockingJoin<R>, DriverErrorKind>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (join, job) = PreparedBlocking::prepare(func);
+    unsafe { kernel_sys::kernel_spawn_device_blocking_raw(device, job) }?;
+    Ok(join)
 }
 
 pub fn spawn_blocking<F, R>(func: F) -> BlockingJoin<R>

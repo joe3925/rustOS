@@ -483,7 +483,7 @@ impl ObjectBehavior for Arc<DeviceObject> {
         output.write(&UserDeviceInfo {
             generation: self.generation(),
             protocol_generation: self.protocol_generation(),
-            dispatch_tickets: self.dispatch_tickets.load(Ordering::Acquire),
+            dispatch_tickets: self.active_dispatches().min(u32::MAX as usize) as u32,
             started: self.is_started() as u32,
             removed: self.is_removed() as u32,
             reserved: 0,

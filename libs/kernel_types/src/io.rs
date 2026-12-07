@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::fmt::{Debug, Formatter};
 use core::sync::atomic::AtomicU64;
@@ -9,8 +9,8 @@ use crate::{
     EvtIoWrite, for_each_fs_operation,
 };
 use crate::async_ffi::AbiFuture;
-use crate::device::DeviceObject;
-use crate::error::KernelError;
+use crate::device::{DeviceObject};
+use crate::error::{DriverErrorKind, KernelError};
 use crate::pnp::DriverStep;
 use crate::request::{
     DeviceControl, Flush, FlushDirty, FlushOwner, Fs, FsAppend, FsClose, FsCreate, FsDelete,
@@ -19,7 +19,33 @@ use crate::request::{
 };
 use kernel_sync::queues::waiter_queue::RawWaiterQueue;
 
-pub type IoTarget = Arc<DeviceObject>;
+#[derive(Clone, Debug)]
+pub struct IoTarget {
+    device: Weak<DeviceObject>,
+    generation: u64,
+}
+
+impl From<&Arc<DeviceObject>> for IoTarget {
+    fn from(device: &Arc<DeviceObject>) -> Self {
+        Self { device: Arc::downgrade(device), generation: device.generation() }
+    }
+}
+
+impl From<Arc<DeviceObject>> for IoTarget {
+    fn from(device: Arc<DeviceObject>) -> Self {
+        Self { device: Arc::downgrade(&device), generation: device.generation() }
+    }
+}
+
+impl IoTarget {
+    pub unsafe fn resolve(&self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
+        let device = self.device.upgrade().ok_or(DriverErrorKind::NoSuchDevice)?;
+        if device.generation() != self.generation || device.is_removed() {
+            return Err(DriverErrorKind::NoSuchDevice);
+        }
+        Ok(device)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
