@@ -36,6 +36,11 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
       - name: Enable KVM access
         shell: bash
         run: |
@@ -343,6 +348,11 @@ jobs:
     steps:
       - name: Check out baseline policy
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
 
       - name: Validate and stage selected benchmark run
         shell: bash
