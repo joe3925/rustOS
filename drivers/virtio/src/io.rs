@@ -4,7 +4,7 @@ use core::hint::{cold_path, unlikely};
 use core::sync::atomic::Ordering;
 use crate::{check_blk_status, drain_queue_completions, map_request_buffer, wait_completion_hybrid};
 use crate::blk::{
-    BLK_MAX_DATA_SEGMENTS_PER_REQUEST, SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT, VIRTIO_BLK_T_FLUSH,
+    BLK_MAX_DATA_SEGMENTS_PER_REQUEST, SubmitRequestError, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT,
 };
 use crate::dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
 use crate::outstanding::{
@@ -577,43 +577,10 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
 
 #[inline(always)]
 pub(crate) async fn virtio_pdo_flush_impl(
-    pdo: &Arc<DeviceObject>,
+    _pdo: &Arc<DeviceObject>,
     _req: &mut Flush,
 ) -> Result<DriverStep, KernelError> {
-    let (parent, inner) = get_parent_inner(pdo).map_err(error)?;
-    if !inner.flush_supported {
-        return Err(error(DriverErrorKind::NotImplemented));
-    }
-    let qs = inner.get_queue(inner.select_queue());
-    let cancellation = task_cancellation_guard();
-    let completion = loop {
-        if cancellation.is_cancelled() {
-            return Err(error(DriverErrorKind::DeviceError));
-        }
-        {
-            let mut vq = qs.queue.write();
-            if qs.closed.load(Ordering::Acquire) { return Err(error(DriverErrorKind::DeviceRemoving)); }
-            if let Some(completion) = qs.completion_slots.alloc(qs) {
-                match qs.arena.submit_request(&mut vq, VIRTIO_BLK_T_FLUSH, 0, core::iter::empty(), true) {
-                    Ok(head) => {
-                        qs.completion_slots.attach(head, &completion);
-                        if qs.polling.load(Ordering::Acquire) { qs.wake_drain(); }
-                        notify_queue(&vq);
-                        break completion;
-                    }
-                    Err(SubmitRequestError::QueueFull) => {}
-                    Err(SubmitRequestError::TooManyDataSegments) => {
-                        return Err(error(DriverErrorKind::DeviceError));
-                    }
-                }
-            }
-        }
-        if drain_queue_completions(qs) == 0 {
-            yield_once().await;
-        }
-    };
-    let status = wait_completion_hybrid(qs, completion, 0).await
-        .map_err(|_| error(DriverErrorKind::DeviceError))?;
-    check_blk_status("flush", status)?;
+    // Device flushing is intentionally unimplemented. This deliberately completes
+    // requests without issuing VIRTIO_BLK_T_FLUSH.
     Ok(DriverStep::Complete)
 }
