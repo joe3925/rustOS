@@ -94,11 +94,6 @@ impl ResolvedComponent {
             TargetKind::Binary { .. } => { command.args(["--bin", &self.target_name]); }
             TargetKind::Driver => { command.arg("--lib"); }
         }
-        if self.manifest.starts_with(root.join("kernel"))
-            || self.manifest.starts_with(root.join("drivers"))
-            || self.manifest.starts_with(root.join("boot")) {
-            command.arg("--locked");
-        }
         if release { command.arg("--release"); }
         if offline { command.arg("--offline"); }
         command

@@ -121,12 +121,12 @@ jobs:
           RUSTOS_DISK: ${{ runner.temp }}/rustos-ci-seed.img
           RUSTOS_DISK_FORMAT: raw
         run: |
-          cargo run --locked --release -p xtask -- bench \
+          cargo run --release -p xtask -- bench \
             --platform x86_64-uefi --release \
             --launch qemu-x86_64-q35-ci --tag ci --cpus 4 --max-repetitions 1 \
             --pgo --merge --pgo-output target/bench/training/profiles \
             --output target/bench/training/results.json
-          RUSTOS_BENCH_TAGS=ci cargo run --locked --release -p xtask -- build --pgo \
+          RUSTOS_BENCH_TAGS=ci cargo run --release -p xtask -- build --pgo \
             --platform x86_64-uefi --release --kernel-feature kernel-bench \
             --pgo-profile target/bench/training/profiles
           python3 .github/scripts/benchmark-artifacts.py create target/bench/head "$GITHUB_SHA" \
@@ -190,7 +190,7 @@ jobs:
               return 1
             fi
             mkdir -p "target/bench/${variant}"
-            cargo run --locked --release -p xtask -- bench \
+            cargo run --release -p xtask -- bench \
               --platform x86_64-uefi --release \
               --launch qemu-x86_64-q35-ci --cpus 1,2,4 \
               --boot-image "$boot_image" \
@@ -246,7 +246,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [[ "$TRUSTED_AVAILABLE" == "true" ]]; then
-            cargo run --locked --release -p xtask -- bench compare \
+            cargo run --release -p xtask -- bench compare \
               --base target/bench/trusted/results.json \
               --head target/bench/head/results.json \
               --output target/bench/comparison-trusted.md \
@@ -266,7 +266,7 @@ jobs:
           fi
 
           if [[ "$PREVIOUS_AVAILABLE" == "true" ]]; then
-            cargo run --locked --release -p xtask -- bench compare \
+            cargo run --release -p xtask -- bench compare \
               --base target/bench/previous/results.json \
               --head target/bench/head/results.json \
               --output target/bench/comparison-previous.md \
