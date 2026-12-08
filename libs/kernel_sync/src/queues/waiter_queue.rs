@@ -1,5 +1,6 @@
 use crate::sync::UnsafeCell;
 use crate::sync::spin_loop;
+use core::fmt::{self, Debug, Formatter};
 use core::marker::PhantomPinned;
 use core::ops::Deref;
 use core::pin::Pin;
@@ -391,7 +392,7 @@ impl RawWaiterQueue {
             }
             let ticket = self
                 .last_ticket
-                .fetch_update(SeqCst, SeqCst, |value| value.checked_add(1))
+                .try_update(SeqCst, SeqCst, |value| value.checked_add(1))
                 .expect("waiter ticket exhausted")
                 + 1;
             unsafe {
@@ -409,7 +410,7 @@ impl RawWaiterQueue {
                 unsafe { (*tail).next.drain(false) };
             }
             node.meta
-                .fetch_update(SeqCst, SeqCst, |meta| Some((meta & !PHASE_MASK) | WAITING))
+                .try_update(SeqCst, SeqCst, |meta| Some((meta & !PHASE_MASK) | WAITING))
                 .unwrap();
             unsafe {
                 if tail.is_null() {
@@ -484,7 +485,7 @@ impl RawWaiterQueue {
             }
             let previous = node
                 .meta
-                .fetch_update(SeqCst, SeqCst, |meta| {
+                .try_update(SeqCst, SeqCst, |meta| {
                     assert!(matches!(meta & PHASE_MASK, WAITING | NOTIFIED));
                     Some((meta & !PHASE_MASK) | REMOVING)
                 })
@@ -528,15 +529,23 @@ impl RawWaiterQueue {
     }
 
     #[cfg_attr(irq_check, irq::forbidden)]
+    #[inline]
     pub fn notify_one(&self) {
+        if self.head.0.compare_exchange_weak(END, END, SeqCst, SeqCst).is_ok() {
+            return;
+        }
         self.pending_one
-            .fetch_update(SeqCst, SeqCst, |value| value.checked_add(1))
+            .try_update(SeqCst, SeqCst, |value| value.checked_add(1))
             .expect("waiter notification count overflow");
         self.drive_notifications();
     }
 
     #[cfg_attr(irq_check, irq::forbidden)]
+    #[inline]
     pub fn notify_all(&self) {
+        if self.head.0.compare_exchange_weak(END, END, SeqCst, SeqCst).is_ok() {
+            return;
+        }
         self.broadcast_until
             .fetch_max(self.last_ticket.load(SeqCst), SeqCst);
         self.drive_notifications();
@@ -706,6 +715,12 @@ impl WaiterQueue {
             queue: &self.raw,
             node: RawWaiterNode::new(),
         }
+    }
+}
+
+impl Debug for WaiterQueue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WaiterQueue").finish_non_exhaustive()
     }
 }
 

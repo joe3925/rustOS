@@ -38,7 +38,7 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
 ) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         let mut cases = [
-            ("spawn_to_run", SpawnCase::Latency),
+            ("spawn_owned_to_run", SpawnCase::Latency),
             ("spawn_join_owned", SpawnCase::Spawn),
             ("spawn_detached", SpawnCase::Detached),
             ("spawn_blocking", SpawnCase::Blocking),
@@ -85,14 +85,14 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                             let outcome =
                                 spawn::<KernelExecutorPlatform, _, _>(future).await;
                             let TaskOutcome::Completed(running) = outcome else {
-                                bench_case_fail(handle, "spawn_to_run: task did not complete".into());
+                                bench_case_fail(handle, "spawn_owned_to_run: task did not complete".into());
                                 bench_case_end(handle);
                                 return BenchSuiteStatus::Failed;
                             };
                             let Some(cycles) = running.checked_sub(started) else {
                                 bench_case_fail(
                                     handle,
-                                    "spawn_to_run: cycle counter moved backwards".into(),
+                                    "spawn_owned_to_run: cycle counter moved backwards".into(),
                                 );
                                 bench_case_end(handle);
                                 return BenchSuiteStatus::Failed;

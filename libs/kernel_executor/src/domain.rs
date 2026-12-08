@@ -496,7 +496,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
         loop {
             let idx = self
                 .next_slot
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
                     (next < MAX_DOMAIN_SLOTS).then_some(next + 1)
                 })
                 .expect("executor domain table exhausted");

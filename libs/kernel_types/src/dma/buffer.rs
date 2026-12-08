@@ -96,7 +96,6 @@ impl<'data> IoBufferBacking<'data> {
 
 struct VirtIoBuffer {
     virt_base: usize,
-    len: usize,
     details: Option<Box<VirtDetails>>,
 }
 
@@ -126,13 +125,13 @@ impl Drop for VirtDma {
 }
 
 impl VirtIoBuffer {
-    fn ensure_phys_described(&mut self) -> Result<&mut VirtDetails, IoBufferError> {
+    fn ensure_phys_described(&mut self, len: usize) -> Result<&mut VirtDetails, IoBufferError> {
         if self.details.is_none() {
             let mut frames = Vec::new();
             let (frame_count, frame_offset) =
-                describe_virtual_buffer_to_frames(self.virt_base, self.len, &mut frames)?;
+                describe_virtual_buffer_to_frames(self.virt_base, len, &mut frames)?;
             let extents = [unsafe {
-                IoBufferExtent::new(Some(self.virt_base), frame_offset, self.len, 0, frame_count)
+                IoBufferExtent::new(Some(self.virt_base), frame_offset, len, 0, frame_count)
             }];
             self.details = Some(
                 Box::try_new(VirtDetails {
@@ -325,7 +324,6 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         Self {
             source: IoBufferSource::Virt(VirtIoBuffer {
                 virt_base,
-                len,
                 details: phys.map(|phys| Box::new(VirtDetails { phys, dma: None })),
             }),
             offset: 0,
@@ -339,7 +337,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
     pub fn ensure_phys_described(&mut self) -> Result<(), IoBufferError> {
         match &mut self.source {
             IoBufferSource::Backing { .. } | IoBufferSource::Factory { .. } => Ok(()),
-            IoBufferSource::Virt(virt) => virt.ensure_phys_described().map(|_| ()),
+            IoBufferSource::Virt(virt) => virt.ensure_phys_described(self.len).map(|_| ()),
         }
     }
 
@@ -365,7 +363,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                     &phys.extents,
                     &phys.frames,
                     0,
-                    virt.len,
+                    self.len,
                 ))
             }
         }
@@ -479,7 +477,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         }
         match &self.source {
             IoBufferSource::Virt(virt) => unsafe {
-                checked_slice(virt.virt_base as *const u8, virt.len, self.offset, self.len)
+                checked_slice(virt.virt_base as *const u8, self.len, 0, self.len)
             },
             IoBufferSource::Backing { .. } | IoBufferSource::Factory { .. } => unreachable!(),
         }
@@ -490,6 +488,9 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
     /// This is independent of DMA mapping. Physical-only buffers may still be
     /// suitable for direct device I/O even when this returns `false`.
     pub fn is_cpu_accessible(&self) -> bool {
+        if self.backing().is_none_or(|backing| !matches!(backing.memory, BackingMemory::None)) {
+            return true;
+        }
         self.regions().all(|region| {
             region.virtual_address().is_some()
                 || region
@@ -524,7 +525,7 @@ impl<'backing, 'data, Access: WritableIoBufferAccess> IoBuffer<'backing, 'data, 
         match &self.source {
             IoBufferSource::Factory { .. } => None,
             IoBufferSource::Virt(virt) => unsafe {
-                checked_slice_mut(virt.virt_base as *mut u8, virt.len, self.offset, self.len)
+                checked_slice_mut(virt.virt_base as *mut u8, self.len, 0, self.len)
             },
             IoBufferSource::Backing { backing, .. } => match backing.memory {
                 BackingMemory::SingleWrite { ptr, len, .. } => unsafe {
@@ -598,7 +599,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             {
                 return Err((self_, IoBufferError::InvalidBackingKind));
             }
-            let details = match virt.ensure_phys_described() {
+            let details = match virt.ensure_phys_described(self_.len) {
                 Ok(details) => details,
                 Err(err) => return Err((self_, err)),
             };

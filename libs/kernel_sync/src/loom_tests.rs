@@ -70,7 +70,7 @@ impl Platform for ModelPlatform {
     fn allocate_wait_queue_id() -> u64 {
         static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
         NEXT_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("wait queue ID exhausted")
     }
 

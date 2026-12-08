@@ -195,6 +195,7 @@ jobs:
               return 1
             fi
             mkdir -p "target/bench/${variant}"
+            sync -f .
             cargo run --release -p xtask -- bench \
               --platform x86_64-uefi --release \
               --launch qemu-x86_64-q35-ci --cpus 1,2,4 \
@@ -218,7 +219,7 @@ jobs:
           trap 'sudo sysctl -w "$restore_dirty" "$restore_background"' EXIT
           sudo sysctl -w \
             vm.dirty_bytes=2147483648 \
-            vm.dirty_background_bytes=1073741824
+            vm.dirty_background_bytes=1610612736
 
           if [[ "$TRUSTED_AVAILABLE" == "true" ]]; then
             run_variant trusted target/bench/trusted/boot.img

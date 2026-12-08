@@ -174,7 +174,7 @@ impl Clone for TaskHandle {
     fn clone(&self) -> Self {
         if self
             .references
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 if count != 0 && count < isize::MAX as usize {
                     Some(count + 1)
                 } else {
@@ -232,7 +232,7 @@ impl TaskUpdate<'_> {
     pub(crate) fn set_sched_state(&mut self, state: SchedState) -> bool {
         self.task
             .sched_state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
                 if SchedState::from_u8(word & SCHED_STATE_MASK) == SchedState::Terminated {
                     None
                 } else {
@@ -431,7 +431,7 @@ impl TaskRef {
     pub fn terminate(&self) {
         let _ = self
             .sched_state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
                 Some((word & !SCHED_STATE_MASK) | SchedState::Terminated as u8)
             });
     }
@@ -981,7 +981,7 @@ impl TaskTable {
 
         if slot
             .generation
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |g| {
                 let next = g.checked_add(1)?;
                 if next >= TASK_ID_MAX_GENERATION {
                     None

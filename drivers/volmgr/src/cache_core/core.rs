@@ -369,6 +369,30 @@ where
         }
     }
 }
+struct FlushWorkerLease<B: VolumeCacheBackend, const BLOCK_SIZE: usize> {
+    cache: Arc<VolumeCache<B, BLOCK_SIZE>>,
+    worker: Option<FlushScratch>,
+    completed: Arc<Mutex<Vec<Result<usize, CacheError<B::Error>>>>>,
+    result: Option<Result<usize, CacheError<B::Error>>>,
+}
+
+impl<B: VolumeCacheBackend, const BLOCK_SIZE: usize> Drop for FlushWorkerLease<B, BLOCK_SIZE> {
+    fn drop(&mut self) {
+        let mut worker = self.worker.take().expect("flush worker lease released twice");
+        if let Some(writes) = worker.writes.as_mut() {
+            for write in writes.iter_mut() {
+                *write = None;
+            }
+        }
+        self.cache.writeback.finish_prepared_flush_extents(&worker.prepared, false);
+        worker.prepared.clear();
+        worker.runs.clear();
+        self.cache.writeback.flush_workers.lock().push(worker);
+        self.completed.lock().push(self.result.take().unwrap_or(Err(CacheError::Closed)));
+        self.cache.writeback.writeback_notifier.notify_all();
+    }
+}
+
 struct FlushSlotWait<'cache, B, const BLOCK_SIZE: usize>
 where
     B: VolumeCacheBackend,
@@ -916,9 +940,8 @@ where
                             .await;
                             continue;
                         }
-                        page.dirty_lock
-                            .lock()
-                            .owner(owner)
+                        let mut state = page.dirty_lock.lock();
+                        let owner_bits = state.owner(owner)
                             .map_err(|_| CacheError::InsufficientResources)?;
                         let destination = unsafe {
                             &mut from_raw_parts_mut(cache.pages.page_ptr(&page), BLOCK_SIZE)
@@ -930,9 +953,29 @@ where
                             .copy_to_slice(buffer_offset, destination)
                             .map_err(CacheError::InvalidIoBuffer)?;
                         page.prefetched.store(false, Ordering::Relaxed);
-                        cache
-                            .writeback
-                            .mark_cached_page_dirty_range(&page, owner, bits);
+                        *owner_bits |= bits;
+                        let valid = page.valid_mask.load(Ordering::Relaxed);
+                        if valid & bits != bits {
+                            page.valid_mask.store(valid | bits, Ordering::Release);
+                        }
+                        let generation = page.generation.load(Ordering::Relaxed);
+                        let generation = generation.wrapping_add(1);
+                        page.generation.store(generation, Ordering::Release);
+
+                        let dirty = page.dirty_mask.load(Ordering::Relaxed);
+                        let mut first_dirty = bits & !dirty;
+                        while first_dirty != 0 {
+                            let index = first_dirty.trailing_zeros() as usize;
+                            state.since[index] = generation;
+                            first_dirty &= first_dirty - 1;
+                        }
+                        if dirty & bits != bits {
+                            page.dirty_mask.store(dirty | bits, Ordering::Release);
+                        }
+                        if dirty == 0 {
+                            cache.writeback.dirty_pages.fetch_add(1, Ordering::AcqRel);
+                            cache.writeback.dirty_slots[page.slot / 64].fetch_or(1u64 << (page.slot % 64), Ordering::AcqRel);
+                        }
                         break;
                     }
                     if block_off + take == BLOCK_SIZE
@@ -2071,40 +2114,6 @@ where
 }
 
 impl Writeback {
-    fn mark_cached_page_dirty_range(&self, page: &CachePage, owner: u64, bits: u64) {
-        if unlikely(bits == 0) {
-            cold_path();
-            return;
-        }
-
-        let mut state = page.dirty_lock.lock();
-        *state
-            .owner(owner)
-            .expect("cache owner space was reserved before writing") |= bits;
-        let valid = page.valid_mask.load(Ordering::Relaxed);
-        if valid & bits != bits {
-            page.valid_mask.store(valid | bits, Ordering::Release);
-        }
-        let generation = page.generation.load(Ordering::Relaxed);
-        let generation = generation.wrapping_add(1);
-        page.generation.store(generation, Ordering::Release);
-
-        let dirty = page.dirty_mask.load(Ordering::Relaxed);
-        let mut first_dirty = bits & !dirty;
-        while first_dirty != 0 {
-            let index = first_dirty.trailing_zeros() as usize;
-            state.since[index] = generation;
-            first_dirty &= first_dirty - 1;
-        }
-        if dirty & bits != bits {
-            page.dirty_mask.store(dirty | bits, Ordering::Release);
-        }
-        if dirty == 0 {
-            self.dirty_pages.fetch_add(1, Ordering::AcqRel);
-            self.dirty_slots[page.slot / 64].fetch_or(1u64 << (page.slot % 64), Ordering::AcqRel);
-        }
-    }
-
     async fn flush_oldest_dirty_reclaim_candidate<
         B: VolumeCacheBackend,
         const BLOCK_SIZE: usize,
@@ -2673,13 +2682,21 @@ impl Writeback {
             workers.len().saturating_mul(16),
         )));
         let completed = Arc::new(Mutex::new(Vec::with_capacity(workers.len())));
-        let mut tasks = Vec::with_capacity(workers.len());
-        for mut worker in workers {
+        let worker_count = workers.len();
+        let mut rejected = Vec::new();
+        for worker in workers {
+            let mut lease = FlushWorkerLease {
+                cache: Arc::clone(cache),
+                worker: Some(worker),
+                completed: Arc::clone(&completed),
+                result: None,
+            };
             let cache = Arc::clone(cache);
+            let owner = cache.pages.backend.task_owner();
             let key_cursor = Arc::clone(&key_cursor);
-            let completed = Arc::clone(&completed);
             let filter = *filter;
             let task = async move {
+                let worker = lease.worker.as_mut().expect("flush worker lease has no scratch");
                 let mut total_flushed = 0usize;
                 let mut result = Ok(());
                 worker.prepared.clear();
@@ -2748,6 +2765,7 @@ impl Writeback {
                             cache
                                 .writeback
                                 .finish_prepared_flush_extents(&worker.prepared, false);
+                            worker.prepared.clear();
                             result = Err(error);
                             break;
                         }
@@ -2779,26 +2797,36 @@ impl Writeback {
                         }
                     }
                 }
-                worker.prepared.clear();
-                worker.runs.clear();
-                cache.writeback.flush_workers.lock().push(worker);
-                completed.lock().push(result.map(|()| total_flushed));
-                cache.writeback.writeback_notifier.notify_all();
+                lease.result = Some(result.map(|()| total_flushed));
             };
-            tasks.push(Some(Box::pin(task)));
+            if worker_count == 1 {
+                Box::pin(task).await;
+                continue;
+            }
+            let pending = Arc::new(Mutex::new(Some(task)));
+            let submitted = Arc::clone(&pending);
+            if !spawn_cache_work(owner, async move {
+                let task = submitted.lock().take().expect("flush worker already started");
+                task.await;
+            }) {
+                let task = pending.lock().take().expect("rejected flush worker already started");
+                rejected.push(Box::pin(task));
+            }
         }
+        for task in rejected {
+            task.await;
+        }
+        let mut registration = self.writeback_notifier.registration();
         poll_fn(|cx| {
-            let mut pending = false;
-            for task in &mut tasks {
-                if let Some(future) = task.as_mut() {
-                    if future.as_mut().poll(cx).is_ready() {
-                        *task = None;
-                    } else {
-                        pending = true;
-                    }
+            loop {
+                let epoch = self.writeback_notifier.epoch();
+                if completed.lock().len() == worker_count {
+                    return Poll::Ready(());
+                }
+                if registration.register_if_unchanged(epoch, cx.waker()) {
+                    return Poll::Pending;
                 }
             }
-            if pending { Poll::Pending } else { Poll::Ready(()) }
         }).await;
         let mut total_flushed = 0usize;
         let mut first_error = None;

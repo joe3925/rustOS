@@ -6,6 +6,7 @@ use core::any::{Any, type_name};
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::mem::take;
+use core::pin::pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
@@ -15,7 +16,11 @@ use crate::fs::Path;
 use crate::io::DeviceOps;
 use crate::memory::Module;
 use crate::pnp::{BootType, DeviceIds, DriverRole, DriverUnloadPolicy, PnpOps};
+use kernel_sync::queues::waiter_queue::WaiterQueue;
 use spin::{Mutex, Once, RwLock};
+
+const DISPATCH_WAITED: usize = 4;
+const DISPATCH_COUNT: usize = 8;
 
 pub type ModuleHandle = Arc<RwLock<Module>>;
 
@@ -489,7 +494,7 @@ pub struct DeviceObject {
     protocols: RwLock<Vec<ProtocolEntry>>,
     protocol_generation: AtomicU64,
     generation: AtomicU64,
-    idle_waiter: Mutex<Vec<Waker>>,
+    idle_waiter: WaiterQueue,
     tasks: Mutex<(bool, Vec<Arc<DeviceTaskState>>)>,
     task_stop: AtomicBool,
     owner: Once<Arc<DriverObject>>,
@@ -522,7 +527,7 @@ impl DeviceObject {
             protocols: RwLock::new(Vec::new()),
             protocol_generation: AtomicU64::new(1),
             generation: AtomicU64::new(1),
-            idle_waiter: Mutex::new(Vec::new()),
+            idle_waiter: WaiterQueue::new(),
             tasks: Mutex::new((false, Vec::new())),
             task_stop: AtomicBool::new(false),
             owner: Once::new(),
@@ -557,6 +562,7 @@ impl DeviceObject {
         self.generation.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn acquire_dispatch(&self) -> Result<DeviceDispatch<'_>, DriverErrorKind> {
         let mut current = self.admission.load(Ordering::Acquire);
         loop {
@@ -566,7 +572,7 @@ impl DeviceObject {
             if current & 1 != 0 {
                 return Err(DriverErrorKind::DeviceRemoving);
             }
-            let next = current.checked_add(4).ok_or(DriverErrorKind::InsufficientResources)?;
+            let next = current.checked_add(DISPATCH_COUNT).ok_or(DriverErrorKind::InsufficientResources)?;
             match self.admission.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Ok(DeviceDispatch { device: self, lifecycle: false }),
                 Err(actual) => current = actual,
@@ -575,30 +581,30 @@ impl DeviceObject {
     }
 
     pub async unsafe fn acquire_lifecycle(&self) -> Result<DeviceDispatch<'_>, DriverErrorKind> {
-        poll_fn(|context| {
-            let mut waiters = self.idle_waiter.lock();
+        let mut waiter = pin!(self.idle_waiter.registration());
+        poll_fn(|context| waiter.as_mut().poll_until(context, || {
             if self.lifecycle_active.swap(true, Ordering::AcqRel) {
-                if !waiters.iter().any(|waker| waker.will_wake(context.waker())) {
-                    waiters.push(context.waker().clone());
+                self.admission.fetch_or(DISPATCH_WAITED, Ordering::AcqRel);
+                return None;
+            }
+            let mut current = self.admission.load(Ordering::Acquire);
+            loop {
+                if current & 2 != 0 {
+                    self.lifecycle_active.store(false, Ordering::Release);
+                    self.idle_waiter.notify_all();
+                    return Some(Err(DriverErrorKind::NoSuchDevice));
                 }
-                return Poll::Pending;
+                let Some(next) = current.checked_add(DISPATCH_COUNT) else {
+                    self.lifecycle_active.store(false, Ordering::Release);
+                    self.idle_waiter.notify_all();
+                    return Some(Err(DriverErrorKind::InsufficientResources));
+                };
+                match self.admission.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Some(Ok(DeviceDispatch { device: self, lifecycle: true })),
+                    Err(actual) => current = actual,
+                }
             }
-        let mut current = self.admission.load(Ordering::Acquire);
-        loop {
-            if current & 2 != 0 {
-                self.lifecycle_active.store(false, Ordering::Release);
-                return Poll::Ready(Err(DriverErrorKind::NoSuchDevice));
-            }
-            let Some(next) = current.checked_add(4) else {
-                self.lifecycle_active.store(false, Ordering::Release);
-                return Poll::Ready(Err(DriverErrorKind::InsufficientResources));
-            };
-            match self.admission.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Poll::Ready(Ok(DeviceDispatch { device: self, lifecycle: true })),
-                Err(actual) => current = actual,
-            }
-        }
-        }).await
+        })).await
     }
 
     pub unsafe fn close_dispatch(&self) {
@@ -653,37 +659,33 @@ impl DeviceObject {
     }
 
     pub fn active_dispatches(&self) -> usize {
-        self.admission.load(Ordering::Acquire) >> 2
+        self.admission.load(Ordering::Acquire) >> 3
     }
 
     pub fn dispatch_idle(&self) -> bool {
         self.active_dispatches() == 0
     }
 
+    #[inline]
     fn release_dispatch(&self) {
-        if self.admission.fetch_sub(4, Ordering::AcqRel) >> 2 == 1 {
-            let waiters = take(&mut *self.idle_waiter.lock());
-            for waiter in waiters { waiter.wake(); }
+        let previous = self.admission.fetch_sub(DISPATCH_COUNT, Ordering::AcqRel);
+        if previous >> 3 == 1 && previous & DISPATCH_WAITED != 0 {
+            self.idle_waiter.notify_all();
         }
     }
 
     pub async fn wait_dispatch_idle(&self) {
-        poll_fn(|context| {
-            let mut waiter = self.idle_waiter.lock();
-            if self.dispatch_idle() {
-                Poll::Ready(())
-            } else {
-                if !waiter.iter().any(|waker| waker.will_wake(context.waker())) {
-                    waiter.push(context.waker().clone());
-                }
-                Poll::Pending
-            }
-        }).await
+        self.admission.fetch_or(DISPATCH_WAITED, Ordering::AcqRel);
+        let mut waiter = pin!(self.idle_waiter.registration());
+        poll_fn(|context| waiter.as_mut().poll_until(context, || {
+            self.dispatch_idle().then_some(())
+        })).await
     }
 
     pub unsafe fn finish_removed(&self) -> Result<(), DriverErrorKind> {
-        self.admission.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| DriverErrorKind::DeviceNotReady)?;
+        self.admission.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current & !DISPATCH_WAITED == 1).then_some(current | 2)
+        }).map_err(|_| DriverErrorKind::DeviceNotReady)?;
         self.started.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.protocols.write().clear();
@@ -772,11 +774,11 @@ pub struct DeviceDispatch<'a> {
 }
 
 impl Drop for DeviceDispatch<'_> {
+    #[inline]
     fn drop(&mut self) {
         if self.lifecycle {
             self.device.lifecycle_active.store(false, Ordering::Release);
-            let waiters = take(&mut *self.device.idle_waiter.lock());
-            for waiter in waiters { waiter.wake(); }
+            self.device.idle_waiter.notify_all();
         }
         self.device.release_dispatch();
     }

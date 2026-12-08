@@ -15,10 +15,11 @@ use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use crate::cancellation::TaskCancellationGuard;
 use crate::future_allocation::FutureAllocation;
 use crate::global_async::{
-    ExecutorDomain, ExecutorDomainId, GlobalAsyncExecutor, SpawnLocal, SpawnShared,
+    ExecutorDomain, ExecutorDomainId, ExecutorDomainState, GlobalAsyncExecutor, SpawnLocal, SpawnShared,
 };
 use crate::platform::{
     ExecutorPlatform, ExecutorSuspendGuard, ExecutorThreadLocal, current_executor_context,
+    with_executor_local,
 };
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -359,7 +360,10 @@ where
         "attempted to spawn a task from interrupt context"
     );
     let executor = GlobalAsyncExecutor::<E>::global();
-    let handle = executor.with_active_executor_domain(domain.id(), |domain, local| {
+    let handle = with_executor_local::<E, _>(|local| {
+        if domain.state() != ExecutorDomainState::Active {
+            return Err(SpawnToPortError::DomainClosing);
+        }
         let slab = executor.task_table.get().expect("task table not initialized");
         let layout = Layout::from_size_align(
             size_of::<F>().max(size_of::<JoinStorage<T>>()),
@@ -373,7 +377,7 @@ where
         executor.enqueue_task::<SpawnLocal>(
             domain, local, slot,
         );
-        OwnedJoinHandle {
+        Ok(OwnedJoinHandle {
             shard_idx: shard_idx as u8,
             local_idx: local_idx as u32,
             generation,
@@ -381,7 +385,7 @@ where
             slot: Some(slot),
             storage,
             _marker: PhantomData,
-        }
+        })
     }).unwrap_or_else(|_| OwnedJoinHandle {
         shard_idx: 0,
         local_idx: 0,
@@ -415,15 +419,18 @@ pub fn spawn_detached_in_executor_domain<E: ExecutorPlatform, F>(
         "attempted to spawn a task from interrupt context"
     );
     let executor = GlobalAsyncExecutor::<E>::global();
-    let _ = executor.with_active_executor_domain(domain.id(), |domain, local| {
-            let domain_id = domain.id();
-            let slab = executor.task_table.get().expect("task table not initialized");
-            let (allocation, _, slot) =
-                reserve_future::<E, _>(slab, local, future, 2, Layout::new::<F>());
-            unsafe { slot.init_detached::<F>(domain_id, allocation) };
+    with_executor_local::<E, _>(|local| {
+        if domain.state() != ExecutorDomainState::Active {
+            return;
+        }
+        let domain_id = domain.id();
+        let slab = executor.task_table.get().expect("task table not initialized");
+        let (allocation, _, slot) =
+            reserve_future::<E, _>(slab, local, future, 2, Layout::new::<F>());
+        unsafe { slot.init_detached::<F>(domain_id, allocation) };
 
-            executor.enqueue_task::<SpawnShared>(domain, local, slot);
-        });
+        executor.enqueue_task::<SpawnShared>(domain, local, slot);
+    });
 }
 
 unsafe fn release_unpublished_future<F>(allocation: FutureAllocation) {

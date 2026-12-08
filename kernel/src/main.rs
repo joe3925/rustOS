@@ -10,7 +10,7 @@
 #![allow(async_fn_in_trait)]
 #![feature(thread_local)]
 #![feature(specialization)]
-
+#![allow(improper_ctypes, improper_ctypes_definitions)]
 use alloc::{format, vec};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of_mut, copy_nonoverlapping};

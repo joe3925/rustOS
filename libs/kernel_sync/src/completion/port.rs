@@ -28,7 +28,7 @@ impl<T> PortChunk<T> {
 
     fn try_reserve(&self) -> bool {
         self.available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .is_ok()
     }
 

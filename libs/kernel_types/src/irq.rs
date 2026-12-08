@@ -914,20 +914,20 @@ impl IrqHandleInner {
         }
         match policy {
             SignalPolicy::EnsurePending if signaled == 0 => {
-                let _ = self.pending_signals.fetch_update(
+                let _ = self.pending_signals.try_update(
                     Ordering::AcqRel,
                     Ordering::Acquire,
                     |pending| Some(pending.max(1)),
                 );
             }
             SignalPolicy::Count(n) if signaled < n => {
-                if self.pending_signals.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                if self.pending_signals.try_update(Ordering::AcqRel, Ordering::Acquire,
                     |pending| pending.checked_add(n - signaled)).is_err() {
                     self.record_fault(InterruptFaultReason::SignalOverflow, None);
                 }
             }
             SignalPolicy::All if signaled == 0 => {
-                if self.pending_signals.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                if self.pending_signals.try_update(Ordering::AcqRel, Ordering::Acquire,
                     |pending| pending.checked_add(1)).is_err() {
                     self.record_fault(InterruptFaultReason::SignalOverflow, None);
                 }

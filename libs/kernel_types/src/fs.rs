@@ -227,8 +227,8 @@ pub struct FsReadResult {
 pub struct FsWriteParams<'a> {
     pub fs_file_id: u64,
     pub offset: u64,
-    pub write_through: bool,
     pub buffer: Option<IoBuffer<'a, 'a, ToDevice>>,
+    pub write_through: bool,
 }
 
 #[repr(C)]

@@ -26,24 +26,65 @@ pub struct IoTarget {
 }
 
 impl From<&Arc<DeviceObject>> for IoTarget {
+    #[inline]
     fn from(device: &Arc<DeviceObject>) -> Self {
         Self { device: Arc::downgrade(device), generation: device.generation() }
     }
 }
 
 impl From<Arc<DeviceObject>> for IoTarget {
+    #[inline]
     fn from(device: Arc<DeviceObject>) -> Self {
         Self { device: Arc::downgrade(&device), generation: device.generation() }
     }
 }
 
 impl IoTarget {
+    #[inline]
     pub unsafe fn resolve(&self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
         let device = self.device.upgrade().ok_or(DriverErrorKind::NoSuchDevice)?;
         if device.generation() != self.generation || device.is_removed() {
             return Err(DriverErrorKind::NoSuchDevice);
         }
         Ok(device)
+    }
+}
+
+pub trait IoTargetSource {
+    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind>;
+}
+
+impl IoTargetSource for IoTarget {
+    #[inline]
+    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
+        unsafe { self.resolve() }
+    }
+}
+
+impl IoTargetSource for &IoTarget {
+    #[inline]
+    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
+        unsafe { self.resolve() }
+    }
+}
+
+impl IoTargetSource for Arc<DeviceObject> {
+    #[inline]
+    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
+        if self.is_removed() {
+            return Err(DriverErrorKind::NoSuchDevice);
+        }
+        Ok(self)
+    }
+}
+
+impl IoTargetSource for &Arc<DeviceObject> {
+    #[inline]
+    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
+        if self.is_removed() {
+            return Err(DriverErrorKind::NoSuchDevice);
+        }
+        Ok(self.clone())
     }
 }
 

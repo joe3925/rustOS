@@ -130,7 +130,7 @@ impl BlockDev {
                     .with_context("leasing the FAT32 read scratch buffer")
             })?;
             let mut req = kernel_api::request::Read::new(offset, len, false, Some(buffer));
-            send_down_stack(self.volume.clone(), &mut req)
+            send_down_stack(&self.volume, &mut req)
                 .await
                 .with_context(|| {
                     format!("reading FAT32 volume at offset {offset} for {len} bytes")
@@ -160,7 +160,7 @@ impl BlockDev {
     ) -> Result<usize, KernelError> {
         let len = buffer.len();
         let mut req = kernel_api::request::Read::new(offset, len, false, Some(buffer));
-        let result = send_down_stack(self.volume.clone(), &mut req).await;
+        let result = send_down_stack(&self.volume, &mut req).await;
         let completed = req.len;
         result
             .map(|_| completed)
@@ -201,7 +201,7 @@ impl BlockDev {
                     .with_context("leasing the prepared FAT32 write scratch buffer")
             })?;
             let mut req = kernel_api::request::Write::new(offset, len, false, owner, Some(buffer));
-            send_down_stack(self.volume.clone(), &mut req)
+            send_down_stack(&self.volume, &mut req)
                 .await
                 .with_context(|| {
                     format!("writing FAT32 volume at offset {offset} for {len} bytes")
@@ -232,7 +232,7 @@ impl BlockDev {
             },
             Some(buffer),
         );
-        let result = send_down_stack(self.volume.clone(), &mut req).await;
+        let result = send_down_stack(&self.volume, &mut req).await;
         let completed = req.len;
         result
             .map(|_| completed)
@@ -391,7 +391,7 @@ impl WriteIoBuffer for BlockDev {
             }
             request.owner = owner;
         }
-        send_down_stack(self.volume.clone(), requests)
+        send_down_stack(&self.volume, requests)
             .await
             .with_context(|| "writing a FAT32 I/O buffer chain")
             .map_err(FatIoError)?;

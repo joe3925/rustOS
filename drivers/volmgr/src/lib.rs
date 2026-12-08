@@ -270,7 +270,7 @@ impl VolumeCacheBackend for CacheBackend {
         }
 
         let mut req = Read::new(offset, total_len, false, Some(buffer));
-        send_down_stack(self.target.clone(), &mut req)
+        send_down_stack(&self.target, &mut req)
             .await
             .map(|_| ())
             .with_context(|| {
@@ -358,7 +358,7 @@ impl VolumeCacheBackend for CacheBackend {
                 (first_offset, first_len)
             };
 
-            send_down_stack(self.target.clone(), req)
+            send_down_stack(&self.target, req)
                 .await
                 .map(|_| ())
                 .with_context(|| {
@@ -448,7 +448,7 @@ impl VolumeCacheBackend for CacheBackend {
                 (first_offset, first_len)
             };
 
-            send_down_stack(self.target.clone(), req)
+            send_down_stack(&self.target, req)
                 .await
                 .map(|_| ())
                 .with_context(|| {
@@ -463,7 +463,7 @@ impl VolumeCacheBackend for CacheBackend {
 
     async fn flush_device<'a>(&'a self) -> Result<(), Self::Error> {
         let mut req = Flush { should_block: true };
-        send_down_stack(self.target.clone(), &mut req)
+        send_down_stack(&self.target, &mut req)
             .await
             .map(|_| ())
             .with_context(|| "flushing the lower device for the volume cache")
@@ -475,7 +475,7 @@ impl VolumeCacheBackend for CacheBackend {
         async move {
             let mut req = RegisterDmaBacking { backing: &*backing };
 
-            pnp::send_down_stack(self.target.clone(), &mut req)
+            pnp::send_down_stack(&self.target, &mut req)
                 .await
                 .map(|_| ())
                 .with_context(|| "registering volume-cache DMA backing with the lower device")?;

@@ -621,7 +621,7 @@ impl IoRequestTable {
                 continue;
             }
             let generation = self.next_generation
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1))
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1))
                 .map_err(|_| RequestTableError::Full)?;
             if slot
                 .state
@@ -858,7 +858,7 @@ impl IoRequestTable {
         };
         if slot
             .state
-            .fetch_update(
+            .try_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
                 |state| {

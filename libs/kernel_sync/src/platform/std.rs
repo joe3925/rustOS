@@ -36,7 +36,7 @@ impl Platform for StdPlatform {
 
     fn allocate_wait_queue_id() -> u64 {
         NEXT_WAIT_QUEUE_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("wait queue ID exhausted")
     }
 

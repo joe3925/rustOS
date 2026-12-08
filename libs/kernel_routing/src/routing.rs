@@ -15,7 +15,7 @@ use kernel_types::{
 use kernel_types::async_ffi::AbiFuture;
 use kernel_types::device::{DevNode, DeviceObject};
 use kernel_types::error::{DriverErrorKind, ErrorBacktrace, ErrorKind, KernelError};
-use kernel_types::io::{DeviceOps, IoHandler, IoTarget};
+use kernel_types::io::{DeviceOps, IoHandler, IoTarget, IoTargetSource};
 use kernel_types::pnp::{
     DriverStep, InitComplete, PnpHandler, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
     QueryResources, RegisterDmaBacking, RemoveDevice, StartDevice, StopDevice, SurpriseRemoval,
@@ -352,16 +352,26 @@ async fn call_down_stack<K: RoutedOperation>(
     dev: Arc<DeviceObject>,
     req: &mut K,
 ) -> Result<DriverStep, KernelError> {
+    let first = dev.acquire_dispatch().map_err(routing_error)?;
+    match unsafe { K::invoke_at(&dev, req) }.await {
+        Some(Err(error)) => return Err(error),
+        Some(Ok(DriverStep::Complete)) => return Ok(DriverStep::Complete),
+        Some(Ok(DriverStep::Continue)) | None => {}
+    }
     let snapshot = dev.devnode()
         .and_then(|node| node.stack.read().as_ref().map(|stack| stack.snapshot()));
     let Some(snapshot) = snapshot else {
-        return call_one_device(&dev, req).await;
+        return req.default_result_for_unhandled();
     };
     let Some(index) = snapshot.iter().position(|layer| Arc::ptr_eq(&layer.device, &dev)) else {
         return Err(routing_error(DriverErrorKind::NoSuchDevice));
     };
+    if index == 0 {
+        return req.default_result_for_unhandled();
+    }
     let mut dispatches = Vec::with_capacity(index + 1);
-    for layer in snapshot[..=index].iter().rev() {
+    dispatches.push(first);
+    for layer in snapshot[..index].iter().rev() {
         let dev = &layer.device;
         dispatches.push(dev.acquire_dispatch().map_err(routing_error)?);
         match unsafe { K::invoke_at(dev, req) }.await {
@@ -379,18 +389,18 @@ macro_rules! routing_api {
             use super::*;
 
             pub async fn send_to_device<K: $bound>(
-                target: impl Into<IoTarget> + Send,
+                target: impl IoTargetSource + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                let target = unsafe { target.into().resolve() }.map_err(routing_error)?;
+                let target = unsafe { target.resolve_target() }.map_err(routing_error)?;
                 call_one_device(&target, req).await
             }
 
             pub async fn send_down_stack<K: $bound>(
-                target: impl Into<IoTarget> + Send,
+                target: impl IoTargetSource + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                let target = unsafe { target.into().resolve() }.map_err(routing_error)?;
+                let target = unsafe { target.resolve_target() }.map_err(routing_error)?;
                 call_down_stack(target, req).await
             }
 

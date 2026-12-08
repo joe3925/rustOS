@@ -43,11 +43,16 @@ impl<P: WorkerPlatform> Worker<P> {
     }
 }
 
+#[repr(align(64))]
+struct Sleepers {
+    indices: Mutex<Vec<usize>>,
+}
+
 struct Shared<P: WorkerPlatform> {
     jobs: ArrayQueue<(extern "C" fn(usize), usize)>,
     idle: AtomicUsize,
     state: AtomicUsize,
-    sleepers: Mutex<Vec<usize>>,
+    sleepers: Sleepers,
     stopping: AtomicBool,
     workers: Box<[Worker<P>]>,
 }
@@ -81,7 +86,7 @@ impl<P: WorkerPlatform> RuntimePool<P> {
             jobs: ArrayQueue::new(capacity),
             idle: AtomicUsize::new(0),
             state: AtomicUsize::new(0),
-            sleepers: Mutex::new(Vec::with_capacity(workers)),
+            sleepers: Sleepers { indices: Mutex::new(Vec::with_capacity(workers)) },
             stopping: AtomicBool::new(false),
             workers: (0..workers).map(|_| Worker {
                 registered: AtomicBool::new(false),
@@ -133,18 +138,19 @@ impl<P: WorkerPlatform> RuntimePool<P> {
     }
 
     pub fn wake(&self, idle_only: bool, active: usize) -> bool {
-        let state = self.shared.state.fetch_add(0, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let state = self.shared.state.load(Ordering::SeqCst);
         if state & SEARCH_MASK != 0 || state / UNPARKED >= self.shared.workers.len() {
             return true;
         }
         if idle_only && state / UNPARKED != 0 {
             return false;
         }
-        let Some(mut sleepers) = self.shared.sleepers.try_lock() else {
+        let Some(mut sleepers) = self.shared.sleepers.indices.try_lock() else {
             return true;
         };
         let notified = (|| {
-            let state = self.shared.state.fetch_add(0, Ordering::SeqCst);
+            let state = self.shared.state.load(Ordering::SeqCst);
             if state & SEARCH_MASK != 0 || state / UNPARKED >= self.shared.workers.len()
                 || (idle_only && state / UNPARKED != 0)
             {
@@ -193,7 +199,7 @@ impl<P: WorkerPlatform> RuntimePool<P> {
         let index = P::worker_index();
         let worker = &self.shared.workers[index];
         worker.sleeping.store(SPINNING, Ordering::Release);
-        let Some(mut sleepers) = self.shared.sleepers.try_lock() else {
+        let Some(mut sleepers) = self.shared.sleepers.indices.try_lock() else {
             worker.sleeping.store(AWAKE, Ordering::Release);
             return true;
         };
@@ -214,7 +220,7 @@ impl<P: WorkerPlatform> RuntimePool<P> {
         if pending {
             self.wake(false, self.shared.workers.len());
         }
-        if pending && let Some(mut sleepers) = self.shared.sleepers.try_lock() {
+        if pending && let Some(mut sleepers) = self.shared.sleepers.indices.try_lock() {
             let removed = {
                 if let Some(position) = sleepers.iter().position(|&worker| worker == index) {
                     sleepers.swap_remove(position);

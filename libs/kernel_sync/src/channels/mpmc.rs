@@ -149,7 +149,7 @@ impl<P: Platform, T, const GROWABLE: bool> MpmcInner<P, T, GROWABLE> {
                     }
                     let mut selected = 0;
                     let _ =
-                        candidates.fetch_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
+                        candidates.try_update(Ordering::AcqRel, Ordering::Acquire, |waiting| {
                             let mut eligible = waiting & !visited;
                             if let Some(preferred) = preferred {
                                 let local = eligible & preferred.load(Ordering::Relaxed);

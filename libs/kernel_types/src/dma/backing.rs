@@ -286,6 +286,7 @@ pub struct IoBufferBacking<'data> {
     pub(super) frames: Vec<PhysicalFrameExtent>,
     leases: Box<[LeaseSlot]>,
     lease_alloc_hint: AtomicUsize,
+    lease_scan_end: AtomicUsize,
     dma_records: Box<[DmaRecord]>,
     dma_alloc_cursor: AtomicUsize,
     persistent_dma_count: AtomicUsize,
@@ -329,6 +330,7 @@ impl<'data> IoBufferBacking<'data> {
         self.persistent_dma_count.fetch_add(1, Ordering::Release);
         Ok(())
     }
+    #[inline(always)]
     pub fn from_scratch(
         desc: IoBufferBackingDesc<'data>,
         config: IoBufferBackingConfig,
@@ -358,6 +360,7 @@ impl<'data> IoBufferBacking<'data> {
             overlap: _,
         } = scratch;
 
+        let lease_scan_end = usize::from(!leases.is_empty());
         Ok(Self {
             memory,
             byte_len,
@@ -365,6 +368,7 @@ impl<'data> IoBufferBacking<'data> {
             frames,
             leases,
             lease_alloc_hint: AtomicUsize::new(0),
+            lease_scan_end: AtomicUsize::new(lease_scan_end),
             dma_records: dma_records.into_boxed_slice(),
             dma_alloc_cursor: AtomicUsize::new(0),
             persistent_dma_count: AtomicUsize::new(0),
@@ -373,8 +377,10 @@ impl<'data> IoBufferBacking<'data> {
         })
     }
 
+    #[inline(always)]
     pub fn into_scratch(mut self) -> Result<IoBufferBackingScratch, Self> {
-        let (groups, remainder) = self.leases.as_chunks_mut::<8>();
+        let scan_end = *self.lease_scan_end.get_mut();
+        let (groups, remainder) = self.leases[..scan_end].as_chunks_mut::<8>();
         let occupied = groups.iter_mut().any(|slots| {
             slots
                 .iter_mut()
@@ -463,6 +469,7 @@ impl<'data> IoBufferBacking<'data> {
         Ok(())
     }
 
+    #[inline(always)]
     pub fn create_from_device<'backing>(
         &'backing self,
         offset: usize,
@@ -490,6 +497,7 @@ impl<'data> IoBufferBacking<'data> {
         Ok(IoBuffer::new(self, handle, offset, len))
     }
 
+    #[inline(always)]
     pub fn create_bidirectional<'backing>(
         &'backing self,
         offset: usize,
@@ -548,22 +556,26 @@ impl<'data> IoBufferBacking<'data> {
         }
         let start_index = self.lease_alloc_hint.load(Ordering::Relaxed);
         debug_assert!(start_index < capacity);
-        let mut reserved = None;
+        let slot = &self.leases[start_index];
+        if let Some(generation) = slot.try_reserve() {
+            return Ok((start_index, generation, slot));
+        }
         let mut index = start_index;
-        for _ in 0..capacity {
-            let slot = &self.leases[index];
-            if let Some(generation) = slot.try_reserve() {
-                reserved = Some((index, generation, slot));
-                break;
-            }
+        for _ in 1..capacity {
             index += 1;
             if index == capacity {
                 index = 0;
             }
+            let slot = &self.leases[index];
+            if let Some(generation) = slot.try_reserve() {
+                self.lease_scan_end.fetch_max(index + 1, Ordering::Relaxed);
+                return Ok((index, generation, slot));
+            }
         }
-        reserved.ok_or(IoBufferError::LeaseCapacityExceeded { capacity })
+        Err(IoBufferError::LeaseCapacityExceeded { capacity })
     }
 
+    #[inline(always)]
     fn create_lease(
         &self,
         start: usize,

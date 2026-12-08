@@ -790,7 +790,7 @@ impl IrqManager {
         };
         let id = self
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .ok()?;
         let handle = IrqHandle { id, generation: id };
         let local_cpu = cpu_local.then_some(owner_cpu);

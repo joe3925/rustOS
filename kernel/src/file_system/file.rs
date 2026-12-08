@@ -14,6 +14,7 @@ use kernel_executor::runtime::TaskOutcome;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{ErrorKind, FileErrorKind, KernelError};
 use kernel_types::fs::{FsSeekWhence, OpenFlags, OpenFlagsMask, Path};
+use crate::benchmarking::bench_c_drive_io_inner;
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
 
@@ -423,6 +424,9 @@ pub async fn switch_to_vfs() -> Result<(), KernelError> {
         "boot time: {:.3}s, Used memory: {:.2} MiB, Used heap: {:.2} MiB",
         secs, used_mib, heap_mib
     );
+    bench_c_drive_io_inner(true, false, None, 1024 * 1024 * 10, 1024 * 1024 * 10).await;
+    bench_c_drive_io_inner(false, true, None, 1024 * 1024 * 1024, 1024 * 1024 * 1024 * 3).await;
+
     #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
     if option_env!("RUSTOS_BENCH_AUTORUN") != Some("0") {
         spawn_detached::<KernelExecutorPlatform, _>(async {

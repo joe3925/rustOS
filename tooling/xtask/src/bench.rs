@@ -417,6 +417,9 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             if repetition > 1 && !options.pgo && !suite_boots.iter().any(|(_, boots)| *boots >= repetition) {
                 break;
             }
+            OpenOptions::new().write(true).open(&disk.path)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| format!("failed to sync benchmark disk {}: {error}", disk.path.display()))?;
             print_status!("==> {mode} with {cpus} vCPU(s), repetition {repetition}");
             let serial_log =
                 bench_dir.join(format!("{cpus}cpu-repetition-{repetition}.serial.log"));

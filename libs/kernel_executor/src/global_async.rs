@@ -288,12 +288,13 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         })
     }
 
+    #[inline]
     pub(crate) fn with_active_executor_domain<R>(
         &self,
         domain_id: ExecutorDomainId,
         f: impl FnOnce(&ExecutorDomain<E>, &ExecutorThreadLocal<E>) -> R,
     ) -> Result<R, SpawnToPortError> {
-        self.with_executor_domain(domain_id, |domain, local| {
+        self.with_executor_domain(domain_id, #[inline(always)] |domain, local| {
             if domain.state() != ExecutorDomainState::Active {
                 return Err(SpawnToPortError::DomainClosing);
             }
@@ -553,7 +554,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         let reserved = self
             .active_pumps
             .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < max && (!IDLE_ONLY || active == 0)).then_some(active + 1)
             })
             .is_ok();
@@ -633,7 +634,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 ran = polls;
                 if reservation != 0 {
                     let charged = elapsed.saturating_mul(1024) / weight;
-                    let _ = domain.service.fetch_update(
+                    let _ = domain.service.try_update(
                         Ordering::Relaxed,
                         Ordering::Relaxed,
                         |service| Some(service.saturating_sub(reservation).saturating_add(charged)),

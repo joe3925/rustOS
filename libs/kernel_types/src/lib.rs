@@ -4,6 +4,7 @@
 #![feature(generic_const_exprs)]
 #![feature(specialization)]
 #![feature(allocator_api)]
+#![allow(improper_ctypes, improper_ctypes_definitions)]
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
