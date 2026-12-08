@@ -11,11 +11,11 @@
 #![feature(thread_local)]
 #![feature(specialization)]
 
+use crate::platform::{ActivePlatform, Platform};
+use crate::util::{KERNEL_INITIALIZED, panic_common};
 use alloc::{format, vec};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of_mut, copy_nonoverlapping};
-use crate::platform::{ActivePlatform, Platform};
-use crate::util::{KERNEL_INITIALIZED, panic_common};
 use kernel_abi::{
     BootInfo, FrameBuffer, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
     KernelSymbols, MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS, MAX_KERNEL_IMPORT_SYMBOLS,
@@ -47,13 +47,13 @@ mod platform;
 mod profiling;
 mod registry;
 mod scheduling;
+#[cfg(feature = "kernel-self-tests")]
+mod self_checks;
 mod static_handlers;
 mod structs;
 mod sync_platform;
 mod syscalls;
 mod util;
-#[cfg(feature = "kernel-self-tests")]
-mod self_checks;
 
 pub type ActiveBootInfo = BootInfo<<ActivePlatform as Platform>::BootArchInfo>;
 
@@ -160,9 +160,20 @@ unsafe fn copy_boot_info(src: &ActiveBootInfo) -> ActiveBootInfo {
     }
 }
 
-unsafe fn copy_boot_array<T: Copy>(source: *const T, count: usize, destination: *mut T, capacity: usize) {
-    assert!(count <= capacity, "kernel_pe_entry received too many boot array entries");
-    assert!(count == 0 || !source.is_null(), "kernel_pe_entry received a null boot array");
+unsafe fn copy_boot_array<T: Copy>(
+    source: *const T,
+    count: usize,
+    destination: *mut T,
+    capacity: usize,
+) {
+    assert!(
+        count <= capacity,
+        "kernel_pe_entry received too many boot array entries"
+    );
+    assert!(
+        count == 0 || !source.is_null(),
+        "kernel_pe_entry received a null boot array"
+    );
     if count != 0 {
         unsafe { copy_nonoverlapping(source, destination, count) };
     }
@@ -256,17 +267,19 @@ pub fn test_runner(tests: &[&dyn Fn()]) {
     }
 }
 const fn get_rva(addr: usize) -> usize {
-    let base =
-        <ActivePlatform as Platform>::KERNEL_IMAGE_BASE as usize;
+    let base = <ActivePlatform as Platform>::KERNEL_IMAGE_BASE as usize;
     addr - base
 }
 #[macro_export]
 macro_rules! export {
     ($($name:ident $(::<$($arg:ty),+>)?),* $(,)?) => {
         lazy_static::lazy_static! {
-            pub static ref EXPORTS: Vec<(String, usize)> = vec![
+            pub static ref EXPORTS: Vec<kernel_types::memory::Export> = vec![
                 $(
-                    (stringify!($name).to_string(), get_rva($name $(::<$($arg),+>)? as *const () as usize)),
+                    kernel_types::memory::Export {
+                        name: stringify!($name).to_string(),
+                        vaddr: $name $(::<$($arg),+>)? as *const () as usize,
+                    },
                 )*
             ];
         }

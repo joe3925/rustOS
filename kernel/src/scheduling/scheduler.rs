@@ -1,7 +1,11 @@
-use alloc::vec;
-use alloc::boxed::Box;
-use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::timer;
+#[cfg(target_arch = "aarch64")]
+use crate::arch::aarch64::timer::PER_CORE_SWITCHES;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::x86::drivers::timer_driver::TIMER_TIME_SCHED;
+#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
+use crate::benchmarking::scheduler_wake::{ORDER_SELECTED, ORDER_TASK};
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::idt::interrupt_impl::{InterruptGuard, drain_softirqs};
 use crate::memory::heap::heap::mimalloc_thread_done;
@@ -15,8 +19,8 @@ use crate::platform::{
     restore_task_context, scheduler_ipi_vector, send_ipi, timer_tick_count,
 };
 use crate::scheduling::domain::{
-    CpuSet, DomainBinding, DomainEntry, DomainId, DomainMaster, EnqueueReason, KERNEL_DOMAIN_ID, RoundRobinDomainAlgorithm,
-    SwitchOutOutcome, TaskSchedBinding, USER_DOMAIN_ID,
+    CpuSet, DomainBinding, DomainEntry, DomainId, DomainMaster, EnqueueReason, KERNEL_DOMAIN_ID,
+    RoundRobinDomainAlgorithm, SwitchOutOutcome, TaskSchedBinding, USER_DOMAIN_ID,
 };
 use crate::scheduling::fifo_scheduler::{
     FifoClass, FifoPriority, FifoTaskState, build_fifo_domain, fifo_task_sched_binding,
@@ -29,16 +33,12 @@ use crate::scheduling::tls::{CURRENT_PROCESS_ID, activate};
 use crate::structs::per_cpu::PerCpu;
 use crate::structs::stopwatch::Stopwatch;
 use crate::util::KERNEL_INITIALIZED;
-use kernel_types::irq::{IrqHandleRef, IrqFrame, PlatformCpuId};
+use alloc::boxed::Box;
+use alloc::vec;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use kernel_types::irq::{IrqFrame, IrqHandleRef, PlatformCpuId};
 use spin::{Mutex, MutexGuard, Once};
-#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-use crate::benchmarking::scheduler_wake::{ORDER_SELECTED, ORDER_TASK};
-#[cfg(target_arch = "aarch64")]
-use crate::arch::aarch64::timer;
-#[cfg(target_arch = "aarch64")]
-use crate::arch::aarch64::timer::PER_CORE_SWITCHES;
-#[cfg(target_arch = "x86_64")]
-use crate::arch::x86::drivers::timer_driver::TIMER_TIME_SCHED;
 
 const TASK_TABLE_INITIAL_SLOTS: usize = 4096;
 
@@ -47,7 +47,9 @@ pub(crate) fn kernel_task_sched_binding() -> TaskSchedBinding {
 }
 
 pub(crate) fn user_task_sched_binding() -> TaskSchedBinding {
-    scheduler().fifo_domain_binding(USER_DOMAIN_ID).bind(FifoTaskState::new(FifoPriority::Normal))
+    scheduler()
+        .fifo_domain_binding(USER_DOMAIN_ID)
+        .bind(FifoTaskState::new(FifoPriority::Normal))
 }
 
 #[derive(Debug)]
@@ -107,13 +109,7 @@ static REAPER: Once<TaskHandle> = Once::new();
 
 pub(crate) fn start_reaper() {
     REAPER.call_once(|| {
-        let task = Task::new_kernel_mode(
-            reaper_entry,
-            0,
-            StackSize::Tiny,
-            "reaper".into(),
-            0,
-        );
+        let task = Task::new_kernel_mode(reaper_entry, 0, StackSize::Tiny, "reaper".into(), 0);
         scheduler().add_task(task.clone());
         task
     });
@@ -143,17 +139,18 @@ pub fn scheduler() -> &'static Scheduler {
 impl Scheduler {
     pub(crate) fn new(cpu_count: usize) -> Self {
         let (kernel_domain, kernel_binding) = DomainEntry::with_binding(
-            KERNEL_DOMAIN_ID, build_fifo_domain("kernel", CpuSet::all(), cpu_count),
+            KERNEL_DOMAIN_ID,
+            build_fifo_domain("kernel", CpuSet::all(), cpu_count),
         );
         let (user_domain, user_binding) = DomainEntry::with_binding(
-            USER_DOMAIN_ID, build_fifo_domain("user", CpuSet::all(), cpu_count),
+            USER_DOMAIN_ID,
+            build_fifo_domain("user", CpuSet::all(), cpu_count),
         );
         Self {
             all_tasks: TaskTable::new(TASK_TABLE_INITIAL_SLOTS),
             cores: [const { AtomicPtr::new(null_mut()) }; MAX_CPUS],
             domains: DomainMaster::new(
-                vec![kernel_domain, user_domain]
-                .into_boxed_slice(),
+                vec![kernel_domain, user_domain].into_boxed_slice(),
                 cpu_count,
             ),
             kernel_binding,
@@ -179,18 +176,8 @@ impl Scheduler {
     }
 
     #[inline(always)]
-    fn build_core(
-        &self,
-        cpu_id: usize,
-        platform_cpu_id: PlatformCpuId,
-    ) -> Box<CoreScheduler> {
-        let idle = Task::new_kernel_mode(
-            idle_task_entry(),
-            0,
-            StackSize::Tiny,
-            "".into(),
-            0,
-        );
+    fn build_core(&self, cpu_id: usize, platform_cpu_id: PlatformCpuId) -> Box<CoreScheduler> {
+        let idle = Task::new_kernel_mode(idle_task_entry(), 0, StackSize::Tiny, "".into(), 0);
 
         mark_idle_task_context(&mut idle.inner.write().context);
 
@@ -321,7 +308,8 @@ impl Scheduler {
         let current = current_percpu();
         if cpu == current.cpu_id as usize {
             if current_is_in_interrupt() {
-                current.local_schedule_pending
+                current
+                    .local_schedule_pending
                     .store(true, Ordering::Relaxed);
             }
             return;
@@ -409,11 +397,7 @@ impl Scheduler {
             return Err(TaskMigrationError::PendingMigration(id));
         }
         if update.sched_state() == SchedState::Blocked {
-            self.commit_pending_migration(
-                &mut update,
-                current_cpu_id(),
-                cycle_counter(),
-            );
+            self.commit_pending_migration(&mut update, current_cpu_id(), cycle_counter());
         }
         let target_cpu = update.target_cpu();
         update.notify_after_update(target_cpu);
@@ -529,7 +513,14 @@ impl Scheduler {
                         Err(()) => None,
                     }
                 };
-                root.map(|root| (inner.context, inner.fpu_state.clone(), root, inner.parent_pid))
+                root.map(|root| {
+                    (
+                        inner.context,
+                        inner.fpu_state.clone(),
+                        root,
+                        inner.parent_pid,
+                    )
+                })
             } else {
                 None
             };
@@ -576,6 +567,7 @@ impl Scheduler {
 
         let (mut next, context, fpu, root, pid) = selected.unwrap();
         if let Some(previous) = local.current.as_ref() {
+            // FIXME: this can lead to a lost task. fragment this lock so that the write lock for inner context and fpu state can only be aquired by the scheduler.
             let Some(mut inner) = previous.inner.try_write() else {
                 if !TaskHandle::ptr_eq(&next, &core.idle_task) {
                     let hint = next.target_cpu();
@@ -636,8 +628,10 @@ impl Scheduler {
         }
         unsafe { restore_task_context(&context, state) };
         restore_fpu_state(&fpu);
-        core.current_is_idle
-            .store(TaskHandle::ptr_eq(&next, &core.idle_task), Ordering::Release);
+        core.current_is_idle.store(
+            TaskHandle::ptr_eq(&next, &core.idle_task),
+            Ordering::Release,
+        );
         core.current_task_id
             .store(next.task_id(), Ordering::Release);
         #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
@@ -779,10 +773,7 @@ impl Scheduler {
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::context)]
 #[inline(never)]
-pub(crate) unsafe extern "C" fn irq_return_tail(
-    state: *mut State,
-    current: &'static PerCpu,
-) {
+pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'static PerCpu) {
     if !current.soft_irq_queue.is_empty() {
         drain_softirqs();
     }
@@ -797,7 +788,9 @@ pub(crate) unsafe extern "C" fn irq_return_tail(
             return;
         }
         if !scheduler().cpu_is_idle(current.cpu_id as usize) {
-            current.local_schedule_pending.store(false, Ordering::Relaxed);
+            current
+                .local_schedule_pending
+                .store(false, Ordering::Relaxed);
             return;
         }
     }
@@ -821,9 +814,15 @@ pub(crate) unsafe extern "C" fn irq_return_tail(
         current: task,
         access,
     };
-    current.timer_reschedule_pending.store(false, Ordering::Relaxed);
-    current.yield_reschedule_pending.store(false, Ordering::Relaxed);
-    current.local_schedule_pending.store(false, Ordering::Relaxed);
+    current
+        .timer_reschedule_pending
+        .store(false, Ordering::Relaxed);
+    current
+        .yield_reschedule_pending
+        .store(false, Ordering::Relaxed);
+    current
+        .local_schedule_pending
+        .store(false, Ordering::Relaxed);
 
     let stopwatch = timer_pending.then(Stopwatch::start);
     let previous = unsafe { scheduler.schedule_next(&mut local, state) };
@@ -831,18 +830,14 @@ pub(crate) unsafe extern "C" fn irq_return_tail(
         let elapsed = stopwatch.elapsed_nanos() as usize;
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            TIMER_TIME_SCHED
-                .get()
-                .fetch_add(elapsed, Ordering::Relaxed);
+            TIMER_TIME_SCHED.get().fetch_add(elapsed, Ordering::Relaxed);
         }
         #[cfg(target_arch = "aarch64")]
         {
             let cpu = current_cpu_id();
-            timer::TIMER_TIME_SCHED[cpu]
-                .fetch_add(elapsed, Ordering::Relaxed);
+            timer::TIMER_TIME_SCHED[cpu].fetch_add(elapsed, Ordering::Relaxed);
             if previous.is_some() {
-                PER_CORE_SWITCHES[cpu]
-                    .fetch_add(1, Ordering::Relaxed);
+                PER_CORE_SWITCHES[cpu].fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -861,7 +856,9 @@ pub(crate) extern "C" fn ipi_handler(
     _: IrqHandleRef<'_>,
     _: usize,
 ) -> bool {
-    current_percpu().soft_irq_kick_pending.store(false, Ordering::Relaxed);
+    current_percpu()
+        .soft_irq_kick_pending
+        .store(false, Ordering::Relaxed);
     if KERNEL_INITIALIZED.load(Ordering::Relaxed) {
         current_percpu()
             .local_schedule_pending

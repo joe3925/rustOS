@@ -1069,6 +1069,9 @@ fn assemble(
                 "ide_target": target, "ide_host": unit["platform"].is_null(),
                 "ide_std": unit["is_std"] == true && unit["target"]["kind"][0] != "custom-build",
             });
+            if target.ends_with(".json") {
+                node.as_object_mut().unwrap().remove("target");
+            }
             if proc_macro {
                 node["proc_macro_cwd"] = json!(path_string(root));
             }

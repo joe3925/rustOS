@@ -1,29 +1,34 @@
-use alloc::{format, vec};
+use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
+use crate::executable::pe_loadable::PELoader;
+use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
+use crate::memory::paging::layout::align_up_to_base_page;
+use crate::memory::user_pins::UserMemoryPins;
+use crate::object_manager::manager::{
+    InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload,
+};
+use crate::platform::{enable_interrupts_and_halt, user_vm_layout};
+use crate::println;
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::TaskHandle;
+use crate::util::generate_guid;
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use alloc::{format, vec};
 use core::fmt;
 use core::fmt::{Debug, Formatter};
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::executable::pe_loadable::PELoader;
-use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
-use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
-use crate::memory::paging::layout::align_up_to_base_page;
-use crate::memory::user_pins::UserMemoryPins;
-use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload};
-use crate::platform::{enable_interrupts_and_halt, user_vm_layout};
-use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::task::TaskHandle;
-use crate::util::generate_guid;
 use kernel_sync::queues::AsyncMpmcQueue;
-use kernel_types::guid_to_string;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::Path;
+use kernel_types::guid_to_string;
+use kernel_types::memory::Export;
 use kernel_types::memory::{PeInfo, RangeManager};
-use kernel_types::status::{LoadError, PageMapError};
 use kernel_types::status::LoadError::NoSuchSymbol;
+use kernel_types::status::{LoadError, PageMapError};
 use lazy_static::lazy_static;
 use spin::{Mutex, RwLock};
 
@@ -216,7 +221,9 @@ impl HandleTable {
         handle: UserHandle,
         operation: ObjectOperation,
     ) -> Result<&HandleEntry, HandleLookupError> {
-        let entry = self.resolve_entry(handle).ok_or(HandleLookupError::Invalid)?;
+        let entry = self
+            .resolve_entry(handle)
+            .ok_or(HandleLookupError::Invalid)?;
         if !entry.object.behavior().matches(entry.interface, operation) {
             return Err(HandleLookupError::AccessDenied);
         }
@@ -382,6 +389,10 @@ pub struct RoutingRule {
 }
 
 pub type RuleList = Vec<RoutingRule>;
+pub trait Exportable {
+    fn exports(&self) -> Vec<Export>;
+    fn name(&self) -> String;
+}
 
 #[derive(Debug)]
 pub struct Program {
@@ -395,6 +406,7 @@ pub struct Program {
     pub modules: RwLock<Vec<ModuleHandle>>,
     pub address_space_root: AddressSpaceRoot,
     pub tracker: Arc<RangeManager>,
+    pub exports: Vec<Export>,
 
     pub handle_table: RwLock<HandleTable>,
     pub working_dir: Path,
@@ -404,6 +416,35 @@ pub struct Program {
 
     pub routing_rules: Mutex<RuleList>,
     pub user_memory: Arc<UserMemoryPins>,
+}
+impl Exportable for Program {
+    fn exports(&self) -> Vec<Export> {
+        self.exports.clone()
+    }
+
+    fn name(&self) -> String {
+        self.title.clone()
+    }
+}
+
+impl Exportable for ModuleHandle {
+    fn exports(&self) -> Vec<Export> {
+        self.read().exports.clone()
+    }
+
+    fn name(&self) -> String {
+        self.read().title.clone()
+    }
+}
+
+impl Exportable for &Program {
+    fn exports(&self) -> Vec<Export> {
+        (*self).exports.clone()
+    }
+
+    fn name(&self) -> String {
+        (*self).title.clone()
+    }
 }
 impl Program {
     pub fn new(
@@ -423,6 +464,7 @@ impl Program {
             main_thread: None,
             managed_threads: Mutex::new(Vec::new()),
             modules: RwLock::new(Vec::new()),
+            exports: Vec::new(),
             // TODO: consider getting rid of this and having usermemory provide it
             address_space_root,
             tracker,
@@ -433,6 +475,15 @@ impl Program {
             extra_queues: Mutex::new(BTreeMap::new()),
             routing_rules: Mutex::new(Vec::new()),
         }
+    }
+    pub fn exportables(&self) -> impl Iterator<Item = Box<dyn Exportable + '_>> {
+        core::iter::once(Box::new(self) as Box<dyn Exportable>).chain(
+            self.modules
+                .read()
+                .clone()
+                .into_iter()
+                .map(|module| Box::new(module) as Box<dyn Exportable>),
+        )
     }
 
     pub fn virtual_map_alloc(&self, virt_addr: VirtAddr, size: usize) -> Result<(), PageMapError> {
@@ -465,9 +516,7 @@ impl Program {
             return Err(PageMapError::RangePinned);
         }
         let flags = self.private_mapping_flags();
-        unsafe {
-            guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags)
-        }
+        unsafe { guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags) }
     }
     pub fn virtual_map_auto_alloc(&self, size: usize) -> Result<VirtAddr, PageMapError> {
         let _guard = self.user_memory.lock();
@@ -481,8 +530,7 @@ impl Program {
         let flags = self.private_mapping_flags();
 
         unsafe {
-            if let Err(error) =
-                _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags)
+            if let Err(error) = _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags)
             {
                 _guard.unmap_range(start.into(), size as u64)?;
                 self.tracker.dealloc(start.as_u64(), size as u64);
@@ -495,9 +543,7 @@ impl Program {
 
     fn private_mapping_flags(&self) -> PageFlags {
         let flags = PageFlags::PRESENT | PageFlags::WRITABLE;
-        if self.address_space_root
-            == kernel_address_space_root()
-        {
+        if self.address_space_root == kernel_address_space_root() {
             flags
         } else {
             flags | PageFlags::USER_ACCESSIBLE
@@ -505,8 +551,7 @@ impl Program {
     }
 
     pub fn unmap_user_vm(&self, virt_addr: VirtAddr, size: usize) -> Result<(), PageMapError> {
-        let size = align_up_to_base_page(size as u64)
-            .ok_or(PageMapError::NoMemory)?;
+        let size = align_up_to_base_page(size as u64).ok_or(PageMapError::NoMemory)?;
 
         if size == 0 {
             return Ok(());
@@ -562,15 +607,17 @@ impl Program {
         let loaders = Self::prepare_module_load(root_path, search_dirs, existing).await?;
         program.write().commit_module_load(&root_name, loaders)
     }
-
     fn module_search_state(&self, mut search_dirs: Vec<Path>) -> (Vec<Path>, BTreeSet<String>) {
         search_dirs.extend([
             self.image_path.parent().unwrap_or(self.working_dir.clone()),
             Path::from_string(r"C:\bin\mod").expect("valid built-in path"),
             Path::from_string(r"C:\system").expect("valid built-in path"),
         ]);
-        let existing = self.modules.read().iter()
-            .map(|module| strip_ext(&module.read().title).to_ascii_lowercase()).collect();
+        let existing = self
+            .exportables()
+            .map(|unit| strip_ext(&unit.name()).to_ascii_lowercase())
+            .collect();
+
         (search_dirs, existing)
     }
 
@@ -579,7 +626,8 @@ impl Program {
         search_dirs: Vec<Path>,
         mut seen: BTreeSet<String>,
     ) -> Result<Vec<PELoader>, LoadError> {
-        let root_name = strip_ext(root_path.file_name().ok_or(LoadError::NoFile)?).to_ascii_lowercase();
+        let root_name =
+            strip_ext(root_path.file_name().ok_or(LoadError::NoFile)?).to_ascii_lowercase();
         if seen.contains(&root_name) {
             return Ok(Vec::new());
         }
@@ -593,7 +641,10 @@ impl Program {
                 }
                 let mut dependency = None;
                 for directory in &search_dirs {
-                    let candidate = directory.clone().join(&dll).map_err(|_| LoadError::NoFile)?;
+                    let candidate = directory
+                        .clone()
+                        .join(&dll)
+                        .map_err(|_| LoadError::NoFile)?;
                     if let Some(loader) = PELoader::new(&candidate).await {
                         dependency = Some(loader);
                         break;
@@ -606,7 +657,11 @@ impl Program {
         Ok(loaders)
     }
 
-    fn commit_module_load(&mut self, root_name: &str, loaders: Vec<PELoader>) -> Result<ModuleHandle, LoadError> {
+    fn commit_module_load(
+        &mut self,
+        root_name: &str,
+        loaders: Vec<PELoader>,
+    ) -> Result<ModuleHandle, LoadError> {
         let mut mapped = Vec::new();
         let mut mapped_handles = Vec::new();
         for mut loader in loaders {
@@ -628,9 +683,14 @@ impl Program {
                 return Err(error);
             }
         }
-        self.modules.read().iter()
-            .find(|module| strip_ext(&module.read().title).eq_ignore_ascii_case(strip_ext(root_name)))
-            .cloned().ok_or(LoadError::NotDLL)
+        self.modules
+            .read()
+            .iter()
+            .find(|module| {
+                strip_ext(&module.read().title).eq_ignore_ascii_case(strip_ext(root_name))
+            })
+            .cloned()
+            .ok_or(LoadError::NotDLL)
     }
 
     fn rollback_module_load(&mut self, modules: &[ModuleHandle]) {
@@ -648,7 +708,9 @@ impl Program {
 
     pub(crate) fn unload_driver(&mut self, permit: DriverUnloadPermit) -> Result<(), LoadError> {
         let module = permit.into_module();
-        if Arc::strong_count(&module) != 3 { return Err(LoadError::UnloadBusy); }
+        if Arc::strong_count(&module) != 3 {
+            return Err(LoadError::UnloadBusy);
+        }
         self.release_module(&module)
     }
 
@@ -681,7 +743,10 @@ impl Program {
         for task in &tasks {
             let _ = scheduler().delete_task(task.task_id());
         }
-        while tasks.iter().any(|task| scheduler().get_task_by_id(task.task_id()).is_some()) {
+        while tasks
+            .iter()
+            .any(|task| scheduler().get_task_by_id(task.task_id()).is_some())
+        {
             enable_interrupts_and_halt();
         }
 
@@ -693,17 +758,14 @@ impl Program {
 
     pub fn find_import(&self, dll_name: &str, symbol_name: &str) -> Result<VirtAddr, LoadError> {
         let want = strip_ext(dll_name);
-        let modules = self.modules.read();
 
-        for module in modules.iter() {
-            let m = module.read();
-            let have = strip_ext(&m.title);
-
-            if have.eq_ignore_ascii_case(want) {
-                if m.registrations_closed { return Err(LoadError::UnloadBusy); }
-                if let Some((_, rva)) = m.exports.iter().find(|(name, _)| name == symbol_name) {
-                    return Ok((m.image_base + *rva as u64).into());
-                }
+        for export_unit in self.exportables() {
+            if !strip_ext(&export_unit.name()).eq_ignore_ascii_case(want) {
+                continue;
+            }
+            // TODO: add a method to exportable so we can check if the unit is being unloaded
+            if let Some(export) = export_unit.exports().iter().find(|e| e.name == symbol_name) {
+                return Ok(VirtAddr::new(export.vaddr as u64));
             }
         }
 
@@ -712,24 +774,33 @@ impl Program {
 
     pub fn has_module(&self, name_lc: &str) -> bool {
         let want = strip_ext(name_lc);
-
-        self.modules
-            .read()
-            .iter()
-            .any(|m| strip_ext(&m.read().title).eq_ignore_ascii_case(want))
+        strip_ext(&self.title).eq_ignore_ascii_case(want)
+            || self
+                .modules
+                .read()
+                .iter()
+                .any(|m| strip_ext(&m.read().title).eq_ignore_ascii_case(want))
     }
 
     pub(crate) fn retain_code(&self, addresses: &[usize]) -> Result<Vec<ModuleHandle>, LoadError> {
         let modules = self.modules.read();
         let mut retained = Vec::new();
         for address in addresses.iter().copied().filter(|address| *address != 0) {
-            let module = modules.iter().find(|module| {
-                let image = module.read();
-                address >= image.image_base.as_u64() as usize
-                    && address - (image.image_base.as_u64() as usize) < image.image_size as usize
-            }).ok_or(LoadError::NoFile)?;
-            if module.read().registrations_closed { return Err(LoadError::UnloadPinned); }
-            if !retained.iter().any(|other| Arc::ptr_eq(other, module)) { retained.push(module.clone()); }
+            let module = modules
+                .iter()
+                .find(|module| {
+                    let image = module.read();
+                    address >= image.image_base.as_u64() as usize
+                        && address - (image.image_base.as_u64() as usize)
+                            < image.image_size as usize
+                })
+                .ok_or(LoadError::NoFile)?;
+            if module.read().registrations_closed {
+                return Err(LoadError::UnloadPinned);
+            }
+            if !retained.iter().any(|other| Arc::ptr_eq(other, module)) {
+                retained.push(module.clone());
+            }
         }
         Ok(retained)
     }
@@ -754,7 +825,10 @@ impl Program {
         handle: UserHandle,
         operation: ObjectOperation,
     ) -> Result<HandleEntry, HandleLookupError> {
-        self.handle_table.read().resolve_for(handle, operation).cloned()
+        self.handle_table
+            .read()
+            .resolve_for(handle, operation)
+            .cloned()
     }
 
     pub fn resolve_handle_entry(&self, handle: UserHandle) -> Option<HandleEntry> {
@@ -830,7 +904,8 @@ impl Program {
     }
 
     pub fn receive_message(&self, msg: Message) {
-        let sender_pid = msg.sender
+        let sender_pid = msg
+            .sender
             .and_then(|sender| self.handle_table.read().resolve(sender))
             .and_then(|object| obj_as_program(&object))
             .map(|program| program.read().pid);
@@ -839,9 +914,7 @@ impl Program {
             rules
                 .iter()
                 .find(|r| {
-                    r.msg_id == msg.id
-                        && r.from_pid
-                            .is_none_or(|pid| sender_pid == Some(pid))
+                    r.msg_id == msg.id && r.from_pid.is_none_or(|pid| sender_pid == Some(pid))
                 })
                 .cloned()
         };
@@ -911,18 +984,21 @@ impl ProgramManager {
         let _ = OBJECT_MANAGER.mkdir_p(endpoint_dir);
         let _ = OBJECT_MANAGER.mkdir_p(module_dir.clone());
 
-        let prog_obj = Object::with_name("Program".to_string(),
+        let prog_obj = Object::with_name(
+            "Program".to_string(),
             ObjectPayload::Program(handle.clone()),
         );
         let _ = OBJECT_MANAGER.link(format!("{}\\Program", proc_dir), &prog_obj);
 
-        let dq_obj = Object::with_name("DefaultQueue".to_string(),
+        let dq_obj = Object::with_name(
+            "DefaultQueue".to_string(),
             ObjectPayload::Queue(handle.read().default_queue.clone()),
         );
         let _ = OBJECT_MANAGER.link(format!("{}\\Default", queue_dir), &dq_obj);
 
         if let Some(main_thread) = handle.read().main_thread.clone() {
-            let thread_obj = Object::with_name(main_thread.task_id().to_string(),
+            let thread_obj = Object::with_name(
+                main_thread.task_id().to_string(),
                 ObjectPayload::Thread(main_thread.clone()),
             );
             let _ = OBJECT_MANAGER.link(
@@ -934,9 +1010,7 @@ impl ProgramManager {
         let modules = handle.read().modules.read().clone();
         for module in modules {
             let name = guid_to_string(&generate_guid());
-            let module_obj = Object::with_name(name.clone(),
-                ObjectPayload::Module(module),
-            );
+            let module_obj = Object::with_name(name.clone(), ObjectPayload::Module(module));
             let _ = OBJECT_MANAGER.link(format!("{}\\{}", module_dir, name), &module_obj);
         }
 
@@ -995,6 +1069,7 @@ fn strip_ext(s: &str) -> &str {
         Some(dot) => &s[..dot],
     }
 }
+
 lazy_static! {
     pub static ref PROGRAM_MANAGER: ProgramManager = ProgramManager::new();
 }
