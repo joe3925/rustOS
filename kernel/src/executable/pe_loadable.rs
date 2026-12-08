@@ -1,33 +1,34 @@
-use alloc::vec;
+use super::program::{PROGRAM_MANAGER, Program};
+use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
+use crate::file_system::file::File;
+use crate::memory::paging::address_space::create_user_address_space;
+use crate::memory::paging::layout::base_page_size;
+use crate::platform::{ActivePlatform, PagingPlatform};
+use crate::println;
+use crate::scheduling::task::Task;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 use core::iter::from_fn;
 use core::mem::transmute;
 use core::ptr::copy_nonoverlapping;
 use core::str::from_utf8;
-use crate::println;
-use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
-use crate::file_system::file::File;
-use crate::memory::paging::address_space::create_user_address_space;
-use crate::memory::paging::layout::base_page_size;
-use crate::platform::{ActivePlatform, PagingPlatform};
-use crate::scheduling::task::Task;
 use goblin::pe::PE;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+use hashbrown::hash_table::Iter;
 use kernel_types::arch::VirtAddr;
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::memory::{
-    Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo, RangeGeometry,
-    RangeManager,
+    Export, Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo,
+    RangeGeometry, RangeManager,
 };
 use kernel_types::status::LoadError;
 use spin::rwlock::RwLock;
-use super::program::{PROGRAM_MANAGER, Program};
 
 pub struct PELoader {
     buffer: Box<[u8]>,
@@ -88,8 +89,13 @@ impl PELoader {
     }
 
     pub fn list_import_dlls(&self) -> Vec<String> {
-        self.pe.imports.iter().map(|import| import.dll.to_ascii_lowercase())
-            .collect::<BTreeSet<_>>().into_iter().collect()
+        self.pe
+            .imports
+            .iter()
+            .map(|import| import.dll.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     pub fn is_aslr(&self) -> bool {
@@ -104,19 +110,30 @@ impl PELoader {
         dll_chars & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0
     }
 
-    pub fn reloc_table(&self) -> Option<impl Iterator<Item = Result<RelocationEntry, LoadError>> + '_> {
-        let directory = self.pe.header.optional_header.as_ref()?
-            .data_directories.get_base_relocation_table()?;
+    pub fn reloc_table(
+        &self,
+    ) -> Option<impl Iterator<Item = Result<RelocationEntry, LoadError>> + '_> {
+        let directory = self
+            .pe
+            .header
+            .optional_header
+            .as_ref()?
+            .data_directories
+            .get_base_relocation_table()?;
         let size = directory.size as usize;
         if size == 0 {
             return None;
         }
         let section = self.pe.sections.iter().find(|section| {
-            directory.virtual_address.checked_sub(section.virtual_address)
+            directory
+                .virtual_address
+                .checked_sub(section.virtual_address)
                 .and_then(|offset| offset.checked_add(directory.size))
                 .is_some_and(|end| end <= section.size_of_raw_data)
         })?;
-        let offset = directory.virtual_address.checked_sub(section.virtual_address)? as usize;
+        let offset = directory
+            .virtual_address
+            .checked_sub(section.virtual_address)? as usize;
         let start = (section.pointer_to_raw_data as usize).checked_add(offset)?;
         let buffer = self.buffer.get(start..start.checked_add(size)?)?;
 
@@ -171,10 +188,7 @@ impl PELoader {
         })
     }
 
-    fn map_into_program(
-        &mut self,
-        program: &mut Program,
-    ) -> Result<ModuleHandle, LoadError> {
+    fn map_into_program(&mut self, program: &mut Program) -> Result<ModuleHandle, LoadError> {
         let opt = self
             .pe
             .header
@@ -192,8 +206,6 @@ impl PELoader {
         if need_reloc && !has_relocs {
             return Err(LoadError::UnsupportedRelocationFormat);
         }
-
-        let exports = self.collect_exports();
 
         if need_reloc {
             if preferred_reserved {
@@ -218,7 +230,7 @@ impl PELoader {
 
             self.load_sections(program)?;
         }
-
+        let exports = self.collect_exports();
         let base = self.current_base.as_u64();
         let relocated = base != preferred_base;
         let pe_info = self.collect_pe_info(relocated)?;
@@ -317,13 +329,11 @@ impl PELoader {
         }
 
         let layout = self.process_layout()?;
-        let range_tracker = Arc::new(RangeManager::new(
-            RangeGeometry::new::<
-                { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
-                0x00007FFFFFFFFFFF,
-                { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
-            >(),
-        ));
+        let range_tracker = Arc::new(RangeManager::new(RangeGeometry::new::<
+            { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
+            0x00007FFFFFFFFFFF,
+            { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
+        >()));
 
         let preferred_image_base = opt_hdr.windows_fields.image_base;
         let has_relocs = self.reloc_table().is_some();
@@ -399,7 +409,7 @@ impl PELoader {
         );
 
         program.main_thread = Some(thread);
-
+        program.exports = self.collect_exports();
         self.resolve_imports(&mut program).await?;
 
         self.patch_imports(&mut program)?;
@@ -413,7 +423,14 @@ impl PELoader {
     pub async fn resolve_imports(&mut self, program: &mut Program) -> Result<(), LoadError> {
         for dll in self.list_import_dlls() {
             if !program.has_module(&dll) {
-                program.load_module(Path::from_string(r"C:\BIN\MOD").expect("valid built-in path").join(&dll).map_err(|_| LoadError::NoFile)?).await?;
+                program
+                    .load_module(
+                        Path::from_string(r"C:\BIN\MOD")
+                            .expect("valid built-in path")
+                            .join(&dll)
+                            .map_err(|_| LoadError::NoFile)?,
+                    )
+                    .await?;
             }
         }
         Ok(())
@@ -440,17 +457,32 @@ impl PELoader {
             }
 
             let extent = virt_size.max(raw_size);
-            if virt_offset.checked_add(extent as u64).is_none_or(|end| end > image_size) {
+            if virt_offset
+                .checked_add(extent as u64)
+                .is_none_or(|end| end > image_size)
+            {
                 return Err(LoadError::MissingSections);
             }
             unsafe {
-                memory.access_bytes(base + virt_offset, extent, true, false, |dst, offset, count| {
-                    let copied = count.min(raw_size.saturating_sub(offset));
-                    if copied != 0 {
-                        copy_nonoverlapping(buffer.as_ptr().add(raw_offset + offset), dst, copied);
-                    }
-                    dst.add(copied).write_bytes(0, count - copied);
-                }).map_err(|_| LoadError::MissingSections)?;
+                memory
+                    .access_bytes(
+                        base + virt_offset,
+                        extent,
+                        true,
+                        false,
+                        |dst, offset, count| {
+                            let copied = count.min(raw_size.saturating_sub(offset));
+                            if copied != 0 {
+                                copy_nonoverlapping(
+                                    buffer.as_ptr().add(raw_offset + offset),
+                                    dst,
+                                    copied,
+                                );
+                            }
+                            dst.add(copied).write_bytes(0, count - copied);
+                        },
+                    )
+                    .map_err(|_| LoadError::MissingSections)?;
             }
         }
 
@@ -486,13 +518,23 @@ impl PELoader {
                     let target = self.current_base + offset;
                     let mut bytes = [0u8; 8];
                     unsafe {
-                        memory.access_bytes(target, bytes.len(), false, false, |src, offset, count| {
-                            copy_nonoverlapping(src, bytes.as_mut_ptr().add(offset), count);
-                        }).map_err(|_| LoadError::UnsupportedRelocationFormat)?;
+                        memory
+                            .access_bytes(
+                                target,
+                                bytes.len(),
+                                false,
+                                false,
+                                |src, offset, count| {
+                                    copy_nonoverlapping(src, bytes.as_mut_ptr().add(offset), count);
+                                },
+                            )
+                            .map_err(|_| LoadError::UnsupportedRelocationFormat)?;
                         bytes = u64::from_le_bytes(bytes).wrapping_add(delta).to_le_bytes();
-                        memory.access_bytes(target, bytes.len(), true, false, |dst, offset, count| {
-                            copy_nonoverlapping(bytes.as_ptr().add(offset), dst, count);
-                        }).map_err(|_| LoadError::UnsupportedRelocationFormat)?;
+                        memory
+                            .access_bytes(target, bytes.len(), true, false, |dst, offset, count| {
+                                copy_nonoverlapping(bytes.as_ptr().add(offset), dst, count);
+                            })
+                            .map_err(|_| LoadError::UnsupportedRelocationFormat)?;
                     }
                 }
                 _ => return Err(LoadError::UnsupportedRelocationFormat),
@@ -516,16 +558,17 @@ impl PELoader {
         Ok(new_base.into())
     }
 
-    fn collect_exports(&self) -> Vec<(String, usize)> {
-        let mut out = Vec::new();
-
-        for export in &self.pe.exports {
-            if let Some(name) = export.name {
-                out.push((name.to_string(), export.rva));
-            }
-        }
-
-        out
+    fn collect_exports(&self) -> Vec<Export> {
+        self.pe
+            .exports
+            .iter()
+            .filter_map(|export| {
+                Some(Export {
+                    name: export.name?.to_string(),
+                    vaddr: self.current_base.as_u64() as usize + export.rva,
+                })
+            })
+            .collect()
     }
 
     fn collect_pe_info(&self, relocated: bool) -> Result<PeInfo, LoadError> {
@@ -657,11 +700,17 @@ impl PELoader {
             }
             let bytes = abs_addr.as_u64().to_le_bytes();
             unsafe {
-                memory.access_bytes(
-                    self.current_base + offset, bytes.len(), true, false, |dst, offset, count| {
-                        copy_nonoverlapping(bytes.as_ptr().add(offset), dst, count);
-                    },
-                ).map_err(|_| LoadError::MissingSections)?;
+                memory
+                    .access_bytes(
+                        self.current_base + offset,
+                        bytes.len(),
+                        true,
+                        false,
+                        |dst, offset, count| {
+                            copy_nonoverlapping(bytes.as_ptr().add(offset), dst, count);
+                        },
+                    )
+                    .map_err(|_| LoadError::MissingSections)?;
             }
         }
 
@@ -672,9 +721,7 @@ impl PELoader {
 fn pdb_path_to_string(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
 
-    from_utf8(&bytes[..end])
-        .unwrap_or("")
-        .to_string()
+    from_utf8(&bytes[..end]).unwrap_or("").to_string()
 }
 
 pub struct RelocationEntry {
@@ -682,7 +729,9 @@ pub struct RelocationEntry {
     pub virtual_address: u32,
 }
 
-pub fn parse_base_relocations(reloc_data: &[u8]) -> impl Iterator<Item = Result<RelocationEntry, LoadError>> + '_ {
+pub fn parse_base_relocations(
+    reloc_data: &[u8],
+) -> impl Iterator<Item = Result<RelocationEntry, LoadError>> + '_ {
     let mut offset = 0usize;
     let mut block_end = 0usize;
     let mut block_rva = 0u32;
@@ -717,14 +766,18 @@ pub fn parse_base_relocations(reloc_data: &[u8]) -> impl Iterator<Item = Result<
                 Some(address) => address,
                 None => return Some(Err(LoadError::UnsupportedRelocationFormat)),
             };
-            Some(Ok(Some(RelocationEntry { relocation_type, virtual_address })))
+            Some(Ok(Some(RelocationEntry {
+                relocation_type,
+                virtual_address,
+            })))
         })();
         if matches!(result, Some(Err(_))) {
             offset = reloc_data.len();
             block_end = offset;
         }
         result
-    }).filter_map(|result| result.transpose())
+    })
+    .filter_map(|result| result.transpose())
 }
 
 #[repr(u16)]

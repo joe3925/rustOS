@@ -1,24 +1,16 @@
-use crate::idt::interrupt_impl::start_fault_worker;
-use alloc::{format, vec};
-use alloc::string::ToString;
-use alloc::sync::Arc;
-use core::fmt::Arguments;
-use core::hint::spin_loop;
-use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use core::time::Duration;
-use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println, registry};
 use crate::arch::debug_transport::RX_CONTEXT_READY;
 use crate::console::{Screen, panic_println};
 use crate::drivers::driver_install::install_prepacked_drivers;
 use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::executable::kernel_metadata::kernel_pe_info;
 use crate::executable::program::{PROGRAM_MANAGER, Program};
 use crate::exports::EXPORTS;
 use crate::file_system::file_provider::{
     ProviderKind, initialize_bootstrap_provider, install_file_provider,
 };
+use crate::idt::interrupt_impl::start_fault_worker;
 use crate::machine::{MACHINE_INFO, MachineInfo, machine_info};
-use crate::memory::dma::{faults, init_dma_manager};
+use crate::memory::dma::{self, init_dma_manager};
 use crate::memory::heap::heap::{enable_mimalloc, init_heap};
 use crate::memory::paging::address_space::{
     init_kernel_address_space_root, kernel_address_space_root, switch_address_space_root,
@@ -30,32 +22,39 @@ use crate::memory::paging::map::unmap_kernel_reserved_range_unchecked;
 use crate::memory::paging::stack::StackSize;
 use crate::memory::paging::virt_tracker::KERNEL_RANGE_MANAGER;
 use crate::platform::{
-    ActivePlatform, CpuPlatform, broadcast_panic_stop, calibrate_boot_timer,
-    current_cpu_id, current_is_in_interrupt, current_platform_cpu_id, cycle_counter,
-    disable_interrupts, enable_interrupts, enable_interrupts_and_halt,
-    init_boot_processor, init_current_cpu_local_state, init_early_serial_mapping,
-    init_periodic_timer, processor_count, start_secondary_cpus,
+    ActivePlatform, CpuPlatform, broadcast_panic_stop, calibrate_boot_timer, current_cpu_id,
+    current_is_in_interrupt, current_platform_cpu_id, cycle_counter, disable_interrupts,
+    enable_interrupts, enable_interrupts_and_halt, init_boot_processor,
+    init_current_cpu_local_state, init_early_serial_mapping, init_periodic_timer, processor_count,
+    start_secondary_cpus,
 };
 use crate::profiling::backtrace::Backtrace;
 use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
 use crate::scheduling::scheduler::{SCHEDULER, Scheduler, scheduler, start_reaper};
 use crate::scheduling::state::State;
 use crate::scheduling::task::Task;
+#[cfg(feature = "kernel-self-tests")]
+use crate::self_checks::test_kernel_tls_runtime;
 use crate::structs::stopwatch::Stopwatch;
+use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println, registry};
+use alloc::string::ToString;
+use alloc::sync::Arc;
+use alloc::{format, vec};
+use core::fmt::Arguments;
+use core::hint::spin_loop;
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
 use kernel_abi::FrameBuffer;
 use kernel_executor::global_async::GlobalAsyncExecutor;
 use kernel_executor::runtime::spawn_detached;
 use kernel_types::arch::VirtAddr;
 use kernel_types::fs::Path;
 use kernel_types::memory::Module;
-use crate::executable::kernel_metadata::kernel_pe_info;
 use rand_core::{RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
-use spin::{Mutex, Once};
 use spin::rwlock::RwLock;
-#[cfg(feature = "kernel-self-tests")]
-use crate::self_checks::test_kernel_tls_runtime;
-
+use spin::{Mutex, Once};
 
 pub(crate) static KERNEL_INITIALIZED: AtomicBool = AtomicBool::new(false);
 pub static CORE_LOCK: AtomicUsize = AtomicUsize::new(0);
@@ -88,10 +87,7 @@ pub unsafe fn init() {
         init_dma_manager();
         calibrate_boot_timer();
         TOTAL_TIME.call_once(Stopwatch::start);
-        let cpu_count = machine_info()
-            .cpu_topology()
-            .processors
-            .len();
+        let cpu_count = machine_info().cpu_topology().processors.len();
         SCHEDULER.call_once(|| Scheduler::new(cpu_count));
         // The BSP owns CPU 0. Register it before APs can register their cores,
         // since scheduler core registration requires contiguous CPU IDs.
@@ -115,9 +111,8 @@ pub unsafe fn init() {
         "kernel".into(),
         0,
     ));
-
-    enable_interrupts();
     println!("Init Done");
+    enable_interrupts();
     KERNEL_INITIALIZED.store(true, Ordering::SeqCst);
     loop {
         enable_interrupts_and_halt();
@@ -144,34 +139,24 @@ pub extern "C" fn kernel_main(ctx: usize) {
         kernel_address_space_root(),
         KERNEL_RANGE_MANAGER.clone(),
     );
-    program.main_thread = Some(scheduler().get_current_task(current_cpu_id()).unwrap());
+    program.exports = EXPORTS.to_vec();
+    program.main_thread = None;
+    program.pe_info = Some(kernel_pe_info());
 
-    program.modules = RwLock::new(vec![Arc::new(RwLock::new(Module {
-        registrations_closed: false,
-        title: "kernel.exe".into(),
-        image_path: Path::from_string("").expect("valid built-in path"),
-        parent_pid: 0,
-        image_base: VirtAddr::new(kernel_image_base).into(),
-        image_size: boot_info().kernel_image_size,
-        exports: EXPORTS.to_vec(),
-        pe_info: Some(kernel_pe_info()),
-    }))]);
     let _pid = PROGRAM_MANAGER.add_program(program);
 
     spawn_detached::<KernelExecutorPlatform, _>(async move {
-        faults::start_worker();
+        dma::faults::start_worker();
         start_fault_worker();
         registry::init().await.expect("Failed to init registry");
         install_prepacked_drivers()
             .await
             .expect("failed to install prepacked drivers");
-        // BOOT_WINDOW.start();
         PNP_MANAGER
             .init_from_registry()
             .await
             .expect("failed to initialize PnP from the registry");
     });
-    yield_now();
     println!("");
 }
 
@@ -235,9 +220,11 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
         let panic_scheduler_cpu = current_cpu_id();
         let stop_wait = Stopwatch::start();
         broadcast_panic_stop();
-        while PANIC_CPUS_STOPPED.iter()
+        while PANIC_CPUS_STOPPED
+            .iter()
             .map(|word| word.load(Ordering::Acquire).count_ones() as usize)
-            .sum::<usize>() != PANIC_CPUS_EXPECTED.load(Ordering::Relaxed)
+            .sum::<usize>()
+            != PANIC_CPUS_EXPECTED.load(Ordering::Relaxed)
         {
             if stop_wait.elapsed() >= Duration::from_secs(1) {
                 panic_println!(serial_only, "\n=== KERNEL PANIC [{}] ===", mod_name);

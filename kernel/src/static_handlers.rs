@@ -1,38 +1,31 @@
-use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, RemovalCause, RemovalReport};
-use crate::drivers::pnp::tasks::{BlockingTaskOwner, CodeTask, DeviceTask};
-use crate::executable::program::PROGRAM_MANAGER;
-use kernel_types::device::{DriverObject, ProtocolBinding, ProtocolId};
-use alloc::collections::btree_map::BTreeMap;
-use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::alloc::{GlobalAlloc, Layout};
-use core::slice::from_raw_parts;
-use core::str::from_utf8;
-use core::sync::atomic::{AtomicU32, Ordering};
-use core::time::Duration;
-use crate::platform;
 use crate::benchmarking::{
     BenchWindow, bench_log_span_end, bench_span_begin, bench_submit_rip_sample,
 };
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::{
+    bench_case_end, bench_case_fail, bench_case_start, bench_measure_with_tolerance, register_suite,
+};
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::drivers::pnp::request::DpcFn;
+use crate::drivers::pnp::tasks::{BlockingTaskOwner, CodeTask, DeviceTask};
 use crate::error::error;
+use crate::executable::program::PROGRAM_MANAGER;
 use crate::file_system::file::{File, switch_to_vfs};
 use crate::file_system::file_provider::VFS_PROVIDER;
 use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
 use crate::machine::machine_info;
 use crate::memory::dma::{
-    get_info, map_buffer, map_persistent_contiguous_backing, open_device_handle, query_device_state,
-    register_pci_pdo, register_platform_pdo,
+    get_info, map_buffer, map_persistent_contiguous_backing, open_device_handle,
+    query_device_state, register_pci_pdo, register_platform_pdo,
 };
 use crate::memory::heap::allocator::KernelAllocator;
 use crate::memory::heap::heap::ALLOCATOR;
-use crate::memory::paging::{address_space, map, mmio};
 use crate::memory::paging::map::{
     unmap_kernel_range_keep_frames_unchecked, unmap_kernel_range_unchecked, virt_to_phys,
 };
 use crate::memory::paging::stack::StackSize;
+use crate::memory::paging::{address_space, map, mmio};
+use crate::platform;
 use crate::platform::{
     current_cpu_id, current_platform_cpu_id, cycle_counter_frequency_hz, platform_cpu_ids,
     read_pci_config_u32, write_pci_config_u32,
@@ -45,8 +38,17 @@ use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::Task;
 use crate::scheduling::tls::current_block_on_thread_state;
 use crate::util::boot_info;
+use alloc::collections::btree_map::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::alloc::{GlobalAlloc, Layout};
+use core::slice::from_raw_parts;
+use core::str::from_utf8;
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::time::Duration;
 use kernel_executor::runtime::{
-    block_on_waker, spawn_detached, spawn, submit_prepared_blocking, submit_prepared_blocking_many,
+    block_on_waker, spawn, spawn_detached, submit_prepared_blocking, submit_prepared_blocking_many,
     task_cancellation_guard,
 };
 use kernel_sync::completion::TaskOutcome;
@@ -58,12 +60,12 @@ use kernel_types::benchmark::{
     BenchSuiteDescriptor, BenchTag, BenchWindowConfig, BenchWindowHandle,
 };
 use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
+use kernel_types::device::{DriverObject, ProtocolBinding, ProtocolId};
 use kernel_types::dma::{
     DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
     DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBufferBacking,
 };
 use kernel_types::error::{DriverErrorKind, KernelError};
-use kernel_types::pnp::DriverUnloadResult;
 use kernel_types::fdt::FdtHeader;
 use kernel_types::fs::{OpenFlagsMask, Path};
 use kernel_types::io::IoTarget;
@@ -74,14 +76,12 @@ use kernel_types::irq::{
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::object_manager::OmError;
 use kernel_types::pci::PciConfigAddress;
+use kernel_types::pnp::DriverUnloadResult;
+use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, RemovalCause, RemovalReport};
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
 use kernel_types::runtime::{BlockOnContext, PreparedBlocking, TaskCancellationGuard};
 use kernel_types::status::{Data, PageMapError, TaskError};
 use spin::{Mutex, Once};
-#[cfg(feature = "kernel-bench")]
-use crate::benchmarking::{
-    bench_case_end, bench_case_fail, bench_case_start, bench_measure_with_tolerance, register_suite,
-};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: String) -> u64 {
@@ -239,9 +239,11 @@ pub extern "C" fn file_open(
 
     async move {
         let file = File::open(&path, flags).await?;
-        let inner = core::ptr::NonNull::from(alloc::boxed::Box::leak(alloc::boxed::Box::new(file))).cast();
+        let inner =
+            core::ptr::NonNull::from(alloc::boxed::Box::leak(alloc::boxed::Box::new(file))).cast();
         Ok(unsafe { kernel_types::fs::File::from_raw(inner, drop_exported_file) })
-    }.into_abi()
+    }
+    .into_abi()
 }
 
 #[unsafe(no_mangle)]
@@ -311,14 +313,18 @@ pub extern "C" fn reg_delete_value(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_list_keys(base_path: &str) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
+pub extern "C" fn reg_list_keys(
+    base_path: &str,
+) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
     let base_path = base_path.to_string();
 
     async move { list_keys(base_path.as_str()).await }.into_abi()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_list_values(base_path: &str) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
+pub extern "C" fn reg_list_values(
+    base_path: &str,
+) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
     let base_path = base_path.to_string();
 
     async move { list_values(base_path.as_str()).await }.into_abi()
@@ -337,20 +343,29 @@ pub extern "C" fn pnp_raise_device_error(
     PNP_MANAGER.submit_device_error(device, error, source, handling)
 }
 
-pub extern "C" fn pnp_restart_devices(instance_paths: Vec<String>) -> AbiFuture<'static, Result<(), KernelError>> {
+pub extern "C" fn pnp_restart_devices(
+    instance_paths: Vec<String>,
+) -> AbiFuture<'static, Result<(), KernelError>> {
     async move { PNP_MANAGER.restart_devices(instance_paths).await }.into_abi()
 }
 
-pub extern "C" fn pnp_request_driver_unload(name: String) -> AbiFuture<'static, Result<DriverUnloadResult, KernelError>> {
+pub extern "C" fn pnp_request_driver_unload(
+    name: String,
+) -> AbiFuture<'static, Result<DriverUnloadResult, KernelError>> {
     PNP_MANAGER.request_driver_unload(name)
 }
 
-pub extern "C" fn pnp_request_removal(node: &Arc<DevNode>) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
+pub extern "C" fn pnp_request_removal(
+    node: &Arc<DevNode>,
+) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
     PNP_MANAGER.request_removal(node, None)
 }
 
 pub extern "C" fn pnp_open_protocol(
-    consumer: &Arc<DeviceObject>, node: Option<&Arc<DevNode>>, id: ProtocolId, public: bool,
+    consumer: &Arc<DeviceObject>,
+    node: Option<&Arc<DevNode>>,
+    id: ProtocolId,
+    public: bool,
 ) -> Result<ProtocolBinding, DriverErrorKind> {
     PNP_MANAGER.open_protocol(consumer, node, id, public)
 }
@@ -365,7 +380,9 @@ pub extern "C" fn pnp_create_pdo(
     PNP_MANAGER.create_child_devnode_and_pdo(parent_devnode, name, instance_path, ids, class)
 }
 
-pub extern "C" fn pnp_bind_and_start(dn: &Arc<DevNode>) -> AbiFuture<'static, Result<(), KernelError>> {
+pub extern "C" fn pnp_bind_and_start(
+    dn: &Arc<DevNode>,
+) -> AbiFuture<'static, Result<(), KernelError>> {
     let dn = dn.clone();
 
     async move { PNP_MANAGER.bind_and_start(&dn).await }.into_abi()
@@ -492,7 +509,6 @@ pub extern "C" fn pnp_add_class_listener(
     PNP_MANAGER.add_class_listener(class, dev_obj.clone(), callback);
 }
 
-
 pub unsafe extern "C" fn switch_to_vfs_async() -> AbiFuture<'static, Result<(), KernelError>> {
     switch_to_vfs().into_abi()
 }
@@ -539,33 +555,59 @@ pub extern "C" fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_spawn_device_task(context: &Arc<DeviceObject>, future: AbiFuture<'static, ()>) -> Result<(), DriverErrorKind> {
-    let modules = PROGRAM_MANAGER.get(0).ok_or(DriverErrorKind::DeviceNotReady)?.read()
-        .retain_code(&future.code_addresses()).map_err(|_| DriverErrorKind::DeviceRemoving)?;
+pub extern "C" fn kernel_spawn_device_task(
+    context: &Arc<DeviceObject>,
+    future: AbiFuture<'static, ()>,
+) -> Result<(), DriverErrorKind> {
+    let modules = PROGRAM_MANAGER
+        .get(0)
+        .ok_or(DriverErrorKind::DeviceNotReady)?
+        .read()
+        .retain_code(&future.code_addresses())
+        .map_err(|_| DriverErrorKind::DeviceRemoving)?;
     let state = unsafe { context.register_task() }?;
-    spawn_detached::<KernelExecutorPlatform, _>(DeviceTask { future: Some(future), state, device: Some(Arc::clone(context)), modules });
+    spawn_detached::<KernelExecutorPlatform, _>(DeviceTask {
+        future: Some(future),
+        state,
+        device: Some(Arc::clone(context)),
+        modules,
+    });
     Ok(())
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_spawn_joinable_abi(fut: AbiFuture<'static, ()>) -> AbiFuture<'static, bool> {
-    let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
-        .retain_code(&fut.code_addresses()) else { return async { false }.into_abi(); };
-    let handle = spawn::<KernelExecutorPlatform, _, _>(CodeTask { future: fut, modules });
-    async move {
-        matches!(
-            handle.await,
-            TaskOutcome::Completed(())
-        )
-    }
-    .into_abi()
+pub extern "C" fn kernel_spawn_joinable_abi(
+    fut: AbiFuture<'static, ()>,
+) -> AbiFuture<'static, bool> {
+    let Ok(modules) = PROGRAM_MANAGER
+        .get(0)
+        .expect("kernel program missing")
+        .read()
+        .retain_code(&fut.code_addresses())
+    else {
+        return async { false }.into_abi();
+    };
+    let handle = spawn::<KernelExecutorPlatform, _, _>(CodeTask {
+        future: fut,
+        modules,
+    });
+    async move { matches!(handle.await, TaskOutcome::Completed(())) }.into_abi()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_detached_abi(fut: AbiFuture<'static, ()>) {
-    let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
-        .retain_code(&fut.code_addresses()) else { return; };
-    spawn_detached::<KernelExecutorPlatform, _>(CodeTask { future: fut, modules });
+    let Ok(modules) = PROGRAM_MANAGER
+        .get(0)
+        .expect("kernel program missing")
+        .read()
+        .retain_code(&fut.code_addresses())
+    else {
+        return;
+    };
+    spawn_detached::<KernelExecutorPlatform, _>(CodeTask {
+        future: fut,
+        modules,
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -582,19 +624,36 @@ pub extern "C" fn kernel_task_cancellation_guard() -> TaskCancellationGuard {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_spawn_device_blocking_raw(device: &Arc<DeviceObject>, job: PreparedBlocking) -> Result<(), DriverErrorKind> {
-    let modules = PROGRAM_MANAGER.get(0).ok_or(DriverErrorKind::DeviceNotReady)?.read()
-        .retain_code(&job.code_addresses()).map_err(|_| DriverErrorKind::DeviceRemoving)?;
+pub extern "C" fn kernel_spawn_device_blocking_raw(
+    device: &Arc<DeviceObject>,
+    job: PreparedBlocking,
+) -> Result<(), DriverErrorKind> {
+    let modules = PROGRAM_MANAGER
+        .get(0)
+        .ok_or(DriverErrorKind::DeviceNotReady)?
+        .read()
+        .retain_code(&job.code_addresses())
+        .map_err(|_| DriverErrorKind::DeviceRemoving)?;
     let state = unsafe { device.register_task() }?;
-    job.retain_code(Arc::new(BlockingTaskOwner { device: Some(device.clone()), state, modules }));
+    job.retain_code(Arc::new(BlockingTaskOwner {
+        device: Some(device.clone()),
+        state,
+        modules,
+    }));
     submit_prepared_blocking::<KernelExecutorPlatform>(job);
     Ok(())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_blocking_raw(job: PreparedBlocking) {
-    let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
-        .retain_code(&job.code_addresses()) else { return; };
+    let Ok(modules) = PROGRAM_MANAGER
+        .get(0)
+        .expect("kernel program missing")
+        .read()
+        .retain_code(&job.code_addresses())
+    else {
+        return;
+    };
     job.retain_code(Arc::new(modules));
     submit_prepared_blocking::<KernelExecutorPlatform>(job);
 }
@@ -602,8 +661,14 @@ pub extern "C" fn kernel_spawn_blocking_raw(job: PreparedBlocking) {
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_spawn_blocking_many_raw(jobs: Vec<PreparedBlocking>) {
     for job in &jobs {
-        let Ok(modules) = PROGRAM_MANAGER.get(0).expect("kernel program missing").read()
-            .retain_code(&job.code_addresses()) else { return; };
+        let Ok(modules) = PROGRAM_MANAGER
+            .get(0)
+            .expect("kernel program missing")
+            .read()
+            .retain_code(&job.code_addresses())
+        else {
+            return;
+        };
         job.retain_code(Arc::new(modules));
     }
     submit_prepared_blocking_many::<KernelExecutorPlatform>(jobs);
@@ -632,11 +697,7 @@ pub extern "C" fn bench_kernel_window_destroy(handle: BenchWindowHandle) -> bool
 #[unsafe(no_mangle)]
 pub extern "C" fn bench_kernel_window_start(handle: BenchWindowHandle) -> bool {
     let w = bench_windows().lock().get(&handle.0).cloned();
-    if let Some(w) = w {
-        w.start()
-    } else {
-        false
-    }
+    if let Some(w) = w { w.start() } else { false }
 }
 
 #[unsafe(no_mangle)]
@@ -651,7 +712,9 @@ pub extern "C" fn bench_kernel_window_stop(handle: BenchWindowHandle) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_window_persist(handle: BenchWindowHandle) -> AbiFuture<'static, bool> {
+pub extern "C" fn bench_kernel_window_persist(
+    handle: BenchWindowHandle,
+) -> AbiFuture<'static, bool> {
     let w = bench_windows().lock().get(&handle.0).cloned();
     async move {
         if let Some(w) = w {
@@ -727,9 +790,7 @@ pub extern "C" fn bench_kernel_measure(
     let tolerance = tolerance_percent.is_finite().then_some(tolerance_percent);
     #[cfg(feature = "kernel-bench")]
     {
-        bench_measure_with_tolerance(
-            handle, metric, value, unit, direction, tolerance,
-        )
+        bench_measure_with_tolerance(handle, metric, value, unit, direction, tolerance)
     }
     #[cfg(not(feature = "kernel-bench"))]
     {

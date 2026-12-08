@@ -470,6 +470,11 @@ pub struct Module {
     pub parent_pid: u64,
     pub image_base: VirtAddr,
     pub image_size: u64,
-    pub exports: Vec<(String, usize)>,
+    pub exports: Vec<Export>,
     pub pe_info: Option<PeInfo>,
+}
+#[derive(Debug, Clone)]
+pub struct Export {
+    pub name: String,
+    pub vaddr: usize,
 }
