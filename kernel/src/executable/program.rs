@@ -785,23 +785,40 @@ impl Program {
     pub(crate) fn retain_code(&self, addresses: &[usize]) -> Result<Vec<ModuleHandle>, LoadError> {
         let modules = self.modules.read();
         let mut retained = Vec::new();
+    
+        let image_base = self.image_base.as_u64() as usize;
+        let image_size = self.pe_info
+            .as_ref()
+            .map_or(0, |pe| pe.size_of_image as usize);
+    
         for address in addresses.iter().copied().filter(|address| *address != 0) {
+            if self.pid == 0
+                && address >= image_base
+                && address - image_base < image_size
+            {
+                continue;
+            }
+    
             let module = modules
                 .iter()
                 .find(|module| {
                     let image = module.read();
-                    address >= image.image_base.as_u64() as usize
-                        && address - (image.image_base.as_u64() as usize)
-                            < image.image_size as usize
+                    let base = image.image_base.as_u64() as usize;
+                    let size = image.image_size as usize;
+                
+                    address >= base && address - base < size
                 })
                 .ok_or(LoadError::NoFile)?;
+    
             if module.read().registrations_closed {
                 return Err(LoadError::UnloadPinned);
             }
+    
             if !retained.iter().any(|other| Arc::ptr_eq(other, module)) {
                 retained.push(module.clone());
             }
         }
+    
         Ok(retained)
     }
 
