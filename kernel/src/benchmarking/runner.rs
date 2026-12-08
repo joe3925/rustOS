@@ -468,12 +468,15 @@ async fn run_selected_suites_for_repetition(
             for module in modules {
                 let (component, capture) = {
                     let module = module.read();
-                    let Some((_, rva)) = module.exports.iter().find(|(name, _)| name == "RustosPgoCapture") else {
+                    let Some(vaddr) = module.exports.iter()
+                        .find(|e| e.name == "RustosPgoCapture")
+                        .map(|e| e.vaddr)
+                    else {
                         continue;
                     };
-                    let capture: unsafe extern "C" fn(&mut Vec<u8>) -> bool = unsafe {
-                        transmute((module.image_base.as_u64() + *rva as u64) as *const ())
-                    };
+                    
+                    let capture: unsafe extern "C" fn(&mut Vec<u8>) -> bool =
+                        unsafe { transmute(vaddr as *const ()) };
                     (module.title.to_ascii_lowercase(), capture)
                 };
                 let mut profile = Vec::new();

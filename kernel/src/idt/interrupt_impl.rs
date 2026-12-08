@@ -122,7 +122,7 @@ pub extern "C" fn irq_handle_set_device(handle: &IrqHandle, device: &Arc<DeviceO
 
 static FAULT_WAKER: Once<Waker> = Once::new();
 static FAULT_PENDING: AtomicBool = AtomicBool::new(false);
-
+#[cfg_attr(irq_check, irq::context)]
 extern "C" fn wake_fault_worker() {
     FAULT_PENDING.store(true, Ordering::Release);
     if let Some(waker) = FAULT_WAKER.get() { waker.wake_by_ref(); }

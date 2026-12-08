@@ -210,7 +210,6 @@ fn resolve(
             "metadata",
             "--format-version",
             "1",
-            "--locked",
             "--manifest-path",
         ])
         .arg(&context.manifest)
@@ -252,7 +251,6 @@ fn resolve(
             "--unit-graph",
             "-Z",
             "unstable-options",
-            "--locked",
             "--manifest-path",
         ])
         .arg(&context.manifest)
@@ -338,7 +336,6 @@ fn resolve(
             "unstable-options",
             "--print",
             "cfg",
-            "--locked",
             "--manifest-path",
         ])
         .arg(&context.manifest)
@@ -562,7 +559,6 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 "--format-version",
                 "1",
                 "--no-deps",
-                "--locked",
                 "--manifest-path",
             ])
             .arg(root.join("drivers/Cargo.toml"));
