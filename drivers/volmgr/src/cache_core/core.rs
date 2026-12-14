@@ -30,7 +30,7 @@ use kernel_api::memory::{
 use kernel_api::println;
 use kernel_api::request::{Read, Write};
 use kernel_api::device::DeviceObject;
-use kernel_api::runtime::spawn_owned;
+use kernel_api::runtime::{spawn_owned, yield_once};
 #[cfg(test)]
 use kernel_api::runtime::spawn_detached;
 use kernel_sync::locks::AsyncRwLockReadGuard;
@@ -118,19 +118,19 @@ impl ReadAhead {
         &self,
         cache: &Arc<VolumeCache<B, BLOCK_SIZE>>,
         lba: u64,
-    ) {
+    ) -> bool {
         if !cache.cfg.read_allocate
             || cache.cfg.capacity_blocks < 16
             || cache.closed.load(Ordering::Acquire)
         {
-            return;
+            return false;
         }
         let blocks = self.blocks;
         // Prefetch publishes complete cache pages. Leave any partial final page
         // to read_block_into_page, whose backend read handles the short tail.
         let end_lba = cache.pages.backend.volume_len() / BLOCK_SIZE as u64;
         if lba >= end_lba {
-            return;
+            return false;
         }
         let horizon = lba
             .saturating_add((blocks * READ_AHEAD_REQUESTS) as u64)
@@ -141,7 +141,7 @@ impl ReadAhead {
             let mut state = self.state.lock();
             if lba < state.last_lba || lba >= state.next {
                 if state.pending.iter().any(Option::is_some) {
-                    return;
+                    return false;
                 }
                 state.start = lba;
                 state.next = lba;
@@ -161,6 +161,7 @@ impl ReadAhead {
                 }
             }
         }
+        let mut submitted = false;
         for (slot, range) in launches.into_iter().enumerate() {
             let Some(range) = range else {
                 continue;
@@ -168,7 +169,7 @@ impl ReadAhead {
             let cache_for_rejection = Arc::clone(cache);
             let cache = Arc::clone(cache);
             let owner = cache.pages.backend.task_owner();
-            if !spawn_cache_work(owner, async move {
+            if spawn_cache_work(owner, async move {
                 let stream_start = cache.read_ahead.state.lock().start;
                 let stream_start = (range.start.saturating_sub(stream_start)
                     >= cache.cfg.capacity_blocks as u64)
@@ -280,11 +281,14 @@ impl ReadAhead {
                 cache.read_ahead.active.fetch_sub(1, Ordering::Release);
                 cache.writeback.writeback_notifier.notify_all();
             }) {
+                submitted = true;
+            } else {
                 cache_for_rejection.read_ahead.state.lock().pending[slot] = None;
                 cache_for_rejection.read_ahead.active.fetch_sub(1, Ordering::Release);
                 cache_for_rejection.writeback.writeback_notifier.notify_all();
             }
         }
+        submitted
     }
 }
 
@@ -1063,8 +1067,11 @@ where
                 }
             };
 
-            if block_off == 0 && page.prefetched.load(Ordering::Relaxed) {
-                self.read_ahead.observe(self, lba);
+            if block_off == 0
+                && page.prefetched.load(Ordering::Relaxed)
+                && self.read_ahead.observe(self, lba)
+            {
+                yield_once().await;
             }
 
             self.pages
