@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use arrayfmt::ArrayFmt;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use crate::platform::sync_debug_module_load;
+use crate::platform::{ActivePlatform, DebugTransportPlatform};
 use spin::Mutex;
 
 #[derive(Clone, Copy)]
@@ -174,7 +174,7 @@ pub fn module_loaded(module: &DebugLoadedModule<'_>) {
         }
     };
     if sent {
-        sync_debug_module_load(id);
+        ActivePlatform::sync_debug_module_load(id);
     }
 }
 

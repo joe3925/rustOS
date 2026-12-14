@@ -8,8 +8,7 @@ use crate::blk::{
 };
 use crate::dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
 use crate::outstanding::{
-    PendingBlockOp, PendingOpBatch, PendingOpLease, PendingOpPool, SubmittedCompletion,
-    SubmittedCompletionBatch, VIRTIO_QUEUE_BATCH_LIMIT,
+    InFlight, Pending, PendingBlockOp, SlotBatch, SlotLease, SlotPool, SubmittedCompletion, VIRTIO_QUEUE_BATCH_LIMIT,
 };
 use crate::virtqueue::Virtqueue;
 use kernel_api::request_handler;
@@ -29,7 +28,7 @@ impl DeviceRead for VirtioPdoIo {
     #[request_handler]
     async fn handler<'data>(
         pdo: &Arc<DeviceObject>,
-        req: &mut Read<'data>,
+        req: &mut [Read<'data>],
     ) -> Result<DriverStep, KernelError> {
         transfer_block_ops::<FromDevice>(pdo, req.iter_mut().map(|read| (read.offset, read.len, &mut read.buffer))).await
     }
@@ -39,7 +38,7 @@ impl DeviceWrite for VirtioPdoIo {
     #[request_handler]
     async fn handler<'data>(
         pdo: &Arc<DeviceObject>,
-        req: &mut Write<'data>,
+        req: &mut [Write<'data>],
     ) -> Result<DriverStep, KernelError> {
         transfer_block_ops::<ToDevice>(pdo, req.iter_mut().map(|write| (write.offset, write.len, &mut write.buffer))).await
     }
@@ -84,8 +83,7 @@ fn get_parent_inner(
         .map_err(|_| DriverErrorKind::NoSuchDevice)?;
     let inner = dx
         .inner()
-        .ok_or(DriverErrorKind::DeviceNotReady)?
-        .clone();
+        .ok_or(DriverErrorKind::DeviceNotReady)?;
 
     Ok((parent, inner))
 }
@@ -216,7 +214,7 @@ struct PendingBlockCursor {
 }
 
 impl PendingBlockCursor {
-    fn new<D>(ops: &PendingOpBatch<'_, '_, D>) -> Self
+    fn new<D>(ops: &SlotBatch<'_, '_, Pending<D>>) -> Self
     where
         D: IoBufferAccess + 'static,
     {
@@ -228,14 +226,14 @@ impl PendingBlockCursor {
     }
 
     #[inline]
-    fn done<D>(&self, ops: &PendingOpBatch<'_, '_, D>) -> bool
+    fn done<D>(&self, ops: &SlotBatch<'_, '_, Pending<D>>) -> bool
     where
         D: IoBufferAccess + 'static,
     {
         self.op_index >= ops.len()
     }
 
-    fn advance<D>(&mut self, ops: &PendingOpBatch<'_, '_, D>, mut chunk_len: usize)
+    fn advance<D>(&mut self, ops: &SlotBatch<'_, '_, Pending<D>>, mut chunk_len: usize)
     where
         D: IoBufferAccess + 'static,
     {
@@ -265,14 +263,15 @@ fn notify_queue(vq: &Virtqueue) {
 
 async fn wait_for_pending_op_slot<'pool, 'data, D>(
     qs: &QueueState,
-    pool: &'pool PendingOpPool<D>,
-) -> PendingOpLease<'pool, 'data, D>
+    pool: &'pool SlotPool<Pending<D>>,
+) -> Result<SlotLease<'pool, 'data, Pending<D>>, KernelError>
 where
     D: IoBufferAccess + 'static,
 {
     loop {
+        if qs.closed.load(Ordering::Acquire) { return Err(error(DriverErrorKind::DeviceRemoving)); }
         if let Some(lease) = pool.alloc() {
-            return lease;
+            return Ok(lease);
         }
 
         let drained = drain_queue_completions(qs);
@@ -282,16 +281,16 @@ where
     }
 }
 
-async fn wait_submitted_batch(
-    qs: &QueueState,
-    completions: &mut SubmittedCompletionBatch<'_, '_>,
-    operation: &str,
+async fn wait_submitted_batch<D: BlockDirection>(
+    mut flight: InFlight<'_, '_, '_, D>,
 ) -> Result<(), KernelError> {
     let mut first_error = None;
+    let operation = D::NAME;
 
-    while let Some(submitted) = completions.pop() {
+    while let Some(submitted) = flight.completions.pop() {
+        let submitted = flight.current.insert(submitted);
         let result =
-            match wait_completion_hybrid(qs, submitted.completion, submitted.byte_len).await {
+            match wait_completion_hybrid(&mut submitted.completion, submitted.byte_len).await {
                 Ok(device_status) => check_blk_status(operation, device_status),
                 Err(_) => Err(error_with_message(
                     DriverErrorKind::DeviceError,
@@ -301,6 +300,7 @@ async fn wait_submitted_batch(
                 )),
             };
 
+        flight.current.take();
         if first_error.is_none() {
             first_error = result.err();
         }
@@ -316,26 +316,27 @@ trait BlockDirection: IoBufferAccess + Sized + 'static {
     const REQUEST_TYPE: u32;
     const IS_WRITE: bool;
     const NAME: &'static str;
-    fn pool(queue: &QueueState) -> &PendingOpPool<Self>;
+    fn pool(queue: &QueueState) -> &SlotPool<Pending<Self>>;
 }
 
 impl BlockDirection for FromDevice {
     const REQUEST_TYPE: u32 = VIRTIO_BLK_T_IN;
     const IS_WRITE: bool = false;
     const NAME: &'static str = "read";
-    fn pool(queue: &QueueState) -> &PendingOpPool<Self> { &queue.read_ops }
+    fn pool(queue: &QueueState) -> &SlotPool<Pending<Self>> { &queue.read_ops }
 }
 
 impl BlockDirection for ToDevice {
     const REQUEST_TYPE: u32 = VIRTIO_BLK_T_OUT;
     const IS_WRITE: bool = true;
     const NAME: &'static str = "write";
-    fn pool(queue: &QueueState) -> &PendingOpPool<Self> { &queue.write_ops }
+    fn pool(queue: &QueueState) -> &SlotPool<Pending<Self>> { &queue.write_ops }
 }
 
 async fn submit_block_ops_to_queue<D>(
+    inner: &DevExtInner,
     qs: &QueueState,
-    ops: &PendingOpBatch<'_, '_, D>,
+    ops: &mut SlotBatch<'_, '_, Pending<D>>,
 ) -> Result<(), KernelError>
 where
     D: BlockDirection,
@@ -352,7 +353,7 @@ where
         if cancellation.is_cancelled() {
             return Err(error(DriverErrorKind::DeviceError));
         }
-        let mut completions = SubmittedCompletionBatch::new(&qs.submitted_completions);
+        let mut completions = SlotBatch::new(&qs.submitted_completions);
         let mut submitted_any = false;
         let mut queue_or_slot_pressure = false;
 
@@ -427,7 +428,7 @@ where
                             notify_queue(&vq);
                             drop(vq);
 
-                            wait_submitted_batch(qs, &mut completions, operation).await?;
+                            wait_submitted_batch(InFlight { inner, ops, completions, current: None }).await?;
                         }
 
                         return Err(error(status)).with_context(|| {
@@ -479,7 +480,7 @@ where
                             notify_queue(&vq);
                             drop(vq);
 
-                            wait_submitted_batch(qs, &mut completions, operation).await?;
+                            wait_submitted_batch(InFlight { inner, ops, completions, current: None }).await?;
                         }
 
                         return Err(error_with_message(
@@ -505,7 +506,7 @@ where
             continue;
         }
 
-        wait_submitted_batch(qs, &mut completions, operation).await?;
+        wait_submitted_batch(InFlight { inner, ops, completions, current: None }).await?;
     }
 
     Ok(())
@@ -531,13 +532,14 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
     let operation = D::NAME;
     let (parent, inner) = get_parent_inner(pdo).map_err(error)
         .with_context(|| format!("locating the virtio block device for {operation}"))?;
+    let _permit = inner.admit()?;
     let qs = inner.get_queue(inner.select_queue());
     let pool = D::pool(qs);
-    let mut pending = PendingOpBatch::new(pool);
+    let mut pending = SlotBatch::new(pool);
 
     for (offset, len, buffer) in transfers {
         if pending.is_full() {
-            let result = submit_block_ops_to_queue(qs, &pending).await;
+            let result = submit_block_ops_to_queue(&inner, qs, &mut pending).await;
             pending.clear();
             result.with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
         }
@@ -552,15 +554,15 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
         let mut lease = match pool.alloc() {
             Some(lease) => lease,
             None if !pending.is_empty() => {
-                let result = submit_block_ops_to_queue(qs, &pending).await;
+                let result = submit_block_ops_to_queue(&inner, qs, &mut pending).await;
                 pending.clear();
                 result.with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
                 match pool.alloc() {
                     Some(lease) => lease,
-                    None => wait_for_pending_op_slot(qs, pool).await,
+                    None => wait_for_pending_op_slot(qs, pool).await?,
                 }
             }
-            None => wait_for_pending_op_slot(qs, pool).await,
+            None => wait_for_pending_op_slot(qs, pool).await?,
         };
         let buffer = buffer.take().ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
         let mapped_buffer = map_request_buffer(&parent, buffer).map_err(error)
@@ -569,7 +571,7 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
         pending.push(lease);
     }
     if !pending.is_empty() {
-        submit_block_ops_to_queue(qs, &pending).await
+        submit_block_ops_to_queue(&inner, qs, &mut pending).await
             .with_context(|| format!("processing a virtio-blk {operation} request chain"))?;
     }
     Ok(DriverStep::Complete)

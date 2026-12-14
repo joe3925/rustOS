@@ -7,8 +7,8 @@ use kernel_sys::{
 use kernel_types::error::KernelError;
 use kernel_types::status::Data;
 
-pub async fn get_value(key_path: &str, name: &str) -> Option<Data> {
-    unsafe { reg_get_value(key_path, name).await }
+pub fn get_value(key_path: &str, name: &str) -> Option<Data> {
+    unsafe { reg_get_value(key_path, name) }
 }
 
 pub async fn set_value(key_path: &str, name: &str, data: Data) -> Result<(), KernelError> {
@@ -27,12 +27,12 @@ pub async fn delete_value(key_path: &str, name: &str) -> Result<bool, KernelErro
     unsafe { reg_delete_value(key_path, name).await }
 }
 
-pub async fn list_keys(base_path: &str) -> Result<Vec<String>, KernelError> {
-    unsafe { reg_list_keys(base_path).await }
+pub fn list_keys(base_path: &str) -> Result<Vec<String>, KernelError> {
+    unsafe { reg_list_keys(base_path) }
 }
 
-pub async fn list_values(base_path: &str) -> Result<Vec<String>, KernelError> {
-    unsafe { reg_list_values(base_path).await }
+pub fn list_values(base_path: &str) -> Result<Vec<String>, KernelError> {
+    unsafe { reg_list_values(base_path) }
 }
 
 pub async unsafe fn switch_to_vfs_async() -> Result<(), KernelError> { unsafe {

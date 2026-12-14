@@ -2,7 +2,7 @@ use alloc::format;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use crate::memory::paging::stack::StackSize;
-use crate::platform::{current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter};
+use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::domain::TaskSchedBinding;
 use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::scheduler;
@@ -21,10 +21,10 @@ fn clock_cost(handle: BenchRunHandle) {
     assert!(bench_case_start(handle, "clock".into()));
     let mut samples = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
-        let cpu = current_cpu_id();
-        let start = ordered_cycle_counter();
-        let end = ordered_cycle_counter();
-        if current_cpu_id() == cpu && end >= start {
+        let cpu = ActivePlatform::current_cpu_id();
+        let start = ActivePlatform::ordered_cycle_counter();
+        let end = ActivePlatform::ordered_cycle_counter();
+        if ActivePlatform::current_cpu_id() == cpu && end >= start {
             samples.push(end - start);
         }
     }
@@ -50,11 +50,12 @@ fn thread(work: impl FnOnce() + Send + 'static, binding: TaskSchedBinding) -> Ta
 }
 
 fn retire(tasks: Vec<TaskHandle>) {
-    let deadline = ordered_cycle_counter() + 10 * cycle_counter_frequency_hz();
+    let deadline =
+        ActivePlatform::ordered_cycle_counter() + 10 * ActivePlatform::cycle_counter_frequency_hz();
     for task in &tasks {
         while scheduler().get_task_by_id(task.task_id()).is_some() {
             assert!(
-                ordered_cycle_counter() < deadline,
+                ActivePlatform::ordered_cycle_counter() < deadline,
                 "benchmark thread did not exit"
             );
             yield_now();
@@ -76,7 +77,7 @@ fn distribution(handle: BenchRunHandle, name: &str, cycles: &mut [u64]) {
         return;
     }
     cycles.sort_unstable();
-    let scale = 1e9 / cycle_counter_frequency_hz() as f64;
+    let scale = 1e9 / ActivePlatform::cycle_counter_frequency_hz() as f64;
     let sum: u128 = cycles.iter().map(|&value| value as u128).sum();
     for (statistic, value) in [
         ("min", cycles[0] as f64),

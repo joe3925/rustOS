@@ -2,7 +2,7 @@ use super::boot_state::current_repetition;
 use super::task_batch::yield_once;
 use super::{bench_case_end, bench_case_start, bench_measure};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
-use crate::platform::{current_cpu_id, ordered_cycle_counter, processor_count, send_ipi};
+use crate::platform::{ActivePlatform, CpuPlatform, InterruptPlatform, TimerPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::structs::per_cpu::percpu_by_id;
 use crate::structs::stopwatch::Stopwatch;
@@ -51,15 +51,15 @@ extern "C" fn interrupt(
     handle: IrqHandleRef<'_>,
     ctx: usize,
 ) -> bool {
-    let started = ordered_cycle_counter();
+    let started = ActivePlatform::ordered_cycle_counter();
     let run = unsafe { &*(ctx as *const Run) };
     let index = run.sequence[cpu as usize].load(Ordering::Acquire);
     let sample = &run.samples[index];
     sample.started.store(started, Ordering::Relaxed);
     sample.irq_cpu.store(cpu as usize, Ordering::Relaxed);
-    let signaled = ordered_cycle_counter();
+    let signaled = ActivePlatform::ordered_cycle_counter();
     handle.signal_one(IrqMeta::with_tag(index as u64));
-    let finished = ordered_cycle_counter();
+    let finished = ActivePlatform::ordered_cycle_counter();
     sample.signaled.store(signaled, Ordering::Relaxed);
     sample.finished.store(finished, Ordering::Release);
     true
@@ -67,7 +67,7 @@ extern "C" fn interrupt(
 
 pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
-        let cpus = processor_count();
+        let cpus = ActivePlatform::processor_count();
         let targets: Vec<_> = (0..cpus)
             .map(|cpu| {
                 let state = percpu_by_id(cpu).unwrap();
@@ -127,12 +127,14 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                             result
                         })
                         .await;
-                        let resumed = ordered_cycle_counter();
+                        let resumed = ActivePlatform::ordered_cycle_counter();
                         assert!(registered && result.is_ok() && result.count == 1);
                         assert!((base..base + waiters).contains(&(result.meta.tag as usize)));
                         let sample = &run.samples[result.meta.tag as usize];
                         assert_eq!(sample.resumed.swap(resumed, Ordering::Relaxed), 0);
-                        sample.waiter_cpu.store(current_cpu_id(), Ordering::Relaxed);
+                        sample
+                            .waiter_cpu
+                            .store(ActivePlatform::current_cpu_id(), Ordering::Relaxed);
                     }));
                 }
                 while run.ready.load(Ordering::Acquire) != waiters {
@@ -146,8 +148,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         run.sequence[cpu].store(index, Ordering::Release);
                         run.samples[index]
                             .requested
-                            .store(ordered_cycle_counter(), Ordering::Release);
-                        assert!(send_ipi(target, vector));
+                            .store(ActivePlatform::ordered_cycle_counter(), Ordering::Release);
+                        assert!(ActivePlatform::send_ipi(target, vector));
                     }
                     if waiters != 1 {
                         while run.samples[first..end]
@@ -222,8 +224,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 );
             }
             for _ in 0..128 {
-                let started = ordered_cycle_counter();
-                let finished = ordered_cycle_counter();
+                let started = ActivePlatform::ordered_cycle_counter();
+                let finished = ActivePlatform::ordered_cycle_counter();
                 bench_measure(
                     handle,
                     "counter_pair".to_string(),

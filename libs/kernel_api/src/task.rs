@@ -2,6 +2,10 @@ use alloc::string::String;
 use kernel_sys::park_self_and_yield;
 use kernel_types::status::TaskError;
 
+pub fn get_current_task_id() -> Option<u64> {
+    unsafe { kernel_sys::get_current_task_id() }
+}
+
 pub fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: String) -> u64 {
     unsafe { kernel_sys::create_kernel_task(entry, ctx, name) }
 }

@@ -4,7 +4,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::console::_print_atomic;
-use crate::platform::processor_count;
+use crate::platform::{ActivePlatform, CpuPlatform};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteDescriptor, BenchSuiteStatus,
 };
@@ -19,7 +19,7 @@ use alloc::collections::btree_set::BTreeSet;
 #[cfg(feature = "kernel-bench")]
 use crate::file_system::file::File;
 #[cfg(feature = "kernel-bench")]
-use crate::platform::ordered_cycle_counter;
+use crate::platform::TimerPlatform;
 #[cfg(feature = "kernel-bench")]
 use kernel_types::fs::{OpenFlags, Path};
 #[cfg(feature = "kernel-bench")]
@@ -332,7 +332,7 @@ async fn run_selected_suites_for_repetition(
     let output_id = {
         let id = match host_file(b"opt/rustos/bench-output", 128) {
             Some(bytes) => String::from_utf8(bytes).unwrap_or_default().trim_end_matches('\0').to_string(),
-            None => format!("run-{:x}", ordered_cycle_counter()),
+            None => format!("run-{:x}", ActivePlatform::ordered_cycle_counter()),
         };
         if id.is_empty() || id.len() > 128
             || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
@@ -365,7 +365,7 @@ async fn run_selected_suites_for_repetition(
         "requested_suites": names,
         "requested_tags": tags,
         "pgo": capture_profiles && pgo_available,
-        "cpu_count": processor_count(),
+        "cpu_count": ActivePlatform::processor_count(),
         "repetition": repetition,
         "suites": selected.iter().map(|suite| {
             if cfg!(feature = "kernel-correctness") {

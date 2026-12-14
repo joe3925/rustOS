@@ -4,7 +4,6 @@ use crate::sparse_range_radix::{SparseRangeRadix, SparseRangeRadixError};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::mem::forget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeAllocationError {
@@ -97,10 +96,7 @@ impl RangeManager {
     }
 
     pub fn alloc(self: &Arc<Self>, base: u64, size: u64) -> Result<VirtAddr, RangeAllocationError> {
-        let reservation = self.reserve(base, size)?;
-        let address = reservation.start();
-        forget(reservation);
-        Ok(address)
+        Ok(self.reserve(base, size)?.into_allocated_range())
     }
 
     pub fn alloc_auto(self: &Arc<Self>, size: u64) -> Option<VirtAddr> {
@@ -108,10 +104,7 @@ impl RangeManager {
     }
 
     pub fn alloc_auto_aligned(self: &Arc<Self>, size: u64, alignment: u64) -> Option<VirtAddr> {
-        let reservation = self.reserve_auto_aligned(size, alignment).ok()?;
-        let address = reservation.start();
-        forget(reservation);
-        Some(address)
+        Some(self.reserve_auto_aligned(size, alignment).ok()?.into_allocated_range())
     }
 
     pub unsafe fn dealloc(&self, base: u64, size: u64) {
@@ -237,6 +230,11 @@ pub struct RangeReservation {
 }
 
 impl RangeReservation {
+    pub fn into_allocated_range(mut self) -> VirtAddr {
+        self.size = 0;
+        self.base
+    }
+
     pub fn start(&self) -> VirtAddr {
         self.base
     }
@@ -278,7 +276,9 @@ impl RangeReservation {
 
 impl Drop for RangeReservation {
     fn drop(&mut self) {
-        self.manager.release(self.base.as_u64(), self.size);
+        if self.size != 0 {
+            self.manager.release(self.base.as_u64(), self.size);
+        }
     }
 }
 

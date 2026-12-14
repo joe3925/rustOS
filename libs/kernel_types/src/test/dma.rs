@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::arch::VirtAddr;
 use crate::device::{DeviceInit, DeviceObject};
 use crate::dma::{
-    Bidirectional, IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc,
+    Bidirectional, DmaCleanupRetained, DmaMappedBuffer, IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc,
     IoBufferDmaMappingLayout, IoBufferDmaSegment, IoBufferError, PhysicalFrameExtent,
 };
 use std::thread;
@@ -14,10 +14,11 @@ use std::thread::yield_now;
 const TEST_FRAME_SIZE: u64 = 512 * 8;
 const TEST_GRANULE: usize = TEST_FRAME_SIZE as usize;
 
-extern "C" fn count_unmap(_dev: &Arc<DeviceObject>, cookie: usize) {
+extern "C" fn count_unmap(_dev: &Arc<DeviceObject>, cookie: usize) -> Result<(), DmaCleanupRetained> {
     // Tests keep the counter alive until every buffer with this mapping is dropped.
     let count = unsafe { &*(cookie as *const AtomicUsize) };
     count.fetch_add(1, Ordering::AcqRel);
+    Ok(())
 }
 
 fn device() -> Arc<DeviceObject> {
@@ -108,7 +109,7 @@ fn dma_mapping_contiguous_layout_unmaps_once() {
 
     let unmaps = AtomicUsize::new(0);
     let mapped: IoBuffer<'_, '_, Bidirectional> = buffer
-        .apply_dma_mapping(layout, device(), count_unmap, &unmaps as *const AtomicUsize as usize)
+        .apply_dma_mapping(unsafe { DmaMappedBuffer::new(layout, device(), count_unmap, &unmaps as *const AtomicUsize as usize) })
         .unwrap();
 
     assert_eq!(mapped.dma_segments().count(), 1);
@@ -134,7 +135,7 @@ fn dma_mapping_rejects_invalid_layout_without_unmapping() {
     let unmaps = AtomicUsize::new(0);
 
     let err = buffer
-        .apply_dma_mapping(
+        .apply_dma_mapping(unsafe { DmaMappedBuffer::new(
             IoBufferDmaMappingLayout::FixedChunks {
                 dma_addr: 0x1000,
                 chunk_len: 0,
@@ -143,7 +144,7 @@ fn dma_mapping_rejects_invalid_layout_without_unmapping() {
             device(),
             count_unmap,
             &unmaps as *const AtomicUsize as usize,
-        )
+        ) })
         .unwrap_err()
         .1;
 
@@ -188,7 +189,7 @@ fn factory_mapping_unmaps_after_last_split_without_releasing_anchor_lease() {
     let mapped = factory
         .create(0, TEST_GRANULE)
         .unwrap()
-        .apply_dma_mapping(
+        .apply_dma_mapping(unsafe { DmaMappedBuffer::new(
             IoBufferDmaMappingLayout::Contiguous {
                 dma_addr: 0x8000,
                 byte_len: TEST_GRANULE,
@@ -196,7 +197,7 @@ fn factory_mapping_unmaps_after_last_split_without_releasing_anchor_lease() {
             device(),
             count_unmap,
             &unmaps as *const AtomicUsize as usize,
-        )
+        ) })
         .unwrap();
 
     let (left, right) = mapped.split_at(TEST_GRANULE / 2).unwrap();
@@ -222,7 +223,7 @@ fn factory_mapping_replacement_and_removal_preserve_other_owners() {
     let factory = backing
         .create_phys_to_device(0, TEST_GRANULE)
         .unwrap()
-        .apply_dma_mapping(
+        .apply_dma_mapping(unsafe { DmaMappedBuffer::new(
             IoBufferDmaMappingLayout::Contiguous {
                 dma_addr: 0x8000,
                 byte_len: TEST_GRANULE,
@@ -230,14 +231,14 @@ fn factory_mapping_replacement_and_removal_preserve_other_owners() {
             device(),
             count_unmap,
             &unmaps[0] as *const AtomicUsize as usize,
-        )
+        ) })
         .unwrap()
         .into_to_device_factory()
         .unwrap();
     let child = factory.create(0, TEST_GRANULE).unwrap();
     assert_eq!(child.dma_segments().next().unwrap().dma_addr, 0x8000);
     let mapped = child
-        .apply_dma_mapping(
+        .apply_dma_mapping(unsafe { DmaMappedBuffer::new(
             IoBufferDmaMappingLayout::Contiguous {
                 dma_addr: 0xa000,
                 byte_len: TEST_GRANULE,
@@ -245,11 +246,11 @@ fn factory_mapping_replacement_and_removal_preserve_other_owners() {
             device(),
             count_unmap,
             &unmaps[1] as *const AtomicUsize as usize,
-        )
+        ) })
         .unwrap();
     let (left, right) = mapped.split_at(TEST_GRANULE / 2).unwrap();
     let left = left
-        .apply_dma_mapping(
+        .apply_dma_mapping(unsafe { DmaMappedBuffer::new(
             IoBufferDmaMappingLayout::Contiguous {
                 dma_addr: 0xc000,
                 byte_len: TEST_GRANULE / 2,
@@ -257,7 +258,7 @@ fn factory_mapping_replacement_and_removal_preserve_other_owners() {
             device(),
             count_unmap,
             &unmaps[2] as *const AtomicUsize as usize,
-        )
+        ) })
         .unwrap();
     assert_eq!(unmaps[1].load(Ordering::Acquire), 0);
     assert_eq!(left.dma_segments().next().unwrap().dma_addr, 0xc000);

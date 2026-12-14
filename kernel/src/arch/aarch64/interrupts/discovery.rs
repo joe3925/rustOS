@@ -1,7 +1,7 @@
 use acpi::sdt::madt::{Madt, MadtEntry};
 use crate::machine::machine_info;
-use device_tree::Node;
-use super::super::machine::property_u32;
+use crate::println;
+use kernel_types::fdt::{compatible_node, registers};
 
 #[derive(Clone, Copy)]
 pub(super) struct GicDescription {
@@ -78,77 +78,31 @@ fn discover_gicv3_acpi() -> Option<GicDescription> {
 
 fn discover_gicv3_fdt() -> Option<GicDescription> {
     let tree = machine_info().firmware().device_tree().ok()??;
-    find_gicv3_node(&tree.root, 2, 2)
-}
-
-fn find_gicv3_node(
-    node: &Node,
-    parent_address_cells: u32,
-    parent_size_cells: u32,
-) -> Option<GicDescription> {
-    let address_cells = property_u32(node, "#address-cells").unwrap_or(parent_address_cells);
-    let size_cells = property_u32(node, "#size-cells").unwrap_or(parent_size_cells);
-    if node.prop_raw("compatible").is_some_and(|value| {
-        value
-            .split(|byte| *byte == 0)
-            .any(|part| part == b"arm,gic-v3")
-    }) {
-        if !(1..=2).contains(&parent_address_cells) || !(1..=2).contains(&parent_size_cells) {
-            return None;
-        }
-        let reg = node.prop_raw("reg")?;
-        let stride = (parent_address_cells + parent_size_cells) as usize * 4;
-        if stride == 0 || reg.len() < stride * 2 {
-            return None;
-        }
-        let msi = node.children.iter().find_map(|child| {
-            let compatible = child.prop_raw("compatible")?;
-            let reg = child.prop_raw("reg")?;
-            let base = read_cells(reg, 0, address_cells)?;
-            compatible
-                .split(|byte| *byte == 0)
-                .any(|part| part == b"arm,gic-v3-its")
-                .then_some(MsiControllerDescription::Its(base))
-                .or_else(|| {
-                    compatible
-                        .split(|byte| *byte == 0)
-                        .any(|part| part == b"arm,gic-v2m-frame")
-                        .then_some(MsiControllerDescription::GicV2m {
-                            base,
-                            spi_base: None,
-                            spi_count: None,
-                        })
-                })
-        });
-        return Some(GicDescription {
-            distributor: read_cells(reg, 0, parent_address_cells)?,
-            redistributor: read_cells(reg, stride, parent_address_cells)?,
-            redistributor_size: read_cells(
-                reg,
-                stride + parent_address_cells as usize * 4,
-                parent_size_cells,
-            )?,
-            msi,
-        });
-    }
-    node.children
-        .iter()
-        .find_map(|child| find_gicv3_node(child, address_cells, size_cells))
-}
-
-fn read_cells(value: &[u8], offset: usize, cells: u32) -> Option<u64> {
-    if cells == 0 || cells > 2 {
+    let gic = compatible_node(&tree.root, b"arm,gic-v3")?;
+    let regions = registers(tree, gic).inspect_err(|error| {
+        println!("[FDT] Invalid GIC registers {:?}", error);
+    }).ok()?;
+    let distributor = regions.first()?;
+    let redistributor = regions.get(1)?;
+    if distributor.length == 0 || redistributor.length == 0 {
         return None;
     }
-    let mut result = 0u64;
-    for index in 0..cells as usize {
-        result = result << 32
-            | u32::from_be_bytes(
-                value
-                    .get(offset + index * 4..offset + index * 4 + 4)?
-                    .try_into()
-                    .ok()?,
-            ) as u64;
-    }
-    Some(result)
+    let controller_base = |compatible: &[u8]| {
+        let node = compatible_node(gic, compatible)?;
+        let regs = registers(tree, node).inspect_err(|error| {
+            println!("[FDT] Invalid MSI registers for {} {:?}", node.name, error);
+        }).ok()?;
+        let first = regs.first()?;
+        (first.length != 0).then_some(first.address)
+    };
+    let msi = controller_base(b"arm,gic-v3-its").map(MsiControllerDescription::Its)
+        .or_else(|| controller_base(b"arm,gic-v2m-frame").map(|base| {
+            MsiControllerDescription::GicV2m { base, spi_base: None, spi_count: None }
+        }));
+    Some(GicDescription {
+        distributor: distributor.address,
+        redistributor: redistributor.address,
+        redistributor_size: redistributor.length,
+        msi,
+    })
 }

@@ -155,32 +155,32 @@ pub fn filter_key(kind: &str, id: &str, position: FilterPosition) -> String {
     format!("SYSTEM/CurrentControlSet/Filters/{kind}/{}/{}", escape_key(id), position.as_str())
 }
 
-pub async fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
+pub fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
     let key = service_key(service);
-    let image_path = match get_value(&key, "ImagePath").await? {
+    let image_path = match get_value(&key, "ImagePath")? {
         Data::Str(path) => Path::from_string(&path).ok()?,
         _ => return None,
     };
-    let toml_path = match get_value(&key, "TomlPath").await? {
+    let toml_path = match get_value(&key, "TomlPath")? {
         Data::Str(path) => {
             Path::from_string(&path).ok()?;
             path
         }
         _ => return None,
     };
-    let start = match get_value(&key, "Start").await? {
+    let start = match get_value(&key, "Start")? {
         Data::U32(0) => BootType::Boot,
         Data::U32(1) => BootType::Demand,
         Data::U32(2) => BootType::Disabled,
         _ => return None,
     };
-    let role = match get_value(&key, "Role").await? {
+    let role = match get_value(&key, "Role")? {
         Data::U32(0) => DriverRole::Service,
         Data::U32(1) => DriverRole::Function,
         Data::U32(2) => DriverRole::Filter,
         _ => return None,
     };
-    let unload = match get_value(&key, "UnloadPolicy").await {
+    let unload = match get_value(&key, "UnloadPolicy") {
         Some(Data::U32(1)) => DriverUnloadPolicy::Explicit,
         _ => DriverUnloadPolicy::Pinned,
     };
@@ -196,10 +196,10 @@ pub async fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
     }))
 }
 
-pub async fn build_hw_index() -> Result<HwIndex, KernelError> {
+pub fn build_hw_index() -> Result<HwIndex, KernelError> {
     let mut idx = HwIndex::new();
     let services_root = SERVICES_ROOT;
-    let service_keys = list_keys(services_root).await?;
+    let service_keys = list_keys(services_root)?;
     for kpath in service_keys {
         let rel = kpath
             .strip_prefix(&(services_root.to_string() + "/"))
@@ -209,7 +209,7 @@ pub async fn build_hw_index() -> Result<HwIndex, KernelError> {
         }
         let drv_name = rel.to_string();
 
-        let Some(pkg) = read_driver_package(&drv_name).await else {
+        let Some(pkg) = read_driver_package(&drv_name) else {
             continue;
         };
 

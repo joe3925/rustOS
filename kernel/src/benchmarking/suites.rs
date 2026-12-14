@@ -2,7 +2,7 @@ use alloc::{format, vec};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::hint::black_box;
-use crate::platform::processor_count;
+use crate::platform::{ActivePlatform, CpuPlatform};
 use crate::structs::stopwatch::Stopwatch;
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
@@ -322,7 +322,7 @@ async fn executor_queue_stress(handle: BenchRunHandle) -> bool {
         return false;
     }
 
-    let task_count = QUEUE_TASKS_PER_CPU.saturating_mul(processor_count().max(1));
+    let task_count = QUEUE_TASKS_PER_CPU.saturating_mul(ActivePlatform::processor_count().max(1));
     let warmup = run_task_batch(task_count, queue_value).await;
     for (cpu, tasks) in warmup.cpu_tasks.into_iter().enumerate() {
         bench_measure(

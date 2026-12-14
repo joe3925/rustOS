@@ -7,7 +7,7 @@ use core::array::from_fn;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::println;
 use crate::file_system::file::File;
-use crate::platform::{current_cpu_id, cycle_counter};
+use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::structs::stopwatch::Stopwatch;
 use kernel_executor::runtime::spawn;
@@ -80,10 +80,10 @@ async fn run_worker(mut input: WorkerInput, shared: Arc<Shared>) -> WorkerResult
     let start = shared.start_cycles.load(Ordering::Acquire);
     let io_result: Result<(), String> = async {
         let backing = backing.as_ref().map_err(|error| format!("backing: {error:?}"))?;
-        while Stopwatch::from_cycles(cycle_counter() - start).as_nanos()
+        while Stopwatch::from_cycles(ActivePlatform::cycle_counter() - start).as_nanos()
             < DURATION_NS as u128
         {
-            let cpu = current_cpu_id();
+            let cpu = ActivePlatform::current_cpu_id();
             if cpu < 64 {
                 result.cpu_mask |= 1u64 << cpu;
             }
@@ -176,7 +176,8 @@ async fn run_worker(mut input: WorkerInput, shared: Arc<Shared>) -> WorkerResult
         }
         Ok(())
     }.await;
-    result.io_ns = Stopwatch::from_cycles(cycle_counter() - start).as_nanos() as u64;
+    result.io_ns =
+        Stopwatch::from_cycles(ActivePlatform::cycle_counter() - start).as_nanos() as u64;
     result.error = io_result.err();
     let drain = Stopwatch::start();
     for file in &input.files {
@@ -302,7 +303,7 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<'
         println!("[multi-file-ready] workers={} files={} file_bytes={} duration_ns={}",
             WORKERS, WORKERS * FILES_PER_WORKER, FILE_BYTES, DURATION_NS);
         let timer = Stopwatch::start();
-        shared.start_cycles.store(cycle_counter(), Ordering::Release);
+        shared.start_cycles.store(ActivePlatform::cycle_counter(), Ordering::Release);
         shared.barrier.wait().await;
         shared.barrier.wait().await;
         let elapsed_ns = timer.elapsed_nanos();

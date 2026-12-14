@@ -1,5 +1,11 @@
+use crate::cargo_data::{
+    BuildOutputs, CargoMetadata, CargoOutput, CargoProfile, CargoTarget, PackageInfo,
+};
+use crate::config::{BootPackageSource, load_platform};
+use crate::{build_std_args, cargo, stub_rustflags_env};
+use dunce::canonicalize;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{from_slice, to_vec, to_vec_pretty};
 use std::collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -7,13 +13,181 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
+use toml::from_str;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
-pub struct CargoOutput {
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, Option<String>>,
-    pub messages: Vec<Value>,
+#[derive(Deserialize)]
+struct Manifest {
+    package: ManifestPackage,
+}
+
+#[derive(Deserialize)]
+struct ManifestPackage {
+    name: String,
+    version: String,
+}
+
+#[derive(Deserialize)]
+struct CargoGraph {
+    version: u32,
+    units: Vec<CargoUnit>,
+}
+
+#[derive(Deserialize)]
+struct CargoUnit {
+    pkg_id: String,
+    target: CargoTarget,
+    profile: UnitProfile,
+    platform: Option<String>,
+    mode: UnitMode,
+    features: Vec<String>,
+    dependencies: Vec<CargoDependency>,
+    #[serde(default)]
+    is_std: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum UnitMode {
+    Build,
+    RunCustomBuild,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CargoDependency {
+    index: usize,
+    extern_crate_name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UnitProfile {
+    #[serde(flatten)]
+    settings: CargoProfile,
+    name: String,
+    lto: String,
+    codegen_backend: Option<String>,
+    codegen_units: Option<u32>,
+    debuginfo: DebugInfo,
+    split_debuginfo: Option<String>,
+    rpath: bool,
+    incremental: bool,
+    panic: String,
+    strip: StripMode,
+    trim_paths: TrimPaths,
+    #[serde(default)]
+    rustflags: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum DebugInfo {
+    Level(u8),
+    Named(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StripMode {
+    Deferred(Strip),
+    Resolved(Strip),
+}
+
+#[derive(Serialize, Deserialize)]
+enum Strip {
+    None,
+    Named(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum TrimPaths {
+    Mode(String),
+    Scopes(Vec<String>),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct UnitKey(String);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct NodeKey(String);
+
+#[derive(Serialize, Deserialize)]
+struct ResolvedUnit {
+    key: UnitKey,
+    pkg_id: String,
+    target: CargoTarget,
+    platform: Option<String>,
+    mode: UnitMode,
+    features: Vec<String>,
+    profile: CargoProfile,
+    cfg: BTreeSet<String>,
+    dependencies: Vec<CargoDependency>,
+    is_std: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Resolved {
+    context: Context,
+    record_key: String,
+    units: Vec<ResolvedUnit>,
+    packages: BTreeMap<String, PackageInfo>,
+}
+
+#[derive(Serialize)]
+struct IdeNode {
+    unit: UnitKey,
+    source_root: String,
+    target: String,
+    host: bool,
+    is_std: bool,
+    data: CrateData,
+    dependencies: BTreeMap<String, NodeKey>,
+}
+
+#[derive(Serialize)]
+struct CrateData {
+    display_name: String,
+    root_module: PathBuf,
+    edition: String,
+    version: String,
+    cfg: BTreeSet<String>,
+    env: BTreeMap<String, String>,
+    is_workspace_member: bool,
+    is_proc_macro: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proc_macro_cwd: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RustProject {
+    sysroot: String,
+    crates: Vec<RustCrate>,
+}
+
+#[derive(Serialize)]
+struct RustCrate {
+    #[serde(flatten)]
+    data: CrateData,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proc_macro_dylib_path: Option<String>,
+    source: CrateSource,
+    deps: Vec<RustDependency>,
+}
+
+#[derive(Serialize)]
+struct CrateSource {
+    include_dirs: BTreeSet<String>,
+    exclude_dirs: [String; 2],
+}
+
+#[derive(Serialize)]
+struct RustDependency {
+    #[serde(rename = "crate")]
+    index: usize,
+    name: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,20 +202,10 @@ struct Context {
     host: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Resolved {
-    context: Context,
-    units: Vec<Value>,
-    packages: BTreeMap<String, Value>,
-    cfg: Vec<Vec<String>>,
-    keys: Vec<String>,
-}
-
 #[derive(Serialize, Deserialize)]
 struct GraphCache {
     version: u32,
     fingerprint: String,
-    output_identity: String,
     tracked: BTreeSet<PathBuf>,
     host: String,
     sysroot: PathBuf,
@@ -50,7 +214,7 @@ struct GraphCache {
 
 #[derive(Default, Serialize, Deserialize)]
 struct OutputCache {
-    records: BTreeMap<String, Vec<Value>>,
+    records: BTreeMap<String, BuildOutputs>,
     snapshots: BTreeMap<PathBuf, Snapshot>,
 }
 
@@ -62,7 +226,7 @@ struct Snapshot {
 
 fn digest(value: impl Serialize) -> Result<String, String> {
     let mut hasher = DefaultHasher::new();
-    serde_json::to_vec(&value)
+    to_vec(&value)
         .map_err(|error| error.to_string())?
         .hash(&mut hasher);
     Ok(format!("{:016x}", hasher.finish()))
@@ -70,7 +234,7 @@ fn digest(value: impl Serialize) -> Result<String, String> {
 
 fn path_string(path: impl AsRef<Path>) -> String {
     let path = path.as_ref();
-    dunce::canonicalize(path)
+    canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
@@ -104,7 +268,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn fingerprint(
     root: &Path,
     tracked: &BTreeSet<PathBuf>,
-    identity: &Value,
+    identity: &impl Serialize,
 ) -> Result<String, String> {
     let mut contents = BTreeMap::new();
     let mut entries = BTreeSet::new();
@@ -154,47 +318,99 @@ fn fingerprint(
     digest((VERSION, identity, contents, entries))
 }
 
-fn unit_key(
+fn resolve_unit(
     index: usize,
-    units: &[Value],
-    cfg: &[Vec<String>],
-    keys: &mut [Option<String>],
-    visiting: &mut BTreeSet<usize>,
-) -> Result<String, String> {
-    if let Some(key) = &keys[index] {
-        return Ok(key.clone());
+    units: &mut [Option<CargoUnit>],
+    positions: &mut [Option<usize>],
+    resolved: &mut Vec<ResolvedUnit>,
+    host_cfg: &BTreeSet<String>,
+    target_cfg: &BTreeSet<String>,
+) -> Result<usize, String> {
+    let slot = units
+        .get_mut(index)
+        .ok_or_else(|| format!("Invalid Cargo unit index {index}"))?;
+    if let Some(position) = positions[index] {
+        return Ok(position);
     }
-    if !visiting.insert(index) {
-        return Err("Cargo returned a dependency cycle".into());
+    let mut unit = slot
+        .take()
+        .ok_or_else(|| format!("Cargo dependency cycle at unit {index}"))?;
+    for dependency in &mut unit.dependencies {
+        dependency.index = resolve_unit(
+            dependency.index,
+            units,
+            positions,
+            resolved,
+            host_cfg,
+            target_cfg,
+        )?;
     }
-    let unit = &units[index];
-    let mut dependencies = Vec::new();
-    for dependency in unit["dependencies"].as_array().into_iter().flatten() {
-        let to = dependency["index"]
-            .as_u64()
-            .ok_or("Missing Cargo dependency index")? as usize;
-        if to >= units.len() {
-            return Err("Invalid Cargo dependency index".into());
+    unit.dependencies
+        .sort_by(|a, b| a.extern_crate_name.cmp(&b.extern_crate_name));
+    let dependencies: Vec<_> = unit
+        .dependencies
+        .iter()
+        .map(|dependency| {
+            (
+                &dependency.extern_crate_name,
+                &resolved[dependency.index].key,
+            )
+        })
+        .collect();
+    let mut cfg = if unit.platform.is_none() {
+        host_cfg
+    } else {
+        target_cfg
+    }
+    .clone();
+    if unit.profile.settings.debug_assertions {
+        cfg.insert("debug_assertions".into());
+        cfg.insert("ub_checks".into());
+    }
+    if unit.profile.settings.overflow_checks {
+        cfg.insert("overflow_checks".into());
+    }
+    cfg.insert(format!("panic={:?}", unit.profile.panic));
+    if unit.target.is_proc_macro() {
+        cfg.insert("proc_macro".into());
+    }
+    for feature in &unit.features {
+        cfg.insert(format!("feature={feature:?}"));
+    }
+    let mut flags = unit.profile.rustflags.iter();
+    while let Some(flag) = flags.next() {
+        if let Some(value) = flag.strip_prefix("--cfg=") {
+            cfg.insert(value.into());
+        } else if flag == "--cfg" {
+            cfg.insert(flags.next().ok_or("Missing --cfg value")?.clone());
         }
-        dependencies.push((
-            dependency["extern_crate_name"].clone(),
-            unit_key(to, units, cfg, keys, visiting)?,
-        ));
     }
-    dependencies.sort_by_key(|dependency| dependency.0.to_string());
-    let key = digest((
-        &unit["pkg_id"],
-        &unit["target"],
-        &unit["platform"],
-        &unit["mode"],
-        &unit["profile"],
-        &unit["features"],
-        &cfg[index],
+    let key = UnitKey(digest((
+        &unit.pkg_id,
+        &unit.target,
+        &unit.platform,
+        unit.mode,
+        &unit.profile,
+        &unit.features,
+        unit.is_std,
+        &cfg,
         dependencies,
-    ))?;
-    visiting.remove(&index);
-    keys[index] = Some(key.clone());
-    Ok(key)
+    ))?);
+    let position = resolved.len();
+    positions[index] = Some(position);
+    resolved.push(ResolvedUnit {
+        key,
+        pkg_id: unit.pkg_id,
+        target: unit.target,
+        platform: unit.platform,
+        mode: unit.mode,
+        features: unit.features,
+        profile: unit.profile.settings,
+        cfg,
+        dependencies: unit.dependencies,
+        is_std: unit.is_std,
+    });
+    Ok(position)
 }
 
 fn resolve(
@@ -203,15 +419,11 @@ fn resolve(
     host: &str,
     offline: bool,
     tracked: &mut BTreeSet<PathBuf>,
+    output_identity: &str,
 ) -> Result<Resolved, String> {
-    let mut metadata = crate::cargo(root);
+    let mut metadata = cargo(root);
     metadata
-        .args([
-            "metadata",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(&context.manifest)
         .args(["--filter-platform", &context.target]);
     if offline {
@@ -223,28 +435,15 @@ fn resolve(
     if !context.features.is_empty() {
         metadata.args(["--features", &context.features.join(",")]);
     }
-    let metadata: Value =
-        serde_json::from_slice(&query(&mut metadata)?).map_err(|error| error.to_string())?;
+    let metadata: CargoMetadata = from_slice(&query(&mut metadata)?)
+        .map_err(|error| format!("Cannot parse Cargo metadata: {error}"))?;
     let mut packages = BTreeMap::new();
-    for package in metadata["packages"]
-        .as_array()
-        .ok_or("Cargo metadata has no packages")?
-    {
-        if let Some(manifest) = package["manifest_path"].as_str() {
-            tracked.insert(PathBuf::from(manifest));
-        }
-        packages.insert(
-            package["id"]
-                .as_str()
-                .ok_or("Cargo package has no ID")?
-                .to_owned(),
-            package.clone(),
-        );
+    for package in metadata.packages {
+        tracked.insert(package.info.manifest_path.clone());
+        packages.insert(package.id, package.info);
     }
-    if let Some(workspace) = metadata["workspace_root"].as_str() {
-        tracked.insert(Path::new(workspace).join("Cargo.lock"));
-    }
-    let mut command = crate::cargo(root);
+    tracked.insert(metadata.workspace_root.join("Cargo.lock"));
+    let mut command = cargo(root);
     command
         .args([
             "build",
@@ -264,7 +463,7 @@ fn resolve(
     if context.host {
         command.args(["-Z", "build-std=std,proc_macro"]);
     } else {
-        command.args(crate::build_std_args());
+        command.args(build_std_args());
     }
     if context.no_default_features {
         command.arg("--no-default-features");
@@ -276,59 +475,56 @@ fn resolve(
         command.arg("--offline");
     }
     command.envs(&context.env);
-    let graph: Value =
-        serde_json::from_slice(&query(&mut command)?).map_err(|error| error.to_string())?;
-    if graph["version"] != 1 {
-        return Err("Unsupported Cargo unit-graph version".into());
+    let graph: CargoGraph = from_slice(&query(&mut command)?)
+        .map_err(|error| format!("Cannot parse Cargo unit graph: {error}"))?;
+    if graph.version != 1 {
+        return Err(format!(
+            "Unsupported Cargo unit-graph version {}",
+            graph.version
+        ));
     }
-    let mut units = graph["units"]
-        .as_array()
-        .ok_or("Cargo unit graph has no units")?
-        .clone();
-    for unit in &mut units {
-        if let Some(platform) = unit["platform"].as_str() {
-            unit["platform"] = json!(if platform.ends_with(".json") {
-                path_string(platform)
-            } else {
-                platform.to_owned()
-            });
+    let mut units = Vec::with_capacity(graph.units.len());
+    for mut unit in graph.units {
+        if let Some(platform) = unit
+            .platform
+            .as_mut()
+            .filter(|value| value.ends_with(".json"))
+        {
+            *platform = path_string(&*platform);
         }
-        if let Some(source) = unit["target"]["src_path"].as_str() {
-            unit["target"]["src_path"] = json!(path_string(source));
-        }
-        let package_id = unit["pkg_id"]
-            .as_str()
-            .ok_or("Cargo unit has no package ID")?
-            .to_owned();
-        if !packages.contains_key(&package_id) {
-            let source = Path::new(
-                unit["target"]["src_path"]
-                    .as_str()
-                    .ok_or("Cargo target has no source")?,
-            );
+        unit.target.src_path = path_string(&unit.target.src_path).into();
+        if !packages.contains_key(&unit.pkg_id) {
+            let source = &unit.target.src_path;
             let manifest = source
                 .ancestors()
                 .skip(1)
                 .map(|parent| parent.join("Cargo.toml"))
                 .find(|path| path.is_file())
                 .ok_or_else(|| format!("Cannot find the manifest for {}", source.display()))?;
-            let manifest_data: toml::Value =
-                toml::from_str(&fs::read_to_string(&manifest).map_err(|error| error.to_string())?)
-                    .map_err(|error| error.to_string())?;
-            let package = manifest_data
-                .get("package")
-                .ok_or("Dependency manifest has no package")?;
-            packages.insert(package_id.clone(), json!({
-                "id": package_id,
-                "name": package.get("name").and_then(toml::Value::as_str).unwrap_or(""),
-                "version": package.get("version").and_then(toml::Value::as_str).unwrap_or("0.0.0"),
-                "manifest_path": path_string(&manifest),
-            }));
+            let data: Manifest =
+                from_str(&fs::read_to_string(&manifest).map_err(|error| error.to_string())?)
+                    .map_err(|error| format!("Cannot parse {}: {error}", manifest.display()))?;
+            packages.insert(
+                unit.pkg_id.clone(),
+                PackageInfo {
+                    name: data.package.name,
+                    version: data.package.version,
+                    manifest_path: manifest.clone(),
+                    authors: Vec::new(),
+                    description: None,
+                    homepage: None,
+                    repository: None,
+                    license: None,
+                    license_file: None,
+                    rust_version: None,
+                },
+            );
             tracked.insert(manifest);
         }
+        units.push(Some(unit));
     }
 
-    let mut target_query = crate::cargo(root);
+    let mut target_query = cargo(root);
     target_query
         .args([
             "rustc",
@@ -370,15 +566,8 @@ fn resolve(
         host,
     ]);
     let host_cfg = String::from_utf8(query(&mut host_query)?).map_err(|error| error.to_string())?;
-    let mut cfg = Vec::new();
-    for unit in &units {
-        let base = if unit["platform"].is_null() {
-            &host_cfg
-        } else {
-            &target_cfg
-        };
-        let mut values: BTreeSet<String> = base
-            .lines()
+    let base_cfg = |base: &str| {
+        base.lines()
             .filter(|line| {
                 !line.starts_with("feature=")
                     && !line.starts_with("panic=")
@@ -388,59 +577,29 @@ fn resolve(
                     )
             })
             .map(str::to_owned)
-            .collect();
-        for key in ["debug_assertions", "overflow_checks"] {
-            if unit["profile"][key] == true {
-                values.insert(key.into());
-            }
-        }
-        if unit["profile"]["debug_assertions"] == true {
-            values.insert("ub_checks".into());
-        }
-        if let Some(panic) = unit["profile"]["panic"].as_str() {
-            values.insert(format!("panic={panic:?}"));
-        }
-        if unit["target"]["kind"]
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "proc-macro"))
-        {
-            values.insert("proc_macro".into());
-        }
-        for feature in unit["features"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            values.insert(format!("feature={feature:?}"));
-        }
-        let flags: Vec<_> = unit["profile"]["rustflags"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        for (index, flag) in flags.iter().enumerate() {
-            if let Some(value) = flag.strip_prefix("--cfg=").or_else(|| {
-                (*flag == "--cfg")
-                    .then(|| flags.get(index + 1).copied())
-                    .flatten()
-            }) {
-                values.insert(value.into());
-            }
-        }
-        cfg.push(values.into_iter().collect());
-    }
-    let mut keys = vec![None; units.len()];
+            .collect::<BTreeSet<_>>()
+    };
+    let host_cfg = base_cfg(&host_cfg);
+    let target_cfg = base_cfg(&target_cfg);
+    let mut positions = vec![None; units.len()];
+    let mut resolved = Vec::with_capacity(units.len());
     for index in 0..units.len() {
-        unit_key(index, &units, &cfg, &mut keys, &mut BTreeSet::new())?;
+        resolve_unit(
+            index,
+            &mut units,
+            &mut positions,
+            &mut resolved,
+            &host_cfg,
+            &target_cfg,
+        )?;
     }
+    let keys: Vec<_> = resolved.iter().map(|unit| &unit.key).collect();
+    let record_key = digest((output_identity, &context, keys))?;
     Ok(Resolved {
         context,
-        units,
+        record_key,
+        units: resolved,
         packages,
-        cfg,
-        keys: keys.into_iter().flatten().collect(),
     })
 }
 
@@ -451,12 +610,12 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
     let output_path = directory.join("outputs.json");
     let previous: Option<GraphCache> = fs::read(&graph_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        .and_then(|bytes| from_slice(&bytes).ok());
     let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let compiler = String::from_utf8(query(Command::new(&rustc).current_dir(root).arg("-vV"))?)
         .map_err(|error| error.to_string())?;
-    let cargo_version = String::from_utf8(query(crate::cargo(root).arg("-vV"))?)
-        .map_err(|error| error.to_string())?;
+    let cargo_version =
+        String::from_utf8(query(cargo(root).arg("-vV"))?).map_err(|error| error.to_string())?;
     let host = compiler
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
@@ -502,7 +661,13 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 )
             })
         });
-    let identity = json!({ "compiler": compiler, "cargo": cargo_version, "sysroot": sysroot, "env": environment, "generator": executable });
+    let identity = (
+        &compiler,
+        &cargo_version,
+        &sysroot,
+        &environment,
+        executable,
+    );
     let mut tracked = previous
         .as_ref()
         .map(|cache| cache.tracked.clone())
@@ -539,12 +704,12 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
         platforms.sort();
         let plans = platforms
             .into_iter()
-            .map(|platform| crate::config::load_platform(root, &path_string(platform)))
+            .map(|platform| load_platform(root, &path_string(platform)))
             .collect::<Result<Vec<_>, _>>()?;
         let mut driver_platforms: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for plan in &plans {
             for source in &plan.drivers.boot_packages {
-                if let crate::config::BootPackageSource::LocalCargo { manifest } = source {
+                if let BootPackageSource::LocalCargo { manifest } = source {
                     driver_platforms
                         .entry(path_string(manifest))
                         .or_default()
@@ -552,7 +717,7 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 }
             }
         }
-        let mut driver_metadata = crate::cargo(root);
+        let mut driver_metadata = cargo(root);
         driver_metadata
             .args([
                 "metadata",
@@ -565,14 +730,8 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
         if offline {
             driver_metadata.arg("--offline");
         }
-        let drivers: Value = serde_json::from_slice(&query(&mut driver_metadata)?)
-            .map_err(|error| error.to_string())?;
-        let members: BTreeSet<_> = drivers["workspace_members"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let drivers: CargoMetadata = from_slice(&query(&mut driver_metadata)?)
+            .map_err(|error| format!("Cannot parse driver metadata: {error}"))?;
         for plan in plans {
             contexts.push(Context {
                 manifest: plan.kernel.manifest,
@@ -584,19 +743,12 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 env: BTreeMap::new(),
                 host: false,
             });
-            for package in drivers["packages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|package| {
-                    package["id"]
-                        .as_str()
-                        .is_some_and(|id| members.contains(id))
-                })
+            for package in drivers
+                .packages
+                .iter()
+                .filter(|package| drivers.workspace_members.contains(&package.id))
             {
-                let manifest = package["manifest_path"]
-                    .as_str()
-                    .ok_or("Driver has no manifest")?;
+                let manifest = &package.info.manifest_path;
                 if driver_platforms
                     .get(&path_string(manifest))
                     .is_some_and(|targets| !targets.contains(&path_string(&plan.drivers.target)))
@@ -604,13 +756,8 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                     continue;
                 }
                 contexts.push(Context {
-                    manifest: PathBuf::from(manifest),
-                    packages: vec![
-                        package["id"]
-                            .as_str()
-                            .ok_or("Driver has no package ID")?
-                            .into(),
-                    ],
+                    manifest: manifest.clone(),
+                    packages: vec![package.id.clone()],
                     target: path_string(&plan.drivers.target),
                     binary: None,
                     no_default_features: false,
@@ -620,7 +767,7 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 });
             }
             for source in plan.drivers.boot_packages {
-                if let crate::config::BootPackageSource::LocalCargo { manifest } = source {
+                if let BootPackageSource::LocalCargo { manifest } = source {
                     if !contexts.iter().any(|context| {
                         context.manifest == manifest
                             && context.target == path_string(&plan.drivers.target)
@@ -645,10 +792,7 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 binary: Some(plan.stub.binary),
                 no_default_features: false,
                 features: Vec::new(),
-                env: BTreeMap::from([(
-                    crate::stub_rustflags_env(&plan.stub.target),
-                    plan.stub.rustflags,
-                )]),
+                env: BTreeMap::from([(stub_rustflags_env(&plan.stub.target), plan.stub.rustflags)]),
                 host: false,
             });
         }
@@ -664,19 +808,25 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
         });
         contexts.sort_by_key(|context| (path_string(&context.manifest), context.target.clone()));
         contexts.dedup_by(|a, b| a.manifest == b.manifest && a.target == b.target);
+        let output_identity = digest((&compiler, &cargo_version, &environment))?;
         let mut graphs = Vec::new();
         for context in contexts {
-            graphs.push(resolve(root, context, &host, offline, &mut tracked)?);
+            graphs.push(resolve(
+                root,
+                context,
+                &host,
+                offline,
+                &mut tracked,
+                &output_identity,
+            )?);
         }
         let fingerprint = fingerprint(root, &tracked, &identity)?;
-        let output_identity = digest((&compiler, &cargo_version, &environment))?;
         GraphCache {
             version: VERSION,
             fingerprint,
-            output_identity,
             tracked,
             host,
-            sysroot,
+            sysroot: sysroot.clone(),
             graphs,
         }
     };
@@ -696,12 +846,11 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
     }
     let mut outputs: OutputCache = fs::read(&output_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| from_slice(&bytes).ok())
         .unwrap_or_default();
     let mut valid_records = BTreeSet::new();
     for graph in &cache.graphs {
-        let record_key = digest((&cache.output_identity, &graph.context, &graph.keys))?;
-        valid_records.insert(record_key.clone());
+        valid_records.insert(&graph.record_key);
         for observation in observations {
             let argument = |name: &str| {
                 observation
@@ -756,76 +905,24 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
             }) {
                 continue;
             }
-            let mut records = observation.messages.clone();
-            for record in &mut records {
-                if record["reason"] == "build-script-executed" {
-                    let out_dir = record["out_dir"].as_str().unwrap_or("");
-                    let target_dir = observation
-                        .env
-                        .get("CARGO_TARGET_DIR")
-                        .and_then(|value| value.as_ref());
-                    let target_name = Path::new(&graph.context.target)
-                        .file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(&graph.context.target);
-                    let is_target = target_dir.is_some_and(|directory| {
-                        Path::new(out_dir).starts_with(Path::new(directory).join(target_name))
-                    });
-                    record["ide_platform"] = if is_target {
-                        json!(graph.context.target)
-                    } else {
-                        Value::Null
-                    };
-                }
-            }
-            outputs.records.insert(record_key.clone(), records);
+            outputs
+                .records
+                .insert(graph.record_key.clone(), observation.outputs.clone());
         }
     }
     outputs.records.retain(|key, _| valid_records.contains(key));
     let project = assemble(root, &directory, &cache, &mut outputs)?;
-    let bytes = serde_json::to_vec_pretty(&project).map_err(|error| error.to_string())?;
+    let bytes = to_vec_pretty(&project).map_err(|error| error.to_string())?;
     publish(&directory.join("rust-project.json"), &bytes)?;
     publish(
         &graph_path,
-        &serde_json::to_vec(&cache).map_err(|error| error.to_string())?,
+        &to_vec(&cache).map_err(|error| error.to_string())?,
     )?;
     publish(
         &output_path,
-        &serde_json::to_vec(&outputs).map_err(|error| error.to_string())?,
+        &to_vec(&outputs).map_err(|error| error.to_string())?,
     )?;
     Ok(())
-}
-
-fn node_key(
-    index: usize,
-    units: &[Value],
-    nodes: &[Option<Value>],
-    keys: &mut [Option<String>],
-) -> Result<String, String> {
-    if let Some(key) = &keys[index] {
-        return Ok(key.clone());
-    }
-    let mut dependencies = BTreeMap::new();
-    for dependency in units[index]["dependencies"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        let to = dependency["index"]
-            .as_u64()
-            .ok_or("Invalid dependency index")? as usize;
-        if nodes[to].is_some() {
-            dependencies.insert(
-                dependency["extern_crate_name"]
-                    .as_str()
-                    .ok_or("Missing dependency name")?,
-                node_key(to, units, nodes, keys)?,
-            );
-        }
-    }
-    let key = digest((&nodes[index], dependencies))?;
-    keys[index] = Some(key.clone());
-    Ok(key)
 }
 
 fn assemble(
@@ -833,187 +930,137 @@ fn assemble(
     directory: &Path,
     cache: &GraphCache,
     outputs: &mut OutputCache,
-) -> Result<Value, String> {
-    let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
-    let mut edges: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+) -> Result<RustProject, String> {
+    let mut nodes = BTreeMap::new();
     let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut macros: BTreeMap<String, ((u64, u128), String)> = BTreeMap::new();
-    let mut sysroots: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut macros: BTreeMap<UnitKey, (u128, String)> = BTreeMap::new();
+    let mut sysroots: BTreeMap<String, BTreeMap<String, NodeKey>> = BTreeMap::new();
+    let drivers = root.join("drivers");
+    let library = cache.sysroot.join("lib/rustlib/src/rust/library");
     for graph in &cache.graphs {
-        let record_key = digest((&cache.output_identity, &graph.context, &graph.keys))?;
-        let records = outputs
-            .records
-            .get(&record_key)
-            .cloned()
-            .unwrap_or_default();
         let mut scripts = BTreeMap::new();
-        let mut local_nodes = vec![None; graph.units.len()];
-        for message in &records {
-            if message["reason"] == "build-script-executed" {
-                let candidates: Vec<_> = graph
-                    .units
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, unit)| {
-                        unit["mode"] == "run-custom-build"
-                            && unit["pkg_id"] == message["package_id"]
-                            && unit["platform"] == message["ide_platform"]
-                    })
-                    .collect();
-                if let [(index, _)] = candidates.as_slice() {
-                    if message["out_dir"]
-                        .as_str()
-                        .is_some_and(|path| Path::new(path).is_dir())
-                    {
-                        scripts.insert(*index, message.clone());
+        if let Some(records) = outputs.records.get(&graph.record_key) {
+            let target_name = Path::new(&graph.context.target)
+                .file_stem()
+                .ok_or("Missing target name")?;
+            let target_dir = records.target_dir.join(target_name);
+            for script in &records.scripts {
+                let platform = script
+                    .out_dir
+                    .starts_with(&target_dir)
+                    .then_some(&graph.context.target);
+                let mut candidates = graph.units.iter().enumerate().filter(|(_, unit)| {
+                    unit.mode == UnitMode::RunCustomBuild
+                        && unit.pkg_id == script.package_id
+                        && unit.platform.as_ref() == platform
+                });
+                if let (Some((index, _)), None) = (candidates.next(), candidates.next()) {
+                    if script.out_dir.is_dir() {
+                        scripts.insert(index, script);
                     }
                 }
             }
-            if message["reason"] == "compiler-artifact"
-                && message["target"]["kind"]
-                    .as_array()
-                    .is_some_and(|kinds| kinds.iter().any(|kind| kind == "proc-macro"))
-            {
-                let candidates: Vec<_> = graph
-                    .units
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, unit)| {
-                        unit["mode"] == "build"
-                            && unit["pkg_id"] == message["package_id"]
-                            && unit["target"]["src_path"].as_str().is_some_and(|path| {
-                                message["target"]["src_path"]
-                                    .as_str()
-                                    .is_some_and(|other| path_string(path) == path_string(other))
-                            })
-                            && unit["features"] == message["features"]
-                            && ["opt_level", "debug_assertions", "overflow_checks"]
-                                .iter()
-                                .all(|key| unit["profile"][key] == message["profile"][key])
-                    })
-                    .collect();
-                if let [(index, _)] = candidates.as_slice() {
-                    for path in message["filenames"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(PathBuf::from)
+            for artifact in &records.proc_macros {
+                let source = PathBuf::from(path_string(&artifact.target.src_path));
+                let mut candidates = graph.units.iter().filter(|unit| {
+                    unit.mode == UnitMode::Build
+                        && unit.pkg_id == artifact.package_id
+                        && unit.target.src_path == source
+                        && unit.target.is_proc_macro()
+                        && unit.features == artifact.features
+                        && unit.profile == artifact.profile
+                });
+                let (Some(unit), None) = (candidates.next(), candidates.next()) else {
+                    continue;
+                };
+                for path in &artifact.filenames {
+                    let Some(extension @ ("dll" | "so" | "dylib")) =
+                        path.extension().and_then(|extension| extension.to_str())
+                    else {
+                        continue;
+                    };
+                    let Ok(metadata) = fs::metadata(path) else {
+                        continue;
+                    };
+                    let stamp = (
+                        metadata.len(),
+                        metadata
+                            .modified()
+                            .map_err(|error| error.to_string())?
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos(),
+                    );
+                    let snapshot = match outputs
+                        .snapshots
+                        .get(path)
+                        .filter(|snapshot| snapshot.stamp == stamp && snapshot.path.is_file())
                     {
-                        if !path.extension().is_some_and(|extension| {
-                            matches!(extension.to_str(), Some("dll" | "so" | "dylib"))
-                        }) {
-                            continue;
+                        Some(snapshot) => snapshot.path.clone(),
+                        None => {
+                            let bytes = fs::read(path).map_err(|error| error.to_string())?;
+                            let folder = directory.join("proc-macros");
+                            fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+                            let snapshot = folder.join(format!("{}.{extension}", digest(&bytes)?));
+                            publish(&snapshot, &bytes)?;
+                            outputs.snapshots.insert(
+                                path.clone(),
+                                Snapshot {
+                                    stamp,
+                                    path: snapshot.clone(),
+                                },
+                            );
+                            snapshot
                         }
-                        let Ok(metadata) = fs::metadata(&path) else {
-                            continue;
-                        };
-                        let stamp = (
-                            metadata.len(),
-                            metadata
-                                .modified()
-                                .map_err(|error| error.to_string())?
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_nanos(),
-                        );
-                        let snapshot = match outputs
-                            .snapshots
-                            .get(&path)
-                            .filter(|snapshot| snapshot.stamp == stamp && snapshot.path.is_file())
-                        {
-                            Some(snapshot) => snapshot.path.clone(),
-                            None => {
-                                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
-                                let snapshot = directory.join("proc-macros").join(format!(
-                                    "{}.{}",
-                                    digest(&bytes)?,
-                                    path.extension().unwrap().to_string_lossy()
-                                ));
-                                fs::create_dir_all(snapshot.parent().unwrap())
-                                    .map_err(|error| error.to_string())?;
-                                publish(&snapshot, &bytes)?;
-                                outputs.snapshots.insert(
-                                    path.clone(),
-                                    Snapshot {
-                                        stamp,
-                                        path: snapshot.clone(),
-                                    },
-                                );
-                                snapshot
-                            }
-                        };
-                        let key = graph.keys[*index].clone();
-                        if macros.get(&key).is_none_or(|(old, _)| old.1 < stamp.1) {
-                            macros.insert(key, (stamp, path_string(snapshot)));
-                        }
+                    };
+                    if macros.get(&unit.key).is_none_or(|(old, _)| *old < stamp.1) {
+                        macros.insert(unit.key.clone(), (stamp.1, path_string(snapshot)));
                     }
                 }
             }
         }
+
+        let mut local_keys: BTreeMap<usize, NodeKey> = BTreeMap::new();
         for (index, unit) in graph.units.iter().enumerate() {
-            if unit["mode"] != "build" {
+            if unit.mode != UnitMode::Build {
                 continue;
             }
-            let source = unit["target"]["src_path"]
-                .as_str()
-                .ok_or("Crate has no source path")?;
             let package = graph
                 .packages
-                .get(unit["pkg_id"].as_str().ok_or("Crate has no package ID")?)
-                .ok_or("Missing crate metadata")?;
-            let manifest = Path::new(
-                package["manifest_path"]
-                    .as_str()
-                    .ok_or("Package has no manifest")?,
-            );
+                .get(&unit.pkg_id)
+                .ok_or_else(|| format!("Missing crate metadata for {}", unit.pkg_id))?;
+            let manifest = &package.manifest_path;
             let package_dir = manifest.parent().ok_or("Manifest has no parent")?;
-            let mut source_root = path_string(package_dir);
-            if package_dir.starts_with(root.join("drivers")) {
-                source_root = path_string(root.join("drivers"));
-            }
-            if package_dir.starts_with(cache.sysroot.join("lib/rustlib/src/rust/library")) {
-                source_root = path_string(cache.sysroot.join("lib/rustlib/src/rust/library"));
-            }
-            let mut includes = BTreeSet::from([source_root.clone()]);
-            let mut cfg: BTreeSet<_> = graph.cfg[index].iter().cloned().collect();
+            let source_root = if package_dir.starts_with(&drivers) {
+                path_string(&drivers)
+            } else if package_dir.starts_with(&library) {
+                path_string(&library)
+            } else {
+                path_string(package_dir)
+            };
+            let includes = roots.entry(source_root.clone()).or_default();
+            includes.insert(source_root.clone());
+            let mut cfg = unit.cfg.clone();
+            let name = unit.target.name.replace('-', "_");
             let mut variables = BTreeMap::from([
                 ("CARGO_MANIFEST_DIR".to_owned(), path_string(package_dir)),
                 ("CARGO_MANIFEST_PATH".to_owned(), path_string(manifest)),
-                (
-                    "CARGO_CRATE_NAME".to_owned(),
-                    unit["target"]["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .replace('-', "_"),
-                ),
+                ("CARGO_CRATE_NAME".to_owned(), name.clone()),
+                ("CARGO_PKG_NAME".to_owned(), package.name.clone()),
+                ("CARGO_PKG_VERSION".to_owned(), package.version.clone()),
+                ("CARGO_PKG_AUTHORS".to_owned(), package.authors.join(":")),
             ]);
-            for (field, variable) in [
-                ("name", "CARGO_PKG_NAME"),
-                ("version", "CARGO_PKG_VERSION"),
-                ("description", "CARGO_PKG_DESCRIPTION"),
-                ("homepage", "CARGO_PKG_HOMEPAGE"),
-                ("repository", "CARGO_PKG_REPOSITORY"),
-                ("license", "CARGO_PKG_LICENSE"),
-                ("license_file", "CARGO_PKG_LICENSE_FILE"),
-                ("rust_version", "CARGO_PKG_RUST_VERSION"),
+            for (variable, value) in [
+                ("CARGO_PKG_DESCRIPTION", &package.description),
+                ("CARGO_PKG_HOMEPAGE", &package.homepage),
+                ("CARGO_PKG_REPOSITORY", &package.repository),
+                ("CARGO_PKG_LICENSE", &package.license),
+                ("CARGO_PKG_LICENSE_FILE", &package.license_file),
+                ("CARGO_PKG_RUST_VERSION", &package.rust_version),
             ] {
-                variables.insert(
-                    variable.into(),
-                    package[field].as_str().unwrap_or("").into(),
-                );
+                variables.insert(variable.into(), value.clone().unwrap_or_default());
             }
-            variables.insert(
-                "CARGO_PKG_AUTHORS".into(),
-                package["authors"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(":"),
-            );
-            let version = package["version"].as_str().unwrap_or("0.0.0");
+            let version = package.version.as_str();
             let (numbers, pre) = version.split_once('-').unwrap_or((version, ""));
             let mut parts = numbers.split('.');
             for variable in [
@@ -1024,161 +1071,107 @@ fn assemble(
                 variables.insert(variable.into(), parts.next().unwrap_or("0").into());
             }
             variables.insert("CARGO_PKG_VERSION_PRE".into(), pre.into());
-            for dependency in unit["dependencies"].as_array().into_iter().flatten() {
-                let to = dependency["index"].as_u64().ok_or("Invalid dependency")? as usize;
-                if let Some(script) = scripts.get(&to) {
-                    cfg.extend(
-                        script["cfgs"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned),
-                    );
-                    for pair in script["env"].as_array().into_iter().flatten() {
-                        if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
-                            variables.insert(key.into(), value.into());
-                        }
-                    }
-                    if let Some(out_dir) = script["out_dir"].as_str() {
-                        variables.insert("OUT_DIR".into(), path_string(out_dir));
-                        includes.insert(path_string(out_dir));
-                    }
+            let mut dependencies = BTreeMap::new();
+            for dependency in &unit.dependencies {
+                let to = dependency.index;
+                let target = graph
+                    .units
+                    .get(..index)
+                    .and_then(|units| units.get(to))
+                    .ok_or_else(|| format!("Invalid Cargo dependency {index} -> {to}"))?;
+                if target.mode == UnitMode::Build {
+                    let key = local_keys.get(&to).ok_or("Missing dependency key")?;
+                    dependencies.insert(dependency.extern_crate_name.clone(), key.clone());
+                } else if let Some(script) = scripts.get(&to) {
+                    cfg.extend(script.cfgs.iter().cloned());
+                    variables.extend(script.env.iter().cloned());
+                    let out_dir = path_string(&script.out_dir);
+                    variables.insert("OUT_DIR".into(), out_dir.clone());
+                    includes.insert(out_dir);
                 }
             }
-            let target = unit["platform"].as_str().unwrap_or(&cache.host);
-            let name = unit["target"]["name"]
-                .as_str()
-                .unwrap_or("crate")
-                .replace('-', "_");
-            let proc_macro = unit["target"]["kind"]
-                .as_array()
-                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "proc-macro"));
-            let local =
-                package_dir.starts_with(root) && !package_dir.starts_with(root.join("target"));
-            let mut node = json!({
-                "display_name": name, "root_module": source, "edition": unit["target"]["edition"],
-                "version": version, "target": target, "cfg": cfg, "env": variables,
-                "is_workspace_member": local, "is_proc_macro": proc_macro,
-                "source": { "include_dirs": [], "exclude_dirs": [] }, "deps": [],
-                "ide_source_root": source_root, "ide_unit": graph.keys[index],
-                "ide_target": target, "ide_host": unit["platform"].is_null(),
-                "ide_std": unit["is_std"] == true && unit["target"]["kind"][0] != "custom-build",
-            });
-            if target.ends_with(".json") {
-                node.as_object_mut().unwrap().remove("target");
-            }
-            if proc_macro {
-                node["proc_macro_cwd"] = json!(path_string(root));
-            }
-            roots.entry(source_root).or_default().extend(includes);
-            local_nodes[index] = Some(node);
-        }
-        let mut local_keys = vec![None; graph.units.len()];
-        for index in 0..graph.units.len() {
-            if local_nodes[index].is_some() {
-                node_key(index, &graph.units, &local_nodes, &mut local_keys)?;
-            }
-        }
-        for (index, node) in local_nodes.into_iter().enumerate() {
-            let Some(node) = node else {
-                continue;
+            let proc_macro = unit.target.is_proc_macro();
+            let node = IdeNode {
+                unit: unit.key.clone(),
+                source_root,
+                target: unit.platform.as_ref().unwrap_or(&cache.host).clone(),
+                host: unit.platform.is_none(),
+                is_std: unit.is_std && !unit.target.kind.iter().any(|kind| kind == "custom-build"),
+                data: CrateData {
+                    display_name: name,
+                    root_module: unit.target.src_path.clone(),
+                    edition: unit.target.edition.clone(),
+                    version: package.version.clone(),
+                    cfg,
+                    env: variables,
+                    is_workspace_member: package_dir.starts_with(root)
+                        && !package_dir.starts_with(root.join("target")),
+                    is_proc_macro: proc_macro,
+                    proc_macro_cwd: proc_macro.then(|| path_string(root)),
+                },
+                dependencies,
             };
-            let unit = &graph.units[index];
-            let key = local_keys[index]
-                .as_ref()
-                .ok_or("Missing resolved crate key")?
-                .clone();
-            if unit["is_std"] == true {
+            let key = NodeKey(digest(&node)?);
+            if node.is_std {
                 sysroots
-                    .entry(
-                        node["ide_target"]
-                            .as_str()
-                            .ok_or("Missing standard library target")?
-                            .to_owned(),
-                    )
+                    .entry(node.target.clone())
                     .or_default()
-                    .insert(
-                        node["display_name"]
-                            .as_str()
-                            .ok_or("Missing standard library name")?
-                            .to_owned(),
-                        key.clone(),
-                    );
+                    .insert(node.data.display_name.clone(), key.clone());
             }
-            nodes.insert(key.clone(), node);
-            let dependencies = edges.entry(key).or_default();
-            for dependency in unit["dependencies"].as_array().into_iter().flatten() {
-                let to = dependency["index"].as_u64().ok_or("Invalid dependency")? as usize;
-                if graph.units[to]["mode"] != "build" {
-                    continue;
-                }
-                dependencies.insert((
-                    dependency["extern_crate_name"]
-                        .as_str()
-                        .ok_or("Dependency has no name")?
-                        .to_owned(),
-                    local_keys[to]
-                        .as_ref()
-                        .ok_or("Missing dependency key")?
-                        .clone(),
-                ));
-            }
+            local_keys.insert(index, key.clone());
+            nodes.insert(key, node);
         }
     }
+
     let indices: BTreeMap<_, _> = nodes
         .keys()
         .enumerate()
         .map(|(index, key)| (key.clone(), index))
         .collect();
-    for (key, node) in &mut nodes {
-        let source_root = node["ide_source_root"]
-            .as_str()
-            .ok_or("Missing source root")?;
-        node["source"] = json!({ "include_dirs": roots[source_root], "exclude_dirs": [format!("{source_root}/target"), format!("{source_root}/.git")] });
-        let mut dependencies = BTreeMap::new();
-        for (name, destination) in edges.get(key).into_iter().flatten() {
-            if let Some(index) = indices.get(destination) {
-                dependencies.insert(name.clone(), *index);
-            }
-        }
-        let target = node["ide_target"].as_str().ok_or("Missing target")?;
-        let standard = sysroots.get(target);
-        if let Some(standard) = standard {
-            for name in ["core", "alloc", "std", "proc_macro"] {
-                if let Some(destination) =
-                    standard.get(name).filter(|destination| *destination != key)
-                {
-                    if node["ide_std"] != true
-                        && (name != "proc_macro" || node["is_proc_macro"] == true)
-                    {
-                        if let Some(index) = indices.get(destination) {
-                            dependencies.entry(name.into()).or_insert(*index);
-                        }
+    let mut crates = Vec::with_capacity(nodes.len());
+    for (key, mut node) in nodes {
+        if !node.is_std {
+            if let Some(standard) = sysroots.get(&node.target) {
+                for name in ["core", "alloc", "std", "proc_macro"] {
+                    if name == "proc_macro" && !node.data.is_proc_macro {
+                        continue;
+                    }
+                    if let Some(destination) = standard.get(name).filter(|target| **target != key) {
+                        node.dependencies
+                            .entry(name.into())
+                            .or_insert_with(|| destination.clone());
                     }
                 }
             }
         }
-        if let Some((_, library)) = node["ide_unit"].as_str().and_then(|key| macros.get(key)) {
-            node["proc_macro_dylib_path"] = json!(library);
+        let mut deps = Vec::with_capacity(node.dependencies.len());
+        for (name, destination) in node.dependencies {
+            let index = *indices
+                .get(&destination)
+                .ok_or_else(|| format!("Missing rust-analyzer dependency {name}"))?;
+            deps.push(RustDependency { name, index });
         }
-        node["deps"] = json!(
-            dependencies
-                .into_iter()
-                .map(|(name, index)| json!({ "crate": index, "name": name }))
-                .collect::<Vec<_>>()
-        );
-        for field in [
-            "ide_source_root",
-            "ide_unit",
-            "ide_target",
-            "ide_host",
-            "ide_std",
-        ] {
-            node.as_object_mut().unwrap().remove(field);
-        }
+        let source_root = node.source_root;
+        let include_dirs = roots
+            .get(&source_root)
+            .ok_or_else(|| format!("Missing source root {source_root}"))?
+            .clone();
+        crates.push(RustCrate {
+            data: node.data,
+            target: (!node.target.ends_with(".json")).then_some(node.target),
+            proc_macro_dylib_path: macros.get(&node.unit).map(|(_, path)| path.clone()),
+            deps,
+            source: CrateSource {
+                include_dirs,
+                exclude_dirs: [
+                    format!("{source_root}/target"),
+                    format!("{source_root}/.git"),
+                ],
+            },
+        });
     }
-    Ok(
-        json!({ "sysroot": path_string(&cache.sysroot), "crates": nodes.into_values().collect::<Vec<_>>() }),
-    )
+    Ok(RustProject {
+        sysroot: path_string(&cache.sysroot),
+        crates,
+    })
 }

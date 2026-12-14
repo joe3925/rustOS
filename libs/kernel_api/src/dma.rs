@@ -7,7 +7,7 @@ use kernel_sys::{
 use kernel_types::device::DeviceObject;
 use kernel_types::dma::{
     DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
-    DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBuffer, IoBufferAccess,
+    DmaMappingStrategy, DmaPciDeviceIdentity, IoBuffer, IoBufferAccess,
     IoBufferBacking, IoBufferError,
 };
 use kernel_types::error::DriverErrorKind;
@@ -67,16 +67,14 @@ where
 
     drop(view);
 
-    match buffer.apply_dma_mapping(
-        mapped.layout,
-        mapped.mapped_by.clone(),
-        mapped.unmap,
-        mapped.cookie,
-    ) {
+    match buffer.apply_dma_mapping(mapped) {
         Ok(buffer) => Ok(buffer),
-        Err((buffer, err)) => {
-            unmap_kernel_mapping(mapped);
-            Err((buffer, map_io_buffer_error(err)))
+        Err((buffer, err, mapped)) => {
+            let error = match mapped.unmap() {
+                Ok(()) => map_io_buffer_error(err),
+                Err(_) => DmaMapError::CleanupRetained,
+            };
+            Err((buffer, error))
         }
     }
 }
@@ -94,7 +92,7 @@ where
 
     let view = buffer
         .dma_buffer_view()
-        .map_err(|_| DmaMapError::InvalidSize)?;
+        .map_err(map_io_buffer_error)?;
 
     let mut described_len = 0usize;
     let mut region_count = 0usize;
@@ -120,12 +118,9 @@ where
     Ok(view)
 }
 
-fn unmap_kernel_mapping(mapped: DmaMappedBuffer) {
-    (mapped.unmap)(&mapped.mapped_by, mapped.cookie);
-}
-
 fn map_io_buffer_error(err: IoBufferError) -> DmaMapError {
     match err {
+        IoBufferError::DmaCleanupRetained => DmaMapError::CleanupRetained,
         IoBufferError::PageCapacityExceeded { required, .. } => {
             DmaMapError::PageCapacityExceeded { required }
         }

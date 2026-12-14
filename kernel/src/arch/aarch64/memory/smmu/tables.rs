@@ -6,8 +6,7 @@ use aarch64_vmsa::table::{
     AccessError, TableAccess, TableAccessLocation, TableAccessMut, TableAddr, TableAllocLayout,
     TableFrameProvider, TableReclaim, TranslationTable, TranslationTableMut,
 };
-use alloc::vec;
-use alloc::boxed::Box;
+use alloc::vec::Vec;
 use alloc::sync::Arc;
 use core::mem::size_of;
 use core::ptr::{NonNull, read_volatile, write_bytes};
@@ -29,17 +28,17 @@ pub(super) struct TableArena {
     virt: u64,
     end: u64,
     next: Mutex<u64>,
-    reclaimed: Mutex<Box<[Option<ReclaimedTable>]>>,
+    reclaimed: Mutex<Vec<ReclaimedTable>>,
 }
 
 #[derive(Clone, Copy)]
 struct ReclaimedTable {
+    awaiting_root: Option<u64>,
     phys: u64,
     bytes: u64,
     align: u64,
 }
 
-const MAX_RECLAIMED_TABLES: usize = 4096;
 const VMSA64_TABLE_DESCRIPTOR_TYPE_MASK: u64 = 0b11;
 const VMSA64_TABLE_DESCRIPTOR_TYPE_TABLE: u64 = 0b11;
 const VMSA64_TABLE_DESCRIPTOR_ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
@@ -54,23 +53,25 @@ impl TableArena {
         let virt = mapping.address();
         let (_, phys) = kernel_virt_to_phys(virt).ok_or(DeviceMmuError::NoBackingFrame)?;
         unsafe { write_bytes(virt.as_mut_ptr::<u8>(), 0, size as usize) };
+        let mut reclaimed = Vec::new();
+        reclaimed.try_reserve_exact((size / VMSA64_TABLE_BYTES) as usize)
+            .map_err(|_| DeviceMmuError::NoBackingFrame)?;
         Ok(Self {
             mapping,
             phys: phys.as_u64(),
             virt: virt.as_u64(),
             end: phys.as_u64() + size,
             next: Mutex::new(phys.as_u64()),
-            reclaimed: Mutex::new(vec![None; MAX_RECLAIMED_TABLES].into_boxed_slice()),
+            reclaimed: Mutex::new(reclaimed),
         })
     }
 
     pub(super) fn allocate(&self, bytes: u64, align: u64) -> Result<u64, DeviceMmuError> {
         let mut reclaimed = self.reclaimed.lock();
-        if let Some(slot) = reclaimed
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|table| table.bytes == bytes && table.align == align))
-        {
-            let table = slot.take().unwrap();
+        if let Some(index) = reclaimed.iter().position(|table| {
+            table.awaiting_root.is_none() && table.bytes == bytes && table.align == align
+        }) {
+            let table = reclaimed.swap_remove(index);
             unsafe {
                 write_bytes(
                     self.virtual_address(table.phys) as *mut u8,
@@ -126,6 +127,7 @@ impl TableArena {
                 }
             }
             let _ = arena.reclaim(ReclaimedTable {
+                awaiting_root: None,
                 phys: table,
                 bytes: VMSA64_TABLE_BYTES,
                 align: VMSA64_TABLE_BYTES,
@@ -135,22 +137,32 @@ impl TableArena {
     }
 
     pub(super) fn reclaim_allocation(&self, phys: u64, bytes: u64, align: u64) {
-        let _ = self.reclaim(ReclaimedTable { phys, bytes, align });
+        let _ = self.reclaim(ReclaimedTable { awaiting_root: None, phys, bytes, align });
+    }
+
+    pub(super) fn complete_invalidation(&self, root: u64) {
+        for entry in self.reclaimed.lock().iter_mut() {
+            if entry.awaiting_root == Some(root) {
+                entry.awaiting_root = None;
+            }
+        }
     }
 
     fn reclaim(&self, table: ReclaimedTable) -> Result<(), DeviceMmuError> {
         let mut reclaimed = self.reclaimed.lock();
-        let slot = reclaimed
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(DeviceMmuError::NoBackingFrame)?;
-        *slot = Some(table);
+        if reclaimed.len() == reclaimed.capacity() {
+            return Err(DeviceMmuError::NoBackingFrame);
+        }
+        reclaimed.push(table);
         Ok(())
     }
 }
 
 #[derive(Clone)]
-pub(super) struct TableMemory(pub(super) Arc<TableArena>);
+pub(super) struct TableMemory {
+    pub(super) arena: Arc<TableArena>,
+    pub(super) root: Option<u64>,
+}
 
 unsafe impl<G: TranslationGranule> TableFrameProvider<G> for TableMemory {
     type Error = DeviceMmuError;
@@ -159,12 +171,13 @@ unsafe impl<G: TranslationGranule> TableFrameProvider<G> for TableMemory {
         &mut self,
         layout: TableAllocLayout,
     ) -> Result<TableAddr<G>, Self::Error> {
-        let phys = self.0.allocate(layout.bytes(), layout.align())?;
+        let phys = self.arena.allocate(layout.bytes(), layout.align())?;
         TableAddr::new(phys).map_err(|_| DeviceMmuError::NoBackingFrame)
     }
 
     fn reclaim_table(&mut self, reclaim: TableReclaim<G>) -> Result<(), Self::Error> {
-        self.0.reclaim(ReclaimedTable {
+        self.arena.reclaim(ReclaimedTable {
+            awaiting_root: self.root,
             phys: reclaim.addr().raw(),
             bytes: reclaim.layout().bytes(),
             align: reclaim.layout().align(),
@@ -179,7 +192,7 @@ unsafe impl<F: DescriptorFormat, G: TranslationGranule> TableAccess<F, G> for Ta
         &'a self,
         location: TableAccessLocation<F, G>,
     ) -> Result<TranslationTable<'a, F, G>, Self::Error> {
-        let address = self.0.virtual_address(location.addr().raw());
+        let address = self.arena.virtual_address(location.addr().raw());
         let ptr = NonNull::new(address as *mut F::Raw).ok_or(AccessError::NullMapping)?;
         Ok(unsafe { TranslationTable::from_raw_parts(ptr, location.shape()) })
     }
@@ -190,7 +203,7 @@ unsafe impl<F: DescriptorFormat, G: TranslationGranule> TableAccessMut<F, G> for
         &'a mut self,
         location: TableAccessLocation<F, G>,
     ) -> Result<TranslationTableMut<'a, F, G>, Self::Error> {
-        let address = self.0.virtual_address(location.addr().raw());
+        let address = self.arena.virtual_address(location.addr().raw());
         let ptr = NonNull::new(address as *mut F::Raw).ok_or(AccessError::NullMapping)?;
         Ok(unsafe { TranslationTableMut::from_raw_parts(ptr, location.shape()) })
     }

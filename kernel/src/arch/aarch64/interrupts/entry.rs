@@ -11,7 +11,7 @@ use crate::benchmarking::bench_submit_interrupt_sample_current_core;
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
 #[cfg(feature = "kernel-bench")]
 use crate::platform::current_is_in_interrupt;
-use crate::platform::disable_interrupts;
+use crate::platform::{ActivePlatform, InterruptPlatform};
 use crate::scheduling::scheduler::irq_return_tail;
 use crate::structs::per_cpu::{
     PERCPU_ACTIVE_EXCEPTION_FPU_OFF, PERCPU_IRQ_DEPTH_OFF, PERCPU_IS_IN_INTERRUPT_OFF,
@@ -356,7 +356,7 @@ extern "C" fn aarch64_irq_handler(frame: &mut InterruptFrame, _origin: u64) {
 
     let _interrupt_guard = InterruptGuard::for_irq();
     irq_dispatch(interrupt_id, frame);
-    disable_interrupts();
+    ActivePlatform::disable_interrupts();
 
     controller().end_interrupt(token);
 }

@@ -1,9 +1,11 @@
 use crate::memory::device_mmu::DeviceMmuError;
+use spin::Mutex;
 pub type IommuError = DeviceMmuError;
 
 pub const X86_IOVA_START: u64 = 0x1_0000_0000;
 
 pub struct IommuDomain {
+    pub(super) page_table: Mutex<()>,
     pub root_phys: u64,
     pub domain_id: u16,
     pub segment: u16,
@@ -25,6 +27,7 @@ impl IommuDomain {
         page_table_levels: u32,
     ) -> Self {
         Self {
+            page_table: Mutex::new(()),
             root_phys,
             domain_id,
             segment,

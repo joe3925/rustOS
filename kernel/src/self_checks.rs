@@ -3,7 +3,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::memory::heap::heap::heap_capacity_bytes;
 use crate::memory::paging::stack::StackSize;
-use crate::platform::{breakpoint, current_cpu_id, disable_interrupts, fatal_reset};
+use crate::platform::{ActivePlatform, CpuPlatform, DebugPlatform, InterruptPlatform};
 use crate::println;
 use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::scheduler;
@@ -43,12 +43,12 @@ pub extern "C" fn trigger_stack_overflow() {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn trigger_triple_fault() -> ! {
-    disable_interrupts();
-    fatal_reset()
+    ActivePlatform::disable_interrupts();
+    ActivePlatform::fatal_reset()
 }
 
 pub fn trigger_breakpoint() {
-    breakpoint();
+    ActivePlatform::breakpoint();
 }
 
 pub fn test_full_heap() {
@@ -132,7 +132,7 @@ pub fn test_kernel_tls_runtime() {
         "kernel TLS self-test is already running");
     TLS_SELF_TEST_RESULT.store(TLS_SELF_TEST_PENDING, Ordering::Release);
     let current = scheduler()
-        .get_current_task(current_cpu_id())
+        .get_current_task(ActivePlatform::current_cpu_id())
         .expect("kernel TLS self-test requires a scheduled task");
     assert!(
         current.is_kernel_mode(),

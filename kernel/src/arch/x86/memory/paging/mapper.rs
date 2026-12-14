@@ -1,7 +1,5 @@
-use alloc::vec::Vec;
-use core::convert::Infallible;
 use core::ptr::NonNull;
-use crate::memory::paging::types::MappingSize;
+use crate::memory::paging::types::{MappingSize, TableReclaims};
 use crate::platform::PageTableFrameAllocator;
 use crate::util::boot_info;
 use kernel_types::arch::{AddressSpaceRoot, PhysAddr, VirtAddr};
@@ -111,7 +109,7 @@ fn table_pointer(physical_address: u64, size: u64) -> Result<NonNull<u64>, PageM
 
 pub(super) struct X86TableFrames<'a, A: PageTableFrameAllocator> {
     pub(super) allocator: &'a mut A,
-    pub(super) reclaims: &'a mut Vec<PhysAddr>,
+    pub(super) reclaims: &'a mut TableReclaims,
 }
 
 unsafe impl<A: PageTableFrameAllocator> TableFrameProvider<Granule4KiB> for X86TableFrames<'_, A> {
@@ -140,22 +138,5 @@ unsafe impl<A: PageTableFrameAllocator> TableFrameProvider<Granule4KiB> for X86T
     fn reclaim_table(&mut self, reclaim: TableReclaim<Granule4KiB>) -> Result<(), Self::Error> {
         self.reclaims.push(PhysAddr::new(reclaim.addr().raw()));
         Ok(())
-    }
-}
-
-pub(super) struct NoTableFrames;
-
-unsafe impl TableFrameProvider<Granule4KiB> for NoTableFrames {
-    type Error = Infallible;
-
-    fn allocate_zeroed_table(
-        &mut self,
-        _: TableAllocLayout,
-    ) -> Result<TableAddr<Granule4KiB>, Self::Error> {
-        unreachable!()
-    }
-
-    fn reclaim_table(&mut self, _: TableReclaim<Granule4KiB>) -> Result<(), Self::Error> {
-        unreachable!()
     }
 }

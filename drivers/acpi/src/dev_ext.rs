@@ -1,9 +1,14 @@
 use alloc::sync::Arc;
-use crate::aml::AmlContext;
-use spin::{Once, RwLock};
+use crate::aml::{AmlContext, AmlPciConfig};
+use spin::{Mutex, Once, RwLock};
+
+pub struct AcpiContext {
+    pub interpreter: RwLock<AmlContext>,
+    pub config: Arc<Mutex<AmlPciConfig>>,
+}
 
 #[repr(C)]
 #[derive(Default)]
 pub struct DevExt {
-    pub ctx: Once<Arc<RwLock<AmlContext>>>,
+    pub ctx: Once<AcpiContext>,
 }

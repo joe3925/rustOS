@@ -14,13 +14,9 @@ use fatfs::{
 };
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, FileErrorKind, KernelError, error};
-use kernel_api::fs::{
-    FileAttribute, FsAppendResult, FsCloseResult, FsCreateResult, FsDeleteResult, FsFlushResult,
-    FsGetInfoResult, FsListDirResult, FsOpenResult, FsReadResult, FsRemoveDirResult,
-    FsRenameResult, FsSeekResult, FsSeekWhence, FsSetLenResult, FsWriteResult, FsZeroRangeResult,
-};
+use kernel_api::fs::{AppendOutcome, FileAttribute, FileInfo, FsSeekWhence, OpenedFile, TransferOutcome};
 use kernel_api::kernel_types::dma::{
-    IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc, ToDevice,
+    IoBuffer, IoBufferBacking, IoBufferBackingConfig, ToDevice,
 };
 use kernel_api::kernel_types::io::{FileSystem, IoTarget};
 use kernel_api::pnp::DriverStep;
@@ -366,25 +362,22 @@ async fn write_file_zeros(
         .map_err(|_| FsError::NotEnoughSpace)?;
     zeros.resize(buffer_len, 0u8);
     let map_buffer_error = |cause| {
-        FsError::Io(FatIoError(
+        FsError::Io(FatIoError::from(
             error(DriverErrorKind::InsufficientResources)
                 .with_context(format!("preparing FAT32 zero buffer: {cause:?}")),
         ))
     };
-    let backing = IoBufferBacking::new(
-        IoBufferBackingDesc::Slice(&zeros),
+    let backing = IoBufferBacking::from_bytes(
+        zeros.into_boxed_slice(),
         IoBufferBackingConfig {
-            lease_capacity: 1,
+            overlap_granularity: 1,
             ..IoBufferBackingConfig::default()
         },
     )
     .map_err(map_buffer_error)?;
-    let factory = backing
-        .create_to_device_factory(0, buffer_len)
-        .map_err(map_buffer_error)?;
     while len != 0 {
         let take = len.min(buffer_len as u64) as usize;
-        let buffer = factory.create(0, take).map_err(map_buffer_error)?;
+        let buffer = backing.lease_to_device(0, take).map_err(map_buffer_error)?;
         let written = file
             .write_iobuffer_with(block, buffer, IoKind::Data)
             .await?;
@@ -419,68 +412,78 @@ async fn trim_file(
 
 async fn write_cached_file<'buffer>(
     vdx: &MountedFat32,
+    node: &FileNode,
     ctx: &FileCtx,
     offset: Option<u64>,
-    buffer: IoBuffer<'buffer, 'buffer, ToDevice>,
+    buffer: Option<IoBuffer<'buffer, 'buffer, ToDevice>>,
     write_through: bool,
-) -> Result<(usize, u64), KernelError> {
-    let node = ctx.file()?;
+) -> AppendOutcome {
     let mut state = node.state.write().await;
-    state.check()?;
-    ctx.check()?;
     let old_size = state.cached.size();
-    let offset = offset.unwrap_or(old_size);
-    if buffer.is_empty() {
-        ctx.pos.store(offset, Ordering::Release);
-        return Ok((0, old_size));
-    }
-    let end = offset
-        .checked_add(buffer.len() as u64)
-        .filter(|end| *end <= u32::MAX as u64)
-        .ok_or_else(|| error(FileErrorKind::FileTooLarge))?;
-    let mut lease = vdx.acquire_io(node.owner)?;
-    let block = &mut *lease;
-    let mut file = CachedFileEdit::new(&mut *state, &vdx.fs);
+    let mut new_size = old_size;
+    let mut bytes_transferred = 0;
     let result = async {
+        state.check()?;
+        ctx.check()?;
+        let buffer = buffer.ok_or_else(|| error(FileErrorKind::NoBuffer))?;
+        let offset = offset.unwrap_or(old_size);
+        if buffer.is_empty() {
+            ctx.pos.store(offset, Ordering::Release);
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(buffer.len() as u64)
+            .filter(|end| *end <= u32::MAX as u64)
+            .ok_or_else(|| error(FileErrorKind::FileTooLarge))?;
+        let mut lease = vdx.acquire_io(node.owner)?;
+        let block = &mut *lease;
+        let mut file = CachedFileEdit::new(&mut *state, &vdx.fs);
+        let write = async {
+            if end > old_size {
+                let _metadata = vdx.metadata.write().await;
+                file.reserve_len(end).await?;
+            }
+            if offset > old_size {
+                file.seek_with(block, SeekFrom::End(0)).await?;
+                write_file_zeros(&mut file, block, offset - old_size).await?;
+            } else {
+                file.seek_with(block, SeekFrom::Start(offset)).await?;
+            }
+            let result = file.write_iobuffer_with(block, buffer, IoKind::Data).await;
+            bytes_transferred = file.position().saturating_sub(offset) as usize;
+            if bytes_transferred != 0 || result.is_ok() {
+                ctx.pos.store(file.position(), Ordering::Release);
+            }
+            result
+        }
+        .await;
+        file.commit();
+        new_size = state.cached.size();
         if end > old_size {
-            let _metadata = vdx.metadata.write().await;
-            file.reserve_len(end).await?;
+            state.revision = state.revision.wrapping_add(1);
+            let retained = if bytes_transferred == 0 {
+                old_size
+            } else {
+                old_size.max(offset + bytes_transferred as u64)
+            };
+            if retained < end {
+                state.unavailable = true;
+                let trimmed = trim_file(vdx, &mut state, node.owner, retained).await;
+                new_size = state.cached.size();
+                trimmed?;
+            }
         }
-        if offset > old_size {
-            file.seek_with(block, SeekFrom::End(0)).await?;
-            write_file_zeros(&mut file, block, offset - old_size).await?;
-        } else {
-            file.seek_with(block, SeekFrom::Start(offset)).await?;
+        write.map_err(map_fatfs_err)?;
+        if write_through {
+            flush_file(vdx, &mut state, node.owner).await?;
         }
-        file.write_iobuffer_with(block, buffer, IoKind::Data).await
+        Ok(())
     }
     .await;
-    file.commit();
-    if end > old_size {
-        state.revision = state.revision.wrapping_add(1);
+    AppendOutcome {
+        transfer: TransferOutcome { bytes_transferred, error: result.err() },
+        new_size,
     }
-    let written = match result {
-        Ok(written) => {
-            if end > old_size && offset.saturating_add(written as u64) < end {
-                let size = old_size.max(offset.saturating_add(written as u64));
-                state.unavailable = true;
-                trim_file(vdx, &mut state, node.owner, size).await?;
-            }
-            written
-        }
-        Err(err) => {
-            if end > old_size {
-                state.unavailable = true;
-                trim_file(vdx, &mut state, node.owner, old_size).await?;
-            }
-            return Err(map_fatfs_err(err));
-        }
-    };
-    ctx.pos.store(offset + written as u64, Ordering::Release);
-    if write_through {
-        flush_file(vdx, &mut state, node.owner).await?;
-    }
-    Ok((written, state.cached.size()))
 }
 
 pub struct Fat32Fs;
@@ -521,23 +524,10 @@ impl FileSystem for Fat32Fs {
                 pos: AtomicU64::new(0),
                 active: AtomicBool::new(true),
             })?;
-            Ok((id, is_dir, size))
+            Ok(OpenedFile { fs_file_id: id, is_dir, size })
         }
         .await;
-        req.payload.result = Some(match result {
-            Ok((fs_file_id, is_dir, size)) => FsOpenResult {
-                fs_file_id,
-                is_dir,
-                size,
-                error: None,
-            },
-            Err(err) => FsOpenResult {
-                fs_file_id: 0,
-                is_dir: false,
-                size: 0,
-                error: Some(err),
-            },
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -559,9 +549,7 @@ impl FileSystem for Fat32Fs {
             Ok::<(), KernelError>(())
         }
         .await;
-        req.payload.result = Some(FsCloseResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -572,6 +560,7 @@ impl FileSystem for Fat32Fs {
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &mut req.payload.params;
+        let mut bytes_transferred = 0;
         let result = async {
             let (ctx, cursor) = {
                 let handles = vdx.handles.lock();
@@ -588,7 +577,7 @@ impl FileSystem for Fat32Fs {
                 .ok_or_else(|| error(FileErrorKind::NoBuffer))?;
             if params.offset >= state.cached.size() || buffer.is_empty() {
                 ctx.pos.store(params.offset, Ordering::Release);
-                return Ok(0);
+                return Ok(());
             }
             let cached = {
                 let mut cached = match cursor {
@@ -604,7 +593,12 @@ impl FileSystem for Fat32Fs {
             let read = async {
                 file.seek_with(block, SeekFrom::Start(params.offset))
                     .await?;
-                file.read_iobuffer_with(block, buffer, IoKind::Data).await
+                let result = file.read_iobuffer_with(block, buffer, IoKind::Data).await;
+                bytes_transferred = file.position().saturating_sub(params.offset) as usize;
+                if bytes_transferred != 0 || result.is_ok() {
+                    ctx.pos.store(file.position(), Ordering::Release);
+                }
+                result
             }
             .await;
             {
@@ -616,22 +610,10 @@ impl FileSystem for Fat32Fs {
                     }
                 }
             }
-            let bytes = read.map_err(map_fatfs_err)?;
-            ctx.pos
-                .store(params.offset + bytes as u64, Ordering::Release);
-            Ok(bytes)
+            read.map(|_| ()).map_err(map_fatfs_err)
         }
         .await;
-        req.payload.result = Some(match result {
-            Ok(bytes_read) => FsReadResult {
-                bytes_read,
-                error: None,
-            },
-            Err(err) => FsReadResult {
-                bytes_read: 0,
-                error: Some(err),
-            },
-        });
+        req.payload.result = Some(TransferOutcome { bytes_transferred, error: result.err() });
         Ok(DriverStep::Complete)
     }
 
@@ -642,32 +624,17 @@ impl FileSystem for Fat32Fs {
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &mut req.payload.params;
-        let result = async {
-            let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
-            let buffer = params
-                .buffer
-                .take()
-                .ok_or_else(|| error(FileErrorKind::NoBuffer))?;
-            write_cached_file(
-                &vdx,
-                &ctx,
-                Some(params.offset),
-                buffer,
-                params.write_through,
-            )
-            .await
-        }
+        let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
+        let outcome = write_cached_file(
+            &vdx,
+            ctx.file()?,
+            &ctx,
+            Some(params.offset),
+            params.buffer.take(),
+            params.write_through,
+        )
         .await;
-        req.payload.result = Some(match result {
-            Ok((written, _)) => FsWriteResult {
-                written,
-                error: None,
-            },
-            Err(err) => FsWriteResult {
-                written: 0,
-                error: Some(err),
-            },
-        });
+        req.payload.result = Some(outcome.transfer);
         Ok(DriverStep::Complete)
     }
 
@@ -691,9 +658,7 @@ impl FileSystem for Fat32Fs {
             Ok::<(), KernelError>(())
         }
         .await;
-        req.payload.result = Some(FsFlushResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -732,13 +697,7 @@ impl FileSystem for Fat32Fs {
             Ok::<u64, KernelError>(calculate(old))
         }
         .await;
-        req.payload.result = Some(match result {
-            Ok(pos) => FsSeekResult { pos, error: None },
-            Err(err) => FsSeekResult {
-                pos: 0,
-                error: Some(err),
-            },
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -772,9 +731,7 @@ impl FileSystem for Fat32Fs {
             send_flush_owner(&vdx, METADATA_OWNER_ID).await
         }
         .await;
-        req.payload.result = Some(FsCreateResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -803,9 +760,7 @@ impl FileSystem for Fat32Fs {
             send_flush_owner(&vdx, METADATA_OWNER_ID).await
         }
         .await;
-        req.payload.result = Some(FsRemoveDirResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -837,9 +792,7 @@ impl FileSystem for Fat32Fs {
             send_flush_owner(&vdx, METADATA_OWNER_ID).await
         }
         .await;
-        req.payload.result = Some(FsDeleteResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -906,9 +859,7 @@ impl FileSystem for Fat32Fs {
             send_flush_owner(&vdx, METADATA_OWNER_ID).await
         }
         .await;
-        req.payload.result = Some(FsRenameResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -934,16 +885,7 @@ impl FileSystem for Fat32Fs {
             Ok::<_, FsError>(names)
         }
         .await;
-        req.payload.result = Some(match result {
-            Ok(names) => FsListDirResult {
-                names: Some(names),
-                error: None,
-            },
-            Err(err) => FsListDirResult {
-                names: None,
-                error: Some(map_fatfs_err(err)),
-            },
-        });
+        req.payload.result = Some(result.map_err(map_fatfs_err));
         Ok(DriverStep::Complete)
     }
 
@@ -961,26 +903,21 @@ impl FileSystem for Fat32Fs {
                     let state = node.state.read().await;
                     state.check()?;
                     ctx.check()?;
-                    Ok((state.cached.size(), false, u8::from(FileAttribute::ARCHIVE)))
+                    Ok(FileInfo {
+                        size: state.cached.size(),
+                        is_dir: false,
+                        attrs: u8::from(FileAttribute::ARCHIVE) as u32,
+                    })
                 }
-                None => Ok::<_, KernelError>((0, true, u8::from(FileAttribute::DIRECTORY))),
+                None => Ok(FileInfo {
+                    size: 0,
+                    is_dir: true,
+                    attrs: u8::from(FileAttribute::DIRECTORY) as u32,
+                }),
             }
         }
         .await;
-        req.payload.result = Some(match result {
-            Ok((size, is_dir, attrs)) => FsGetInfoResult {
-                size,
-                is_dir,
-                attrs: attrs as u32,
-                error: None,
-            },
-            Err(err) => FsGetInfoResult {
-                size: 0,
-                is_dir: false,
-                attrs: 0,
-                error: Some(err),
-            },
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -1028,9 +965,7 @@ impl FileSystem for Fat32Fs {
             flush_file(&vdx, &mut state, node.owner).await
         }
         .await;
-        req.payload.result = Some(FsSetLenResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 
@@ -1041,27 +976,17 @@ impl FileSystem for Fat32Fs {
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
         let params = &mut req.payload.params;
-        let result = async {
-            let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
-            let buffer = params
-                .buffer
-                .take()
-                .ok_or_else(|| error(FileErrorKind::NoBuffer))?;
-            write_cached_file(&vdx, &ctx, None, buffer, params.write_through).await
-        }
+        let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
+        let outcome = write_cached_file(
+            &vdx,
+            ctx.file()?,
+            &ctx,
+            None,
+            params.buffer.take(),
+            params.write_through,
+        )
         .await;
-        req.payload.result = Some(match result {
-            Ok((written, new_size)) => FsAppendResult {
-                written,
-                new_size,
-                error: None,
-            },
-            Err(err) => FsAppendResult {
-                written: 0,
-                new_size: 0,
-                error: Some(err),
-            },
-        });
+        req.payload.result = Some(outcome);
         Ok(DriverStep::Complete)
     }
 
@@ -1097,9 +1022,7 @@ impl FileSystem for Fat32Fs {
             flush_file(&vdx, &mut state, node.owner).await
         }
         .await;
-        req.payload.result = Some(FsZeroRangeResult {
-            error: result.err(),
-        });
+        req.payload.result = Some(result);
         Ok(DriverStep::Complete)
     }
 }

@@ -1,8 +1,6 @@
 use alloc::sync::Arc;
 use core::fmt;
 use core::fmt::{Debug, Formatter};
-use core::mem::{ManuallyDrop, transmute};
-use core::slice::{from_raw_parts, from_raw_parts_mut};
 use crate::memory::paging::address_space::kernel_address_space_root;
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::paging::map::{
@@ -13,8 +11,8 @@ use crate::memory::paging::virt_tracker::reserve_auto_kernel_range;
 use crate::memory::user_pins::UserRangePin;
 use kernel_types::arch::{PageFlags, PhysAddr};
 use kernel_types::dma::{
-    FromDevice, IoBuffer, IoBufferAccess, IoBufferBacking, IoBufferBackingConfig,
-    IoBufferBackingDesc, IoBufferError, IoBufferExtent, PhysicalFrameExtent, ToDevice,
+    FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig,
+    IoBufferError, ToDevice,
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::status::PageMapError;
@@ -97,10 +95,8 @@ impl KernelIoMapping {
 }
 
 pub struct MappedIoBufferBacking {
-    backing: ManuallyDrop<IoBufferBacking<'static>>,
-    mapping: KernelIoMapping,
+    backing: Arc<IoBufferBacking<'static>>,
     access: UserBufferAccess,
-    _user_pin: UserRangePin,
 }
 
 impl Debug for MappedIoBufferBacking {
@@ -108,7 +104,6 @@ impl Debug for MappedIoBufferBacking {
         formatter
             .debug_struct("MappedIoBufferBacking")
             .field("length", &self.backing.len())
-            .field("mapping", &self.mapping)
             .field("access", &self.access)
             .finish()
     }
@@ -134,66 +129,36 @@ impl MappedIoBufferBacking {
 
         let mapped_offset =
             usize::try_from(page_offset).map_err(|_| IoBufferError::InvalidRange)?;
-        let mapped_len =
-            usize::try_from(mapping.mapping.size()).map_err(|_| IoBufferError::InvalidRange)?;
-
-        let end = mapped_offset
-            .checked_add(length)
-            .ok_or(IoBufferError::InvalidRange)?;
-
-        if end > mapped_len {
-            return Err(IoBufferError::InvalidRange);
-        }
-
-        let data = mapping.mapping.address() + page_offset;
-
-        let backing = match access {
-            UserBufferAccess::Read => {
-                let slice = unsafe { from_raw_parts(data.as_ptr::<u8>(), length) };
-
-                IoBufferBacking::new(
-                    IoBufferBackingDesc::Slice(slice),
-                    IoBufferBackingConfig::worst_case_for_len(length),
-                )?
-            }
-            UserBufferAccess::ReadWrite => {
-                let slice =
-                    unsafe { from_raw_parts_mut(data.as_mut_ptr::<u8>(), length) };
-
-                IoBufferBacking::new(
-                    IoBufferBackingDesc::SliceMut(slice),
-                    IoBufferBackingConfig::worst_case_for_len(length),
-                )?
-            }
+        let backing = unsafe {
+            IoBufferBacking::from_pinned_mapping(
+                mapping.mapping,
+                pinned_memory,
+                mapped_offset,
+                length,
+                access == UserBufferAccess::ReadWrite,
+                IoBufferBackingConfig::worst_case_for_len(length),
+            )?
         };
-
-        Ok(Self {
-            backing: ManuallyDrop::new(unsafe {
-                transmute::<IoBufferBacking<'_>, IoBufferBacking<'static>>(backing)
-            }),
-            mapping,
-            access,
-            _user_pin: pinned_memory,
-        })
+        Ok(Self { backing, access })
     }
 
     pub fn create_to_device(
         self: Arc<Self>,
         offset: usize,
         len: usize,
-    ) -> Result<OwnedIoBuffer<ToDevice>, IoBufferError> {
-        OwnedIoBuffer::new(self, offset, len, IoBufferBacking::create_phys_to_device)
+    ) -> Result<IoBuffer<'static, 'static, ToDevice>, IoBufferError> {
+        self.backing.lease_to_device(offset, len)
     }
 
     pub fn create_from_device(
         self: Arc<Self>,
         offset: usize,
         len: usize,
-    ) -> Result<OwnedIoBuffer<FromDevice>, IoBufferError> {
+    ) -> Result<IoBuffer<'static, 'static, FromDevice>, IoBufferError> {
         if self.access != UserBufferAccess::ReadWrite {
             return Err(IoBufferError::InvalidBackingKind);
         }
-        OwnedIoBuffer::new(self, offset, len, IoBufferBacking::create_phys_from_device)
+        self.backing.lease_from_device(offset, len)
     }
 
     pub fn len(&self) -> usize {
@@ -204,63 +169,3 @@ impl MappedIoBufferBacking {
         self.access
     }
 }
-
-impl Drop for MappedIoBufferBacking {
-    fn drop(&mut self) {
-        unsafe { ManuallyDrop::drop(&mut self.backing) };
-    }
-}
-
-pub struct OwnedIoBuffer<Access: IoBufferAccess> {
-    buffer: Option<IoBuffer<'static, 'static, Access>>,
-    backing: Arc<MappedIoBufferBacking>,
-}
-
-impl<Access: IoBufferAccess> OwnedIoBuffer<Access> {
-    fn new(
-        backing: Arc<MappedIoBufferBacking>,
-        offset: usize,
-        len: usize,
-        create: impl FnOnce(
-            &'static IoBufferBacking<'static>,
-            usize,
-            usize,
-        ) -> Result<IoBuffer<'static, 'static, Access>, IoBufferError>,
-    ) -> Result<Self, IoBufferError> {
-        let reference: &'static IoBufferBacking<'static> =
-            unsafe { &*(&*backing.backing as *const IoBufferBacking<'static>) };
-        let buffer = create(reference, offset, len)?;
-        Ok(Self {
-            buffer: Some(buffer),
-            backing,
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        self.buffer.as_ref().map_or(0, IoBuffer::len)
-    }
-
-    pub(crate) fn take(&mut self) -> IoBuffer<'static, 'static, Access> {
-        self.buffer.take().expect("owned I/O buffer already taken")
-    }
-}
-
-impl OwnedIoBuffer<ToDevice> {
-    pub(crate) fn copy_to_slice(&self, destination: &mut [u8]) -> Result<(), IoBufferError> {
-        self.buffer
-            .as_ref()
-            .ok_or(IoBufferError::InvalidLease)?
-            .copy_to_slice(0, destination)
-    }
-}
-
-impl OwnedIoBuffer<FromDevice> {
-    pub(crate) fn copy_from_slice(&mut self, source: &[u8]) -> Result<(), IoBufferError> {
-        self.buffer
-            .as_mut()
-            .ok_or(IoBufferError::InvalidLease)?
-            .copy_from_slice(0, source)
-    }
-}
-
-unsafe impl<Access: IoBufferAccess> Send for OwnedIoBuffer<Access> {}

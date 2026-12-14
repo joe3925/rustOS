@@ -3,7 +3,7 @@ use core::hint::spin_loop;
 use crate::arch::x86::cpu::get_cpu_info;
 use crate::arch::x86::timer::TIMER_FREQ;
 use crate::memory::paging::mmio::map_physical_pages;
-use crate::platform::with_interrupts_disabled;
+use crate::platform::{ActivePlatform, InterruptPlatform};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Once;
 use x86_64::{PhysAddr, VirtAddr};
@@ -141,7 +141,7 @@ impl Lapic {
         } else {
             loop {
                 self.wait_for_delivery();
-                if with_interrupts_disabled(|| {
+                if ActivePlatform::with_interrupts_disabled(|| {
                     if self.read(APICOffset::Icr1) & (1 << 12) != 0 {
                         return false;
                     }

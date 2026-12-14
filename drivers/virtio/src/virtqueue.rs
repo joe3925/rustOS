@@ -299,15 +299,4 @@ impl Virtqueue {
             }
         }
     }
-
-    // TODO: defer_free_chain (lock-free deferred free stack) is preserved here
-    // for a future multi-queue scenario where non-drain tasks need to return
-    // descriptor chains without holding the write lock.
-
-    /// Deallocate all DMA memory for this virtqueue.
-    pub fn destroy(&mut self) {
-        self.desc.destroy();
-        self.avail.destroy();
-        self.used.destroy();
-    }
 }

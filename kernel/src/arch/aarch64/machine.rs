@@ -7,7 +7,7 @@ use crate::machine::{
     MachineInterruptInfo, MachineProcessorInfo, PsciConduit,
 };
 use crate::platform::MachinePlatform;
-use device_tree::Node;
+use kernel_types::fdt::{Node, property_u32, read_cells};
 use super::cpu::{current_hardware_id, normalize_mpidr};
 use super::platform::Aarch64Platform;
 
@@ -120,7 +120,9 @@ fn discover_fdt_topology(
     let cpus = tree.find("/cpus").ok_or(CpuTopologyError {
         reason: "FDT does not contain a cpus node",
     })?;
-    let address_cells = property_u32(cpus, "#address-cells").unwrap_or(1);
+    let address_cells = property_u32(cpus, "#address-cells")
+        .map_err(|_| CpuTopologyError { reason: "FDT CPU address cell count is malformed" })?
+        .unwrap_or(1);
     if address_cells != 1 && address_cells != 2 {
         return Err(CpuTopologyError {
             reason: "FDT CPU address cell count is unsupported",
@@ -142,15 +144,10 @@ fn discover_fdt_topology(
         let raw = node.prop_raw("reg").ok_or(CpuTopologyError {
             reason: "FDT CPU node has no reg property",
         })?;
-        let hardware_id = match address_cells {
-            1 if raw.len() >= 4 => u32::from_be_bytes(raw[0..4].try_into().unwrap()) as u64,
-            2 if raw.len() >= 8 => u64::from_be_bytes(raw[0..8].try_into().unwrap()),
-            _ => {
-                return Err(CpuTopologyError {
-                    reason: "FDT CPU reg property has an invalid size",
-                });
-            }
-        };
+        let mut data = raw.as_slice();
+        let hardware_id = read_cells(&mut data, address_cells).map_err(|_| CpuTopologyError {
+            reason: "FDT CPU reg property has an invalid size",
+        })?;
         let hardware_id = normalize_mpidr(hardware_id);
         if hardware_id != boot_hardware_id && node.prop_str("enable-method").ok() != Some("psci") {
             return Err(CpuTopologyError {
@@ -216,12 +213,6 @@ fn normalize_cpu_order(
         processor.is_boot_processor = cpu_id == 0;
     }
     Ok(())
-}
-
-pub(super) fn property_u32(node: &Node, name: &str) -> Option<u32> {
-    let raw = node.prop_raw(name)?;
-    let bytes: [u8; 4] = raw.get(0..4)?.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
 }
 
 fn find_psci_node(node: &Node) -> Option<&Node> {

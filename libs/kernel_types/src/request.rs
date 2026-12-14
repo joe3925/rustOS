@@ -11,22 +11,20 @@ use core::mem::{MaybeUninit, align_of, size_of};
 use core::ptr::{NonNull, drop_in_place, null_mut, read, write};
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::str::{from_utf8_unchecked, from_utf8_unchecked_mut};
-use core::sync::atomic::{AtomicPtr, Ordering};
 use crate::{
     EvtFsAppend, EvtFsClose, EvtFsCreate, EvtFsDelete, EvtFsFlush, EvtFsGetInfo, EvtFsOpen,
     EvtFsRead, EvtFsReadDir, EvtFsRemoveDir, EvtFsRename, EvtFsSeek, EvtFsSetLen, EvtFsWrite,
-    EvtFsZeroRange, for_each_fs_operation,
+    EvtFsZeroRange,
 };
 use crate::async_ffi::AbiFuture;
 use crate::device::{DeviceObject};
 use crate::dma::{FromDevice, IoBuffer, ToDevice};
+use crate::error::KernelError;
 use crate::fs::{
-    FsAppendParams, FsAppendResult, FsCloseParams, FsCloseResult, FsCreateParams, FsCreateResult,
-    FsDeleteParams, FsDeleteResult, FsFlushParams, FsFlushResult, FsGetInfoParams, FsGetInfoResult,
-    FsListDirParams, FsListDirResult, FsOpenParams, FsOpenResult, FsReadParams, FsReadResult,
-    FsRemoveDirParams, FsRemoveDirResult, FsRenameParams, FsRenameResult, FsSeekParams,
-    FsSeekResult, FsSetLenParams, FsSetLenResult, FsWriteParams, FsWriteResult, FsZeroRangeParams,
-    FsZeroRangeResult,
+    AppendOutcome, FileInfo, FsAppendParams, FsCloseParams, FsCreateParams, FsDeleteParams,
+    FsFlushParams, FsGetInfoParams, FsListDirParams, FsOpenParams, FsReadParams, FsRemoveDirParams,
+    FsRenameParams, FsSeekParams, FsSetLenParams, FsWriteParams, FsZeroRangeParams, OpenedFile,
+    TransferOutcome,
 };
 use crate::io::{FsOps, IoHandler};
 use crate::pnp::DriverStep;
@@ -38,7 +36,7 @@ macro_rules! for_each_fs_operation {
             open {
                 op: FsOpen,
                 params: FsOpenParams,
-                result: FsOpenResult,
+                result: Result<OpenedFile, KernelError>,
                 handler: EvtFsOpen,
                 method: open,
                 depth: OPEN_DEPTH = 0
@@ -46,7 +44,7 @@ macro_rules! for_each_fs_operation {
             close {
                 op: FsClose,
                 params: FsCloseParams,
-                result: FsCloseResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsClose,
                 method: close,
                 depth: CLOSE_DEPTH = 0
@@ -54,7 +52,7 @@ macro_rules! for_each_fs_operation {
             read {
                 op: FsRead,
                 params: FsReadParams<'data>,
-                result: FsReadResult,
+                result: TransferOutcome,
                 handler: EvtFsRead,
                 method: read,
                 depth: READ_DEPTH = 0
@@ -62,7 +60,7 @@ macro_rules! for_each_fs_operation {
             write {
                 op: FsWrite,
                 params: FsWriteParams<'data>,
-                result: FsWriteResult,
+                result: TransferOutcome,
                 handler: EvtFsWrite,
                 method: write,
                 depth: WRITE_DEPTH = 0
@@ -70,7 +68,7 @@ macro_rules! for_each_fs_operation {
             flush {
                 op: FsFlush,
                 params: FsFlushParams,
-                result: FsFlushResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsFlush,
                 method: flush,
                 depth: FLUSH_DEPTH = 1
@@ -78,7 +76,7 @@ macro_rules! for_each_fs_operation {
             seek {
                 op: FsSeek,
                 params: FsSeekParams,
-                result: FsSeekResult,
+                result: Result<u64, KernelError>,
                 handler: EvtFsSeek,
                 method: seek,
                 depth: SEEK_DEPTH = 0
@@ -86,7 +84,7 @@ macro_rules! for_each_fs_operation {
             create {
                 op: FsCreate,
                 params: FsCreateParams,
-                result: FsCreateResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsCreate,
                 method: create,
                 depth: CREATE_DEPTH = 0
@@ -94,7 +92,7 @@ macro_rules! for_each_fs_operation {
             remove_dir {
                 op: FsRemoveDir,
                 params: FsRemoveDirParams,
-                result: FsRemoveDirResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsRemoveDir,
                 method: remove_dir,
                 depth: REMOVE_DIR_DEPTH = 0
@@ -102,7 +100,7 @@ macro_rules! for_each_fs_operation {
             delete {
                 op: FsDelete,
                 params: FsDeleteParams,
-                result: FsDeleteResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsDelete,
                 method: delete,
                 depth: DELETE_DEPTH = 0
@@ -110,7 +108,7 @@ macro_rules! for_each_fs_operation {
             rename {
                 op: FsRename,
                 params: FsRenameParams,
-                result: FsRenameResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsRename,
                 method: rename,
                 depth: RENAME_DEPTH = 0
@@ -118,7 +116,7 @@ macro_rules! for_each_fs_operation {
             read_dir {
                 op: FsReadDir,
                 params: FsListDirParams,
-                result: FsListDirResult,
+                result: Result<Vec<String>, KernelError>,
                 handler: EvtFsReadDir,
                 method: read_dir,
                 depth: READ_DIR_DEPTH = 0
@@ -126,7 +124,7 @@ macro_rules! for_each_fs_operation {
             get_info {
                 op: FsGetInfo,
                 params: FsGetInfoParams,
-                result: FsGetInfoResult,
+                result: Result<FileInfo, KernelError>,
                 handler: EvtFsGetInfo,
                 method: get_info,
                 depth: GET_INFO_DEPTH = 0
@@ -134,7 +132,7 @@ macro_rules! for_each_fs_operation {
             set_len {
                 op: FsSetLen,
                 params: FsSetLenParams,
-                result: FsSetLenResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsSetLen,
                 method: set_len,
                 depth: SET_LEN_DEPTH = 0
@@ -142,7 +140,7 @@ macro_rules! for_each_fs_operation {
             append {
                 op: FsAppend,
                 params: FsAppendParams<'data>,
-                result: FsAppendResult,
+                result: AppendOutcome,
                 handler: EvtFsAppend,
                 method: append,
                 depth: APPEND_DEPTH = 0
@@ -150,7 +148,7 @@ macro_rules! for_each_fs_operation {
             zero_range {
                 op: FsZeroRange,
                 params: FsZeroRangeParams,
-                result: FsZeroRangeResult,
+                result: Result<(), KernelError>,
                 handler: EvtFsZeroRange,
                 method: zero_range,
                 depth: ZERO_RANGE_DEPTH = 0
@@ -949,13 +947,37 @@ impl<'data> Drop for IoctlData<'data> {
 }
 
 #[repr(C)]
+pub struct RequestBatch<'a, T> {
+    data: NonNull<T>,
+    len: usize,
+    borrow: PhantomData<&'a mut [T]>,
+}
+
+impl<'a, T> From<&'a mut [T]> for RequestBatch<'a, T> {
+    fn from(requests: &'a mut [T]) -> Self {
+        let len = requests.len();
+        Self {
+            data: NonNull::from(requests).cast(),
+            len,
+            borrow: PhantomData,
+        }
+    }
+}
+
+impl<'a, T> RequestBatch<'a, T> {
+    pub fn into_slice(self) -> &'a mut [T] {
+        unsafe { from_raw_parts_mut(self.data.as_ptr(), self.len) }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug)]
 pub struct Read<'io> {
     pub offset: u64,
     pub len: usize,
+    pub transferred: usize,
     pub no_buffer: bool,
     pub buffer: Option<IoBuffer<'io, 'io, FromDevice>>,
-    next: AtomicPtr<Self>,
 }
 impl<'io> Read<'io> {
     pub fn new(
@@ -967,90 +989,10 @@ impl<'io> Read<'io> {
         Self {
             offset,
             len,
+            transferred: 0,
             no_buffer,
             buffer,
-            next: AtomicPtr::new(null_mut()),
         }
-    }
-    // TODO: can be made safe by adding a chain lifetime param
-    pub unsafe fn append_next(&self, next: *mut Self) {
-        let mut curr = self as *const Self as *mut Self;
-
-        loop {
-            let curr_ref = unsafe { &*curr };
-            let old = curr_ref.next.compare_exchange(
-                null_mut(),
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-
-            match old {
-                Ok(_) => break,
-                Err(existing) => curr = existing,
-            }
-        }
-    }
-
-    #[inline]
-    pub fn iter(&self) -> ReadIter<'_, 'io> {
-        ReadIter { next: Some(self) }
-    }
-
-    #[inline]
-    pub fn iter_mut(&mut self) -> ReadIterMut<'_, 'io> {
-        ReadIterMut {
-            next: self as *mut Self,
-            _marker: PhantomData,
-        }
-    }
-}
-
-pub struct ReadIter<'a, 'io> {
-    next: Option<&'a Read<'io>>,
-}
-
-impl<'a, 'io> Iterator for ReadIter<'a, 'io> {
-    type Item = &'a Read<'io>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let current = self.next?;
-        let next = current.next.load(Ordering::Acquire);
-
-        self.next = if next.is_null() {
-            None
-        } else {
-            Some(unsafe { &*next })
-        };
-
-        Some(current)
-    }
-}
-
-pub struct ReadIterMut<'a, 'io> {
-    next: *mut Read<'io>,
-    _marker: PhantomData<&'a mut Read<'io>>,
-}
-
-unsafe impl<'a, 'io> Send for ReadIterMut<'a, 'io> where Read<'io>: Send {}
-unsafe impl<'a, 'io> Sync for ReadIterMut<'a, 'io> where Read<'io>: Sync {}
-
-impl<'a, 'io> Iterator for ReadIterMut<'a, 'io> {
-    type Item = &'a mut Read<'io>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let current = self.next;
-
-        if current.is_null() {
-            return None;
-        }
-
-        let current_ref = unsafe { &mut *current };
-        let next = current_ref.next.load(Ordering::Acquire);
-
-        self.next = next;
-
-        Some(current_ref)
     }
 }
 
@@ -1059,10 +1001,10 @@ impl<'a, 'io> Iterator for ReadIterMut<'a, 'io> {
 pub struct Write<'io> {
     pub offset: u64,
     pub len: usize,
+    pub transferred: usize,
     pub no_buffer: bool,
     pub owner: u64,
     pub buffer: Option<IoBuffer<'io, 'io, ToDevice>>,
-    next: AtomicPtr<Self>,
 }
 
 impl<'io> Write<'io> {
@@ -1076,90 +1018,11 @@ impl<'io> Write<'io> {
         Self {
             offset,
             len,
+            transferred: 0,
             no_buffer,
             owner,
             buffer,
-            next: AtomicPtr::new(null_mut()),
         }
-    }
-    pub unsafe fn append_next(&self, next: *mut Self) {
-        let mut curr = self as *const Self as *mut Self;
-
-        loop {
-            let curr_ref = unsafe { &*curr };
-            let old = curr_ref.next.compare_exchange(
-                null_mut(),
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-
-            match old {
-                Ok(_) => break,
-                Err(existing) => curr = existing,
-            }
-        }
-    }
-
-    #[inline]
-    pub fn iter(&self) -> WriteIter<'_, 'io> {
-        WriteIter { next: Some(self) }
-    }
-
-    #[inline]
-    pub fn iter_mut(&mut self) -> WriteIterMut<'_, 'io> {
-        WriteIterMut {
-            next: self as *mut Self,
-            _marker: PhantomData,
-        }
-    }
-}
-
-pub struct WriteIter<'a, 'io> {
-    next: Option<&'a Write<'io>>,
-}
-
-impl<'a, 'io> Iterator for WriteIter<'a, 'io> {
-    type Item = &'a Write<'io>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let current = self.next?;
-        let next = current.next.load(Ordering::Acquire);
-
-        self.next = if next.is_null() {
-            None
-        } else {
-            Some(unsafe { &*next })
-        };
-
-        Some(current)
-    }
-}
-
-pub struct WriteIterMut<'a, 'io> {
-    next: *mut Write<'io>,
-    _marker: PhantomData<&'a mut Write<'io>>,
-}
-
-unsafe impl<'a, 'io> Send for WriteIterMut<'a, 'io> where Write<'io>: Send {}
-unsafe impl<'a, 'io> Sync for WriteIterMut<'a, 'io> where Write<'io>: Sync {}
-
-impl<'a, 'io> Iterator for WriteIterMut<'a, 'io> {
-    type Item = &'a mut Write<'io>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let current = self.next;
-
-        if current.is_null() {
-            return None;
-        }
-
-        let current_ref = unsafe { &mut *current };
-        let next = current_ref.next.load(Ordering::Acquire);
-
-        self.next = next;
-
-        Some(current_ref)
     }
 }
 
@@ -1245,7 +1108,7 @@ macro_rules! define_fs_request_operations {
                 handler: Self::Handler,
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Fs<'data, Self>,
-            ) -> AbiFuture<'a, Result<DriverStep, crate::error::KernelError>>;
+            ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
         }
 
         $(
@@ -1264,7 +1127,7 @@ macro_rules! define_fs_request_operations {
                     handler: Self::Handler,
                     dev: &'a Arc<DeviceObject>,
                     req: &'a mut Fs<'data, Self>,
-                ) -> AbiFuture<'a, Result<DriverStep, crate::error::KernelError>> {
+                ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
                     handler(dev, req)
                 }
             }

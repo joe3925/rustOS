@@ -9,22 +9,18 @@ use aarch64_vmsa::attrs::{
 use aarch64_vmsa::config::format::{NativeEndian, Vmsa64};
 use aarch64_vmsa::config::granule::Granule4KiB;
 use aarch64_vmsa::config::regime::NonSecureEl1Stage1;
-use aarch64_vmsa::mapper::{Mapper, MapperError, SemanticMapperError, decode_semantic_leaf};
+use aarch64_vmsa::mapper::{Mapper, MapperError, SemanticMapperError, decode_semantic_leaf, decode_semantic_table};
 use aarch64_vmsa::table::{
     RootTable, RootTableGeometry, TableAccess, TableAccessLocation, TableAccessMut, TableAddr,
-    TableAllocLayout, TableFrameProvider, TableReclaim, TranslationTable, TranslationTableMut,
+    TableAllocLayout, TableFrameProvider, TableGeometry, TableReclaim, TranslationTable, TranslationTableMut,
 };
-use aarch64_vmsa::translation::{WalkInputAddr, WalkOutputAddr, from_canonical};
-use alloc::vec::Vec;
+use aarch64_vmsa::translation::{WalkEntry, WalkInputAddr, WalkOutputAddr, Walker, from_canonical};
 use core::arch::asm;
-use core::convert::Infallible;
 use core::ptr::NonNull;
 use crate::memory::paging::types::{
-    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, UserVmLayout,
+    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, TableReclaims, UserVmLayout,
 };
-use crate::platform::{
-    PageTableFrameAllocator, PagingPlatform, tlb_shootdown_vector, with_interrupts_disabled,
-};
+use crate::platform::{InterruptPlatform, PageTableFrameAllocator, PagingPlatform};
 use crate::util::boot_info;
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::memory::{PhysicalMappingCache, RangeGeometry};
@@ -69,7 +65,7 @@ impl Stage1PermissionConfig for MapperConfig {}
 
 struct Aarch64TableFrames<'a, A: PageTableFrameAllocator> {
     allocator: &'a mut A,
-    reclaims: &'a mut Vec<PhysAddr>,
+    reclaims: &'a mut TableReclaims,
 }
 
 unsafe impl<A: PageTableFrameAllocator> TableFrameProvider<Granule> for Aarch64TableFrames<'_, A> {
@@ -197,23 +193,6 @@ unsafe impl TableAccessMut<Format, Granule> for OffsetTableAccess {
     }
 }
 
-struct NoTableFrames;
-
-unsafe impl TableFrameProvider<Granule> for NoTableFrames {
-    type Error = Infallible;
-
-    fn allocate_zeroed_table(
-        &mut self,
-        _: TableAllocLayout,
-    ) -> Result<TableAddr<Granule>, Self::Error> {
-        unreachable!()
-    }
-
-    fn reclaim_table(&mut self, _: TableReclaim<Granule>) -> Result<(), Self::Error> {
-        unreachable!()
-    }
-}
-
 fn leaf_attributes(flags: PageFlags, cache: Option<PhysicalMappingCache>) -> LeafAttrs {
     let (memory, shareability) = match cache.unwrap_or(PhysicalMappingCache::Cached) {
         PhysicalMappingCache::Cached => {
@@ -281,27 +260,49 @@ fn resolve_in_root(
 ) -> Option<ResolvedMapping> {
     let root = root_table(address_space_root).ok()?;
     let input = input_address(root, virtual_address.as_u64()).ok()?;
-    let access = OffsetTableAccess;
-    let mapper = Mapper::new_offline(root, access, NoTableFrames).ok()?;
-    let mapping = mapper.translate(input).ok()??;
+    let walker = Walker::new(root, OffsetTableAccess).ok()?;
+    let mut walk = walker.start_at(input).ok()?;
     let config = MapperConfig {
         mair: boot_info().arch_info.mair_el1,
     };
-    let attrs = decode_semantic_leaf::<Format, Regime, Granule, MapperConfig>(
-        &config,
-        mapping.level(),
-        *mapping.fields(),
-    )
-    .ok()?;
-
+    let mut user_readable = true;
+    let mut user_writable = true;
+    let mut user_executable = true;
+    let mut writable = true;
+    let mut executable = true;
+    let leaf = loop {
+        match walk.step().ok()? {
+            WalkEntry::Invalid(_) => return None,
+            WalkEntry::Leaf(leaf) => break leaf,
+            WalkEntry::Table(table) => {
+                let limits = decode_semantic_table::<Format, Regime, Granule, MapperConfig>(
+                    &config, table.level(), *table.fields(),
+                ).ok()?.restrictions;
+                user_readable &= matches!(limits.unprivileged_data_limit, DataRights::Read | DataRights::ReadWrite);
+                user_writable &= limits.unprivileged_data_limit == DataRights::ReadWrite;
+                user_executable &= limits.unprivileged_execute_limit;
+                writable &= limits.privileged_data_limit == DataRights::ReadWrite;
+                executable &= limits.privileged_execute_limit;
+                walk.step_in(table).ok()?;
+            }
+        }
+    };
+    let permissions = decode_semantic_leaf::<Format, Regime, Granule, MapperConfig>(
+        &config, leaf.level(), *leaf.fields(),
+    ).ok()?.permissions;
+    user_readable &= matches!(permissions.data.unprivileged, DataRights::Read | DataRights::ReadWrite);
+    user_writable &= permissions.data.unprivileged == DataRights::ReadWrite;
+    user_executable &= permissions.execute.unprivileged();
+    writable &= permissions.data.privileged == DataRights::ReadWrite;
+    executable &= permissions.execute.privileged();
     Some(ResolvedMapping {
-        mapping_size: mapping.covered_size(),
-        phys_addr: PhysAddr::new(mapping.output().raw()),
-        user_accessible: attrs.permissions.data.unprivileged != DataRights::None
-            || attrs.permissions.execute.unprivileged(),
-        writable: attrs.permissions.data.privileged == DataRights::ReadWrite,
-        executable: attrs.permissions.execute.privileged()
-            || attrs.permissions.execute.unprivileged(),
+        mapping_size: TableGeometry::<Format, Granule>::level_span(leaf.level())?,
+        phys_addr: PhysAddr::new(walk.output(&leaf).ok()?.raw()),
+        user_readable,
+        user_writable,
+        user_executable,
+        writable,
+        executable: executable || user_executable,
     })
 }
 
@@ -353,11 +354,11 @@ impl PagingPlatform for Aarch64Platform {
         flags: PageFlags,
         cache: Option<PhysicalMappingCache>,
     ) -> Result<(), PageMapError> {
-        with_interrupts_disabled(|| {
+        Self::with_interrupts_disabled(|| {
             let root = root_table(address_space_root)?;
             let input = input_address(root, virt.as_u64())?;
             let level = mapping_level(size)?;
-            let mut reclaims = Vec::new();
+            let mut reclaims = TableReclaims::new();
             let config = MapperConfig {
                 mair: boot_info().arch_info.mair_el1,
             };
@@ -411,7 +412,7 @@ impl PagingPlatform for Aarch64Platform {
                         _ => PageMapError::TranslationFailed,
                     })
             };
-            for physical_address in reclaims {
+            for &physical_address in reclaims.as_slice() {
                 allocator.free_page_table_frame(physical_address);
             }
             unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
@@ -424,9 +425,9 @@ impl PagingPlatform for Aarch64Platform {
         allocator: &mut A,
         virt: VirtAddr,
         size: MappingSize,
-        table_reclaims: &mut Vec<PhysAddr>,
+        table_reclaims: &mut TableReclaims,
     ) -> Result<Option<PhysAddr>, PageMapError> {
-        with_interrupts_disabled(|| {
+        Self::with_interrupts_disabled(|| {
             let root = root_table(address_space_root)?;
             let input = input_address(root, virt.as_u64())?;
             let level = mapping_level(size)?;
@@ -458,7 +459,7 @@ impl PagingPlatform for Aarch64Platform {
         address_space_root: AddressSpaceRoot,
         virt: VirtAddr,
     ) -> Option<ResolvedMapping> {
-        with_interrupts_disabled(|| {
+        Self::with_interrupts_disabled(|| {
             resolve_in_root(address_space_root, virt)
         })
     }
@@ -529,7 +530,7 @@ impl PagingPlatform for Aarch64Platform {
 
     fn broadcast_tlb_shootdown() -> bool {
         controller()
-            .broadcast_ipi(tlb_shootdown_vector());
+            .broadcast_ipi(Self::tlb_shootdown_vector());
         true
     }
 }

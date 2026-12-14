@@ -24,6 +24,8 @@ use core::marker::PhantomData;
 use core::mem::replace;
 use core::ptr::{eq, from_ref, null};
 use core::sync::atomic;
+#[cfg(any(loom, feature = "loom"))]
+use kernel_sync::AtomicTryUpdate;
 use kernel_sync::completion::TaskToken;
 use spin::Once;
 

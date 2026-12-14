@@ -1,18 +1,19 @@
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::paging::mmio::map_physical_pages;
 use crate::platform::{
-    ActivePlatform, PciConfigPlatform, current_is_in_interrupt, interrupts_enabled, wait_duration,
+    ActivePlatform, PciConfigPlatform, TimerPlatform,
 };
-use crate::scheduling::scheduler::SCHEDULER;
+use crate::scheduling::runtime::yield_now;
+use crate::static_handlers::get_current_task_id;
 use crate::util::{TOTAL_TIME, boot_info};
 use acpi::aml::AmlError;
 use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
 use alloc::collections::btree_map::BTreeMap;
 use alloc::sync::Arc;
-use core::hint::spin_loop;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::time::Duration;
+use kernel_types::aml::AmlMutexes;
 use kernel_types::arch::PhysAddr;
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::pci::PciConfigAddress;
@@ -44,32 +45,15 @@ unsafe impl Sync for ACPIImpl {}
 #[derive(Clone)]
 pub struct ACPIImpl {
     mappings: Arc<Mutex<BTreeMap<usize, KernelMapping>>>,
-    mutexes: Arc<Mutex<BTreeMap<Handle, AmlMutex>>>,
+    mutexes: Arc<AmlMutexes>,
 }
 impl ACPIImpl {
     pub fn new() -> Self {
         ACPIImpl {
             mappings: Arc::new(Mutex::new(BTreeMap::new())),
-            mutexes: Arc::new(Mutex::new(BTreeMap::new())),
+            mutexes: Arc::default(),
         }
     }
-}
-
-struct AmlMutex {
-    owner: Option<u64>,
-    depth: u32,
-}
-
-fn aml_task_id() -> u64 {
-    assert!(
-        interrupts_enabled() && !current_is_in_interrupt(),
-        "AML execution requires a preemptible task context"
-    );
-    SCHEDULER
-        .get()
-        .and_then(|scheduler| scheduler.get_local_current_task())
-        .expect("AML execution requires an active task")
-        .task_id()
 }
 
 fn pci_config_address(address: PciAddress, offset: u16) -> PciConfigAddress {
@@ -303,70 +287,19 @@ impl Handler for ACPIImpl {
             .elapsed_nanos()
     }
     fn stall(&self, microseconds: u64) {
-        wait_duration(Duration::from_micros(microseconds));
+        ActivePlatform::wait_duration(Duration::from_micros(microseconds));
     }
     fn sleep(&self, milliseconds: u64) {
-        let _ = aml_task_id();
-        wait_duration(Duration::from_millis(milliseconds));
+        get_current_task_id().expect("AML requires a preemptible task");
+        ActivePlatform::wait_duration(Duration::from_millis(milliseconds));
     }
     fn create_mutex(&self) -> Handle {
-        let mut mutexes = self.mutexes.lock();
-        let handle = Handle(
-            u32::try_from(mutexes.len())
-                .ok()
-                .and_then(|id| id.checked_add(1))
-                .expect("AML mutex handles exhausted"),
-        );
-        mutexes.insert(
-            handle,
-            AmlMutex {
-                owner: None,
-                depth: 0,
-            },
-        );
-        handle
+        self.mutexes.create()
     }
     fn acquire(&self, handle: Handle, timeout: u16) -> Result<(), AmlError> {
-        let task_id = aml_task_id();
-        let mut start = None;
-        loop {
-            {
-                let mut mutexes = self.mutexes.lock();
-                let mutex = mutexes.get_mut(&handle).expect("invalid AML mutex handle");
-                if mutex.owner.is_none_or(|owner| owner == task_id) {
-                    mutex.depth = mutex
-                        .depth
-                        .checked_add(1)
-                        .expect("AML mutex reentry limit exceeded");
-                    mutex.owner = Some(task_id);
-                    return Ok(());
-                }
-            }
-            if timeout == 0 {
-                return Err(AmlError::MutexAcquireTimeout);
-            }
-            if timeout != u16::MAX {
-                let now = self.nanos_since_boot();
-                let start = *start.get_or_insert(now);
-                if now.saturating_sub(start) >= u64::from(timeout) * 1_000_000 {
-                    return Err(AmlError::MutexAcquireTimeout);
-                }
-            }
-            spin_loop();
-        }
+        self.mutexes.acquire(handle, timeout, get_current_task_id(), || self.nanos_since_boot(), yield_now)
     }
     fn release(&self, handle: Handle) {
-        let task_id = aml_task_id();
-        let mut mutexes = self.mutexes.lock();
-        let mutex = mutexes.get_mut(&handle).expect("invalid AML mutex handle");
-        assert_eq!(
-            mutex.owner,
-            Some(task_id),
-            "AML mutex release by a task that does not own it"
-        );
-        mutex.depth -= 1;
-        if mutex.depth == 0 {
-            mutex.owner = None;
-        }
+        self.mutexes.release(handle, get_current_task_id());
     }
 }

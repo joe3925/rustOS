@@ -4,9 +4,7 @@ use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure};
-use crate::platform::{
-    current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
-};
+use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::domain::{KERNEL_DOMAIN_ID, USER_DOMAIN_ID};
 use crate::scheduling::fifo_scheduler::{FifoPriority, FifoTaskState};
 use crate::scheduling::runtime::yield_now;
@@ -33,8 +31,8 @@ struct Pair {
 pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         clock_cost(handle);
-        let cpus = processor_count();
-        let hz = cycle_counter_frequency_hz();
+        let cpus = ActivePlatform::processor_count();
+        let hz = ActivePlatform::cycle_counter_frequency_hz();
         let mut cases = vec![
             ("pair.initial-local", 0),
             ("pair.initial-remote", 1),
@@ -74,7 +72,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                             }
                             responder_pair
                                 .responder_cpu
-                                .store(current_cpu_id(), Ordering::Relaxed);
+                                .store(ActivePlatform::current_cpu_id(), Ordering::Relaxed);
                             completed = request;
                             responder_pair.completed.store(completed, Ordering::Release);
                             scheduler().unpark(&responder_pair.tasks.get().unwrap()[0]);
@@ -102,10 +100,10 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         let mut moved = 0;
                         let responder = &initiator_pair.tasks.get().unwrap()[1];
                         for sample in 0..32 + SAMPLES {
-                            let deadline = ordered_cycle_counter() + 10 * hz;
+                            let deadline = ActivePlatform::ordered_cycle_counter() + 10 * hz;
                             while responder.sched_state() != SchedState::Blocked {
                                 assert!(
-                                    ordered_cycle_counter() < deadline,
+                                    ActivePlatform::ordered_cycle_counter() < deadline,
                                     "responder did not block"
                                 );
                                 yield_now();
@@ -117,36 +115,38 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                                         KERNEL_DOMAIN_ID
                                     }).bind(FifoTaskState::new(FifoPriority::Normal),
                                 );
-                                let cpu = current_cpu_id();
-                                let start = ordered_cycle_counter();
+                                let cpu = ActivePlatform::current_cpu_id();
+                                let start = ActivePlatform::ordered_cycle_counter();
                                 scheduler()
                                     .migrate_task_domain(responder.task_id(), binding)
                                     .unwrap();
-                                let end = ordered_cycle_counter();
-                                if sample >= 32 && cpu == current_cpu_id() && end >= start
+                                let end = ActivePlatform::ordered_cycle_counter();
+                                if sample >= 32
+                                    && cpu == ActivePlatform::current_cpu_id()
+                                    && end >= start
                                 {
                                     migration.push(end - start);
                                 }
                             }
-                            let cpu = current_cpu_id();
+                            let cpu = ActivePlatform::current_cpu_id();
                             let target = responder.target_cpu();
                             let idle = target != cpu && scheduler().cpu_is_idle(target);
                             initiator_pair.request.store(sample + 1, Ordering::Release);
-                            let start = ordered_cycle_counter();
+                            let start = ActivePlatform::ordered_cycle_counter();
                             scheduler().unpark(responder);
-                            let unpark_end = ordered_cycle_counter();
-                            let unpark_cpu = current_cpu_id();
+                            let unpark_end = ActivePlatform::ordered_cycle_counter();
+                            let unpark_cpu = ActivePlatform::current_cpu_id();
                             while initiator_pair.completed.load(Ordering::Acquire) != sample + 1 {
                                 scheduler().park_current();
                             }
-                            let end = ordered_cycle_counter();
+                            let end = ActivePlatform::ordered_cycle_counter();
                             if sample < 32 {
                                 continue;
                             }
                             if unpark_cpu == cpu && unpark_end >= start {
                                 unpark.push(unpark_end - start);
                             }
-                            if current_cpu_id() != cpu || end < start {
+                            if ActivePlatform::current_cpu_id() != cpu || end < start {
                                 moved += 1;
                                 continue;
                             }
@@ -178,14 +178,14 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                     let pair = pair.clone();
                     let busy = thread(
                         move || {
-                            let deadline = ordered_cycle_counter() + 30 * hz;
+                            let deadline = ActivePlatform::ordered_cycle_counter() + 30 * hz;
                             let mut value = 0u64;
                             while !pair.stop.load(Ordering::Acquire) {
                                 for _ in 0..256 {
                                     value = black_box(value.rotate_left(7).wrapping_add(1));
                                 }
                                 assert!(
-                                    ordered_cycle_counter() < deadline,
+                                    ActivePlatform::ordered_cycle_counter() < deadline,
                                     "busy wake workload timed out"
                                 );
                             }
@@ -251,8 +251,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                                 }).bind(FifoTaskState::new(FifoPriority::Normal),
                             );
                             let destination = binding.domain_id();
-                            let cpu = current_cpu_id();
-                            let start = ordered_cycle_counter();
+                            let cpu = ActivePlatform::current_cpu_id();
+                            let start = ActivePlatform::ordered_cycle_counter();
                             if mode == 0 {
                                 scheduler().unpark(&current);
                             } else {
@@ -260,30 +260,30 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                                     .migrate_task_domain(current.task_id(), binding)
                                     .unwrap();
                             }
-                            let requested = ordered_cycle_counter();
-                            let request_cpu = current_cpu_id();
+                            let requested = ActivePlatform::ordered_cycle_counter();
+                            let request_cpu = ActivePlatform::current_cpu_id();
                             if mode == 0 {
                                 for _ in 0..8 {
                                     scheduler().unpark(&current);
                                 }
                             }
-                            let duplicated = ordered_cycle_counter();
-                            let duplicate_cpu = current_cpu_id();
+                            let duplicated = ActivePlatform::ordered_cycle_counter();
+                            let duplicate_cpu = ActivePlatform::current_cpu_id();
                             if mode == 0 {
                                 scheduler().park_current();
                             } else {
                                 let deadline = start + 10 * hz;
                                 while current.domain_id() != destination {
                                     assert!(
-                                        ordered_cycle_counter() < deadline,
+                                        ActivePlatform::ordered_cycle_counter() < deadline,
                                         "domain migration did not finish"
                                     );
                                     yield_now();
                                 }
                             }
-                            let end = ordered_cycle_counter();
+                            let end = ActivePlatform::ordered_cycle_counter();
                             if sample >= 32
-                                && current_cpu_id() == cpu
+                                && ActivePlatform::current_cpu_id() == cpu
                                 && end >= duplicated
                                 && duplicated >= requested
                                 && requested >= start
@@ -369,11 +369,11 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                                 scheduler().park_current();
                             }
                             for _ in 0..SAMPLES * 4 {
-                                let cpu = current_cpu_id();
-                                let start = ordered_cycle_counter();
+                                let cpu = ActivePlatform::current_cpu_id();
+                                let start = ActivePlatform::ordered_cycle_counter();
                                 scheduler().unpark(&target);
-                                let end = ordered_cycle_counter();
-                                if cpu == current_cpu_id() && end >= start {
+                                let end = ActivePlatform::ordered_cycle_counter();
+                                if cpu == ActivePlatform::current_cpu_id() && end >= start {
                                     costs.push(end - start);
                                 }
                             }
@@ -389,13 +389,13 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 for _ in 0..producers {
                     ready_rx.recv().unwrap();
                 }
-                let start = ordered_cycle_counter();
+                let start = ActivePlatform::ordered_cycle_counter();
                 open.store(true, Ordering::Release);
                 for task in &tasks[1..] {
                     scheduler().unpark(task);
                 }
                 let mut costs: Vec<_> = (0..producers).flat_map(|_| rx.recv().unwrap()).collect();
-                let elapsed = ordered_cycle_counter().saturating_sub(start);
+                let elapsed = ActivePlatform::ordered_cycle_counter().saturating_sub(start);
                 stop.store(true, Ordering::Release);
                 scheduler().unpark(&target);
                 let resumes = resumed_rx.recv().unwrap();

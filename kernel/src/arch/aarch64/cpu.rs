@@ -13,8 +13,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::machine::{PsciConduit, machine_info};
 use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
 use crate::platform::{
-    AddressSpacePlatform, CpuPlatform, CpuStartupError, enable_interrupts,
-    enable_interrupts_and_halt, init_periodic_timer,
+    AddressSpacePlatform, CpuPlatform, CpuStartupError, InterruptPlatform, TimerPlatform,
 };
 use crate::scheduling::scheduler::scheduler;
 use crate::structs::per_cpu::{PerCpu, alloc_or_get_percpu};
@@ -551,11 +550,11 @@ extern "C" fn aarch64_secondary_entry(cpu_id: u64) -> ! {
         }
         spin_loop();
     }
-    init_periodic_timer();
+    Aarch64Platform::init_periodic_timer();
     scheduler().init_core(cpu_id);
     AP_SCHEDULER_TURN.fetch_add(1, Ordering::Release);
-    enable_interrupts();
+    Aarch64Platform::enable_interrupts();
     loop {
-        enable_interrupts_and_halt();
+        Aarch64Platform::enable_interrupts_and_halt();
     }
 }

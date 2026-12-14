@@ -24,9 +24,6 @@ license = "Apache-2.0"
 [workspace.dependencies]
 kernel_api = { path = "../libs/kernel_api", default-features = false }
 
-[patch.crates-io]
-device_tree = { path = "../third_party/device_tree" }
-
 [profile.dev]
 opt-level = 3
 panic = "abort"

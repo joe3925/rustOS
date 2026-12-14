@@ -1,4 +1,3 @@
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 use core::ops::RangeInclusive;
@@ -11,14 +10,13 @@ use crate::memory::device_mmu::{
     DeviceMmuBackend, DeviceMmuDiscoveryError, DeviceMmuDiscoveryResult, DeviceMmuSystem,
 };
 use crate::memory::paging::types::{
-    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, UserVmLayout,
+    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, TableReclaims, UserVmLayout,
 };
 use crate::profiling::backtrace::{StackBounds, UnwindStart, UnwindStep};
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
-use kernel_types::irq::{HardwareInterruptId, MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::irq::{HardwareInterruptId, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
 use kernel_types::memory::{Module, PhysicalMappingCache, RangeGeometry};
 use kernel_types::pci::PciConfigAddress;
-use kernel_types::runtime::BlockOnThreadState;
 use kernel_types::status::PageMapError;
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::platform::Aarch64Platform;
@@ -99,7 +97,7 @@ pub trait InterruptPlatform: CpuPlatform {
     fn enable_interrupts_and_halt();
     fn send_ipi(target_platform_cpu_id: PlatformCpuId, vector: u8) -> bool;
     fn broadcast_panic_stop();
-    fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage>;
+    fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Result<MsiMessage, MsiBindError>;
     fn unbind_msi(vector: u8);
     fn is_reserved_vector(vector: u8) -> bool;
 
@@ -175,7 +173,7 @@ pub trait PagingPlatform: AddressSpacePlatform {
         allocator: &mut A,
         virt: VirtAddr,
         size: MappingSize,
-        table_reclaims: &mut Vec<PhysAddr>,
+        table_reclaims: &mut TableReclaims,
     ) -> Result<Option<PhysAddr>, PageMapError>;
 
     fn resolve_mapping(root: AddressSpaceRoot, virt: VirtAddr) -> Option<ResolvedMapping>;
@@ -220,7 +218,7 @@ pub trait TaskPlatform: CpuPlatform {
 
     fn idle_task_entry() -> Self::TaskEntry;
     fn new_user_task_context(
-        entry_point: Self::TaskEntry,
+        entry_point: usize,
         context: usize,
         stack_top: VirtAddr,
     ) -> Self::TaskContext;
@@ -238,8 +236,6 @@ pub trait TaskPlatform: CpuPlatform {
     fn new_kernel_tls() -> Option<Self::KernelTls>;
     fn kernel_tls_thread_pointer(tls: &Self::KernelTls) -> u64;
     unsafe fn activate_kernel_tls(thread_pointer: u64);
-    fn ensure_current_thread_runtime_initialized();
-    fn current_block_on_thread_state() -> Arc<BlockOnThreadState>;
     fn request_task_yield();
 }
 
@@ -264,218 +260,34 @@ pub trait DebugPlatform: Platform {
     fn fatal_reset() -> !;
 }
 
-pub const MAX_CPUS: usize = <ActivePlatform as CpuPlatform>::MAX_CPUS;
-
-pub fn user_vm_layout() -> UserVmLayout {
-    <ActivePlatform as PagingPlatform>::user_virtual_layout()
-}
+pub const MAX_CPUS: usize = ActivePlatform::MAX_CPUS;
 
 pub fn resolve_mapping_in_root(root: AddressSpaceRoot, virt: VirtAddr) -> Option<ResolvedMapping> {
-    <ActivePlatform as InterruptPlatform>::with_interrupts_disabled(|| {
-        <ActivePlatform as PagingPlatform>::resolve_mapping(root, virt)
-    })
-}
-pub fn current_cpu_id() -> usize {
-    <ActivePlatform as CpuPlatform>::current_cpu_id()
-}
-
-pub fn current_platform_cpu_id() -> PlatformCpuId {
-    <ActivePlatform as CpuPlatform>::current_platform_cpu_id()
-}
-
-pub fn platform_cpu_ids() -> Vec<PlatformCpuId> {
-    <ActivePlatform as CpuPlatform>::platform_cpu_ids()
-}
-
-pub fn processor_count() -> usize {
-    <ActivePlatform as CpuPlatform>::processor_count()
-}
-
-pub fn init_boot_processor() {
-    <ActivePlatform as Platform>::init_boot_processor();
-}
-
-pub fn init_current_cpu_local_state(cpu_id: usize) {
-    <ActivePlatform as CpuPlatform>::init_current_cpu_local_state(cpu_id);
-}
-
-pub fn current_percpu() -> &'static <ActivePlatform as CpuPlatform>::PerCpuState {
-    <ActivePlatform as CpuPlatform>::current_percpu()
+    ActivePlatform::with_interrupts_disabled(|| ActivePlatform::resolve_mapping(root, virt))
 }
 
 pub fn serial_write_bytes(bytes: &[u8]) {
     crate::console::write_output(bytes, crate::console::OutputKind::Serial);
 }
 
-pub fn init_early_serial_mapping() -> Result<(), PageMapError> {
-    <ActivePlatform as ConsolePlatform>::init_early_serial_mapping()
-}
-
-pub fn init_debug_metadata_transport() {
-    <ActivePlatform as DebugTransportPlatform>::init_debug_metadata_transport();
-}
-pub fn sync_debug_module_load(module_id: u32) {
-    <ActivePlatform as DebugTransportPlatform>::sync_debug_module_load(module_id);
-}
-pub fn start_secondary_cpus() -> Result<(), CpuStartupError> {
-    <ActivePlatform as CpuPlatform>::start_secondary_cpus()
-}
-
 pub fn halt() -> ! {
     #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
     unsafe {
-        <ActivePlatform as CpuPlatform>::halt()
+        ActivePlatform::halt()
     }
-}
-
-pub fn broadcast_panic_stop() {
-    <ActivePlatform as InterruptPlatform>::broadcast_panic_stop();
-}
-
-pub fn disable_interrupts() {
-    <ActivePlatform as InterruptPlatform>::disable_interrupts();
-}
-
-pub fn interrupts_enabled() -> bool {
-    <ActivePlatform as InterruptPlatform>::interrupts_enabled()
 }
 
 #[cfg_attr(irq_check, irq::irq_true(unsafe))]
 pub fn current_is_in_interrupt() -> bool {
-    <ActivePlatform as InterruptPlatform>::current_is_in_interrupt()
-}
-
-pub fn enable_interrupts() {
-    <ActivePlatform as InterruptPlatform>::enable_interrupts();
-}
-
-pub fn with_interrupts_disabled<T>(f: impl FnOnce() -> T) -> T {
-    <ActivePlatform as InterruptPlatform>::with_interrupts_disabled(f)
-}
-
-pub fn enable_interrupts_and_halt() {
-    <ActivePlatform as InterruptPlatform>::enable_interrupts_and_halt();
-}
-
-pub fn scheduler_ipi_vector() -> u8 {
-    <ActivePlatform as InterruptPlatform>::scheduler_ipi_vector()
-}
-
-pub fn timer_interrupt_vector() -> u8 {
-    <ActivePlatform as InterruptPlatform>::timer_interrupt_vector()
-}
-
-pub fn tlb_shootdown_vector() -> u8 {
-    <ActivePlatform as InterruptPlatform>::tlb_shootdown_vector()
-}
-
-pub fn send_ipi(target_platform_cpu_id: PlatformCpuId, vector: u8) -> bool {
-    <ActivePlatform as InterruptPlatform>::send_ipi(target_platform_cpu_id, vector)
-}
-
-pub fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage> {
-    <ActivePlatform as InterruptPlatform>::bind_msi(request, vector)
-}
-
-pub fn unbind_msi(vector: u8) {
-    <ActivePlatform as InterruptPlatform>::unbind_msi(vector);
-}
-
-pub fn is_reserved_vector(vector: u8) -> bool {
-    <ActivePlatform as InterruptPlatform>::is_reserved_vector(vector)
-}
-
-pub fn is_dynamic_vector(vector: u8) -> bool {
-    <ActivePlatform as InterruptPlatform>::is_dynamic_vector(vector)
+    ActivePlatform::current_is_in_interrupt()
 }
 
 pub fn dynamic_vector_range() -> RangeInclusive<u8> {
-    <ActivePlatform as InterruptPlatform>::DYNAMIC_VECTOR_START
-        ..=<ActivePlatform as InterruptPlatform>::DYNAMIC_VECTOR_END
-}
-
-pub fn bind_wired_interrupt(
-    source: HardwareInterruptId,
-    interrupt_id: u32,
-    target: PlatformCpuId,
-) -> bool {
-    <ActivePlatform as InterruptPlatform>::bind_wired_interrupt(source, interrupt_id, target)
-}
-
-pub fn unbind_wired_interrupt(source: HardwareInterruptId) {
-    <ActivePlatform as InterruptPlatform>::unbind_wired_interrupt(source);
-}
-
-pub fn wired_interrupt_id(source: HardwareInterruptId) -> Option<u32> {
-    <ActivePlatform as InterruptPlatform>::wired_interrupt_id(source)
-}
-
-pub fn enter_interrupt() -> bool {
-    <ActivePlatform as InterruptPlatform>::enter_interrupt()
-}
-
-pub fn leave_interrupt(was_in_interrupt: bool) {
-    <ActivePlatform as InterruptPlatform>::leave_interrupt(was_in_interrupt);
-}
-
-pub fn wait_duration(time: Duration) {
-    <ActivePlatform as TimerPlatform>::wait_duration(time);
-}
-
-pub fn calibrate_boot_timer() {
-    <ActivePlatform as TimerPlatform>::calibrate_boot_timer();
-}
-
-pub fn init_periodic_timer() {
-    <ActivePlatform as TimerPlatform>::init_periodic_timer();
-}
-
-pub fn cycle_counter() -> u64 {
-    <ActivePlatform as TimerPlatform>::cycle_counter()
-}
-
-pub fn ordered_cycle_counter() -> u64 {
-    <ActivePlatform as TimerPlatform>::ordered_cycle_counter()
-}
-
-pub fn cycle_counter_frequency_hz() -> u64 {
-    <ActivePlatform as TimerPlatform>::cycle_counter_frequency_hz()
-}
-
-pub fn timer_tick_count() -> usize {
-    <ActivePlatform as TimerPlatform>::timer_tick_count()
-}
-
-pub fn scheduler_time_ns(cpu_id: usize) -> u64 {
-    <ActivePlatform as TimerPlatform>::scheduler_time_ns(cpu_id)
-}
-
-pub fn context_switch_count(cpu_id: usize) -> u64 {
-    <ActivePlatform as TimerPlatform>::context_switch_count(cpu_id)
-}
-
-pub fn read_pci_config_u32(address: PciConfigAddress) -> Option<u32> {
-    <ActivePlatform as PciConfigPlatform>::read_pci_config_u32(address)
-}
-
-pub fn write_pci_config_u32(address: PciConfigAddress, value: u32) -> bool {
-    <ActivePlatform as PciConfigPlatform>::write_pci_config_u32(address, value)
-}
-
-pub fn discover_device_mmu(
-    machine: &MachineInfo,
-) -> DeviceMmuDiscoveryResult<Option<DeviceMmuSystem>> {
-    <ActivePlatform as DeviceMmuPlatform>::discover_device_mmu(machine)
-}
-
-pub fn discover_machine(
-    firmware: &FirmwareResources,
-) -> Result<(MachineCpuTopology, Option<MachineInterruptInfo>), CpuTopologyError> {
-    <ActivePlatform as MachinePlatform>::discover_machine(firmware)
+    ActivePlatform::DYNAMIC_VECTOR_START..=ActivePlatform::DYNAMIC_VECTOR_END
 }
 
 pub fn discover_required_device_mmu(machine: &MachineInfo) -> DeviceMmuSystem {
-    match discover_device_mmu(machine) {
+    match ActivePlatform::discover_device_mmu(machine) {
         Ok(Some(device_mmu)) => device_mmu,
         Ok(None) => {
             panic!("mandatory device-MMU policy: no device-MMU was discovered for this platform")
@@ -499,75 +311,4 @@ pub fn discover_required_device_mmu(machine: &MachineInfo) -> DeviceMmuSystem {
             )
         }
     }
-}
-
-pub fn idle_task_entry() -> <ActivePlatform as TaskPlatform>::TaskEntry {
-    <ActivePlatform as TaskPlatform>::idle_task_entry()
-}
-
-pub fn new_user_task_context(
-    entry_point: <ActivePlatform as TaskPlatform>::TaskEntry,
-    context: usize,
-    stack_top: VirtAddr,
-) -> <ActivePlatform as TaskPlatform>::TaskContext {
-    <ActivePlatform as TaskPlatform>::new_user_task_context(entry_point, context, stack_top)
-}
-
-pub fn new_kernel_task_context(
-    entry_point: <ActivePlatform as TaskPlatform>::TaskEntry,
-    context: usize,
-    stack_top: VirtAddr,
-) -> <ActivePlatform as TaskPlatform>::TaskContext {
-    <ActivePlatform as TaskPlatform>::new_kernel_task_context(entry_point, context, stack_top)
-}
-
-pub fn mark_idle_task_context(context: &mut <ActivePlatform as TaskPlatform>::TaskContext) {
-    <ActivePlatform as TaskPlatform>::mark_idle_task_context(context);
-}
-
-pub unsafe fn restore_task_context(
-    context: &<ActivePlatform as TaskPlatform>::TaskContext,
-    target: *mut <ActivePlatform as TaskPlatform>::TaskContext,
-) {
-    unsafe { <ActivePlatform as TaskPlatform>::restore_task_context(context, target) };
-}
-
-pub fn save_fpu_state(state: &mut <ActivePlatform as TaskPlatform>::FpuState) {
-    <ActivePlatform as TaskPlatform>::save_fpu_state(state);
-}
-
-pub fn restore_fpu_state(state: &<ActivePlatform as TaskPlatform>::FpuState) {
-    <ActivePlatform as TaskPlatform>::restore_fpu_state(state);
-}
-
-pub fn new_kernel_tls() -> Option<<ActivePlatform as TaskPlatform>::KernelTls> {
-    <ActivePlatform as TaskPlatform>::new_kernel_tls()
-}
-
-pub fn kernel_tls_thread_pointer(tls: &<ActivePlatform as TaskPlatform>::KernelTls) -> u64 {
-    <ActivePlatform as TaskPlatform>::kernel_tls_thread_pointer(tls)
-}
-
-pub unsafe fn activate_kernel_tls(thread_pointer: u64) {
-    unsafe { <ActivePlatform as TaskPlatform>::activate_kernel_tls(thread_pointer) };
-}
-
-pub fn ensure_current_thread_runtime_initialized() {
-    <ActivePlatform as TaskPlatform>::ensure_current_thread_runtime_initialized();
-}
-
-pub fn current_block_on_thread_state() -> Arc<BlockOnThreadState> {
-    <ActivePlatform as TaskPlatform>::current_block_on_thread_state()
-}
-
-pub fn request_task_yield() {
-    <ActivePlatform as TaskPlatform>::request_task_yield();
-}
-
-pub fn breakpoint() {
-    <ActivePlatform as DebugPlatform>::breakpoint();
-}
-
-pub fn fatal_reset() -> ! {
-    <ActivePlatform as DebugPlatform>::fatal_reset()
 }

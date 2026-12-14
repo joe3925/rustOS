@@ -1,15 +1,11 @@
-use alloc::sync::Arc;
 use core::arch::global_asm;
 use core::mem::size_of;
+use crate::arch::{restore_fpu_with_exception_frame, save_fpu_with_exception_frame};
 use crate::memory::paging::layout::base_page_size;
-use crate::platform::{
-    CpuPlatform, PagingPlatform, TaskPlatform, current_platform_cpu_id, enable_interrupts_and_halt,
-    send_ipi,
-};
+use crate::platform::{CpuPlatform, InterruptPlatform, PagingPlatform, TaskPlatform};
 use crate::scheduling::scheduler::kernel_task_end;
 use crate::scheduling::task::{IDLE_MAGIC_LOWER, IDLE_UUID_UPPER};
 use kernel_types::arch::VirtAddr;
-use kernel_types::runtime::BlockOnThreadState;
 use super::state::{FpuState, TaskContext, TaskEntry};
 use super::super::interrupts::controller::TASK_YIELD_SGI;
 use super::super::platform::Aarch64Platform;
@@ -82,7 +78,7 @@ unsafe extern "C" {
 
 extern "C" fn idle_task(_context: usize) {
     loop {
-        enable_interrupts_and_halt();
+        Aarch64Platform::enable_interrupts_and_halt();
     }
 }
 
@@ -90,7 +86,7 @@ extern "C" fn task_return_trampoline() -> ! {
     kernel_task_end()
 }
 
-fn new_task_context(entry_point: TaskEntry, context: usize, stack_top: VirtAddr, mode: u64) -> TaskContext {
+fn new_task_context(entry_point: usize, context: usize, stack_top: VirtAddr, mode: u64) -> TaskContext {
     let mut state = TaskContext::new();
 
     state.x[0] = context as u64;
@@ -117,7 +113,7 @@ impl TaskPlatform for Aarch64Platform {
     }
 
     fn new_user_task_context(
-        entry_point: Self::TaskEntry,
+        entry_point: usize,
         context: usize,
         stack_top: VirtAddr,
     ) -> Self::TaskContext {
@@ -129,7 +125,7 @@ impl TaskPlatform for Aarch64Platform {
         context: usize,
         stack_top: VirtAddr,
     ) -> Self::TaskContext {
-        new_task_context(entry_point, context, stack_top, SPSR_M_EL1T)
+        new_task_context(entry_point as usize, context, stack_top, SPSR_M_EL1T)
     }
 
     fn mark_idle_task_context(context: &mut Self::TaskContext) {
@@ -155,13 +151,19 @@ impl TaskPlatform for Aarch64Platform {
     }
 
     fn save_fpu_state(state: &mut Self::FpuState) {
-        #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe { crate::arch::save_fpu_with_exception_frame(state, |state| aarch64_save_fpu_state(state)) };
+        let save = |state: &mut FpuState| {
+            #[cfg_attr(irq_check, irq::trusted(unsafe))]
+            unsafe { aarch64_save_fpu_state(state) }
+        };
+        unsafe { save_fpu_with_exception_frame(state, save) };
     }
 
     fn restore_fpu_state(state: &Self::FpuState) {
-        #[cfg_attr(irq_check, irq::trusted(unsafe))]
-        unsafe { crate::arch::restore_fpu_with_exception_frame(state, |state| aarch64_restore_fpu_state(state)) };
+        let restore = |state: &FpuState| {
+            #[cfg_attr(irq_check, irq::trusted(unsafe))]
+            unsafe { aarch64_restore_fpu_state(state) }
+        };
+        unsafe { restore_fpu_with_exception_frame(state, restore) };
     }
 
     fn new_kernel_tls() -> Option<Self::KernelTls> {
@@ -178,17 +180,9 @@ impl TaskPlatform for Aarch64Platform {
         }
     }
 
-    fn ensure_current_thread_runtime_initialized() {
-        crate::scheduling::tls::ensure_current_thread_runtime_initialized();
-    }
-
-    fn current_block_on_thread_state() -> Arc<BlockOnThreadState> {
-        crate::scheduling::tls::current_block_on_thread_state()
-    }
-
     fn request_task_yield() {
-        let target = current_platform_cpu_id();
+        let target = Self::current_platform_cpu_id();
 
-        let _ = send_ipi(target, TASK_YIELD_SGI);
+        let _ = Self::send_ipi(target, TASK_YIELD_SGI);
     }
 }

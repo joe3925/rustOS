@@ -1,4 +1,6 @@
+use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
 use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
+use crate::println;
 use crate::executable::pe_loadable::PELoader;
 use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
 use crate::memory::paging::layout::align_up_to_base_page;
@@ -6,20 +8,23 @@ use crate::memory::user_pins::UserMemoryPins;
 use crate::object_manager::manager::{
     InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload,
 };
-use crate::platform::{enable_interrupts_and_halt, user_vm_layout};
-use crate::println;
+use crate::platform::{ActivePlatform, PagingPlatform};
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::TaskHandle;
 use crate::util::generate_guid;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::fmt;
 use core::fmt::{Debug, Formatter};
+use core::future::{Future, poll_fn};
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::Poll;
+use kernel_executor::runtime::{TaskOutcome, spawn};
 use kernel_sync::queues::AsyncMpmcQueue;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
@@ -27,6 +32,7 @@ use kernel_types::fs::Path;
 use kernel_types::guid_to_string;
 use kernel_types::memory::Export;
 use kernel_types::memory::{PeInfo, RangeManager};
+use kernel_types::object_manager::OmError;
 use kernel_types::status::LoadError::NoSuchSymbol;
 use kernel_types::status::{LoadError, PageMapError};
 use lazy_static::lazy_static;
@@ -47,8 +53,21 @@ fn obj_as_program(obj: &ObjectRef) -> Option<ProgramHandle> {
         _ => None,
     }
 }
+#[repr(u32)]
+pub enum DeliveryError {
+    Closed = 1,
+    Blocked = 2,
+}
+
+pub(crate) struct QueuedMessage {
+    pub message: Message,
+    pub recipient: Option<u64>,
+    pub sender: Option<Weak<Object>>,
+    pub receipt: Option<Arc<Object>>,
+}
+
 pub struct MessageQueue {
-    pub(crate) queue: AsyncMpmcQueue<Message>,
+    pub(crate) queue: AsyncMpmcQueue<QueuedMessage>,
 }
 
 impl Debug for MessageQueue {
@@ -67,12 +86,8 @@ impl MessageQueue {
         }
     }
 
-    pub fn push_message(&self, msg: Message) {
-        let _ = self.queue.push(msg);
-    }
-
-    pub fn try_pop_message(&self) -> Option<Message> {
-        self.queue.try_pop().ok()
+    pub(crate) fn push_message(&self, msg: QueuedMessage) -> Result<(), DeliveryError> {
+        self.queue.push(msg).map_err(|_| DeliveryError::Closed)
     }
 
     pub fn shutdown(&self) {
@@ -100,7 +115,7 @@ impl HandleSlot {
         if let Some(object) = &object {
             object.user_handle_closed();
         }
-        if self.generation == u32::MAX {
+        if self.generation == i32::MAX as u32 {
             self.retired = true;
         } else if !self.retired {
             self.generation += 1;
@@ -347,12 +362,10 @@ impl UserMessage {
             u32::from_le_bytes(self.0[0..4].try_into().ok()?),
             u32::from_le_bytes(self.0[4..8].try_into().ok()?),
         )?;
-        let sender = u64::from_le_bytes(self.0[8..16].try_into().ok()?);
-        let delivery = u64::from_le_bytes(self.0[16..24].try_into().ok()?);
         Some(Message {
             id,
-            sender: (sender != 0).then_some(sender),
-            delivery: (delivery != 0).then_some(delivery),
+            sender: None,
+            delivery: None,
             wparam: usize::try_from(u64::from_le_bytes(self.0[24..32].try_into().ok()?)).ok()?,
             lparam: usize::try_from(u64::from_le_bytes(self.0[32..40].try_into().ok()?)).ok()?,
             timestamp: u64::from_le_bytes(self.0[40..48].try_into().ok()?),
@@ -378,7 +391,6 @@ pub enum RoutingAction {
     Block,
     Allow,
     Reroute(QueueHandle),
-    Callback(TaskHandle, Option<QueueHandle>),
 }
 
 #[derive(Clone, Debug)]
@@ -403,6 +415,7 @@ pub struct Program {
     pub pe_info: Option<PeInfo>,
     pub main_thread: Option<TaskHandle>,
     pub managed_threads: Mutex<Vec<TaskHandle>>,
+    pub terminating: bool,
     pub modules: RwLock<Vec<ModuleHandle>>,
     pub address_space_root: AddressSpaceRoot,
     pub tracker: Arc<RangeManager>,
@@ -463,6 +476,7 @@ impl Program {
             pe_info: None,
             main_thread: None,
             managed_threads: Mutex::new(Vec::new()),
+            terminating: false,
             modules: RwLock::new(Vec::new()),
             exports: Vec::new(),
             // TODO: consider getting rid of this and having usermemory provide it
@@ -502,7 +516,6 @@ impl Program {
         let res = unsafe { _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags) };
         if res.is_err() {
             unsafe {
-                _guard.unmap_range(start.into(), size as u64)?;
                 self.tracker.dealloc(start.as_u64(), size as u64);
             }
         }
@@ -532,7 +545,6 @@ impl Program {
         unsafe {
             if let Err(error) = _guard.map_range(start.into(), end.as_u64() - start.as_u64(), flags)
             {
-                _guard.unmap_range(start.into(), size as u64)?;
                 self.tracker.dealloc(start.as_u64(), size as u64);
                 return Err(error);
             }
@@ -559,7 +571,7 @@ impl Program {
 
         let start = virt_addr.as_u64();
         let end = start.checked_add(size).ok_or(PageMapError::NoMemory)?;
-        let layout = user_vm_layout();
+        let layout = ActivePlatform::user_virtual_layout();
 
         if start < layout.start || end > layout.end {
             return Err(PageMapError::NoMemory);
@@ -631,7 +643,7 @@ impl Program {
         if seen.contains(&root_name) {
             return Ok(Vec::new());
         }
-        let mut pending = vec![PELoader::new(&root_path).await.ok_or(LoadError::NoFile)?];
+        let mut pending = vec![PELoader::new(&root_path).await?];
         seen.insert(root_name);
         let mut loaders = Vec::new();
         while let Some(loader) = pending.pop() {
@@ -645,9 +657,13 @@ impl Program {
                         .clone()
                         .join(&dll)
                         .map_err(|_| LoadError::NoFile)?;
-                    if let Some(loader) = PELoader::new(&candidate).await {
-                        dependency = Some(loader);
-                        break;
+                    match PELoader::new(&candidate).await {
+                        Ok(loader) => {
+                            dependency = Some(loader);
+                            break;
+                        }
+                        Err(LoadError::NoFile) => continue,
+                        Err(error) => return Err(error),
                     }
                 }
                 pending.push(dependency.ok_or(LoadError::NoFile)?);
@@ -662,41 +678,62 @@ impl Program {
         root_name: &str,
         loaders: Vec<PELoader>,
     ) -> Result<ModuleHandle, LoadError> {
-        let mut mapped = Vec::new();
-        let mut mapped_handles = Vec::new();
-        for mut loader in loaders {
-            if self.has_module(loader.file_name()) {
-                continue;
-            }
-            match loader.map_dll_unpatched(self) {
-                Ok(handle) => mapped_handles.push(handle),
-                Err(error) => {
-                    self.rollback_module_load(&mapped_handles);
-                    return Err(error);
+        if self.terminating {
+            return Err(LoadError::TerminationPending);
+        }
+        let original_len = self.modules.read().len();
+        let mut mapped = Vec::with_capacity(loaders.len());
+        let result = (|| {
+            for mut loader in loaders {
+                if !self.has_module(loader.file_name()) {
+                    let (image, handle) = loader.map_dll_unpatched(self)?;
+                    mapped.push((loader, image, handle));
                 }
             }
-            mapped.push(loader);
-        }
-        for loader in &mut mapped {
-            if let Err(error) = loader.patch_imports(self) {
-                self.rollback_module_load(&mapped_handles);
-                return Err(error);
+            for (loader, _, _) in &mut mapped {
+                loader.patch_imports(self)?;
             }
+            self.modules
+                .read()
+                .iter()
+                .find(|module| {
+                    strip_ext(&module.read().title).eq_ignore_ascii_case(strip_ext(root_name))
+                })
+                .cloned()
+                .ok_or(LoadError::NotDLL)
+        })();
+        if result.is_ok() {
+            for (loader, mut image, handle) in mapped {
+                image.range.take().unwrap().into_allocated_range();
+                let info = loader.pe;
+                let base = info.loaded_image_base.as_u64();
+                let (title, path, size) = {
+                    let module = handle.read();
+                    (module.title.clone(), module.image_path.to_string(), module.image_size)
+                };
+                let pdb = info.pdb.as_ref().map_or("<none>", |pdb| pdb.path.as_str());
+                println!(
+                    "DBG: Loaded DLL '{}' at VMM Range: {:#x} - {:#x} (Size: {:#x}) PDB at: {}",
+                    title, base, base + size, size, pdb
+                );
+                let sections: Vec<_> = info.sections.iter().map(|section| DebugLoadedSection {
+                    name: section.name.as_str(),
+                    runtime_addr: base + section.virtual_address as u64,
+                    size: section.virtual_size as u64,
+                }).collect();
+                module_loaded(&DebugLoadedModule {
+                    name: &title,
+                    path: Some(&path),
+                    preferred_image_base: info.preferred_image_base,
+                    loaded_image_base: base,
+                    sections: &sections,
+                });
+                handle.write().pe_info = Some(info);
+            }
+        } else {
+            self.modules.write().truncate(original_len);
         }
-        self.modules
-            .read()
-            .iter()
-            .find(|module| {
-                strip_ext(&module.read().title).eq_ignore_ascii_case(strip_ext(root_name))
-            })
-            .cloned()
-            .ok_or(LoadError::NotDLL)
-    }
-
-    fn rollback_module_load(&mut self, modules: &[ModuleHandle]) {
-        for module in modules.iter().rev() {
-            let _ = self.release_module(module);
-        }
+        result
     }
 
     pub fn unload_module(&mut self, target: &ModuleHandle) -> Result<(), LoadError> {
@@ -725,34 +762,17 @@ impl Program {
             let module = target.read();
             (module.image_base, module.image_size)
         };
-        let _guard = self.user_memory.lock();
+        let guard = self.user_memory.lock();
+        if guard.is_pinned(base.as_u64(), base.as_u64() + size) {
+            return Err(LoadError::PageError(PageMapError::RangePinned));
+        }
         unsafe {
-            _guard
+            guard
                 .unmap_range(base.into(), size)
                 .map_err(LoadError::from)?;
         }
         unsafe { self.tracker.dealloc(base.as_u64(), size) };
         self.modules.write().remove(index);
-        Ok(())
-    }
-
-    pub fn kill(&mut self) -> Result<(), LoadError> {
-        let main_thread = self.main_thread.as_ref().ok_or(LoadError::NoMainThread)?;
-        let mut tasks = self.managed_threads.lock().clone();
-        tasks.push(main_thread.clone());
-        for task in &tasks {
-            let _ = scheduler().delete_task(task.task_id());
-        }
-        while tasks
-            .iter()
-            .any(|task| scheduler().get_task_by_id(task.task_id()).is_some())
-        {
-            enable_interrupts_and_halt();
-        }
-
-        self.user_memory
-            .teardown_or_defer(self.address_space_root, self.tracker.clone());
-
         Ok(())
     }
 
@@ -815,6 +835,7 @@ impl Program {
             }
     
             if !retained.iter().any(|other| Arc::ptr_eq(other, module)) {
+                retained.try_reserve(1).map_err(|_| LoadError::NoMemory)?;
                 retained.push(module.clone());
             }
         }
@@ -883,24 +904,32 @@ impl Program {
             .unwrap_or(0)
     }
 
-    pub fn new_mq(&self) -> ObjectRef {
-        let qh = Arc::new(MessageQueue::new());
-        let base = format!("\\Process\\{}\\Resources\\Queues", self.pid);
-        let _ = OBJECT_MANAGER.mkdir_p("\\Process");
-        let _ = OBJECT_MANAGER.mkdir_p(format!("\\Process\\{}", self.pid));
-        let _ = OBJECT_MANAGER.mkdir_p(base.clone());
-
-        let name = guid_to_string(&generate_guid());
-        let q_obj = Object::with_name(name.clone(), ObjectPayload::Queue(qh));
-        let _ = OBJECT_MANAGER.link(format!("{}\\{}", base, name), &q_obj);
-        q_obj
+    pub fn publish_resource(
+        &self,
+        directory: &str,
+        name: String,
+        payload: ObjectPayload,
+    ) -> Result<UserHandle, OmError> {
+        if self.terminating {
+            return Err(OmError::NotFound);
+        }
+        let path = format!("\\Process\\{}\\Resources\\{}\\{}", self.pid, directory, name);
+        let object = Object::with_name(name, payload);
+        let interface = object.behavior().supported_interfaces();
+        let mut handles = self.handle_table.write();
+        let handle = handles.insert(object.clone(), interface).map_err(|_| OmError::OutOfMemory)?;
+        if let Err(error) = OBJECT_MANAGER.link(path, &object) {
+            handles.close(handle);
+            return Err(error);
+        }
+        Ok(handle)
     }
 
     pub fn has_handle(&self, pid: u64) -> Option<UserHandle> {
         self.handle_table.read().handle_to_program(pid)
     }
 
-    pub fn add_routing_rule(&self, rule: RoutingRule) {
+    pub fn add_routing_rule(&self, rule: RoutingRule) -> bool {
         let mut rules = self.routing_rules.lock();
 
         if let RoutingAction::Reroute(_) = rule.action {
@@ -908,11 +937,12 @@ impl Program {
                 .iter()
                 .any(|r| r.msg_id == rule.msg_id && matches!(r.action, RoutingAction::Reroute(_)))
             {
-                return;
+                return false;
             }
         }
 
         rules.push(rule);
+        true
     }
 
     pub fn clear_routing_rule(&self, msg_id: MessageId, from_pid: Option<u64>) {
@@ -920,44 +950,33 @@ impl Program {
         rules.retain(|r| !(r.msg_id == msg_id && r.from_pid == from_pid));
     }
 
-    pub fn receive_message(&self, msg: Message) {
-        let sender_pid = msg
-            .sender
-            .and_then(|sender| self.handle_table.read().resolve(sender))
-            .and_then(|object| obj_as_program(&object))
-            .map(|program| program.read().pid);
-        let rule_opt = {
-            let rules = self.routing_rules.lock();
-            rules
-                .iter()
-                .find(|r| {
-                    r.msg_id == msg.id && r.from_pid.is_none_or(|pid| sender_pid == Some(pid))
-                })
-                .cloned()
-        };
-
-        match rule_opt.map(|r| r.action) {
-            Some(RoutingAction::Block) => {}
-
-            Some(RoutingAction::Allow) | None => {
-                self.default_queue.push_message(msg);
-            }
-
-            Some(RoutingAction::Reroute(qh)) => {
-                qh.push_message(msg);
-            }
-
-            Some(RoutingAction::Callback(th, qh_opt)) => {
-                if let Some(qh) = qh_opt {
-                    qh.push_message(msg);
-                } else {
-                    self.default_queue.push_message(msg);
-                }
-
-                let task = th;
-                if task.is_terminated() {}
-            }
+    pub fn receive_message(
+        &self,
+        msg: Message,
+        sender_pid: u64,
+        sender: Arc<Object>,
+        receipt: Option<Arc<Object>>,
+    ) -> Result<(), DeliveryError> {
+        if self.terminating || !sender.is_alive() {
+            return Err(DeliveryError::Closed);
         }
+        let queue = {
+            let rules = self.routing_rules.lock();
+            let rule = rules.iter().find(|rule| {
+                rule.msg_id == msg.id && rule.from_pid.is_none_or(|pid| pid == sender_pid)
+            });
+            match rule.map(|rule| &rule.action) {
+                Some(RoutingAction::Block) => return Err(DeliveryError::Blocked),
+                Some(RoutingAction::Reroute(queue)) => queue.clone(),
+                Some(RoutingAction::Allow) | None => self.default_queue.clone(),
+            }
+        };
+        queue.push_message(QueuedMessage {
+            message: msg,
+            recipient: Some(self.pid),
+            sender: Some(Arc::downgrade(&sender)),
+            receipt,
+        })
     }
 }
 
@@ -974,64 +993,55 @@ impl ProgramManager {
         }
     }
 
-    pub fn add_program(&self, mut prog: Program) -> u64 {
-        let _ = OBJECT_MANAGER.ensure_standard_roots();
+    pub fn add_program(&self, mut prog: Program) -> Result<u64, OmError> {
+        OBJECT_MANAGER.ensure_standard_roots()?;
         let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
         prog.pid = pid;
-        if let Some(ref mut task) = prog.main_thread {
+        let main = prog.main_thread.clone();
+        if let Some(task) = &main {
             task.inner.write().parent_pid = pid;
         }
-
         let handle = Arc::new(RwLock::new(prog));
-        self.programs.write().insert(pid, handle.clone());
-
-        let proc_dir = format!("\\Process\\{}", pid);
-        let resource_dir = format!("{}\\Resources", proc_dir);
-        let queue_dir = format!("{}\\Queues", resource_dir);
-        let thread_dir = format!("{}\\Threads", resource_dir);
-        let completion_dir = format!("{}\\CompletionQueues", resource_dir);
-        let endpoint_dir = format!("{}\\IoEndpoints", resource_dir);
-        let module_dir = format!("{}\\Modules", resource_dir);
-        let _ = OBJECT_MANAGER.mkdir_p("\\Process");
-        let _ = OBJECT_MANAGER.mkdir_p(proc_dir.clone());
-        let _ = OBJECT_MANAGER.mkdir_p(resource_dir);
-        let _ = OBJECT_MANAGER.mkdir_p(queue_dir.clone());
-        let _ = OBJECT_MANAGER.mkdir_p(thread_dir.clone());
-        let _ = OBJECT_MANAGER.mkdir_p(completion_dir);
-        let _ = OBJECT_MANAGER.mkdir_p(endpoint_dir);
-        let _ = OBJECT_MANAGER.mkdir_p(module_dir.clone());
-
-        let prog_obj = Object::with_name(
-            "Program".to_string(),
-            ObjectPayload::Program(handle.clone()),
-        );
-        let _ = OBJECT_MANAGER.link(format!("{}\\Program", proc_dir), &prog_obj);
-
-        let dq_obj = Object::with_name(
-            "DefaultQueue".to_string(),
-            ObjectPayload::Queue(handle.read().default_queue.clone()),
-        );
-        let _ = OBJECT_MANAGER.link(format!("{}\\Default", queue_dir), &dq_obj);
-
-        if let Some(main_thread) = handle.read().main_thread.clone() {
-            let thread_obj = Object::with_name(
-                main_thread.task_id().to_string(),
-                ObjectPayload::Thread(main_thread.clone()),
-            );
-            let _ = OBJECT_MANAGER.link(
-                format!("{}\\{}", thread_dir, main_thread.task_id()),
-                &thread_obj,
-            );
-        }
-
-        let modules = handle.read().modules.read().clone();
-        for module in modules {
+        let mut entries = vec![
+            (format!("\\Process\\{}\\Program", pid), Object::new(ObjectPayload::Program(handle.clone()))),
+            (
+                format!("\\Process\\{}\\Resources\\Queues\\Default", pid),
+                Object::new(ObjectPayload::Queue(handle.read().default_queue.clone())),
+            ),
+        ];
+        for module in handle.read().modules.read().iter() {
             let name = guid_to_string(&generate_guid());
-            let module_obj = Object::with_name(name.clone(), ObjectPayload::Module(module));
-            let _ = OBJECT_MANAGER.link(format!("{}\\{}", module_dir, name), &module_obj);
+            entries.push((
+                format!("\\Process\\{}\\Resources\\Modules\\{}", pid, name),
+                Object::new(ObjectPayload::Module(module.clone())),
+            ));
         }
-
-        pid
+        let program = handle.read();
+        if program.terminating {
+            return Err(OmError::NotFound);
+        }
+        let publish = |thread: Option<(u64, TaskHandle)>| {
+            if let Some((id, task)) = thread {
+                entries.push((
+                    format!("\\Process\\{}\\Resources\\Threads\\{}", pid, id),
+                    Object::new(ObjectPayload::Thread(task)),
+                ));
+            }
+            let mut programs = self.programs.write();
+            if programs.contains_key(&pid) {
+                return Err(OmError::AlreadyExists);
+            }
+            OBJECT_MANAGER.link_many(entries)?;
+            programs.insert(pid, handle.clone());
+            Ok(pid)
+        };
+        if let Some(task) = main {
+            scheduler().try_add_task_on(task.clone(), None, || OmError::OutOfMemory, |id| {
+                publish(Some((id, task)))
+            })
+        } else {
+            publish(None)
+        }
     }
 
     pub fn get(&self, pid: u64) -> Option<ProgramHandle> {
@@ -1051,24 +1061,58 @@ impl ProgramManager {
         Ok(f(Some(&program)))
     }
 
-    pub fn start_pid(&self, pid: u64) -> Option<TaskHandle> {
-        let handle = self.get(pid)?;
-        let task_arc = {
-            let prog = handle.read();
-            prog.main_thread.as_ref()?.clone()
-        };
-        let tid = task_arc.task_id();
-        scheduler().add_task(task_arc);
-        scheduler().get_task_by_id(tid)
-    }
-
-    pub fn kill_program(&self, pid: u64) -> Result<(), LoadError> {
-        let handle = self.get(pid).ok_or(LoadError::BadPID)?;
-        handle.write().kill()?;
-        handle.read().handle_table.write().drain();
-        let _ = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{}", pid));
-        self.programs.write().remove(&pid);
-        Ok(())
+    pub fn kill_program(&'static self, pid: u64) -> impl Future<Output = Result<(), LoadError>> {
+        let supervisor = spawn::<KernelExecutorPlatform, _, _>(async move {
+            if pid == 0 {
+                return Err(LoadError::BadPID);
+            }
+            let handle = self.get(pid).ok_or(LoadError::BadPID)?;
+            let (tasks, memory, root, tracker) = {
+                let mut program = handle.write();
+                if program.terminating {
+                    return Err(LoadError::TerminationPending);
+                }
+                let main = program.main_thread.as_ref().ok_or(LoadError::NoMainThread)?;
+                let mut tasks = program.managed_threads.lock().clone();
+                tasks.push(main.clone());
+                program.terminating = true;
+                (tasks, program.user_memory.clone(), program.address_space_root, program.tracker.clone())
+            };
+            for task in &tasks {
+                task.terminate();
+            }
+            for task in &tasks {
+                poll_fn(|cx| {
+                    let mut exit = task.exit.lock();
+                    if exit.0 {
+                        return Poll::Ready(());
+                    }
+                    exit.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }).await;
+            }
+            {
+                let program = handle.read();
+                program.default_queue.shutdown();
+                for queue in program.extra_queues.lock().values() {
+                    queue.shutdown();
+                }
+                program.handle_table.write().drain();
+            }
+            memory.teardown_or_defer(root, tracker);
+            let retired = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{pid}"));
+            self.programs.write().remove(&pid);
+            match retired {
+                Ok(()) | Err(OmError::NotFound) => Ok(()),
+                Err(error) => Err(LoadError::Publish(error)),
+            }
+        });
+        async move {
+            match supervisor.await {
+                TaskOutcome::Completed(result) => result,
+                TaskOutcome::Cancelled => Err(LoadError::TerminationUnavailable),
+            }
+        }
     }
 
     pub fn all(&self) -> Vec<ProgramHandle> {

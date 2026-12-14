@@ -177,6 +177,51 @@ impl MsiBindingRequest {
 }
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrqRegistrationError {
+    InvalidCpu,
+    InvalidVector,
+    VectorInUse,
+    NoFreeVector,
+    HandleIdExhausted,
+    UnknownHandler,
+    HandlerUnloading,
+    NoMemory,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsiBindError {
+    InterruptContext,
+    InvalidHandler,
+    InvalidKind,
+    InvalidTargetMode,
+    UnknownCpu,
+    DestinationOutOfRange,
+    SoftIrqStackUnavailable,
+    Registration(IrqRegistrationError),
+    ControllerUnavailable,
+    ControllerAllocationFailed,
+    ControllerUnsupported,
+    ControllerCapacity,
+    ControllerTimeout,
+    ControllerFailed,
+    UnsupportedRequester,
+    EventOutOfRange,
+    CollectionUnavailable,
+    VectorInUse,
+    InvalidSpiRange,
+    InvalidDevice,
+    InvalidDomain,
+    InvalidDoorbellAddress,
+    DoorbellNotMapped,
+    DoorbellMappingUnsupported,
+    DoorbellMappingFailed,
+    NoBackingFrame,
+    IovaSpaceExhausted,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsiBinding {
     pub handle: IrqHandle,
     pub message: MsiMessage,
@@ -612,30 +657,26 @@ impl WaiterSlot {
             (*self.result.get()).write(result);
         }
 
-        let waker = {
-            #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
-            unsafe {
-                (*self.waker.get()).clone()
-            }
-        };
+        let waker = unsafe { (*self.waker.get()).take() };
 
-        match self.word.compare_exchange(
+        let published = self.word.compare_exchange(
             waiter_word(WAITER_CLAIMED, ticket),
             waiter_word(WAITER_SIGNALED, ticket),
             Ordering::Release,
             Ordering::Acquire,
-        ) {
-            Ok(_) => waker.map(Some).ok_or(InterruptFaultReason::MissingWaker),
-            Err(word) if word == waiter_word(WAITER_ABANDONED, ticket) => {
-                unsafe {
-                    let _ = (*self.result.get()).assume_init_read();
-                    let _ = (*self.waker.get()).take();
-                }
-                self.word.store(waiter_word(WAITER_FREE, 0), Ordering::Release);
-                Ok(None)
-            }
-            Err(_) => Err(InterruptFaultReason::InvalidWaiterState),
+        );
+        let Err(word) = published else {
+            return waker.map(Some).ok_or(InterruptFaultReason::MissingWaker);
+        };
+        #[allow(unused_unsafe)]
+        #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
+        unsafe { drop(waker); }
+        if word != waiter_word(WAITER_ABANDONED, ticket) {
+            return Err(InterruptFaultReason::InvalidWaiterState);
         }
+        unsafe { let _ = (*self.result.get()).assume_init_read(); }
+        self.word.store(waiter_word(WAITER_FREE, 0), Ordering::Release);
+        Ok(None)
     }
 
     #[inline]
@@ -826,10 +867,16 @@ enum SignalPolicy {
 }
 
 impl IrqHandleInner {
-    pub fn record_fault(&self, reason: InterruptFaultReason, slot: Option<usize>) {
+    pub fn try_record_fault(&self, reason: InterruptFaultReason, slot: Option<usize>) -> bool {
         let value = (slot.map_or(0, |slot| slot + 1) << 8) | reason as usize;
-        if self.fault.compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            (self.fault_notify)();
+        self.fault.compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub fn record_fault(&self, reason: InterruptFaultReason, slot: Option<usize>) {
+        if self.try_record_fault(reason, slot) {
+            #[allow(unused_unsafe)]
+            #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
+            unsafe { (self.fault_notify)(); }
         }
     }
 
@@ -906,7 +953,11 @@ impl IrqHandleInner {
                 Err(reason) => { self.record_fault(reason, Some(index)); continue; }
             };
             match unsafe { slot.complete_claimed(ticket, IrqWaitResult::ok_n(meta, 1)) } {
-                Ok(Some(waker)) => waker.wake_by_ref(),
+                Ok(Some(waker)) => {
+                    #[allow(unused_unsafe)]
+                    #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
+                    unsafe { waker.wake(); }
+                }
                 Ok(None) => {},
                 Err(reason) => self.record_fault(reason, Some(index)),
             }

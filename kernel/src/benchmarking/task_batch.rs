@@ -4,7 +4,7 @@ use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use crate::platform::{current_cpu_id, processor_count};
+use crate::platform::{ActivePlatform, CpuPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use kernel_executor::runtime::spawn_detached;
 use spin::Mutex;
@@ -47,7 +47,7 @@ pub(super) async fn run_task_batch(
     task_count: usize,
     operation: fn(u64) -> u64,
 ) -> TaskBatchResult {
-    let cpu_count = processor_count().max(1);
+    let cpu_count = ActivePlatform::processor_count().max(1);
     let batch = Arc::new(TaskBatch {
         results: (0..task_count).map(|_| AtomicU64::new(0)).collect(),
         completed_per_cpu: (0..cpu_count)
@@ -60,7 +60,7 @@ pub(super) async fn run_task_batch(
         let batch = batch.clone();
         spawn_detached::<KernelExecutorPlatform, _>(async move {
             yield_once().await;
-            let cpu = current_cpu_id();
+            let cpu = ActivePlatform::current_cpu_id();
             batch.results[value as usize].store(operation(value), Ordering::Relaxed);
             batch.completed_per_cpu[cpu]
                 .0

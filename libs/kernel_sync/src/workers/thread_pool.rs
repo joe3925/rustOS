@@ -8,7 +8,9 @@ use crate::channels::mpmc::{
     bounded_mpmc_channel, mpmc_channel,
 };
 use crate::platform::contract::Platform;
-use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+#[cfg(any(loom, feature = "loom"))]
+use crate::sync::atomic::AtomicTryUpdate;
+use crate::sync::atomic::{AtomicUsize, Ordering, fence};
 
 pub type JobFn = extern "C" fn(usize);
 
@@ -55,7 +57,7 @@ pub trait JobQueue<P: Platform>: 'static {
             .take_while(|&&job| Self::send(sender, job).is_ok())
             .count()
     }
-    fn recv(receiver: &Self::Receiver, shutdown: &AtomicBool) -> Result<Job, RecvError>;
+    fn recv(receiver: &Self::Receiver, drained: impl Fn() -> bool) -> Result<Job, RecvError>;
     fn wake_all(receiver: &Self::Receiver);
     fn try_recv(receiver: &Self::Receiver) -> Result<Job, TryRecvError>;
 }
@@ -79,8 +81,8 @@ impl<P: Platform> JobQueue<P> for UnboundedJobs<P> {
         sender.send_many(jobs)
     }
 
-    fn recv(receiver: &Self::Receiver, shutdown: &AtomicBool) -> Result<Job, RecvError> {
-        receiver.recv_with_spin_until(128, || shutdown.load(Ordering::Acquire))
+    fn recv(receiver: &Self::Receiver, drained: impl Fn() -> bool) -> Result<Job, RecvError> {
+        receiver.recv_with_spin_until(128, drained)
     }
 
     fn wake_all(receiver: &Self::Receiver) {
@@ -117,8 +119,8 @@ impl<P: Platform> JobQueue<P> for BoundedJobs<P> {
         sender.send_many(jobs)
     }
 
-    fn recv(receiver: &Self::Receiver, shutdown: &AtomicBool) -> Result<Job, RecvError> {
-        receiver.recv_with_spin_until(2048, || shutdown.load(Ordering::Acquire))
+    fn recv(receiver: &Self::Receiver, drained: impl Fn() -> bool) -> Result<Job, RecvError> {
+        receiver.recv_with_spin_until(2048, drained)
     }
 
     fn wake_all(receiver: &Self::Receiver) {
@@ -130,12 +132,30 @@ impl<P: Platform> JobQueue<P> for BoundedJobs<P> {
     }
 }
 
+const CLOSED: usize = 1 << (usize::BITS - 1);
+
 struct Shared {
-    shutdown: AtomicBool,
     num_workers: AtomicUsize,
     total_workers: AtomicUsize,
-    work_amount_hint: AtomicUsize,
+    pending: AtomicUsize,
     block_on_enabled: bool,
+}
+
+impl Shared {
+    fn reserve(&self, count: usize) -> Result<(), SubmitError> {
+        self.pending.try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+            pending.checked_add(count).filter(|&next| next < CLOSED)
+        }).map(|_| ()).map_err(|pending| {
+            if pending & CLOSED != 0 { SubmitError::Shutdown } else { SubmitError::Full }
+        })
+    }
+
+    fn release<P: Platform, Q: JobQueue<P>>(&self, count: usize, receiver: &Q::Receiver) {
+        if self.pending.fetch_sub(count, Ordering::AcqRel) == (CLOSED | count) {
+            fence(Ordering::SeqCst);
+            Q::wake_all(receiver);
+        }
+    }
 }
 
 struct WorkerCtx<P: Platform, Q: JobQueue<P>> {
@@ -200,9 +220,8 @@ where
 
         let shared = Arc::new(Shared {
             total_workers: AtomicUsize::new(threads),
-            shutdown: AtomicBool::new(false),
             num_workers: AtomicUsize::new(0),
-            work_amount_hint: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
             block_on_enabled,
         });
 
@@ -235,12 +254,7 @@ where
     }
 
     pub fn try_submit(&self, function: JobFn, context: usize) -> Result<(), SubmitError> {
-        if self.shared.shutdown.load(Ordering::Acquire) {
-            return Err(SubmitError::Shutdown);
-        }
-
-        self.shared.work_amount_hint.fetch_add(1, Ordering::Relaxed);
-
+        self.shared.reserve(1)?;
         let result = Q::send(
             &self.sender,
             Job {
@@ -252,7 +266,7 @@ where
         match result {
             Ok(()) => Ok(()),
             Err(err) => {
-                self.shared.work_amount_hint.fetch_sub(1, Ordering::Relaxed);
+                self.shared.release::<P, Q>(1, &self.receiver);
 
                 Err(match err {
                     QueueSendError::Full => SubmitError::Full,
@@ -263,26 +277,16 @@ where
     }
 
     pub fn submit_many(&self, jobs: &[Job]) -> usize {
-        if jobs.is_empty() {
+        if jobs.is_empty() || self.shared.reserve(jobs.len()).is_err() {
             return 0;
         }
-
-        if self.shared.shutdown.load(Ordering::Acquire) {
-            return 0;
-        }
-
-        self.shared
-            .work_amount_hint
-            .fetch_add(jobs.len(), Ordering::Relaxed);
 
         let sent = Q::send_many(&self.sender, jobs);
 
         let failed = jobs.len() - sent;
 
         if failed != 0 {
-            self.shared
-                .work_amount_hint
-                .fetch_sub(failed, Ordering::Relaxed);
+            self.shared.release::<P, Q>(failed, &self.receiver);
         }
 
         sent
@@ -297,7 +301,7 @@ where
     pub fn try_execute_one(&self) -> bool {
         match Q::try_recv(&self.receiver) {
             Ok(job) => {
-                self.shared.work_amount_hint.fetch_sub(1, Ordering::Relaxed);
+                self.shared.release::<P, Q>(1, &self.receiver);
                 (job.f)(job.a);
                 true
             }
@@ -306,13 +310,13 @@ where
     }
 
     pub fn shutdown(&self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        self.shared.pending.fetch_or(CLOSED, Ordering::AcqRel);
         fence(Ordering::SeqCst);
         Q::wake_all(&self.receiver);
     }
 
     pub fn is_shutdown(&self) -> bool {
-        self.shared.shutdown.load(Ordering::Acquire)
+        self.shared.pending.load(Ordering::Acquire) & CLOSED != 0
     }
 
     pub fn workers(&self) -> usize {
@@ -324,7 +328,7 @@ where
     }
 
     pub fn work_amount_hint(&self) -> usize {
-        self.shared.work_amount_hint.load(Ordering::Relaxed)
+        self.shared.pending.load(Ordering::Relaxed) & !CLOSED
     }
 }
 
@@ -351,12 +355,12 @@ where
     }
 
     loop {
-        let job = match Q::recv(&receiver, &shared.shutdown) {
+        let job = match Q::recv(&receiver, || shared.pending.load(Ordering::Acquire) == CLOSED) {
             Ok(job) => job,
             Err(_) => break,
         };
 
-        shared.work_amount_hint.fetch_sub(1, Ordering::Relaxed);
+        shared.release::<P, Q>(1, &receiver);
 
         (job.f)(job.a);
     }

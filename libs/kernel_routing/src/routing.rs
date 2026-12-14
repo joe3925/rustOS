@@ -54,7 +54,7 @@ macro_rules! println {
     };
 }
 
-pub trait RoutedOperation: Sized {
+pub trait RoutedOperation {
     unsafe fn invoke_at<'a>(
         dev: &'a Arc<DeviceObject>,
         req: &'a mut Self,
@@ -98,7 +98,7 @@ pub trait PnpRequest: RoutedOperation {
     }
 }
 
-async fn invoke_io_handler<K: IoRequest>(
+async fn invoke_io_handler<K: IoRequest + ?Sized>(
     dev: &Arc<DeviceObject>,
     req: &mut K,
 ) -> Option<Result<DriverStep, KernelError>>
@@ -150,7 +150,7 @@ macro_rules! impl_io_request {
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Self,
             ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
-                handler(dev, req)
+                handler(dev, req.into())
             }
         }
 
@@ -167,13 +167,13 @@ macro_rules! impl_io_request {
 }
 
 impl_io_request!(
-    for<'io> Read<'io>,
+    for<'io> [Read<'io>],
     EvtIoRead,
     read
 );
 
 impl_io_request!(
-    for<'io> Write<'io>,
+    for<'io> [Write<'io>],
     EvtIoWrite,
     write
 );
@@ -334,7 +334,7 @@ impl_pnp_request!(
     stop_device
 );
 
-async fn call_one_device<K: RoutedOperation>(
+async fn call_one_device<K: RoutedOperation + ?Sized>(
     dev: &Arc<DeviceObject>,
     req: &mut K,
 ) -> Result<DriverStep, KernelError> {
@@ -348,7 +348,7 @@ async fn call_one_device<K: RoutedOperation>(
     }
 }
 
-async fn call_down_stack<K: RoutedOperation>(
+async fn call_down_stack<K: RoutedOperation + ?Sized>(
     dev: Arc<DeviceObject>,
     req: &mut K,
 ) -> Result<DriverStep, KernelError> {
@@ -388,7 +388,7 @@ macro_rules! routing_api {
         pub mod $module {
             use super::*;
 
-            pub async fn send_to_device<K: $bound>(
+            pub async fn send_to_device<K: $bound + ?Sized>(
                 target: impl IoTargetSource + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
@@ -396,7 +396,7 @@ macro_rules! routing_api {
                 call_one_device(&target, req).await
             }
 
-            pub async fn send_down_stack<K: $bound>(
+            pub async fn send_down_stack<K: $bound + ?Sized>(
                 target: impl IoTargetSource + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
@@ -404,7 +404,7 @@ macro_rules! routing_api {
                 call_down_stack(target, req).await
             }
 
-            pub async fn send_next_lower<K: $bound>(
+            pub async fn send_next_lower<K: $bound + ?Sized>(
                 from: Arc<DeviceObject>,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
@@ -414,7 +414,7 @@ macro_rules! routing_api {
                 call_down_stack(target, req).await
             }
 
-            pub async fn send_to_stack_top<K: $bound>(
+            pub async fn send_to_stack_top<K: $bound + ?Sized>(
                 dev_node_weak: Weak<DevNode>,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {

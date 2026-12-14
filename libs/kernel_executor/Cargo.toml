@@ -21,7 +21,7 @@ default = ["executor"]
 hosted = ["executor"]
 blocking = ["dep:kernel_sync", "dep:spin"]
 executor = ["blocking", "dep:crossbeam-queue", "dep:futures-core"]
-loom = ["executor", "dep:loom"]
+loom = ["executor", "dep:loom", "kernel_sync/loom"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(irq_check)'] }

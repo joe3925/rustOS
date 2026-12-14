@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::ptr::null;
+use core::slice;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use crate::{io, pnp};
 use crate::io::{send_down_stack, send_to_device};
@@ -13,7 +14,7 @@ use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingD
 use kernel_types::error::{DriverErrorKind, ErrorKind, KernelError};
 use kernel_types::io::{DeviceOps, DeviceRead, DeviceReadOp};
 use kernel_types::pnp::{DeviceIds, DriverStep, PnpOps, QueryId, QueryIdType, StartDevice};
-use kernel_types::request::Read;
+use kernel_types::request::{Read, RequestBatch};
 
 extern crate std;
 
@@ -50,8 +51,9 @@ fn device_with_ops(ops: DeviceOps) -> Arc<DeviceObject> {
 
 extern "C" fn read_handler<'a, 'io>(
     _dev: &'a Arc<DeviceObject>,
-    request: &'a mut Read<'io>,
+    request: RequestBatch<'a, Read<'io>>,
 ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
+    let request = &mut request.into_slice()[0];
     async move {
         if let Some(buffer) = request.buffer.as_mut() {
             let out = buffer.try_as_mut_slice().unwrap();
@@ -64,7 +66,7 @@ extern "C" fn read_handler<'a, 'io>(
 
 extern "C" fn continue_handler<'a, 'io>(
     _dev: &'a Arc<DeviceObject>,
-    _request: &'a mut Read<'io>,
+    _request: RequestBatch<'a, Read<'io>>,
 ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
     async { Ok(DriverStep::Continue) }.into_abi()
 }
@@ -73,7 +75,7 @@ struct TestRead;
 impl DeviceRead for TestRead {
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
-        request: &'a mut Read<'io>,
+        request: RequestBatch<'a, Read<'io>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         read_handler(dev, request)
     }
@@ -83,7 +85,7 @@ struct ContinueRead;
 impl DeviceRead for ContinueRead {
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
-        request: &'a mut Read<'io>,
+        request: RequestBatch<'a, Read<'io>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
         continue_handler(dev, request)
     }
@@ -103,7 +105,7 @@ fn typed_read_updates_buffer() {
         .unwrap();
         let buffer = backing.create_from_device(0, 1).unwrap();
         let mut request = Read::new(0, 7, false, Some(buffer));
-        block_on_ready(send_to_device(&device, &mut request))
+        block_on_ready(send_to_device(&device, slice::from_mut(&mut request)))
     };
     assert!(matches!(status, Ok(DriverStep::Complete)));
     assert_eq!(out, [7]);
@@ -139,7 +141,7 @@ fn continue_traverses_to_lower_device() {
         .unwrap();
         let buffer = backing.create_from_device(0, 1).unwrap();
         let mut request = Read::new(0, 3, false, Some(buffer));
-        block_on_ready(send_down_stack(upper, &mut request))
+        block_on_ready(send_down_stack(upper, slice::from_mut(&mut request)))
     };
     assert!(matches!(status, Ok(DriverStep::Complete)));
     assert_eq!(out, [3]);

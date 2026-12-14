@@ -6,18 +6,16 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str;
-use core::mem::size_of;
-use core::slice::from_raw_parts;
-use device_tree::{DeviceTree, Node};
-use kernel_api::request_handler;
-use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
+use kernel_api::{println, request_handler};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
-use kernel_api::kernel_types::fdt::FdtHeader;
+use kernel_api::kernel_types::fdt::{DeviceTree, Node, ResourceError, interrupts, registers};
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
-    QueryResources, ResourceDescriptor, ResourceSet, StartDevice, get_device_tree_blob, create_child_with_init,
+    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
+    QueryResources, ResourceDescriptor, ResourceSet, StartDevice, get_device_tree, create_child_with_init,
+    query_stored_device_id,
 };
 use kernel_api::util::panic_common;
 use spin::Once;
@@ -38,14 +36,13 @@ fn panic(info: &PanicInfo) -> ! {
 #[repr(C)]
 #[derive(Default)]
 pub struct DevTreeExt {
-    tree: Once<Arc<DeviceTree>>,
+    tree: Once<&'static DeviceTree>,
 }
 
 #[repr(C)]
 pub struct DtPdoExt {
-    tree: Arc<DeviceTree>,
+    tree: &'static DeviceTree,
     path: String,
-    resources: Vec<ResourceDescriptor>,
 }
 
 #[unsafe(no_mangle)]
@@ -82,20 +79,8 @@ pub async fn devicetree_start(
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
-    if ext.tree.get().is_some() {
-        return Ok(DriverStep::Complete);
-    }
-
-    let Some(blob) = fdt_blob() else {
-        return Err(error(DriverErrorKind::NoSuchDevice));
-    };
-
-    let tree = match DeviceTree::load(blob) {
-        Ok(tree) => tree,
-        Err(_) => return Err(error(DriverErrorKind::InvalidParameter)),
-    };
-
-    ext.tree.call_once(|| Arc::new(tree));
+    let tree = get_device_tree().map_err(error)?.ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
+    ext.tree.call_once(|| tree);
     Ok(DriverStep::Complete)
 }
 
@@ -109,9 +94,9 @@ pub async fn devicetree_query_devrels(
         return Ok(DriverStep::Continue);
     }
 
-    let Some(parent_dn) = device.devnode() else {
+    if device.devnode().is_none() {
         return Err(error(DriverErrorKind::NoSuchDevice));
-    };
+    }
 
     let Some((tree, path)) = enumeration_context(device) else {
         return Err(error(DriverErrorKind::NoSuchDevice));
@@ -122,7 +107,7 @@ pub async fn devicetree_query_devrels(
     };
 
     for child in node.children.iter() {
-        create_dt_child(device, &tree, &path, node, child)?;
+        create_dt_child(device, tree, &path, child).await?;
     }
 
     Ok(DriverStep::Complete)
@@ -132,73 +117,52 @@ fn has_lower_dt_pdo(device: &Arc<DeviceObject>) -> bool {
     device.lower().is_some_and(|lower| lower.try_devext::<DtPdoExt>().is_ok())
 }
 
-fn enumeration_context(device: &Arc<DeviceObject>) -> Option<(Arc<DeviceTree>, String)> {
+fn enumeration_context(device: &Arc<DeviceObject>) -> Option<(&'static DeviceTree, String)> {
     if let Ok(ext) = device.try_devext::<DevTreeExt>() {
         if let Some(tree) = ext.tree.get() {
-            return Some((tree.clone(), "/".to_string()));
+            return Some((*tree, "/".to_string()));
         }
     }
 
     let lower = device.lower()?;
     let pdo = lower.try_devext::<DtPdoExt>().ok()?;
-    Some((pdo.tree.clone(), pdo.path.clone()))
+    Some((pdo.tree, pdo.path.clone()))
 }
 
-fn fdt_blob() -> Option<&'static [u8]> {
-    let ptr = get_device_tree_blob()?;
-    if ptr.is_null() {
-        return None;
-    }
-
-    let header = unsafe { &*ptr };
-    if header.magic() != FdtHeader::MAGIC {
-        return None;
-    }
-
-    let len = header.total_size() as usize;
-    if len < size_of::<FdtHeader>() {
-        return None;
-    }
-
-    Some(unsafe { from_raw_parts(ptr.cast::<u8>(), len) })
-}
-
-fn create_dt_child(
+async fn create_dt_child(
     parent_dn: &Arc<DeviceObject>,
-    tree: &Arc<DeviceTree>,
+    tree: &'static DeviceTree,
     parent_path: &str,
-    parent_node: &Node,
     node: &Node,
 ) -> Result<(), KernelError> {
     let path = join_path(parent_path, &node.name);
     let instance_path = instance_path_for(&path);
 
     let ids = ids_for_node(node);
-    let resources = resources_for_node(tree, parent_node, node, &path);
 
-    let mut pnp = PnpOps::new();
-    pnp.remove = Some(remove);
-    pnp.force_remove = Some(force_remove);
-    pnp.query_id.set(dt_pdo_query_id);
-    pnp.query_resources.set(dt_pdo_query_resources);
-    pnp.query_device_relations.set(dt_pdo_query_devrels);
-    pnp.start_device.set(dt_pdo_start);
-
-    let mut init = DeviceInit::with_pnp(Some(pnp));
-    init.set_dev_ext_from(DtPdoExt {
-        tree: tree.clone(),
-        path,
-        resources,
-    });
-
-    let _ = create_child_with_init(
+    create_child_with_init(
         parent_dn,
         node.name.clone(),
         instance_path,
         ids,
         None,
-        init,
-    )?;
+        async {
+            let mut pnp = PnpOps::new();
+            pnp.remove = Some(remove);
+            pnp.force_remove = Some(force_remove);
+            pnp.query_id.set(dt_pdo_query_id);
+            pnp.query_resources.set(dt_pdo_query_resources);
+            pnp.query_device_relations.set(dt_pdo_query_devrels);
+            pnp.start_device.set(dt_pdo_start);
+
+            let mut init = DeviceInit::with_pnp(Some(pnp));
+            init.set_dev_ext_from(DtPdoExt {
+                tree,
+                path,
+            });
+            Ok(init)
+        },
+    ).await?;
     Ok(())
 }
 
@@ -208,7 +172,7 @@ pub async fn dt_pdo_query_id(
     _op: PnpOp,
     req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
-    kernel_api::pnp::query_stored_device_id(dev, req)
+    query_stored_device_id(dev, req)
 }
 
 #[request_handler]
@@ -221,7 +185,24 @@ pub async fn dt_pdo_query_resources(
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
-    req.resources = ResourceSet::Descriptors(ext.resources.clone());
+    let node = ext.tree.find(&ext.path).ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
+    let report = |failure| {
+        println!("[FDT] {} resource error {:?}", ext.path, failure);
+        error(match failure {
+            ResourceError::Malformed => DriverErrorKind::InvalidParameter,
+            _ => DriverErrorKind::NotImplemented,
+        })
+    };
+    let registers = registers(ext.tree, node).map_err(report)?;
+    let interrupts = interrupts(ext.tree, node).map_err(report)?;
+    let mut resources = Vec::with_capacity(registers.len() + interrupts.len());
+    for (index, reg) in registers.into_iter().enumerate() {
+        resources.push(ResourceDescriptor::memory(index as u32, reg.address, reg.length));
+    }
+    for (index, irq) in interrupts.into_iter().enumerate() {
+        resources.push(ResourceDescriptor::interrupt(index as u32, irq.number.into(), irq.flags));
+    }
+    req.resources = ResourceSet::Descriptors(resources);
 
     Ok(DriverStep::Complete)
 }
@@ -239,15 +220,15 @@ pub async fn dt_pdo_query_devrels(
     let Ok(ext) = dev.try_devext::<DtPdoExt>() else {
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
-    let Some(parent_dn) = dev.devnode() else {
+    if dev.devnode().is_none() {
         return Err(error(DriverErrorKind::NoSuchDevice));
-    };
+    }
     let Some(node) = ext.tree.find(&ext.path) else {
         return Err(error(DriverErrorKind::NoSuchDevice));
     };
 
     for child in node.children.iter() {
-        create_dt_child(dev, &ext.tree, &ext.path, node, child)?;
+        create_dt_child(dev, ext.tree, &ext.path, child).await?;
     }
 
     Ok(DriverStep::Complete)
@@ -348,104 +329,6 @@ fn sanitize_instance_component(s: &str) -> String {
         }
     }
     out
-}
-
-fn resources_for_node(tree: &DeviceTree, parent: &Node, node: &Node, path: &str) -> Vec<ResourceDescriptor> {
-    let mut entries = Vec::<ResourceDescriptor>::new();
-    append_reg_entries(&mut entries, parent, node);
-    append_interrupt_entries(&mut entries, tree, node, path);
-    entries
-}
-
-fn append_reg_entries(entries: &mut Vec<ResourceDescriptor>, parent: &Node, node: &Node) {
-    let Some(raw) = node.prop_raw("reg") else {
-        return;
-    };
-
-    let address_cells = prop_u32(parent, "#address-cells").unwrap_or(2) as usize;
-    let size_cells = prop_u32(parent, "#size-cells").unwrap_or(1) as usize;
-    let entry_cells = address_cells + size_cells;
-    if entry_cells == 0 || address_cells > 2 || size_cells > 2 {
-        return;
-    }
-
-    let entry_bytes = entry_cells * 4;
-    if raw.len() % entry_bytes != 0 { return; }
-    let mut offset = 0usize;
-    let mut index = 0u32;
-    while offset + entry_bytes <= raw.len() {
-        let Some(start) = read_cells(raw, offset, address_cells) else {
-            return;
-        };
-        let Some(length) = read_cells(raw, offset + address_cells * 4, size_cells) else {
-            return;
-        };
-        if start.checked_add(length).is_none() { return; }
-        entries.push(ResourceDescriptor::memory(index, start, length));
-        offset += entry_bytes;
-        index += 1;
-    }
-}
-
-fn find_phandle(node: &Node, handle: u32) -> Option<&Node> {
-    if prop_u32(node, "phandle").or_else(|| prop_u32(node, "linux,phandle")) == Some(handle) {
-        return Some(node);
-    }
-    node.children.iter().find_map(|child| find_phandle(child, handle))
-}
-
-fn append_interrupt_entries(entries: &mut Vec<ResourceDescriptor>, tree: &DeviceTree, node: &Node, path: &str) {
-    let Some(raw) = node.prop_raw("interrupts") else { return; };
-    let mut parent_path = path;
-    let mut interrupt_parent = prop_u32(node, "interrupt-parent");
-    while interrupt_parent.is_none() {
-        parent_path = match parent_path.rsplit_once('/') {
-            Some(("", _)) if parent_path != "/" => "/",
-            Some((parent, _)) => parent,
-            None => return,
-        };
-        interrupt_parent = tree.find(parent_path).and_then(|parent| prop_u32(parent, "interrupt-parent"));
-        if parent_path == "/" { break; }
-    }
-    let Some(controller) = interrupt_parent.and_then(|handle| find_phandle(&tree.root, handle)) else { return; };
-    let is_gic = controller.prop_raw("compatible").is_some_and(|raw| {
-        raw.split(|byte| *byte == 0).any(|name| matches!(name,
-            b"arm,gic-v3" | b"arm,cortex-a15-gic" | b"arm,cortex-a9-gic" | b"arm,gic-400"))
-    });
-    if !is_gic || prop_u32(controller, "#interrupt-cells") != Some(3) || raw.len() % 12 != 0 {
-        return;
-    }
-    for (index, specifier) in raw.chunks_exact(12).enumerate() {
-        let kind = u32::from_be_bytes(specifier[0..4].try_into().unwrap());
-        let number = u32::from_be_bytes(specifier[4..8].try_into().unwrap());
-        let irq = match kind {
-            0 if number < 988 => number + 32,
-            1 if number < 16 => number + 16,
-            _ => return,
-        };
-        entries.push(ResourceDescriptor::interrupt(index as u32, u64::from(irq)));
-    }
-}
-
-fn prop_u32(node: &Node, name: &str) -> Option<u32> {
-    node.prop_u32(name).ok()
-}
-
-fn read_cells(raw: &[u8], offset: usize, cells: usize) -> Option<u64> {
-    if cells == 0 {
-        return Some(0);
-    }
-    if cells > 2 || offset.checked_add(cells * 4).is_none_or(|end| end > raw.len()) {
-        return None;
-    }
-
-    let mut value = 0u64;
-    for i in 0..cells {
-        let pos = offset + i * 4;
-        let part = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]);
-        value = (value << 32) | part as u64;
-    }
-    Some(value)
 }
 
 #[lifecycle_handler]

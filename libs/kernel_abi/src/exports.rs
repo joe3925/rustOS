@@ -12,7 +12,8 @@ macro_rules! kernel_exports {
     fn random_number() -> u64;
     fn wait_duration(time: ::core::time::Duration) -> ();
     fn get_rsdp() -> u64;
-    fn get_device_tree_blob() -> Option<*const ::kernel_types::fdt::FdtHeader>;
+    fn get_device_tree() -> Result<Option<&'static ::kernel_types::fdt::DeviceTree>, ::kernel_types::error::DriverErrorKind>;
+    fn get_current_task_id() -> Option<u64>;
     fn get_current_cpu_id() -> usize;
     fn get_current_platform_cpu_id() -> usize;
     fn kernel_cycle_counter_frequency_hz() -> u64;
@@ -35,8 +36,7 @@ macro_rules! kernel_exports {
         request: &::kernel_types::irq::MsiBindingRequest,
         handler: &::kernel_types::irq::IrqHandlerDescriptor,
         ctx: usize,
-        out: &mut ::kernel_types::irq::MsiBinding,
-    ) -> bool;
+    ) -> Result<::kernel_types::irq::MsiBinding, ::kernel_types::irq::MsiBindError>;
     fn irq_handle_create(drop_hook: ::kernel_types::irq::DropHook) -> ::kernel_types::irq::IrqHandle;
 
     fn irq_handle_set_device(h: &::kernel_types::irq::IrqHandle, device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>) -> Result<(), ::kernel_types::error::DriverErrorKind>;
@@ -48,8 +48,8 @@ macro_rules! kernel_exports {
 
     fn irq_handle_wait_abi(h: &::kernel_types::irq::IrqHandle, meta: ::kernel_types::irq::IrqMeta) -> ::kernel_types::async_ffi::AbiFuture<'static, ::kernel_types::irq::IrqWaitResult>;
 
-    fn kernel_pci_read_config_u32(address: ::kernel_types::pci::PciConfigAddress, out: &mut u32) -> bool;
-    fn kernel_pci_write_config_u32(address: ::kernel_types::pci::PciConfigAddress, value: u32) -> bool;
+    fn kernel_pci_read_config(address: ::kernel_types::pci::PciConfigAddress, width: ::kernel_types::pci::PciConfigWidth, out: &mut u32) -> bool;
+    fn kernel_pci_write_config(address: ::kernel_types::pci::PciConfigAddress, width: ::kernel_types::pci::PciConfigWidth, value: u32) -> bool;
 
     fn kernel_dma_base_page_size() -> u64;
     fn kernel_dma_register_pci_pdo(
@@ -94,7 +94,7 @@ macro_rules! kernel_exports {
     ) -> Option<(u64, ::kernel_types::arch::PhysAddr)>;
     fn kernel_address_space_root() -> ::kernel_types::arch::AddressSpaceRoot;
 
-    fn reg_get_value(key_path: &str, name: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Option<::kernel_types::status::Data>>;
+    fn reg_get_value(key_path: &str, name: &str) -> Option<::kernel_types::status::Data>;
     fn reg_set_value(
         key_path: &str,
         name: &str,
@@ -103,8 +103,8 @@ macro_rules! kernel_exports {
     fn reg_create_key(path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
     fn reg_delete_key(path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
     fn reg_delete_value(key_path: &str, name: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
-    fn reg_list_keys(base_path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>>;
-    fn reg_list_values(base_path: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>>;
+    fn reg_list_keys(base_path: &str) -> Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>;
+    fn reg_list_values(base_path: &str) -> Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>;
     fn switch_to_vfs_async() -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
 
     fn file_open(path: &::kernel_types::fs::Path, flags: ::kernel_types::fs::OpenFlagsMask) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::kernel_types::fs::File, ::kernel_types::error::KernelError>>;
@@ -132,22 +132,14 @@ macro_rules! kernel_exports {
         public: bool,
     ) -> Result<::kernel_types::device::ProtocolBinding, ::kernel_types::error::DriverErrorKind>;
 
-    fn pnp_create_pdo(
-        parent_devnode: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+    fn pnp_create_child_devnode_and_pdo_with_init<'init>(
+        parent: &'init ::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
         name: ::alloc::string::String,
         instance_path: ::alloc::string::String,
         ids: ::kernel_types::pnp::DeviceIds,
         class: Option<::alloc::string::String>,
-    ) -> Result<(::alloc::sync::Arc<::kernel_types::device::DevNode>, ::alloc::sync::Arc<::kernel_types::device::DeviceObject>), ::kernel_types::error::KernelError>;
-
-    fn pnp_create_child_devnode_and_pdo_with_init(
-        parent: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
-        name: ::alloc::string::String,
-        instance_path: ::alloc::string::String,
-        ids: ::kernel_types::pnp::DeviceIds,
-        class: Option<::alloc::string::String>,
-        init: ::kernel_types::device::DeviceInit,
-    ) -> Result<(::alloc::sync::Arc<::kernel_types::device::DevNode>, ::alloc::sync::Arc<::kernel_types::device::DeviceObject>), ::kernel_types::error::KernelError>;
+        init: ::kernel_types::async_ffi::AbiFuture<'init, Result<::kernel_types::device::DeviceInit, ::kernel_types::error::KernelError>>,
+    ) -> ::kernel_types::async_ffi::AbiFuture<'init, Result<(::alloc::sync::Arc<::kernel_types::device::DevNode>, ::alloc::sync::Arc<::kernel_types::device::DeviceObject>), ::kernel_types::error::KernelError>>;
 
     fn pnp_bind_and_start(dn: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
     fn pnp_get_device_target(instance_path: &str) -> Option<::kernel_types::io::IoTarget>;
@@ -165,14 +157,14 @@ macro_rules! kernel_exports {
     fn pnp_remove_symlink(link_path: ::alloc::string::String) -> Result<(), ::kernel_types::error::DriverErrorKind>;
 
     fn pnp_create_control_device_with_init(driver: &::alloc::sync::Arc<::kernel_types::device::DriverObject>, name: ::alloc::string::String, init: ::kernel_types::device::DeviceInit)
-    -> ::alloc::sync::Arc<::kernel_types::device::DeviceObject>;
+    -> Result<::alloc::sync::Arc<::kernel_types::device::DeviceObject>, ::kernel_types::error::KernelError>;
 
     fn pnp_create_control_device_and_link(
         driver: &::alloc::sync::Arc<::kernel_types::device::DriverObject>,
         name: ::alloc::string::String,
         init: ::kernel_types::device::DeviceInit,
         link_path: ::alloc::string::String,
-    ) -> ::alloc::sync::Arc<::kernel_types::device::DeviceObject>;
+    ) -> Result<::alloc::sync::Arc<::kernel_types::device::DeviceObject>, ::kernel_types::error::KernelError>;
 
     fn pnp_add_class_listener(
         class: ::alloc::string::String,

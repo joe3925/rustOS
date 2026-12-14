@@ -5,6 +5,8 @@ use core::marker::PhantomPinned;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{from_mut, null_mut, with_exposed_provenance_mut};
+#[cfg(any(loom, feature = "loom"))]
+use crate::sync::atomic::AtomicTryUpdate;
 use crate::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize};
 use crate::sync::atomic::Ordering::SeqCst;
 use core::task::{Context, Poll, Waker};

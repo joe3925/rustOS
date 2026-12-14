@@ -15,6 +15,8 @@ use core::mem::take;
 use core::ops::Deref;
 use core::ptr::{from_ref, null_mut};
 use core::sync::atomic::AtomicPtr;
+#[cfg(any(loom, feature = "loom"))]
+use kernel_sync::AtomicTryUpdate;
 
 const POLL_DECAY: [u32; 128] = [
     0, 3865470566, 3478923510, 3131031159, 2817928043, 2536135239, 2282521715, 2054269543,
@@ -918,6 +920,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                         ) {
                                             Ok(_) => {
                                                 if task.cancellation_guards.load(Ordering::Acquire) != 0 {
+                                                    task.request_abort();
                                                     let target = E::cancellation_domain();
                                                     let executor = GlobalAsyncExecutor::<E>::global();
                                                     task.domain_id.store(target.id().raw(), Ordering::Release);

@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use crate::platform::ordered_cycle_counter;
+use crate::platform::{ActivePlatform, TimerPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::structs::stopwatch::Stopwatch;
 use kernel_executor::runtime::{
@@ -57,8 +57,8 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
             let mut timer_ns = 0;
             for _ in 0..TASKS {
                 timer_ns += if LATENCY {
-                    let started = ordered_cycle_counter();
-                    let finished = ordered_cycle_counter();
+                    let started = ActivePlatform::ordered_cycle_counter();
+                    let finished = ActivePlatform::ordered_cycle_counter();
                     black_box(Stopwatch::from_cycles(finished - started).as_nanos() as u64)
                 } else {
                     let timer = Stopwatch::start();
@@ -80,8 +80,8 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                     SpawnCase::Latency => {
                         let mut samples = Vec::with_capacity(TASKS);
                         for _ in 0..TASKS {
-                            let future = async { ordered_cycle_counter() };
-                            let started = ordered_cycle_counter();
+                            let future = async { ActivePlatform::ordered_cycle_counter() };
+                            let started = ActivePlatform::ordered_cycle_counter();
                             let outcome =
                                 spawn::<KernelExecutorPlatform, _, _>(future).await;
                             let TaskOutcome::Completed(running) = outcome else {

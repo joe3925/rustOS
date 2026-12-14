@@ -9,7 +9,7 @@ use crate::io::{
     DeviceReadOp, DeviceWrite, DeviceWriteOp,
 };
 use crate::pnp::DriverStep;
-use crate::request::{DeviceControl, Flush, IoctlData, Read, Write};
+use crate::request::{DeviceControl, Flush, IoctlData, Read, RequestBatch, Write};
 
 extern "C" fn read_handler(
     _dev: &Arc<DeviceObject>,
@@ -59,8 +59,9 @@ impl DeviceRead for TestRead {
 
     extern "C" fn handler<'a, 'data>(
         dev: &'a Arc<DeviceObject>,
-        request: &'a mut Read<'data>,
+        request: RequestBatch<'a, Read<'data>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
+        let request = &mut request.into_slice()[0];
         let len = request.len;
         read_handler(dev, request, len)
     }
@@ -71,8 +72,9 @@ struct TestWrite;
 impl DeviceWrite for TestWrite {
     extern "C" fn handler<'a, 'data>(
         dev: &'a Arc<DeviceObject>,
-        request: &'a mut Write<'data>,
+        request: RequestBatch<'a, Write<'data>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
+        let request = &mut request.into_slice()[0];
         let len = request.len;
         write_handler(dev, request, len)
     }

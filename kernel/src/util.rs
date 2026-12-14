@@ -22,11 +22,8 @@ use crate::memory::paging::map::unmap_kernel_reserved_range_unchecked;
 use crate::memory::paging::stack::StackSize;
 use crate::memory::paging::virt_tracker::KERNEL_RANGE_MANAGER;
 use crate::platform::{
-    ActivePlatform, CpuPlatform, broadcast_panic_stop, calibrate_boot_timer, current_cpu_id,
-    current_is_in_interrupt, current_platform_cpu_id, cycle_counter, disable_interrupts,
-    enable_interrupts, enable_interrupts_and_halt, init_boot_processor,
-    init_current_cpu_local_state, init_early_serial_mapping, init_periodic_timer, processor_count,
-    start_secondary_cpus,
+    ActivePlatform, ConsolePlatform, CpuPlatform, InterruptPlatform, Platform, TimerPlatform,
+    current_is_in_interrupt,
 };
 use crate::profiling::backtrace::Backtrace;
 use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
@@ -77,23 +74,24 @@ pub unsafe fn init() {
     {
         let _init_lock = INIT_LOCK.lock();
         init_heap();
-        init_early_serial_mapping().expect("failed to map the early serial device");
+        ActivePlatform::init_early_serial_mapping()
+            .expect("failed to map the early serial device");
         MACHINE_INFO.call_once(MachineInfo::discover);
         Screen::clear_framebuffer();
-        init_boot_processor();
+        ActivePlatform::init_boot_processor();
 
         // DMA discovery binds interrupts and queries the current CPU's interrupt state.
-        init_current_cpu_local_state(CPU_ID.fetch_add(1, Ordering::Acquire));
+        ActivePlatform::init_current_cpu_local_state(CPU_ID.fetch_add(1, Ordering::Acquire));
         init_dma_manager();
-        calibrate_boot_timer();
+        ActivePlatform::calibrate_boot_timer();
         TOTAL_TIME.call_once(Stopwatch::start);
         let cpu_count = machine_info().cpu_topology().processors.len();
         SCHEDULER.call_once(|| Scheduler::new(cpu_count));
         // The BSP owns CPU 0. Register it before APs can register their cores,
         // since scheduler core registration requires contiguous CPU IDs.
-        scheduler().init_core(current_cpu_id());
+        scheduler().init_core(ActivePlatform::current_cpu_id());
         PANIC_CPUS_EXPECTED.store(cpu_count.saturating_sub(1), Ordering::Relaxed);
-        start_secondary_cpus()
+        ActivePlatform::start_secondary_cpus()
             .unwrap_or_else(|error| panic!("secondary CPU startup failed: {:?}", error));
     }
 
@@ -102,7 +100,7 @@ pub unsafe fn init() {
     }
     RX_CONTEXT_READY.store(true, Ordering::Release);
 
-    init_periodic_timer();
+    ActivePlatform::init_periodic_timer();
     PANIC_RUNTIME_READY.store(true, Ordering::Release);
     scheduler().add_task(Task::new_kernel_mode(
         kernel_main,
@@ -112,10 +110,10 @@ pub unsafe fn init() {
         0,
     ));
     println!("Init Done");
-    enable_interrupts();
+    ActivePlatform::enable_interrupts();
     KERNEL_INITIALIZED.store(true, Ordering::SeqCst);
     loop {
-        enable_interrupts_and_halt();
+        ActivePlatform::enable_interrupts_and_halt();
     }
 }
 pub extern "C" fn kernel_main(ctx: usize) {
@@ -127,7 +125,8 @@ pub extern "C" fn kernel_main(ctx: usize) {
         "Failed to resize phys frame bitmap to capacity {}",
         boot_usable_bytes()
     ));
-    GlobalAsyncExecutor::<KernelExecutorPlatform>::global().init(processor_count(), 1024);
+    GlobalAsyncExecutor::<KernelExecutorPlatform>::global()
+        .init(ActivePlatform::processor_count(), 1024);
     install_file_provider(ProviderKind::Bootstrap);
     #[cfg(feature = "kernel-self-tests")]
     test_kernel_tls_runtime();
@@ -143,7 +142,7 @@ pub extern "C" fn kernel_main(ctx: usize) {
     program.main_thread = None;
     program.pe_info = Some(kernel_pe_info());
 
-    let _pid = PROGRAM_MANAGER.add_program(program);
+    PROGRAM_MANAGER.add_program(program).expect("kernel process publication failed");
 
     spawn_detached::<KernelExecutorPlatform, _>(async move {
         dma::faults::start_worker();
@@ -168,7 +167,7 @@ fn halt_loop() -> ! {
 }
 
 fn current_cpu_owns_panic() -> bool {
-    let current_cpu = u64::from(current_platform_cpu_id());
+    let current_cpu = u64::from(ActivePlatform::current_platform_cpu_id());
     match PANIC_OWNER.compare_exchange(u64::MAX, current_cpu, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => true,
         Err(owner) => owner == current_cpu,
@@ -180,7 +179,7 @@ fn current_cpu_owns_panic() -> bool {
 pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
     #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
     unsafe {
-        disable_interrupts();
+        ActivePlatform::disable_interrupts();
         if !PANIC_RUNTIME_READY.load(Ordering::Acquire) {
             if PANIC_ACTIVE.swap(true, Ordering::AcqRel) {
                 halt_loop();
@@ -207,7 +206,7 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
         }
 
         if !owns_panic {
-            let cpu = current_cpu_id();
+            let cpu = ActivePlatform::current_cpu_id();
             PANIC_CPUS_STOPPED[cpu / 64].fetch_or(1 << (cpu % 64), Ordering::Release);
             halt_loop();
         }
@@ -217,9 +216,9 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
         }
 
         let panic_in_interrupt = current_is_in_interrupt();
-        let panic_scheduler_cpu = current_cpu_id();
+        let panic_scheduler_cpu = ActivePlatform::current_cpu_id();
         let stop_wait = Stopwatch::start();
-        broadcast_panic_stop();
+        ActivePlatform::broadcast_panic_stop();
         while PANIC_CPUS_STOPPED
             .iter()
             .map(|word| word.load(Ordering::Acquire).count_ones() as usize)
@@ -270,7 +269,7 @@ pub fn exception_panic(message: Arguments<'_>, state: &State) -> ! {
 }
 
 pub extern "C" fn random_number() -> u64 {
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(cycle_counter());
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(ActivePlatform::cycle_counter());
     rng.next_u64()
 }
 

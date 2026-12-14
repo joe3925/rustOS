@@ -1,5 +1,6 @@
 
-use alloc::vec::Vec;
+use crate::util::boot_info;
+use core::mem::size_of;
 use crate::platform::{ActivePlatform, PageTableFrameAllocator, PagingPlatform};
 use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache, RangeReservation};
@@ -11,7 +12,7 @@ use super::layout::{
     largest_mapping_size_for, supported_mapping_sizes,
 };
 use super::tlb::trigger_tlb_shootdown_range;
-use super::types::{MappingSize, UnmapFrameDisposition};
+use super::types::{MappingSize, TableReclaims, UnmapFrameDisposition};
 use super::virt_tracker::{reserve_auto_kernel_range, reserve_auto_kernel_range_aligned};
 
 pub(crate) fn allocate_auto_kernel_mapping(
@@ -150,6 +151,12 @@ pub(crate) unsafe fn map_kernel_range(
     }
 }
 
+struct MappingRuns {
+    previous: Option<PhysAddr>,
+    count: usize,
+    runs: [(u64, u64); 240],
+}
+
 unsafe fn map_range_inner(
     root: AddressSpaceRoot,
     addr: VirtAddr,
@@ -157,87 +164,95 @@ unsafe fn map_range_inner(
     flags: PageFlags,
     ignore_already_mapped: bool,
 ) -> Result<(), PageMapError> {
-    unsafe {
-        let mut virt = addr.as_u64();
-        let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
-        let mut mapped_bytes = 0u64;
-        let mut allocator = KernelPageTableFrameAllocator;
-
-        while remaining > 0 {
-            let mut mapped_this_leaf = false;
-
-            for mapping_size in supported_mapping_sizes() {
-                if !legal_mapping_size_for_virtual(*mapping_size, virt, remaining) {
+    let mut virt = addr.as_u64();
+    let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
+    virt.checked_add(remaining).ok_or(PageMapError::NoMemory)?;
+    let mut run_start = virt;
+    let mut head: Option<PhysAddr> = None;
+    let mut allocator = KernelPageTableFrameAllocator;
+    let journal = |frame: PhysAddr| {
+        (boot_info().arch_info.physical_memory_offset + frame.as_u64()) as *mut MappingRuns
+    };
+    let result = (|| {
+        while remaining != 0 {
+            if ignore_already_mapped {
+                if let Some(mapping) = ActivePlatform::resolve_mapping(root, VirtAddr::new(virt)) {
+                    if run_start != virt {
+                        let full = head.is_none_or(|frame| unsafe {
+                            let block = &*journal(frame);
+                            block.count == block.runs.len()
+                        });
+                        if full {
+                            assert!(size_of::<MappingRuns>() as u64 <= base_page_size());
+                            let frame = KernelFrameAllocator::allocate_zeroed_base_frame()
+                                .ok_or(PageMapError::NoMemory)?;
+                            unsafe {
+                                (&raw mut (*journal(frame)).previous).write(head);
+                            }
+                            head = Some(frame);
+                        }
+                        let block = unsafe { &mut *journal(head.unwrap()) };
+                        block.runs[block.count] = (run_start, virt - run_start);
+                        block.count += 1;
+                    }
+                    let skip = remaining.min(mapping.mapping_size - virt % mapping.mapping_size);
+                    remaining -= skip;
+                    virt += skip;
+                    run_start = virt;
                     continue;
                 }
-
-                let Some(phys) = KernelFrameAllocator::allocate_mapping_frame(*mapping_size) else {
+            }
+            let mut mapped_this_leaf = false;
+            for &mapping_size in supported_mapping_sizes() {
+                if !legal_mapping_size_for_virtual(mapping_size, virt, remaining) {
+                    continue;
+                }
+                let Some(phys) = KernelFrameAllocator::allocate_mapping_frame(mapping_size) else {
                     continue;
                 };
-
                 match unsafe {
-                    <ActivePlatform as PagingPlatform>::map_leaf(
-                        root,
-                        &mut allocator,
-                        VirtAddr::new(virt),
-                        phys,
-                        *mapping_size,
-                        flags,
-                        None,
+                    ActivePlatform::map_leaf(
+                        root, &mut allocator, VirtAddr::new(virt), phys, mapping_size, flags, None,
                     )
                 } {
                     Ok(()) => {
-                        virt += mapping_size.bytes;
-                        remaining -= mapping_size.bytes;
-                        mapped_bytes += mapping_size.bytes;
-                        mapped_this_leaf = true;
-                        break;
-                    }
-                    Err(err) if should_try_smaller_mapping(&err) => {
-                        KernelFrameAllocator::free_mapping_frame(phys, *mapping_size);
-                        continue;
-                    }
-                    Err(err) if ignore_already_mapped && is_already_mapped(&err) => {
-                        KernelFrameAllocator::free_mapping_frame(phys, *mapping_size);
                         virt += mapping_size.bytes;
                         remaining -= mapping_size.bytes;
                         mapped_this_leaf = true;
                         break;
                     }
                     Err(err) => {
-                        KernelFrameAllocator::free_mapping_frame(phys, *mapping_size);
-                        if !ignore_already_mapped {
-                            unsafe {
-                                rollback_mapped_range(
-                                    root,
-                                    addr,
-                                    mapped_bytes,
-                                    UnmapFrameDisposition::FreeMappedFrame,
-                                );
-                            }
+                        unsafe { KernelFrameAllocator::free_mapping_frame(phys, mapping_size) };
+                        if !should_try_smaller_mapping(&err) {
+                            return Err(err);
                         }
-                        return Err(err);
                     }
                 }
             }
-
             if !mapped_this_leaf {
-                if !ignore_already_mapped {
-                    unsafe {
-                        rollback_mapped_range(
-                            root,
-                            addr,
-                            mapped_bytes,
-                            UnmapFrameDisposition::FreeMappedFrame,
-                        );
-                    }
-                }
                 return Err(PageMapError::NoMemory);
             }
         }
-
         Ok(())
+    })();
+
+    let rollback = |start, len| unsafe {
+        rollback_mapped_range(root, VirtAddr::new(start), len, UnmapFrameDisposition::FreeMappedFrame);
+    };
+    if result.is_err() {
+        rollback(run_start, virt - run_start);
     }
+    while let Some(frame) = head {
+        let block = unsafe { &*journal(frame) };
+        if result.is_err() {
+            for &(start, len) in block.runs[..block.count].iter().rev() {
+                rollback(start, len);
+            }
+        }
+        head = block.previous;
+        unsafe { KernelFrameAllocator::free_mapping_frame(frame, MappingSize { bytes: base_page_size() }) };
+    }
+    result
 }
 
 pub(crate) unsafe fn map_contiguous_physical_range(
@@ -426,11 +441,22 @@ unsafe fn unmap_range_with_disposition(
     let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
 
     let mut allocator = KernelPageTableFrameAllocator;
-    let mut leaf_reclaims = Vec::new();
-    let mut table_reclaims = Vec::new();
+    let mut leaf_reclaims = [(PhysAddr::new(0), MappingSize { bytes: 0 }); 64];
+    let mut leaf_count = 0;
+    let mut table_reclaims = TableReclaims::new();
+    let mut batch_start = addr;
 
     let result = (|| {
         while remaining > 0 {
+            if leaf_count == leaf_reclaims.len() || table_reclaims.len > 28 {
+                finish_unmap(
+                    root, batch_start, virt - batch_start.as_u64(), disposition,
+                    &mut allocator, &leaf_reclaims[..leaf_count], table_reclaims.as_slice(),
+                );
+                batch_start = VirtAddr::new(virt);
+                leaf_count = 0;
+                table_reclaims.len = 0;
+            }
             let mut unmapped = false;
             let mut last_error = None;
 
@@ -440,12 +466,6 @@ unsafe fn unmap_range_with_disposition(
                 }
 
                 match unsafe {
-                    leaf_reclaims
-                        .try_reserve(1)
-                        .map_err(|_| PageMapError::NoMemory)?;
-                    table_reclaims
-                        .try_reserve(4)
-                        .map_err(|_| PageMapError::NoMemory)?;
                     <ActivePlatform as PagingPlatform>::unmap_leaf(
                         root,
                         &mut allocator,
@@ -455,7 +475,8 @@ unsafe fn unmap_range_with_disposition(
                     )
                 } {
                     Ok(Some(physical_address)) => {
-                        leaf_reclaims.push((physical_address, *mapping_size));
+                        leaf_reclaims[leaf_count] = (physical_address, *mapping_size);
+                        leaf_count += 1;
                         virt += mapping_size.bytes;
                         remaining -= mapping_size.bytes;
                         unmapped = true;
@@ -484,12 +505,12 @@ unsafe fn unmap_range_with_disposition(
 
     finish_unmap(
         root,
-        addr,
-        virt.saturating_sub(addr.as_u64()),
+        batch_start,
+        virt.saturating_sub(batch_start.as_u64()),
         disposition,
         &mut allocator,
-        &leaf_reclaims,
-        &table_reclaims,
+        &leaf_reclaims[..leaf_count],
+        table_reclaims.as_slice(),
     );
 
     result
@@ -597,17 +618,5 @@ fn should_try_smaller_mapping(err: &PageMapError) -> bool {
             | PageMapError::Page2MiB(PageMapFailure::PageAlreadyMapped)
             | PageMapError::Page1GiB(PageMapFailure::PageAlreadyMapped)
             | PageMapError::NoMemory
-    )
-}
-
-fn is_already_mapped(err: &PageMapError) -> bool {
-    matches!(
-        err,
-        PageMapError::Page4KiB(PageMapFailure::PageAlreadyMapped)
-            | PageMapError::Page2MiB(PageMapFailure::PageAlreadyMapped)
-            | PageMapError::Page1GiB(PageMapFailure::PageAlreadyMapped)
-            | PageMapError::Page4KiB(PageMapFailure::ParentEntryHugePage)
-            | PageMapError::Page2MiB(PageMapFailure::ParentEntryHugePage)
-            | PageMapError::Page1GiB(PageMapFailure::ParentEntryHugePage)
     )
 }

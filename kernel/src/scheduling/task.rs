@@ -8,19 +8,16 @@ use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, forget, replace};
 use core::ops::Deref;
 use core::ptr::{NonNull, null_mut, read};
+use core::task::Waker;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
 };
-use crate::platform;
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::paging::map::map_kernel_range;
 use crate::memory::paging::stack::{
     KernelStack, StackSize, allocate_kernel_stack, kernel_stack_max_bytes,
 };
-use crate::platform::{
-    ActivePlatform, TaskPlatform, current_cpu_id, current_is_in_interrupt,
-    kernel_tls_thread_pointer, new_kernel_task_context, new_kernel_tls, new_user_task_context,
-};
+use crate::platform::{ActivePlatform, CpuPlatform, TaskPlatform, current_is_in_interrupt};
 use crate::scheduling::domain::{DomainId, TaskSchedBinding};
 use crate::scheduling::reclaim::{ReclaimNode, enqueue};
 use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler, user_task_sched_binding};
@@ -38,9 +35,12 @@ pub const IDLE_UUID_UPPER: u64 = 0x1c82f35548bcbe24;
 pub const IDLE_MAGIC_LOWER: u64 = 0x890189d70ecaca7f;
 /// Sentinel value indicating no task in wait queue
 pub const WAIT_QUEUE_NONE: u64 = 0;
+pub(crate) const SYSCALL_ACTIVE: u8 = 1;
+pub(crate) const SYSCALL_EXIT_PENDING: u8 = 2;
 const SCHED_STATE_MASK: u8 = 7;
 const SCHED_UPDATING: u8 = 8;
 const SCHED_PERMIT: u8 = 16;
+const SCHED_RETIRE_BLOCKED: u8 = 32;
 #[derive(Debug)]
 /// TaskRef is the primary handle to a task, containing:
 /// - Atomic scheduling state accessible without locks (for scheduler hot path)
@@ -87,6 +87,9 @@ pub struct TaskRef {
     pub stack_size: AtomicU64,
 
     kernel_stack: Mutex<Option<KernelStack>>,
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) syscall_stack: Option<KernelStack>,
+    pub(crate) syscall_state: AtomicU8,
 
     /// Scheduler-restored kernel TLS pointer for this task.
     pub tls_thread_pointer: AtomicU64,
@@ -101,6 +104,7 @@ pub struct TaskRef {
 
     /// Fast negative check for the common path where no lazy migration exists.
     pending_sched_binding_present: AtomicBool,
+    pub(crate) exit: Mutex<(bool, Option<Waker>)>,
 }
 
 /// Handle type used throughout the scheduler
@@ -121,6 +125,25 @@ impl TaskHandle {
 
     pub(crate) fn ptr_eq(a: &Self, b: &Self) -> bool {
         a.ptr == b.ptr
+    }
+
+    pub fn terminate(&self) {
+        if !self.is_kernel_mode()
+            && self.syscall_state.fetch_or(SYSCALL_EXIT_PENDING, Ordering::AcqRel) & SYSCALL_ACTIVE != 0
+        {
+            scheduler().unpark(self);
+            return;
+        }
+        let previous = self.sched_state.try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+            let mut next = (word & !SCHED_STATE_MASK) | SchedState::Terminated as u8;
+            if word & SCHED_STATE_MASK == SchedState::Blocked as u8 && word & SCHED_UPDATING != 0 {
+                next |= SCHED_RETIRE_BLOCKED;
+            }
+            Some(next)
+        });
+        if previous.is_ok_and(|word| word & (SCHED_STATE_MASK | SCHED_UPDATING) == SchedState::Blocked as u8) {
+            scheduler().unregister_task(self);
+        }
     }
 
     pub(crate) fn strong_count(&self) -> usize {
@@ -339,11 +362,16 @@ impl TaskUpdate<'_> {
             }
             match self.task.sched_state.compare_exchange(
                 word,
-                word & !SCHED_UPDATING,
+                word & !(SCHED_UPDATING | SCHED_RETIRE_BLOCKED),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => {
+                    if word & SCHED_RETIRE_BLOCKED != 0 {
+                        scheduler().unregister_task(self);
+                    }
+                    break;
+                }
                 Err(actual) => word = actual,
             }
         }
@@ -372,7 +400,7 @@ pub(crate) enum KernelStackFaultResolution {
 
 pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelStackFaultResolution {
     let Some(task) =
-        scheduler().get_current_task(current_cpu_id())
+        scheduler().get_current_task(ActivePlatform::current_cpu_id())
     else {
         return KernelStackFaultResolution::NotStack;
     };
@@ -424,16 +452,6 @@ impl TaskRef {
     #[inline(always)]
     pub fn is_terminated(&self) -> bool {
         self.sched_state() == SchedState::Terminated
-    }
-
-    /// Mark the task as terminated
-    #[inline(always)]
-    pub fn terminate(&self) {
-        let _ = self
-            .sched_state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-                Some((word & !SCHED_STATE_MASK) | SchedState::Terminated as u8)
-            });
     }
 
     /// Deliver a wake permit (called by unpark)
@@ -553,35 +571,25 @@ pub struct Task {
 
 impl Task {
     pub fn new_user_mode(
-        entry_point: TaskEntry,
+        entry_point: usize,
         context: usize,
         stack_size: u64,
         name: String,
         stack_pointer: VirtAddr,
         parent_pid: u64,
-    ) -> TaskHandle {
-        Self::new_user_mode_with_sched_binding(
-            entry_point,
-            context,
-            stack_size,
+    ) -> Result<TaskHandle, PageMapError> {
+        let state = ActivePlatform::new_user_task_context(entry_point, context, stack_pointer);
+        Ok(Self::from_start(
+            state,
             name,
-            stack_pointer,
             parent_pid,
+            stack_pointer.as_u64(),
+            stack_size,
+            None,
+            #[cfg(target_arch = "x86_64")]
+            Some(allocate_kernel_stack(StackSize::Large)?),
             user_task_sched_binding(),
-        )
-    }
-
-    fn new_user_mode_with_sched_binding(
-        entry_point: TaskEntry,
-        context: usize,
-        stack_size: u64,
-        name: String,
-        stack_pointer: VirtAddr,
-        parent_pid: u64,
-        sched_binding: TaskSchedBinding,
-    ) -> TaskHandle {
-        let state = new_user_task_context(entry_point, context, stack_pointer);
-        Self::from_start(state, name, parent_pid, stack_pointer.as_u64(), stack_size, None, sched_binding)
+        ))
     }
 
     pub fn new_kernel_mode(
@@ -619,8 +627,18 @@ impl Task {
             );
         });
         let stack_top = kernel_stack.top();
-        let state = new_kernel_task_context(entry_point, context, stack_top);
-        Self::from_start(state, name, parent_pid, stack_top.as_u64(), stack_size.as_bytes(), Some(kernel_stack), sched_binding)
+        let state = ActivePlatform::new_kernel_task_context(entry_point, context, stack_top);
+        Self::from_start(
+            state,
+            name,
+            parent_pid,
+            stack_top.as_u64(),
+            stack_size.as_bytes(),
+            Some(kernel_stack),
+            #[cfg(target_arch = "x86_64")]
+            None,
+            sched_binding,
+        )
     }
 
     fn from_start(
@@ -630,10 +648,13 @@ impl Task {
         stack_top: u64,
         stack_size: u64,
         kernel_stack: Option<KernelStack>,
+        #[cfg(target_arch = "x86_64")] syscall_stack: Option<KernelStack>,
         sched_binding: TaskSchedBinding,
     ) -> TaskHandle {
-        let kernel_tls = new_kernel_tls();
-        let tls_thread_pointer = kernel_tls.as_ref().map_or(0, kernel_tls_thread_pointer);
+        let kernel_tls = ActivePlatform::new_kernel_tls();
+        let tls_thread_pointer = kernel_tls
+            .as_ref()
+            .map_or(0, ActivePlatform::kernel_tls_thread_pointer);
         let inner_task = Task {
             name,
             context: state,
@@ -647,7 +668,7 @@ impl Task {
             references: AtomicUsize::new(1),
             id: AtomicU64::new(0),
             sched_state: AtomicU8::new(SchedState::Runnable as u8),
-            target_cpu: AtomicUsize::new(current_cpu_id()),
+            target_cpu: AtomicUsize::new(ActivePlatform::current_cpu_id()),
             wait_next: WaitState::new(WAIT_QUEUE_NONE),
             block_on_state: Arc::new(BlockOnThreadState::new()),
             inner: RwLock::new(inner_task),
@@ -656,11 +677,15 @@ impl Task {
             guard_page: AtomicU64::new(initial_guard_page(stack_top, stack_size)),
             stack_size: AtomicU64::new(stack_size),
             kernel_stack: Mutex::new(kernel_stack),
+            #[cfg(target_arch = "x86_64")]
+            syscall_stack,
+            syscall_state: AtomicU8::new(0),
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
             pending_sched_binding: UnsafeCell::new(None),
             pending_sched_binding_present: AtomicBool::new(false),
+            exit: Mutex::new((false, None)),
         })
     }
 
@@ -673,12 +698,12 @@ impl Task {
 
     #[inline(always)]
     pub fn save_fpu_state(&mut self) {
-        platform::save_fpu_state(&mut self.fpu_state);
+        ActivePlatform::save_fpu_state(&mut self.fpu_state);
     }
 
     #[inline(always)]
     pub fn restore_fpu_state(&mut self) {
-        platform::restore_fpu_state(&self.fpu_state);
+        ActivePlatform::restore_fpu_state(&self.fpu_state);
     }
 }
 
@@ -1027,10 +1052,14 @@ impl TaskTable {
             };
 
             if let Some(p) = self.reap_one_retired_idx(idx) {
-                unsafe {
-                    drop(TaskHandle {
-                        ptr: NonNull::new_unchecked(p),
-                    });
+                let task = TaskHandle { ptr: unsafe { NonNull::new_unchecked(p) } };
+                let waiter = {
+                    let mut exit = task.exit.lock();
+                    exit.0 = true;
+                    exit.1.take()
+                };
+                if let Some(waiter) = waiter {
+                    waiter.wake();
                 }
             }
 

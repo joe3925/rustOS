@@ -1,5 +1,5 @@
 use core::sync::atomic::Ordering;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -16,7 +16,7 @@ use spin::Mutex;
 use crate::error::error_with_message;
 use crate::object_manager::manager::OBJECT_MANAGER;
 use crate::scheduling::runtime::KernelExecutorPlatform;
-use super::{PnpManager, PNP_MANAGER};
+use super::{IN_DRIVER_ENTRY, PnpManager, PNP_MANAGER};
 use crate::memory::dma::{DmaQuiesced, quiesce_device, query_device_state, unregister_device};
 
 struct RemovalCompletion {
@@ -31,6 +31,7 @@ struct RemovalWork {
     running: bool,
     waiters: Vec<Waker>,
     quiesced: Vec<DmaQuiesced>,
+    isolation_errors: BTreeMap<usize, DriverErrorKind>,
 }
 
 pub(super) struct RemovalOperation {
@@ -43,6 +44,11 @@ impl PnpManager {
         root: &Arc<DevNode>,
         mandatory: Option<RemovalCause>,
     ) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
+        if mandatory.is_none() && IN_DRIVER_ENTRY.get() {
+            return async {
+                Err(error_with_message(DriverErrorKind::DeviceNotReady, format_args!("removal during DriverEntry")))
+            }.into_abi();
+        }
         let completion = Arc::new(RemovalCompletion { result: Mutex::new((None, Vec::new())) });
         let mut topology = self.topology.lock();
         let mut pending = vec![(root.clone(), false)];
@@ -88,6 +94,7 @@ impl PnpManager {
                 work.completions.append(&mut other.completions);
                 work.mandatory = work.mandatory.or(other.mandatory);
                 work.quiesced.append(&mut other.quiesced);
+                work.isolation_errors.append(&mut other.isolation_errors);
                 work.waiters.append(&mut other.waiters);
                 other.merged = true;
             }
@@ -100,6 +107,7 @@ impl PnpManager {
         } else {
             let operation = Arc::new(RemovalOperation { work: Mutex::new(RemovalWork {
                 nodes, mandatory, completions: vec![completion.clone()], merged: false, running: false, waiters: Vec::new(), quiesced: Vec::new(),
+                isolation_errors: BTreeMap::new(),
             }) });
             topology.removals.push(operation.clone());
             (operation, true)
@@ -116,8 +124,15 @@ impl PnpManager {
                         for layer in snapshot.iter() { unsafe { layer.device.close_dispatch(); } }
                         if let Some(pdo) = snapshot.first().map(|layer| &layer.device) {
                             if !work.quiesced.iter().any(|proof| proof.covers(pdo)) {
-                                if let Some(proof) = quiesce_device(pdo).expect("DMA containment failed; device resources must remain reserved") {
-                                    work.quiesced.push(proof);
+                                let key = Arc::as_ptr(&node) as usize;
+                                match quiesce_device(pdo) {
+                                    Ok(proof) => {
+                                        work.isolation_errors.remove(&key);
+                                        work.quiesced.extend(proof);
+                                    }
+                                    Err(kind) => {
+                                        work.isolation_errors.insert(key, kind);
+                                    }
                                 }
                             }
                         }
@@ -146,7 +161,7 @@ impl PnpManager {
     }
 
     async fn run_removal(&self, operation: Arc<RemovalOperation>) {
-        let _lifecycle = self.lifecycle.lock().await;
+        let _lifecycle = self.lifecycle.write().await;
         {
             let mut work = operation.work.lock();
             if work.merged { return; }
@@ -222,7 +237,20 @@ impl PnpManager {
                         idle.as_mut().poll(context)
                     }).await;
                 }
-                let mandatory = operation.work.lock().mandatory;
+                let mandatory = {
+                    let work = operation.work.lock();
+                    if let Some(&kind) = work.isolation_errors.get(&node_key) {
+                        report.incomplete.push((node.instance_path.clone(), error_with_message(
+                            kind, format_args!("DMA isolation failed. The device stack remains attached"),
+                        )));
+                        failed = true;
+                        break;
+                    }
+                    work.mandatory
+                };
+                if mandatory.is_some() {
+                    device.wait_protocol_idle().await;
+                }
                 let result = match unsafe { device.acquire_lifecycle() }.await {
                     Ok(execution) => {
                         let ops = unsafe { device.handlers() }.1;
@@ -237,8 +265,15 @@ impl PnpManager {
                                 None => Err(RemovalError::Refused(error_with_message(DriverErrorKind::NotImplemented, format_args!("driver has no removal callback")))),
                             }
                         };
-                        let upgraded = operation.work.lock().mandatory;
-                        if mandatory.is_none() && result.is_err() {
+                        let (upgraded, isolation_error) = {
+                            let work = operation.work.lock();
+                            (work.mandatory, work.isolation_errors.get(&node_key).copied())
+                        };
+                        if let Some(kind) = isolation_error {
+                            result = Err(RemovalError::Incomplete(error_with_message(
+                                kind, format_args!("DMA isolation failed. The device stack remains attached"),
+                            )));
+                        } else if mandatory.is_none() && result.is_err() {
                             if let Some(cause) = upgraded {
                                 result = match ops.and_then(|ops| ops.force_remove) {
                                     Some(remove) => remove(device, &cause).await.map_err(RemovalError::Incomplete),

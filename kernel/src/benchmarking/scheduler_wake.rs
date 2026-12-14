@@ -3,10 +3,7 @@ use super::task_batch::yield_once;
 use super::{bench_case_end, bench_case_start, bench_measure};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
 use crate::memory::paging::stack::StackSize;
-use crate::platform::{
-    MAX_CPUS, current_cpu_id, cycle_counter_frequency_hz, enable_interrupts, ordered_cycle_counter,
-    processor_count, send_ipi,
-};
+use crate::platform::{ActivePlatform, CpuPlatform, InterruptPlatform, MAX_CPUS, TimerPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::SchedState;
@@ -83,7 +80,7 @@ extern "C" fn interrupt(
     handle: IrqHandleRef<'_>,
     context: usize,
 ) -> bool {
-    let started = ordered_cycle_counter();
+    let started = ActivePlatform::ordered_cycle_counter();
     let run = unsafe { &*(context as *const Run) };
     let index = run.sequence[cpu as usize].load(Ordering::Acquire);
     let sample = &run.samples[index];
@@ -98,19 +95,19 @@ extern "C" fn interrupt(
         );
         scheduler().unpark(run.older.get().unwrap());
     }
-    let signaled = ordered_cycle_counter();
+    let signaled = ActivePlatform::ordered_cycle_counter();
     if sample.mode != 0 {
         ACTIVE_SIGNAL[cpu as usize].store(from_ref(sample).cast_mut(), Ordering::Relaxed);
         handle.signal_one(IrqMeta::with_tag(index as u64));
         ACTIVE_SIGNAL[cpu as usize].store(null_mut(), Ordering::Relaxed);
     }
     if sample.mode == 6 {
-        enable_interrupts();
+        ActivePlatform::enable_interrupts();
     }
     sample.signaled.store(signaled, Ordering::Relaxed);
     sample
         .finished
-        .store(ordered_cycle_counter(), Ordering::Release);
+        .store(ActivePlatform::ordered_cycle_counter(), Ordering::Release);
     true
 }
 
@@ -130,7 +127,7 @@ extern "C" fn older_thread(context: usize) {
 
 pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
-        let cpus = processor_count();
+        let cpus = ActivePlatform::processor_count();
         let targets: Vec<_> = (0..cpus).map(|cpu| {
             *percpu_by_id(cpu).unwrap().platform_cpu_id.get().unwrap()
         }).collect();
@@ -214,10 +211,10 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                             }
                             result
                         }).await;
-                        let resumed = ordered_cycle_counter();
+                        let resumed = ActivePlatform::ordered_cycle_counter();
                         assert!(registered && result.is_ok() && result.count == 1 && result.meta.tag == index as u64);
                         let sample = &run.samples[index];
-                        let cpu = current_cpu_id();
+                        let cpu = ActivePlatform::current_cpu_id();
                         sample.resumed.store(resumed, Ordering::Relaxed);
                         sample.waiter_cpu.store(cpu, Ordering::Relaxed);
                         sample.poll_task.store(scheduler().try_get_current_task(cpu).unwrap().task_id(), Ordering::Relaxed);
@@ -232,28 +229,46 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         yield_once().await;
                     }
                 }
-                let cpu = if mode == 0 { current_cpu_id() } else if mode >= 3 { 0 } else { index % cpus };
+                let cpu = if mode == 0 {
+                    ActivePlatform::current_cpu_id()
+                } else if mode >= 3 {
+                    0
+                } else {
+                    index % cpus
+                };
                 run.sequence[cpu].store(index, Ordering::Release);
                 let sample = &run.samples[index];
                 if mode >= 2 {
                     sample.target.store(targets[cpu] as usize, Ordering::Relaxed);
                     sample.vector.store(vector as usize, Ordering::Relaxed);
-                    sample.deadline.store(ordered_cycle_counter() + cycle_counter_frequency_hz() / 500, Ordering::Relaxed);
+                    sample.deadline.store(
+                        ActivePlatform::ordered_cycle_counter()
+                            + ActivePlatform::cycle_counter_frequency_hz() / 500,
+                        Ordering::Relaxed,
+                    );
                     assert!(TRIGGER.compare_exchange(null_mut(), from_ref(sample).cast_mut(), Ordering::Release, Ordering::Relaxed).is_ok());
                 } else {
-                    sample.requested.store(ordered_cycle_counter(), Ordering::Relaxed);
-                    assert!(send_ipi(targets[cpu], vector));
+                    sample
+                        .requested
+                        .store(ActivePlatform::ordered_cycle_counter(), Ordering::Relaxed);
+                    assert!(ActivePlatform::send_ipi(targets[cpu], vector));
                 }
                 if let Some(join) = join {
                     assert!(matches!(join.await, TaskOutcome::Completed(())));
                 } else {
-                    let deadline = ordered_cycle_counter() + cycle_counter_frequency_hz();
+                    let deadline = ActivePlatform::ordered_cycle_counter()
+                        + ActivePlatform::cycle_counter_frequency_hz();
                     while sample.finished.load(Ordering::Acquire) == 0 {
-                        assert!(ordered_cycle_counter() < deadline, "no-wake IRQ did not complete");
+                        assert!(
+                            ActivePlatform::ordered_cycle_counter() < deadline,
+                            "no-wake IRQ did not complete"
+                        );
                         spin_loop();
                     }
-                    sample.resumed.store(ordered_cycle_counter(), Ordering::Relaxed);
-                    sample.waiter_cpu.store(current_cpu_id(), Ordering::Relaxed);
+                    sample
+                        .resumed
+                        .store(ActivePlatform::ordered_cycle_counter(), Ordering::Relaxed);
+                    sample.waiter_cpu.store(ActivePlatform::current_cpu_id(), Ordering::Relaxed);
                 }
                 while sample.finished.load(Ordering::Acquire) == 0 || ((mode == 3 || mode == 4) && !sample.nested_completed.load(Ordering::Acquire)) {
                     yield_once().await;

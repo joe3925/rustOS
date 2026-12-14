@@ -1,14 +1,11 @@
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::write_bytes;
-use core::slice::from_raw_parts_mut;
 use kernel_api::device::DeviceObject;
 use kernel_api::dma::{dma_base_page_size, map_buffer};
 use kernel_api::error::{DriverErrorKind, KernelError, error_with_message};
 use kernel_api::kernel_types::dma::{
     Bidirectional, DmaMappingStrategy, IoBuffer, IoBufferBacking, IoBufferBackingConfig,
-    IoBufferBackingDesc,
 };
 use kernel_api::memory::{
     KernelMapping, PageTableFlags, VirtAddr, allocate_auto_contiguous_kernel_mapping,
@@ -18,26 +15,14 @@ struct DmaChunk {
     byte_offset: usize,
     byte_len: usize,
     dma_addr: u64,
-    backing: Option<Box<IoBufferBacking<'static>>>,
-    buffer: Option<IoBuffer<'static, 'static, Bidirectional>>,
-}
-
-impl Drop for DmaChunk {
-    fn drop(&mut self) {
-        drop(self.buffer.take());
-        drop(self.backing.take());
-    }
+    _buffer: IoBuffer<'static, 'static, Bidirectional>,
 }
 
 pub struct ContiguousDmaRegion {
-    mapping: Option<KernelMapping>,
-    alloc_bytes: usize,
+    mapping: Arc<KernelMapping>,
     mapped_bytes: usize,
     chunks: Vec<DmaChunk>,
 }
-
-unsafe impl Send for ContiguousDmaRegion {}
-unsafe impl Sync for ContiguousDmaRegion {}
 
 impl ContiguousDmaRegion {
     pub fn new(
@@ -109,8 +94,7 @@ impl ContiguousDmaRegion {
         }
 
         let mut region = Self {
-            mapping: Some(mapping),
-            alloc_bytes,
+            mapping: Arc::new(mapping),
             mapped_bytes,
             chunks: Vec::new(),
         };
@@ -135,33 +119,18 @@ impl ContiguousDmaRegion {
                 }
             }
 
-            let buf_ptr = (base_va.as_u64() as *mut u8).wrapping_add(byte_offset);
-            let buf = unsafe { from_raw_parts_mut(buf_ptr, byte_len) };
-
-            let backing = match IoBufferBacking::new(
-                IoBufferBackingDesc::SliceMut(buf),
-                IoBufferBackingConfig::worst_case_for_len(byte_len),
-            ) {
-                Ok(backing) => backing,
-                Err(error) => {
-
-                    return Err(error_with_message(
-                        DriverErrorKind::InsufficientResources,
-                        format_args!(
-                            "virtio DMA backing creation failed: offset={byte_offset:#x}, bytes={byte_len:#x}, error={error:?}"
-                        ),
-                    ));
-                }
-            };
-
-            let backing = Box::new(backing);
-            let backing_ref = unsafe { &*(&*backing as *const IoBufferBacking<'static>) };
-
-            let buffer = match backing_ref.create_bidirectional(0, byte_len) {
+            let backing = unsafe {
+                IoBufferBacking::from_mapping(
+                    region.mapping.clone(), byte_offset, byte_len,
+                    IoBufferBackingConfig::worst_case_for_len(byte_len),
+                )
+            }.map_err(|error| error_with_message(
+                DriverErrorKind::InsufficientResources,
+                format_args!("virtio DMA backing creation failed at {byte_offset:#x}: {error:?}"),
+            ))?;
+            let buffer = match backing.lease_bidirectional(0, byte_len) {
                 Ok(buffer) => buffer,
                 Err(error) => {
-
-
                     return Err(error_with_message(
                         DriverErrorKind::InsufficientResources,
                         format_args!(
@@ -176,8 +145,6 @@ impl ContiguousDmaRegion {
                 Ok(mapped) => mapped,
                 Err((buffer, error)) => {
                     drop(buffer);
-
-
                     return Err(error_with_message(
                         DriverErrorKind::InsufficientResources,
                         format_args!(
@@ -191,8 +158,6 @@ impl ContiguousDmaRegion {
 
             let Some(segment) = segments.next() else {
                 drop(mapped);
-
-
                 return Err(error_with_message(
                     DriverErrorKind::Unsuccessful,
                     format_args!(
@@ -203,8 +168,6 @@ impl ContiguousDmaRegion {
 
             if segments.next().is_some() {
                 drop(mapped);
-
-
                 return Err(error_with_message(
                     DriverErrorKind::Unsuccessful,
                     format_args!(
@@ -217,8 +180,6 @@ impl ContiguousDmaRegion {
                 let segment_len = segment.byte_len;
 
                 drop(mapped);
-
-
                 return Err(error_with_message(
                     DriverErrorKind::Unsuccessful,
                     format_args!(
@@ -231,8 +192,7 @@ impl ContiguousDmaRegion {
                 byte_offset,
                 byte_len,
                 dma_addr: segment.dma_addr,
-                backing: Some(backing),
-                buffer: Some(mapped),
+                _buffer: mapped,
             });
 
             byte_offset += byte_len;
@@ -243,7 +203,7 @@ impl ContiguousDmaRegion {
 
     #[inline]
     pub fn base_va(&self) -> VirtAddr {
-        self.mapping.as_ref().map_or(VirtAddr::new(0), KernelMapping::address)
+        self.mapping.address()
     }
 
     #[inline]
@@ -265,23 +225,5 @@ impl ContiguousDmaRegion {
 
             Some(chunk.dma_addr + (byte_offset - chunk.byte_offset) as u64)
         })
-    }
-
-    pub fn destroy(&mut self) {
-        self.chunks.clear();
-
-        if self.alloc_bytes == 0 {
-            return;
-        }
-
-        drop(self.mapping.take());
-        self.alloc_bytes = 0;
-        self.mapped_bytes = 0;
-    }
-}
-
-impl Drop for ContiguousDmaRegion {
-    fn drop(&mut self) {
-        self.destroy();
     }
 }

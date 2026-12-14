@@ -1,6 +1,4 @@
 use crate::dev_ext::QueueState;
-use crate::drain_queue_completions;
-use core::hint::spin_loop;
 use core::future::Future;
 use core::hint::{cold_path, unlikely};
 use core::pin::Pin;
@@ -340,7 +338,7 @@ impl CompletionTable {
 }
 
 pub struct CompletionToken<'a> {
-    queue: &'a QueueState,
+    pub(crate) queue: &'a QueueState,
     table: &'a CompletionTable,
     cell_idx: u16,
     generation: u32,
@@ -376,15 +374,6 @@ impl Drop for CompletionToken<'_> {
     fn drop(&mut self) {
         if unlikely(self.active) {
             cold_path();
-            loop {
-                let waiting = {
-                    let state = self.table.cells[self.cell_idx as usize].state.lock();
-                    state.generation == self.generation && state.phase == Phase::Waiting
-                };
-                if !waiting { break; }
-                drain_queue_completions(self.queue);
-                spin_loop();
-            }
             self.table.drop_token(self.cell_idx, self.generation);
             self.active = false;
         }

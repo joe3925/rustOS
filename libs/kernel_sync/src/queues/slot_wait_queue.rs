@@ -92,14 +92,19 @@ impl<P: Platform> SlotWaitQueue<P> {
     }
 
     pub fn new_chunked(initial_waiters: usize, slots_per_chunk: usize) -> Self {
+        Self::try_new_chunked(initial_waiters, slots_per_chunk).expect("waiter allocation failed")
+    }
+
+    pub(crate) fn try_new_chunked(initial_waiters: usize, slots_per_chunk: usize) -> Result<Self, SlotWaitQueueError> {
         assert!(initial_waiters > 0);
         assert!(slots_per_chunk > 0);
-        let mut slots = Vec::with_capacity(initial_waiters);
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(initial_waiters).map_err(|_| SlotWaitQueueError::AllocationFailed)?;
         for _ in 0..initial_waiters {
             slots.push(WaitSlot::new());
         }
 
-        Self {
+        Ok(Self {
             id: P::allocate_wait_queue_id(),
             slots: RwLock::new(slots),
             initial_capacity: initial_waiters,
@@ -107,7 +112,7 @@ impl<P: Platform> SlotWaitQueue<P> {
             enqueue_hint: AtomicUsize::new(0),
             dequeue_hint: AtomicUsize::new(0),
             len: AtomicUsize::new(0),
-        }
+        })
     }
 
     #[inline]

@@ -141,7 +141,7 @@ pub(super) fn build_backing_into<'data>(
     }
 }
 
-fn build_virtual_backing_from_iter<I>(
+pub(super) fn build_virtual_backing_from_iter<I>(
     regions: I,
     extents: &mut Vec<IoBufferExtent>,
     frames: &mut Vec<PhysicalFrameExtent>,

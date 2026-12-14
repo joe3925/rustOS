@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::mem::replace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +118,34 @@ impl PciConfigAddress {
     }
 }
 
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PciConfigWidth {
+    Byte = 1,
+    Word = 2,
+    Dword = 4,
+}
+
+#[derive(Clone, Debug)]
+pub enum PciConfiguration {
+    Ecam(Vec<EcamSegment>),
+    Platform { segment: u16, start_bus: u8, end_bus: u8 },
+}
+
+#[derive(Clone, Debug)]
+pub struct PciBusResources {
+    pub configuration: PciConfiguration,
+    pub routes: Vec<PrtEntry>,
+    pub windows: Vec<PciWindow>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PciWindow {
+    Memory { start: u64, length: u64, flags: u32 },
+    Port { start: u64, length: u64, flags: u32 },
+    Interrupt { vector: u32, level: bool, sharable: bool },
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct PrtEntry {

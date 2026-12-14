@@ -71,8 +71,6 @@ pub(crate) unsafe fn init_device(
     device_cfg: VirtAddr,
     device_cfg_len: u64,
 ) -> Result<DeviceInitResult, &'static str> {
-    unsafe { common_write_u8(common_cfg, COMMON_DEVICE_STATUS, 0) };
-
     unsafe {
         common_write_u8(
             common_cfg,
@@ -342,10 +340,6 @@ impl BlkIoSlots {
         }
 
         Ok(head)
-    }
-
-    pub fn destroy(&mut self) {
-        self.pool.destroy();
     }
 
     pub fn get_status(&self, head: u16) -> u8 {

@@ -1,6 +1,6 @@
 use crate::memory::dma::faults;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use crate::platform::current_percpu;
+use crate::platform::{ActivePlatform, CpuPlatform};
 use crate::scheduling::state::State;
 use crate::structs::per_cpu_vec::PerCpuVec;
 use crate::util::KERNEL_INITIALIZED;
@@ -17,10 +17,7 @@ use crate::benchmarking::scheduler_wake::TRIGGER;
 #[cfg(feature = "kernel-bench")]
 use crate::idt::interrupt_impl::InterruptGuard;
 #[cfg(feature = "kernel-bench")]
-use crate::platform::{
-    cycle_counter_frequency_hz, disable_interrupts, enable_interrupts, ordered_cycle_counter,
-    send_ipi,
-};
+use crate::platform::{InterruptPlatform, TimerPlatform};
 #[cfg(feature = "kernel-bench")]
 use crate::scheduling::scheduler::scheduler;
 #[cfg(feature = "kernel-bench")]
@@ -46,7 +43,7 @@ pub(crate) extern "C" fn timer_interrupt(
     }
     TIMER.fetch_add(1, Ordering::Relaxed);
     faults::tick();
-    current_percpu()
+    ActivePlatform::current_percpu()
         .timer_reschedule_pending
         .store(true, Ordering::Relaxed);
     true
@@ -67,7 +64,7 @@ pub(crate) unsafe extern "C" fn sample_timer_interrupt(state: *mut State) {
             let pointer = TRIGGER.load(Ordering::Acquire);
             if current_cpu_id() == 0 && !pointer.is_null() {
                 let sample = unsafe { &*pointer };
-                if ordered_cycle_counter()
+                if ActivePlatform::ordered_cycle_counter()
                     >= sample.deadline.load(Ordering::Relaxed)
                     && TRIGGER
                         .compare_exchange(
@@ -92,23 +89,23 @@ pub(crate) unsafe extern "C" fn sample_timer_interrupt(state: *mut State) {
                         .map(|task| task.task_id());
                     sample
                         .requested
-                        .store(ordered_cycle_counter(), Ordering::Release);
-                    assert!(send_ipi(
+                        .store(ActivePlatform::ordered_cycle_counter(), Ordering::Release);
+                    assert!(ActivePlatform::send_ipi(
                         sample.target.load(Ordering::Relaxed) as u32,
                         sample.vector.load(Ordering::Relaxed) as u8
                     ));
                     if sample.mode == 3 || sample.mode == 4 {
-                        let deadline = ordered_cycle_counter()
-                            + cycle_counter_frequency_hz();
-                        enable_interrupts();
+                        let deadline = ActivePlatform::ordered_cycle_counter()
+                            + ActivePlatform::cycle_counter_frequency_hz();
+                        ActivePlatform::enable_interrupts();
                         while sample.finished.load(Ordering::Acquire) == 0 {
-                            if ordered_cycle_counter() >= deadline {
-                                disable_interrupts();
+                            if ActivePlatform::ordered_cycle_counter() >= deadline {
+                                ActivePlatform::disable_interrupts();
                                 panic!("nested IRQ wake did not complete");
                             }
                             spin_loop();
                         }
-                        disable_interrupts();
+                        ActivePlatform::disable_interrupts();
                         assert!(current_is_in_interrupt());
                         assert_eq!(
                             scheduler()

@@ -1,13 +1,17 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ptr::copy_nonoverlapping;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::memory::paging::address_space::AddressSpaceRoot;
+use crate::memory::paging::address_space::{AddressSpaceRoot, destroy_user_address_space};
+use crate::memory::paging::layout::align_up_to_base_page;
 use crate::memory::paging::map::{map_user_range_locked, unmap_user_range_locked};
 use crate::memory::paging::types::PhysicalMemoryIter;
-use crate::platform::{ActivePlatform, PagingPlatform};
+use crate::platform::{ActivePlatform, PagingPlatform, resolve_mapping_in_root};
+use crate::util::boot_info;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::dma::PhysicalFrameExtent;
-use kernel_types::memory::RangeManager;
+use kernel_types::memory::{RangeManager, RangeReservation};
 use kernel_types::status::PageMapError;
 use spin::{Mutex, MutexGuard};
 
@@ -154,15 +158,19 @@ fn overlaps(root: &Option<Box<PinNode>>, start: u64, end: u64) -> bool {
 
 #[derive(Debug)]
 struct PinTree {
+    closed: bool,
     root: Option<Box<PinNode>>,
     deferred_teardown: Option<DeferredTeardown>,
+    pending_images: Vec<RangeReservation>,
 }
 
 impl Default for PinTree {
     fn default() -> Self {
         Self {
             root: None,
+            closed: false,
             deferred_teardown: None,
+            pending_images: Vec::new(),
         }
     }
 }
@@ -174,6 +182,16 @@ struct DeferredTeardown {
 }
 
 impl PinTree {
+    fn retry_images(&mut self, root: AddressSpaceRoot) {
+        if self.pending_images.is_empty() {
+            return;
+        }
+        self.pending_images.retain(|range| {
+            overlaps(&self.root, range.start().as_u64(), range.end().as_u64())
+                || unsafe { unmap_user_range_locked(root, range.start(), range.size()) }.is_err()
+        });
+    }
+
     fn insert(&mut self, start: u64, end: u64, id: u64) -> Result<(), ()> {
         let node = Box::try_new(PinNode::new(start, end, id)).map_err(|_| ())?;
         self.root = Some(insert(self.root.take(), node));
@@ -208,9 +226,11 @@ impl UserMemoryPins {
         self.address_space_root
     }
     pub fn lock(self: &Arc<Self>) -> UserMemoryLock<'_> {
+        let mut tree = self.tree.lock();
+        tree.retry_images(self.address_space_root);
         UserMemoryLock {
             owner: self,
-            tree: self.tree.lock(),
+            tree,
             executable_writes: false,
         }
     }
@@ -223,12 +243,40 @@ impl UserMemoryPins {
         tracker: Arc<RangeManager>,
     ) {
         let mut tree = self.tree.lock();
+        if tree.closed {
+            return;
+        }
+        tree.closed = true;
         if tree.root.is_some() {
             debug_assert!(tree.deferred_teardown.is_none());
             tree.deferred_teardown = Some(DeferredTeardown { root, tracker });
             return;
         }
         teardown_user_mappings(root, &tracker);
+        tree.pending_images.clear();
+    }
+}
+
+pub(crate) struct MappedImage {
+    pub(crate) range: Option<RangeReservation>,
+    pub(crate) memory: Arc<UserMemoryPins>,
+}
+
+impl Drop for MappedImage {
+    fn drop(&mut self) {
+        if let Some(range) = self.range.take() {
+            let mut tree = self.memory.tree.lock();
+            if tree.closed && tree.deferred_teardown.is_none() {
+                return;
+            }
+            if tree.overlaps(range.start().as_u64(), range.end().as_u64())
+                || unsafe {
+                    unmap_user_range_locked(self.memory.address_space_root, range.start(), range.size())
+                }.is_err()
+            {
+                tree.pending_images.push(range);
+            }
+        }
     }
 }
 
@@ -247,55 +295,89 @@ impl UserMemoryLock<'_> {
         require_user: bool,
         mut access: impl FnMut(*mut u8, usize, usize),
     ) -> Result<(), ()> {
-        if self.tree.deferred_teardown.is_some() {
+        if self.tree.closed {
             return Err(());
         }
-        let end = start.as_u64().checked_add(len as u64).ok_or(())?;
-        let info = &crate::util::boot_info().arch_info;
-        for apply in [false, true] {
-            let mut cursor = start.as_u64();
-            while cursor < end {
-                let mapping = crate::platform::resolve_mapping_in_root(
-                    self.owner.address_space_root,
-                    VirtAddr::new(cursor),
-                ).ok_or(())?;
-                if (writable && !mapping.writable) || (require_user && !mapping.user_accessible) {
-                    return Err(());
-                }
-                let count = (end - cursor).min(mapping.mapping_size - cursor % mapping.mapping_size);
-                let phys = mapping.phys_addr.as_u64();
-                if phys.checked_add(count).ok_or(())? > info.physical_memory_len {
-                    return Err(());
-                }
-                let address = info.physical_memory_offset.checked_add(phys).ok_or(())?;
-                if apply {
-                    access(address as *mut u8, (cursor - start.as_u64()) as usize, count as usize);
-                    if writable && mapping.executable {
-                        unsafe {
-                            ActivePlatform::clean_executable_mapping_write(
-                                VirtAddr::new(address), count as usize,
-                            );
-                        }
-                        self.executable_writes = true;
-                    }
-                }
-                cursor += count;
+        self.visit_bytes(start.as_u64(), len, writable, require_user, None)?;
+        self.visit_bytes(start.as_u64(), len, writable, require_user, Some(&mut access))
+    }
+
+    fn visit_bytes(
+        &mut self,
+        start: u64,
+        len: usize,
+        writable: bool,
+        require_user: bool,
+        mut access: Option<&mut dyn FnMut(*mut u8, usize, usize)>,
+    ) -> Result<(), ()> {
+        let end = start.checked_add(len as u64).ok_or(())?;
+        if require_user {
+            let layout = ActivePlatform::user_virtual_layout();
+            if start < layout.start || end > layout.end {
+                return Err(());
             }
         }
+        let info = &boot_info().arch_info;
+        let mut cursor = start;
+        while cursor < end {
+            let mapping = resolve_mapping_in_root(
+                self.owner.address_space_root,
+                VirtAddr::new(cursor),
+            ).ok_or(())?;
+            if (writable && !mapping.writable)
+                || (require_user && !mapping.user_readable)
+                || (require_user && writable && !mapping.user_writable)
+            {
+                return Err(());
+            }
+            let count = (end - cursor).min(mapping.mapping_size - cursor % mapping.mapping_size);
+            let phys = mapping.phys_addr.as_u64();
+            if phys.checked_add(count).ok_or(())? > info.physical_memory_len {
+                return Err(());
+            }
+            let address = info.physical_memory_offset.checked_add(phys).ok_or(())?;
+            if let Some(access) = &mut access {
+                access(address as *mut u8, (cursor - start) as usize, count as usize);
+                if writable && mapping.executable {
+                    unsafe {
+                        ActivePlatform::clean_executable_mapping_write(
+                            VirtAddr::new(address), count as usize,
+                        );
+                    }
+                    self.executable_writes = true;
+                }
+            }
+            cursor += count;
+        }
         Ok(())
+    }
+
+    pub fn write_user(&mut self, start: u64, bytes: &[u8]) -> Result<(), ()> {
+        if self.tree.closed {
+            return Err(());
+        }
+        self.visit_bytes(start, bytes.len(), true, true, None)?;
+        self.visit_bytes(start, bytes.len(), true, true, Some(&mut |target, offset, count| unsafe {
+            copy_nonoverlapping(bytes.as_ptr().add(offset), target, count);
+        }))
     }
 
     pub fn is_pinned(&self, start: u64, end: u64) -> bool {
         start < end && self.tree.overlaps(start, end)
     }
 
-    pub fn pin(&mut self, start: u64, end: u64) -> Result<UserRangePin, ()> {
-        debug_assert!(start < end);
-        debug_assert!(self.tree.deferred_teardown.is_none());
+    pub fn pin(&mut self, start: u64, length: usize, writable: bool) -> Result<UserRangePin, PageMapError> {
+        if length == 0 || self.tree.closed {
+            return Err(PageMapError::TranslationFailed);
+        }
+        self.visit_bytes(start, length, writable, true, None)
+            .map_err(|_| PageMapError::TranslationFailed)?;
+        let end = start + length as u64;
         let id = self.owner.next_id.fetch_add(1, Ordering::Relaxed);
-        self.tree.insert(start, end, id)?;
+        self.tree.insert(start, end, id).map_err(|_| PageMapError::NoMemory)?;
         Ok(UserRangePin {
             owner: self.owner.clone(),
+            writable,
             start,
             end,
             id,
@@ -308,6 +390,11 @@ impl UserMemoryLock<'_> {
         size: u64,
         flags: PageFlags,
     ) -> Result<(), PageMapError> {
+        let size = align_up_to_base_page(size).ok_or(PageMapError::TranslationFailed)?;
+        let end = addr.as_u64().checked_add(size).ok_or(PageMapError::TranslationFailed)?;
+        if self.tree.closed || self.is_pinned(addr.as_u64(), end) {
+            return Err(PageMapError::RangePinned);
+        }
         unsafe {
             map_user_range_locked(
                 self.owner.address_space_root,
@@ -324,6 +411,11 @@ impl UserMemoryLock<'_> {
         addr: VirtAddr,
         size: u64,
     ) -> Result<(), PageMapError> {
+        let size = align_up_to_base_page(size).ok_or(PageMapError::TranslationFailed)?;
+        let end = addr.as_u64().checked_add(size).ok_or(PageMapError::TranslationFailed)?;
+        if self.tree.closed || self.is_pinned(addr.as_u64(), end) {
+            return Err(PageMapError::RangePinned);
+        }
         unsafe {
             unmap_user_range_locked(
                 self.owner.address_space_root,
@@ -344,12 +436,24 @@ impl Drop for UserMemoryLock<'_> {
 
 #[derive(Debug)]
 pub struct UserRangePin {
+    writable: bool,
     owner: Arc<UserMemoryPins>,
     start: u64,
     end: u64,
     id: u64,
 }
 impl UserRangePin {
+    pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), ()> {
+        if !self.writable || offset.checked_add(bytes.len()).ok_or(())? as u64 > self.len() {
+            return Err(());
+        }
+        self.owner.lock().visit_bytes(self.start + offset as u64, bytes.len(), true, true,
+            Some(&mut |dst, index, count| unsafe {
+                copy_nonoverlapping(bytes.as_ptr().add(index), dst, count);
+            }),
+        )
+    }
+
     pub fn base_address(&self) -> VirtAddr {
         VirtAddr::new(self.start)
     }
@@ -369,9 +473,11 @@ impl Drop for UserRangePin {
     fn drop(&mut self) {
         let mut tree = self.owner.tree.lock();
         tree.remove(self.start, self.id);
+        tree.retry_images(self.owner.address_space_root);
         if tree.root.is_none() {
             if let Some(teardown) = tree.deferred_teardown.take() {
                 teardown_user_mappings(teardown.root, &teardown.tracker);
+                tree.pending_images.clear();
             }
         }
     }
@@ -383,5 +489,6 @@ fn teardown_user_mappings(root: AddressSpaceRoot, tracker: &RangeManager) {
             unmap_user_range_locked(root, VirtAddr::new(start), size)
                 .expect("failed to tear down user mapping");
         }
+        destroy_user_address_space(root).expect("failed to destroy inactive user address space");
     }
 }

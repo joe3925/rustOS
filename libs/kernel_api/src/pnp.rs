@@ -1,13 +1,13 @@
-use kernel_types::async_ffi::AbiFuture;
-use acpi::AcpiTables;
+use core::future::Future;
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kernel_sys::{KernelAcpiHandler, pnp_create_pdo, pnp_raise_device_error};
+use kernel_sys::pnp_raise_device_error;
 use kernel_types::ClassEventCallback;
 use kernel_types::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
 use kernel_types::error::{DriverErrorKind, KernelError};
-use kernel_types::fdt::FdtHeader;
+use kernel_types::fdt::DeviceTree;
 use kernel_types::io::IoTarget;
 use kernel_types::object_manager::OmError;
 
@@ -66,33 +66,18 @@ pub mod pnp {
     };
 }
 
-pub fn create_child(
+pub async fn create_child_with_init(
     parent: &Arc<DeviceObject>,
     name: String,
     instance_path: String,
     ids: DeviceIds,
     class: Option<String>,
-) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
-    unsafe { pnp_create_pdo(parent, name, instance_path, ids, class) }
-}
-
-pub fn create_child_with_init(
-    parent: &Arc<DeviceObject>,
-    name: String,
-    instance_path: String,
-    ids: DeviceIds,
-    class: Option<String>,
-    init: DeviceInit,
+    init: impl Future<Output = Result<DeviceInit, KernelError>> + Send,
 ) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
     unsafe {
         kernel_sys::pnp_create_child_devnode_and_pdo_with_init(
-            parent,
-            name,
-            instance_path,
-            ids,
-            class,
-            init,
-        )
+            parent, name, instance_path, ids, class, init.into_abi(),
+        ).await
     }
 }
 
@@ -111,7 +96,7 @@ pub async fn set_preferred_function_driver(
     unsafe { kernel_sys::pnp_set_preferred_function_driver(instance_path, driver_name).await }
 }
 
-pub fn create_control_device_with_init(driver: &Arc<DriverObject>, name: String, init: DeviceInit) -> Arc<DeviceObject> {
+pub fn create_control_device_with_init(driver: &Arc<DriverObject>, name: String, init: DeviceInit) -> Result<Arc<DeviceObject>, KernelError> {
     unsafe { kernel_sys::pnp_create_control_device_with_init(driver, name, init) }
 }
 
@@ -120,7 +105,7 @@ pub fn create_control_device_and_link(
     name: String,
     init: DeviceInit,
     link: String,
-) -> Arc<DeviceObject> {
+) -> Result<Arc<DeviceObject>, KernelError> {
     unsafe { kernel_sys::pnp_create_control_device_and_link(driver, name, init, link) }
 }
 
@@ -157,15 +142,6 @@ pub fn add_class_listener(
     unsafe { kernel_sys::pnp_add_class_listener(class, callback, dev_obj) }
 }
 
-pub fn get_acpi_tables() -> Arc<AcpiTables<KernelAcpiHandler>> {
-    let rsdp = get_rsdp().expect("ACPI tables were not supplied by bootloader");
-    let tables = unsafe {
-        AcpiTables::from_rsdp(KernelAcpiHandler::default(), rsdp as usize)
-            .expect("failed to parse ACPI")
-    };
-    Arc::new(tables)
-}
-
 pub fn get_rsdp() -> Option<u64> {
     match unsafe { kernel_sys::get_rsdp() } {
         0 => None,
@@ -173,6 +149,6 @@ pub fn get_rsdp() -> Option<u64> {
     }
 }
 
-pub fn get_device_tree_blob() -> Option<*const FdtHeader> {
-    unsafe { kernel_sys::get_device_tree_blob() }
+pub fn get_device_tree() -> Result<Option<&'static DeviceTree>, DriverErrorKind> {
+    unsafe { kernel_sys::get_device_tree() }
 }

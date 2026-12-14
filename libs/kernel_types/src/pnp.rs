@@ -1,4 +1,5 @@
 use crate::irq::IrqHandle;
+use crate::pci::PciBusResources;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -170,7 +171,7 @@ pub struct QueryResources {
 #[derive(Debug, Clone)]
 pub enum ResourceSet {
     Descriptors(Vec<ResourceDescriptor>),
-    Encoded(Vec<u8>),
+    PciBus(PciBusResources),
 }
 
 impl Default for ResourceSet {
@@ -403,6 +404,7 @@ pub struct ResourceDescriptor {
     pub index: u32,
     pub start: u64,
     pub length: u64,
+    pub interrupt_flags: u32,
 }
 
 impl ResourceDescriptor {
@@ -412,29 +414,32 @@ impl ResourceDescriptor {
             index,
             start,
             length,
+            interrupt_flags: 0,
         }
     }
 
-    pub const fn interrupt(index: u32, irq: u64) -> Self {
+    pub const fn interrupt(index: u32, irq: u64, interrupt_flags: u32) -> Self {
         Self {
             kind: ResourceKind::Interrupt,
             index,
             start: irq,
             length: 0,
+            interrupt_flags,
         }
     }
 }
 
 pub fn encode_resource_descriptors(resources: &[ResourceDescriptor]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + resources.len() * 24);
+    let mut out = Vec::with_capacity(12 + resources.len() * 28);
     out.extend_from_slice(b"RSRC");
-    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
     out.extend_from_slice(&(resources.len() as u32).to_le_bytes());
     for resource in resources {
         out.extend_from_slice(&(resource.kind as u32).to_le_bytes());
         out.extend_from_slice(&resource.index.to_le_bytes());
         out.extend_from_slice(&resource.start.to_le_bytes());
         out.extend_from_slice(&resource.length.to_le_bytes());
+        out.extend_from_slice(&resource.interrupt_flags.to_le_bytes());
     }
     out
 }

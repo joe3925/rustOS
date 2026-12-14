@@ -12,6 +12,22 @@ use loom::sync::{RwLockReadGuard, RwLockWriteGuard};
 #[cfg(any(loom, feature = "loom"))]
 pub mod atomic {
     pub use loom::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+
+    pub trait AtomicTryUpdate<T> {
+        fn try_update(&self, success: Ordering, failure: Ordering, f: impl FnMut(T) -> Option<T>) -> Result<T, T>;
+    }
+
+    impl AtomicTryUpdate<usize> for AtomicUsize {
+        fn try_update(&self, success: Ordering, failure: Ordering, f: impl FnMut(usize) -> Option<usize>) -> Result<usize, usize> {
+            self.fetch_update(success, failure, f)
+        }
+    }
+
+    impl AtomicTryUpdate<u64> for AtomicU64 {
+        fn try_update(&self, success: Ordering, failure: Ordering, f: impl FnMut(u64) -> Option<u64>) -> Result<u64, u64> {
+            self.fetch_update(success, failure, f)
+        }
+    }
 }
 
 #[cfg(not(any(loom, feature = "loom")))]

@@ -115,7 +115,7 @@ pub async fn ps2_query_devrels(
             &["INPUT\\Keyboard", "INPUT\\GenericKbd"],
             "\\I8042\\Kbd0",
             "\\Device\\Ps2Keyboard",
-        )?;
+        ).await?;
     }
     if have_mouse {
         make_child_pdo(
@@ -125,13 +125,13 @@ pub async fn ps2_query_devrels(
             &["INPUT\\Pointer", "INPUT\\GenericMouse"],
             "\\I8042\\Mouse0",
             "\\Device\\Ps2Mouse",
-        )?;
+        ).await?;
     }
 
     Ok(DriverStep::Complete)
 }
 
-fn make_child_pdo(
+async fn make_child_pdo(
     parent: &Arc<DeviceObject>,
     hw_primary: &str,
     hw_extra: &[&str],
@@ -151,22 +151,23 @@ fn make_child_pdo(
         compatible: compat.iter().map(|s| (*s).into()).collect(),
     };
 
-    let mut vt = PnpOps::new();
-    vt.remove = Some(remove);
-    vt.force_remove = Some(force_remove);
-    vt.query_id.set(ps2_child_query_id);
-    vt.start_device.set(ps2_child_start);
-
-    let child_init = DeviceInit::with_pnp(Some(vt));
-
-    let (_dn, _pdo) = create_child_with_init(
+    create_child_with_init(
         parent,
         name.into(),
         instance_id.into(),
         ids,
         None,
-        child_init,
-    )?;
+        async {
+            let mut vt = PnpOps::new();
+            vt.remove = Some(remove);
+            vt.force_remove = Some(force_remove);
+            vt.query_id.set(ps2_child_query_id);
+            vt.start_device.set(ps2_child_start);
+
+            let child_init = DeviceInit::with_pnp(Some(vt));
+            Ok(child_init)
+        },
+    ).await?;
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 use core::ptr::without_provenance;
 use core::task::{RawWaker, RawWakerVTable, Waker};
+use kernel_sync::completion::TaskToken;
 use crate::global_async::GlobalAsyncExecutor;
-use crate::platform::{ExecutorPlatform, POLL_NOTIFIED, with_executor_local};
+use crate::platform::{ExecutorPlatform, POLL_NOTIFIED, current_executor_context, with_executor_local};
 use super::slab::ptr::{decode_slab_task_ptr, encode_slab_task_ptr, enqueue_slab_task};
 
 impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
@@ -37,10 +38,17 @@ unsafe fn slab_clone_waker<E: ExecutorPlatform>(ptr: *const ()) -> RawWaker {
 
 #[cfg_attr(irq_check, irq::context)]
 unsafe fn slab_wake_by_ref<E: ExecutorPlatform>(ptr: *const ()) {
-    let encoded = ptr.addr();
-    if encoded == 0 {
-        return;
+    if let Some(token) = TaskToken::from_raw(ptr.addr()) {
+        wake_task::<E>(token);
     }
+}
+
+pub fn current_task_token<E: ExecutorPlatform>() -> Option<TaskToken> {
+    TaskToken::from_raw(current_executor_context::<E>()?.task_id)
+}
+
+pub fn wake_task<E: ExecutorPlatform>(token: TaskToken) {
+    let encoded = token.raw();
     if !E::in_interrupt_context()
         && with_executor_local::<E, _>(|tls| {
             let current = tls.current_wake.get();

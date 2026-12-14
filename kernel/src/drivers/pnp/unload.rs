@@ -8,15 +8,16 @@ use core::mem::take;
 use core::task::{Poll, Waker};
 use kernel_executor::runtime::spawn_detached;
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
-use kernel_types::device::ModuleHandle;
+use kernel_types::device::{DriverState, ModuleHandle};
 use kernel_types::error::{DriverErrorKind, KernelError};
+use kernel_types::object_manager::OmError;
 use kernel_types::pnp::{DriverUnloadBlocker, DriverUnloadPolicy, DriverUnloadResult};
 use spin::Mutex;
 use crate::error::error_with_message;
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::object_manager::manager::OBJECT_MANAGER;
 use crate::scheduling::runtime::KernelExecutorPlatform;
-use super::{PnpManager, PNP_MANAGER};
+use super::{IN_DRIVER_ENTRY, PnpManager, PNP_MANAGER, namespace_error};
 
 pub(crate) struct DriverUnloadPermit {
     module: ModuleHandle,
@@ -28,6 +29,11 @@ impl DriverUnloadPermit {
 
 impl PnpManager {
     pub fn request_driver_unload(&self, name: String) -> AbiFuture<'static, Result<DriverUnloadResult, KernelError>> {
+        if IN_DRIVER_ENTRY.get() {
+            return async {
+                Err(error_with_message(DriverErrorKind::DeviceNotReady, format_args!("unload during DriverEntry")))
+            }.into_abi();
+        }
         let completion = Arc::new(Mutex::new((None, Vec::<Waker>::new())));
         let worker_completion = completion.clone();
         spawn_detached::<KernelExecutorPlatform, _>(async move {
@@ -52,10 +58,15 @@ impl PnpManager {
     }
 
     async fn unload_driver(&self, name: String) -> Result<DriverUnloadResult, KernelError> {
-        let _lifecycle = self.lifecycle.lock().await;
-        let mut drivers = self.drivers.lock().await;
-        let Some(driver) = drivers.get(&name).cloned() else { return Ok(DriverUnloadResult::NotLoaded); };
-        if driver.runtime.pkg.unload != DriverUnloadPolicy::Explicit { return Ok(DriverUnloadResult::Pinned); }
+        let _lifecycle = self.lifecycle.write().await;
+        let name = name.to_ascii_lowercase();
+        let load = self.loads.active.lock().get(&name).cloned();
+        if let Some(load) = load {
+            drop(load.wait().await);
+        }
+        let Some(driver) = self.drivers.lock().get(&name).cloned() else { return Ok(DriverUnloadResult::NotLoaded); };
+        let failed = driver.runtime.get_state() == DriverState::Failed;
+        if !failed && driver.runtime.pkg.unload != DriverUnloadPolicy::Explicit { return Ok(DriverUnloadResult::Pinned); }
         unsafe { driver.runtime.close_bindings(); }
         let program = PROGRAM_MANAGER.get(0).expect("kernel program missing");
         let module = driver.runtime.module.clone();
@@ -91,7 +102,7 @@ impl PnpManager {
             }
         }
         if !blockers.is_empty() { return Ok(DriverUnloadResult::Busy(blockers)); }
-        if !driver.runtime.shutdown_complete() {
+        if !failed && !driver.runtime.shutdown_complete() {
             let shutdown = *driver.evt_driver_unload.read();
             if let Some(shutdown) = shutdown { shutdown(driver.clone()).await?; }
             unsafe { driver.runtime.finish_shutdown(); }
@@ -104,8 +115,14 @@ impl PnpManager {
             return Ok(DriverUnloadResult::Busy(vec![DriverUnloadBlocker::DriverReferences(Arc::strong_count(&driver).saturating_sub(3))]));
         }
         let mut program = program.write();
-        let _ = OBJECT_MANAGER.unlink(format!("\\Drivers\\{name}"));
-        let _ = OBJECT_MANAGER.unlink(format!("\\Modules\\{name}"));
+        if !failed {
+            for path in [format!("\\Drivers\\{name}"), format!("\\Modules\\{name}")] {
+                match OBJECT_MANAGER.unlink(path) {
+                    Ok(()) | Err(OmError::NotFound) => {}
+                    Err(error) => return Err(namespace_error(error)),
+                }
+            }
+        }
         if Arc::strong_count(&driver) != 2 || Arc::strong_count(&driver.runtime) != 1 || Arc::strong_count(&module) != 3 {
             return Ok(DriverUnloadResult::Busy(vec![
                 DriverUnloadBlocker::DriverReferences(Arc::strong_count(&driver).saturating_sub(2)),
@@ -115,7 +132,7 @@ impl PnpManager {
         program.unload_driver(DriverUnloadPermit { module }).map_err(|error| {
             error_with_message(DriverErrorKind::DeviceError, format_args!("driver image remains mapped: {error:?}"))
         })?;
-        drivers.remove(&name);
+        self.drivers.lock().remove(&name);
         drop(driver);
         Ok(DriverUnloadResult::Unloaded)
     }

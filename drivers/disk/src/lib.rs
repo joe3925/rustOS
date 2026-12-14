@@ -41,7 +41,7 @@ fn panic(info: &PanicInfo) -> ! {
 const IOCTL_DRIVE_IDENTIFY: u32 = 0xB000_0004;
 
 struct DiskIo;
-fn validate_disk_chain(
+fn validate_disk_batch(
     requests: impl Iterator<Item = (u64, usize, bool, Option<usize>)>,
     block_size: u64,
 ) -> Result<bool, DriverErrorKind> {
@@ -76,7 +76,7 @@ impl DeviceRead for DiskIo {
     #[request_handler]
     async fn handler<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut Read<'data>,
+        req: &'b mut [Read<'data>],
     ) -> Result<DriverStep, KernelError> {
         let dx = disk_ext(&dev);
 
@@ -89,7 +89,7 @@ impl DeviceRead for DiskIo {
         let any = {
             let body = &req;
 
-            match validate_disk_chain(
+            match validate_disk_batch(
                 body.iter().map(|read| {
                     (
                         read.offset,
@@ -122,7 +122,7 @@ impl DeviceWrite for DiskIo {
     #[request_handler]
     async fn handler<'req, 'data, 'b>(
         dev: &Arc<DeviceObject>,
-        req: &'b mut Write<'data>,
+        req: &'b mut [Write<'data>],
     ) -> Result<DriverStep, KernelError> {
         let dx = disk_ext(&dev);
 
@@ -135,7 +135,7 @@ impl DeviceWrite for DiskIo {
         let any = {
             let body = &req;
 
-            match validate_disk_chain(
+            match validate_disk_batch(
                 body.iter().map(|write| {
                     (
                         write.offset,

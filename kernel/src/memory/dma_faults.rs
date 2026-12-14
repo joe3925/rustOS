@@ -4,8 +4,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use core::task::{Poll, Waker};
-use kernel_executor::runtime::spawn_detached;
+use core::task::Poll;
+use kernel_executor::runtime::{current_task_token, spawn_detached, wake_task};
+use kernel_sync::completion::TaskToken;
 use kernel_sync::queues::MpmcQueue;
 use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, DeviceFaultClass, IommuFault, IommuFaultRecord};
 use spin::Once;
@@ -37,7 +38,7 @@ struct FaultQueue {
     owners: [Owner; 512],
     overflow: AtomicBool,
     notified: AtomicBool,
-    waker: Once<Waker>,
+    worker: Once<TaskToken>,
 }
 
 static QUEUE: Once<FaultQueue> = Once::new();
@@ -60,7 +61,7 @@ pub(super) fn init() {
             epoch: AtomicU64::new(0), key: AtomicUsize::new(0), unit: AtomicU32::new(0),
             first: AtomicU32::new(0), count: AtomicU32::new(0),
         }),
-        overflow: AtomicBool::new(false), notified: AtomicBool::new(true), waker: Once::new(),
+        overflow: AtomicBool::new(false), notified: AtomicBool::new(true), worker: Once::new(),
     });
 }
 
@@ -115,9 +116,11 @@ pub(crate) fn report(unit: u32, requester: Option<u32>, class: DeviceFaultClass,
 }
 
 pub(crate) fn wake() {
-    if let Some(queue) = QUEUE.get() {
-        queue.notified.store(true, Ordering::Release);
-        if let Some(waker) = queue.waker.get() { waker.wake_by_ref(); }
+    if let Some(queue) = QUEUE.get()
+        && !queue.notified.swap(true, Ordering::AcqRel)
+        && let Some(&token) = queue.worker.get()
+    {
+        wake_task::<KernelExecutorPlatform>(token);
     }
 }
 
@@ -129,9 +132,11 @@ pub(crate) fn start_worker() {
     if STARTED.swap(true, Ordering::AcqRel) { return; }
     spawn_detached::<KernelExecutorPlatform, _>(async {
         let queue = QUEUE.get().expect("DMA fault queue was not initialized");
+        queue.worker.call_once(|| {
+            current_task_token::<KernelExecutorPlatform>().expect("DMA fault worker has no task token")
+        });
         loop {
-            poll_fn(|context| {
-                queue.waker.call_once(|| context.waker().clone());
+            poll_fn(|_| {
                 if queue.notified.swap(false, Ordering::AcqRel) { Poll::Ready(()) } else { Poll::Pending }
             }).await;
             manager().device_mmu.service_faults();
@@ -147,7 +152,7 @@ pub(crate) fn start_worker() {
                             .map(|entry| vec![entry.pdo.clone()]).unwrap_or_default()
                     } else {
                         state.devices.values().filter(|entry| {
-                            record.unit == u32::MAX || entry.runtime.lock().domain.as_ref()
+                            record.unit == u32::MAX || entry.runtime.lock().activation.domain()
                                 .is_none_or(|domain| domain.translation_unit_index() == record.unit)
                         }).map(|entry| entry.pdo.clone()).collect()
                     }

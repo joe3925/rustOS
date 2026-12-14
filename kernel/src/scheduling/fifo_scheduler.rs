@@ -289,7 +289,7 @@ impl SchedulerClass for FifoClass {
             let task = pop_queued_task(&mut access, src_cpu)?;
             match task.sched_state() {
                 SchedState::Runnable => return Some(task),
-                SchedState::Terminated => scheduler().unregister_task_from_domain(&task),
+                SchedState::Terminated => scheduler().unregister_task(&task),
                 SchedState::Running | SchedState::Parking | SchedState::Blocked => {
                     panic!("non-runnable task in run queue");
                 }

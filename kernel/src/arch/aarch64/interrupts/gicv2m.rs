@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use kernel_types::arch::PhysAddr;
 use kernel_types::irq::{
     MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU, MsiBindingRequest,
-    MsiMessage,
+    MsiBindError, MsiMessage,
 };
 use kernel_types::memory::PhysicalMappingCache;
 use spin::Mutex;
@@ -42,23 +42,24 @@ impl GicV2m {
         physical_base: u64,
         described_spi_base: Option<u32>,
         described_spi_count: Option<u32>,
-    ) -> Option<Self> {
+    ) -> Result<Self, MsiBindError> {
         let registers = map_physical_pages(
             PhysAddr::new(physical_base),
             FRAME_SIZE,
             PhysicalMappingCache::Uncached,
         )
-        .ok()?;
+        .map_err(|_| MsiBindError::ControllerAllocationFailed)?;
         let typer = unsafe {
             ((registers.address().as_u64() as usize + MSI_TYPER) as *const u32).read_volatile()
         };
         let spi_base = described_spi_base.unwrap_or((typer >> 16) & 0x3ff);
         let spi_count = described_spi_count.unwrap_or(typer & 0x3ff);
-        let last = spi_base.checked_add(spi_count.checked_sub(1)?)?;
+        let last = spi_count.checked_sub(1).and_then(|offset| spi_base.checked_add(offset))
+            .ok_or(MsiBindError::InvalidSpiRange)?;
         if spi_base < SPI_START || last > SPI_END || spi_count as usize > MAX_BINDINGS {
-            return None;
+            return Err(MsiBindError::InvalidSpiRange);
         }
-        Some(Self {
+        Ok(Self {
             physical_base,
             spi_base,
             spi_count,
@@ -69,14 +70,14 @@ impl GicV2m {
         })
     }
 
-    pub(super) fn bind(&self, request: &MsiBindingRequest, vector: u8) -> Option<MsiBinding> {
+    pub(super) fn bind(&self, request: &MsiBindingRequest, vector: u8) -> Result<MsiBinding, MsiBindError> {
         if !matches!(request.kind, MSI_KIND_MSI | MSI_KIND_MSIX) {
-            return None;
+            return Err(MsiBindError::InvalidKind);
         }
         let target = match request.target.mode {
             MSI_TARGET_ANY => Aarch64Platform::current_platform_cpu_id(),
             MSI_TARGET_PLATFORM_CPU => request.target.platform_cpu_id,
-            _ => return None,
+            _ => return Err(MsiBindError::InvalidTargetMode),
         };
         let mut state = self.state.lock();
         if state
@@ -85,13 +86,14 @@ impl GicV2m {
             .flatten()
             .any(|binding| binding.vector == vector)
         {
-            return None;
+            return Err(MsiBindError::VectorInUse);
         }
-        let index = (0..self.spi_count as usize).find(|index| state.bindings[*index].is_none())?;
+        let index = (0..self.spi_count as usize).find(|index| state.bindings[*index].is_none())
+            .ok_or(MsiBindError::ControllerCapacity)?;
         let intid = self.spi_base + index as u32;
         state.bindings[index] = Some(Binding { vector, intid });
         self.dispatch[index].store(vector as u16, Ordering::Release);
-        Some(MsiBinding {
+        Ok(MsiBinding {
             message: MsiMessage::new(self.physical_base + MSI_SETSPI_NS, intid),
             spi: Some((intid, target)),
         })

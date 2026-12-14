@@ -1,16 +1,17 @@
 use alloc::sync::Arc;
-use core::ptr::{read_volatile, write_volatile};
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use core::ptr::write_volatile;
 use crate::{DriverErrorKind, KernelError};
 use crate::dev_ext::PciPdoExt;
 use kernel_api::device::DeviceObject;
 use kernel_api::dma::open_device_handle;
 use kernel_api::error::error_with_message;
-use kernel_api::irq::{MsiRequest, bind_msi_interrupt_raw};
+use kernel_api::irq::{IrqHandleExt, MsiRequest, bind_msi_interrupt_raw};
 use kernel_api::kernel_types::irq::{
     IrqHandle, IrqHandlerDescriptor, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
     MsiBindingRequest, MsiRequester,
 };
-use kernel_api::kernel_types::pci::BarKind;
+use kernel_api::kernel_types::pci::{BarKind, PciConfigWidth};
 use kernel_api::memory::{PageMapError, PhysAddr, base_page_size, map_mmio_region};
 use kernel_api::kernel_types::mmio::MmioRegion;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -118,9 +119,13 @@ pub extern "C" fn pci_setup_msix(
         ));
     }
 
-    let dma_device = open_device_handle(dev).ok();
-
-    let request = MsiBindingRequest::new(
+    let dma_device = open_device_handle(dev).map_err(|error| {
+        error_with_message(
+            error,
+            format_args!("cannot open DMA device for PCI MSI-X setup"),
+        )
+    })?;
+    let request = MsiBindingRequest::from_pci(
         request,
         MsiRequester::pci(ext.seg, ext.bus, ext.dev, ext.func),
         dma_device,
@@ -151,11 +156,10 @@ pub extern "C" fn pci_setup_msix(
     let table_bytes = u64::from(msix.table_size) * 16;
     if u64::from(msix.table_offset).checked_add(table_bytes)
         .is_none_or(|end| end > table_bar.size)
-        || ext.cfg_phys == 0
     {
         return Err(error_with_message(
             DriverErrorKind::InvalidParameter,
-            format_args!("MSI-X table exceeds its memory BAR or ECAM is unavailable"),
+            format_args!("MSI-X table exceeds its memory BAR"),
         ));
     }
 
@@ -216,70 +220,46 @@ pub extern "C" fn pci_setup_msix(
         ));
     };
 
-    let config = map_mmio_window(ext.cfg_phys, 4096).map_err(|err| {
+    let config = ext.config()?;
+    let control_offset = msix.cap_offset + 2;
+    let command = config.read(4, PciConfigWidth::Word)?;
+    let control = config.read(control_offset, PciConfigWidth::Word)?;
+    let binding = bind_msi_interrupt_raw(&request, handler, context).map_err(|cause| {
         error_with_message(
-            DriverErrorKind::InsufficientResources,
-            format_args!("failed to map PCI configuration space for MSI-X: {err:?}"),
+            DriverErrorKind::MsiBind(cause),
+            format_args!(
+                "cannot bind MSI-X for PCI device {:04x}:{:02x}:{:02x}.{}, \
+                 table index {}, target mode {}, target CPU {}: {cause:?}",
+                ext.seg, ext.bus, ext.dev, ext.func, request.table_index,
+                request.target.mode, request.target.platform_cpu_id,
+            ),
         )
     })?;
-    let command = config.register::<u16>(0x04);
-    let message_control = config.register::<u16>(u64::from(msix.cap_offset) + 2);
-    let (Some(command), Some(message_control)) = (command, message_control) else {
-        return Err(error_with_message(
-            DriverErrorKind::InvalidParameter,
-            format_args!("MSI-X configuration registers exceed their mapped region"),
-        ));
-    };
-    let binding = match bind_msi_interrupt_raw(&request, handler, context) {
-        Some(binding) => binding,
-
-        None => {
-            return Err(error_with_message(
-                DriverErrorKind::InsufficientResources,
-                format_args!(
-                    "failed to bind MSI-X interrupt for PCI device \
-                     {:04x}:{:02x}:{:02x}.{}, table index {}, target mode {}, target CPU {}",
-                    ext.seg,
-                    ext.bus,
-                    ext.dev,
-                    ext.func,
-                    request.table_index,
-                    request.target.mode,
-                    request.target.platform_cpu_id,
-                ),
-            ));
-        }
-    };
 
     const VECTOR_CTRL_MASKED: u32 = 1;
     const VECTOR_CTRL_UNMASKED: u32 = 0;
 
+    if command & 0x06 != 0x06 {
+        if let Err(failure) = config.write(4, PciConfigWidth::Word, command | 0x06) {
+            binding.handle.unregister();
+            return Err(failure);
+        }
+    }
     unsafe {
         write_mmio_u32(vector_control.as_ptr() as u64, VECTOR_CTRL_MASKED);
-
         write_mmio_u32(address_low.as_ptr() as u64, binding.message.address_lo());
-
         write_mmio_u32(address_high.as_ptr() as u64, binding.message.address_hi());
-
         write_mmio_u32(message_data.as_ptr() as u64, binding.message.data);
-
-        write_mmio_u32(vector_control.as_ptr() as u64, VECTOR_CTRL_UNMASKED);
     }
-
-
-
-    let cmd = unsafe { read_volatile(command.as_ptr()) };
-
-    unsafe {
-        write_volatile(command.as_ptr(), cmd | 0x06);
+    if let Err(failure) = config.write(control_offset, PciConfigWidth::Word, (control | 0x8000) & !0x4000) {
+        binding.handle.unregister();
+        if command & 0x06 != 0x06 {
+            if let Err(restore) = config.write(4, PciConfigWidth::Word, command) {
+                return Err(failure.with_related_error("restoring the PCI command register", restore));
+            }
+        }
+        return Err(failure);
     }
-
-    let msg_ctrl = unsafe { read_volatile(message_control.as_ptr()) };
-    let new_msg_ctrl = (msg_ctrl | (1 << 15)) & !(1 << 14);
-
-    unsafe {
-        write_volatile(message_control.as_ptr(), new_msg_ctrl);
-    }
-
+    unsafe { write_mmio_u32(vector_control.as_ptr() as u64, VECTOR_CTRL_UNMASKED) };
     Ok(binding.handle)
 }

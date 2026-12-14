@@ -39,7 +39,7 @@ pub struct DmaPciDeviceIdentity {
     pub flags: u32,
     pub command: u16,
     pub reserved: u16,
-    pub config_space_phys: u64,
+    pub config_space_phys: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,7 @@ pub enum DmaMappingStrategy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaMapError {
+    CleanupRetained,
     NoIommu,
     RemappingUnavailable,
     UnalignedChunkSize {
@@ -218,6 +219,7 @@ impl IoBufferExtent {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoBufferError {
+    DmaCleanupRetained,
     AllocationFailed,
     PageCapacityExceeded {
         required: usize,
@@ -328,19 +330,14 @@ pub enum IoBufferBackingDesc<'data> {
     },
 }
 
-pub type DmaUnmapFn = extern "C" fn(&Arc<DeviceObject>, usize);
-
-pub(super) struct DmaDropContext {
-    pub(super) mapped_by: Arc<DeviceObject>,
-    pub(super) unmap: DmaUnmapFn,
-    pub(super) cookie: usize,
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DmaCleanupRetained {
+    pub domain_id: u64,
+    pub translation_unit: u32,
 }
 
-impl DmaDropContext {
-    pub(super) fn run(self) {
-        (self.unmap)(&self.mapped_by, self.cookie);
-    }
-}
+pub type DmaUnmapFn = extern "C" fn(&Arc<DeviceObject>, usize) -> Result<(), DmaCleanupRetained>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoBufferDmaMappingLayout {
@@ -380,8 +377,7 @@ pub(super) struct DmaRecordPayload {
     pub(super) mapped_start: usize,
     pub(super) mapped_len: usize,
     pub(super) access: u8,
-    pub(super) layout: IoBufferDmaMappingLayout,
-    pub(super) drop_ctx: DmaDropContext,
+    pub(super) mapping: DmaMappedBuffer,
 }
 
 pub(super) struct DmaRecord {
@@ -455,7 +451,7 @@ impl DmaRecord {
         unsafe { (&*self.payload.get()).assume_init_ref() }
     }
 
-    pub(super) fn release(&self) -> Option<DmaDropContext> {
+    pub(super) fn release(&self) -> Option<DmaMappedBuffer> {
         let mut control = self.control.load(Ordering::Acquire);
         loop {
             if control & DMA_RECORD_STATE_MASK != DMA_RECORD_ACTIVE {
@@ -486,29 +482,50 @@ impl DmaRecord {
                 Ok(_) => {
                     let payload = unsafe { (&mut *self.payload.get()).assume_init_read() };
                     self.control.store(DMA_RECORD_FREE, Ordering::Release);
-                    return Some(payload.drop_ctx);
+                    return Some(payload.mapping);
                 }
                 Err(actual) => control = actual,
             }
         }
     }
 
-    pub(super) fn take_exclusive(&mut self) -> Option<DmaDropContext> {
+    pub(super) fn take_exclusive(&mut self) -> Option<DmaMappedBuffer> {
         if *self.control.get_mut() & DMA_RECORD_STATE_MASK != DMA_RECORD_ACTIVE {
             return None;
         }
         *self.control.get_mut() = DMA_RECORD_FREE;
         let payload = unsafe { self.payload.get_mut().assume_init_read() };
-        Some(payload.drop_ctx)
+        Some(payload.mapping)
     }
 }
 
 unsafe impl Sync for DmaRecord {}
 
+#[must_use]
 #[repr(C)]
+#[derive(Debug)]
 pub struct DmaMappedBuffer {
-    pub layout: IoBufferDmaMappingLayout,
-    pub mapped_by: Arc<DeviceObject>,
-    pub unmap: DmaUnmapFn,
-    pub cookie: usize,
+    layout: IoBufferDmaMappingLayout,
+    mapped_by: Arc<DeviceObject>,
+    unmap: DmaUnmapFn,
+    cookie: usize,
+}
+
+impl DmaMappedBuffer {
+    pub unsafe fn new(
+        layout: IoBufferDmaMappingLayout,
+        mapped_by: Arc<DeviceObject>,
+        unmap: DmaUnmapFn,
+        cookie: usize,
+    ) -> Self {
+        Self { layout, mapped_by, unmap, cookie }
+    }
+
+    pub fn layout(&self) -> IoBufferDmaMappingLayout {
+        self.layout
+    }
+
+    pub fn unmap(self) -> Result<(), DmaCleanupRetained> {
+        (self.unmap)(&self.mapped_by, self.cookie)
+    }
 }

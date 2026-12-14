@@ -14,6 +14,7 @@ use core::hint::cold_path;
 use core::num::NonZeroU32;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
+use core::slice;
 use kernel_api::kernel_types::storage::{BIOS_BOOT, EFI_SYSTEM, PartitionGeometry};
 mod gpt;
 use kernel_api::device::{
@@ -110,7 +111,7 @@ struct PartDevExt {
 
 struct PartitionPdoIo;
 
-fn validate_partition_chain(
+fn validate_partition_batch(
     requests: impl Iterator<Item = (u64, usize, bool, Option<usize>)>,
     geometry: PartitionGeometry,
 ) -> Result<(), DriverErrorKind> {
@@ -141,13 +142,13 @@ impl DeviceRead for PartitionPdoIo {
     #[request_handler]
     async fn handler<'req, 'data, 'b>(
         device: &Arc<DeviceObject>,
-        request: &'b mut Read<'data>,
+        request: &'b mut [Read<'data>],
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<PartDevExt>(&device);
 
         {
             let body = &request;
-            if let Err(kind) = validate_partition_chain(
+            if let Err(kind) = validate_partition_batch(
                 body.iter().map(|read| {
                     (
                         read.offset,
@@ -180,13 +181,13 @@ impl DeviceWrite for PartitionPdoIo {
     #[request_handler]
     async fn handler<'req, 'data, 'b>(
         device: &Arc<DeviceObject>,
-        request: &'b mut Write<'data>,
+        request: &'b mut [Write<'data>],
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<PartDevExt>(&device);
 
         {
             let body = &request;
-            if let Err(kind) = validate_partition_chain(
+            if let Err(kind) = validate_partition_batch(
                 body.iter().map(|write| {
                     (
                         write.offset,
@@ -324,7 +325,7 @@ async fn read_from_lower_async(
                 .map_err(|_| error(DriverErrorKind::InsufficientResources))?,
         ),
     );
-    let result = send_next_lower(Arc::clone(dev), &mut child_req)
+    let result = send_next_lower(Arc::clone(dev), slice::from_mut(&mut child_req))
         .await
         .with_context(|| "reading partition metadata from the lower disk");
 
@@ -395,38 +396,6 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
             continue;
         }
 
-        let mut child_init = DeviceInit::new();
-        child_init.ops.register::<DeviceReadOp, PartitionPdoIo>();
-        child_init.ops.register::<DeviceWriteOp, PartitionPdoIo>();
-        child_init.ops.register::<DeviceFlushOp, PartitionPdoIo>();
-        child_init
-            .ops
-            .register::<DeviceFlushDirtyOp, PartitionPdoIo>();
-
-        let mut pnp_vt = PnpOps::new();
-        pnp_vt.remove = Some(part_remove);
-        pnp_vt.force_remove = Some(part_force_remove);
-        pnp_vt.start_device.set(partmgr_pdo_start);
-        pnp_vt
-            .register_dma_backing
-            .set(partition_pdo_register_dma_backing);
-        child_init.pnp_ops = Some(pnp_vt);
-        let geometry = PartitionGeometry::from_lbas(
-            e.first_lba,
-            e.last_lba,
-            NonZeroU32::new(sec_sz_u32).ok_or_else(|| error(DriverErrorKind::InvalidParameter))?,
-        )
-        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
-        child_init.set_dev_ext_from(PartDevExt {
-            geometry,
-            parent: Arc::downgrade(&parent_dn),
-            part: PartitionInfo {
-                disk: *di,
-                gpt_header: Some(hdr),
-                gpt_entry: Some(e),
-            },
-        });
-
         let name = format!("Partition{}", idx);
         let inst = format!("STOR\\PARTITION\\{}\\{:04}", disk_guid_s, idx);
         let ids = DeviceIds {
@@ -440,8 +409,41 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
             inst,
             ids,
             Some("DiskPartition".into()),
-            child_init,
-        )?;
+            async {
+                let mut child_init = DeviceInit::new();
+                child_init.ops.register::<DeviceReadOp, PartitionPdoIo>();
+                child_init.ops.register::<DeviceWriteOp, PartitionPdoIo>();
+                child_init.ops.register::<DeviceFlushOp, PartitionPdoIo>();
+                child_init
+                    .ops
+                    .register::<DeviceFlushDirtyOp, PartitionPdoIo>();
+
+                let mut pnp_vt = PnpOps::new();
+                pnp_vt.remove = Some(part_remove);
+                pnp_vt.force_remove = Some(part_force_remove);
+                pnp_vt.start_device.set(partmgr_pdo_start);
+                pnp_vt
+                    .register_dma_backing
+                    .set(partition_pdo_register_dma_backing);
+                child_init.pnp_ops = Some(pnp_vt);
+                let geometry = PartitionGeometry::from_lbas(
+                    e.first_lba,
+                    e.last_lba,
+                    NonZeroU32::new(sec_sz_u32).ok_or_else(|| error(DriverErrorKind::InvalidParameter))?,
+                )
+                .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
+                child_init.set_dev_ext_from(PartDevExt {
+                    geometry,
+                    parent: Arc::downgrade(&parent_dn),
+                    part: PartitionInfo {
+                        disk: *di,
+                        gpt_header: Some(hdr),
+                        gpt_entry: Some(e),
+                    },
+                });
+                Ok(child_init)
+            },
+        ).await?;
     }
     *enumerated = true;
     Ok(DriverStep::Continue)

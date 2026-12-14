@@ -17,7 +17,7 @@ use crate::pnp::{
 use crate::request::{
     DeviceControl, Flush, FlushDirty, FlushOwner, Fs, FsAppend, FsClose, FsCreate, FsDelete,
     FsFlush, FsGetInfo, FsOpen, FsRead, FsReadDir, FsRemoveDir, FsRename, FsSeek, FsSetLen, FsWrite,
-    FsZeroRange, Read, Write,
+    FsZeroRange, Read, RequestBatch, Write,
 };
 use device::{DeviceInit, DriverObject};
 use error::KernelError;
@@ -29,6 +29,7 @@ extern crate std;
 extern crate self as kernel_types;
 
 pub use prost::Message;
+pub mod aml;
 pub mod arch;
 pub use kernel_executor::async_ffi;
 pub mod bench_archive;
@@ -87,13 +88,13 @@ pub type EvtDriverUnload = extern "C" fn(
 pub type EvtIoRead =
     for<'a, 'io> extern "C" fn(
         &'a Arc<DeviceObject>,
-        &'a mut Read<'io>,
+        RequestBatch<'a, Read<'io>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 
 pub type EvtIoWrite =
     for<'a, 'io> extern "C" fn(
         &'a Arc<DeviceObject>,
-        &'a mut Write<'io>,
+        RequestBatch<'a, Write<'io>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtIoDeviceControl =
     for<'a, 'data> extern "C" fn(

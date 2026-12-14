@@ -1,10 +1,9 @@
 use super::program::{PROGRAM_MANAGER, Program};
-use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
 use crate::file_system::file::File;
 use crate::memory::paging::address_space::create_user_address_space;
 use crate::memory::paging::layout::base_page_size;
+use crate::memory::user_pins::{MappedImage, UserMemoryPins};
 use crate::platform::{ActivePlatform, PagingPlatform};
-use crate::println;
 use crate::scheduling::task::Task;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -14,27 +13,40 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 use core::iter::from_fn;
-use core::mem::transmute;
+use core::ops::Range;
 use core::ptr::copy_nonoverlapping;
 use core::str::from_utf8;
 use goblin::pe::PE;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
-use hashbrown::hash_table::Iter;
 use kernel_types::arch::VirtAddr;
 use kernel_types::device::ModuleHandle;
+use kernel_types::error::{ErrorKind, FileErrorKind};
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::memory::{
     Export, Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo,
-    RangeGeometry, RangeManager,
+    RangeGeometry, RangeManager, RangeReservation,
 };
 use kernel_types::status::LoadError;
 use spin::rwlock::RwLock;
 
 pub struct PELoader {
     buffer: Box<[u8]>,
-    pe: PE<'static>,
+    pub(super) pe: PeInfo,
+    relocations: Option<Range<usize>>,
     path: Path,
-    current_base: VirtAddr,
+}
+
+struct PendingProcess {
+    memory: Arc<UserMemoryPins>,
+    tracker: Option<Arc<RangeManager>>,
+}
+
+impl Drop for PendingProcess {
+    fn drop(&mut self) {
+        if let Some(tracker) = self.tracker.take() {
+            self.memory.teardown_or_defer(self.memory.address_space_root(), tracker);
+        }
+    }
 }
 
 struct PeProcessLayout {
@@ -60,27 +72,148 @@ impl PeProcessLayout {
 }
 
 impl PELoader {
-    pub async fn new(path: &Path) -> Option<Self> {
-        let open_flags = [OpenFlags::Open, OpenFlags::ReadOnly];
-        let file_handle = File::open(path, &open_flags).await.ok()?;
-        let mut file_data = vec![0u8; file_handle.size as usize];
-        let read = file_handle.read_exact_at(0, &mut file_data).await;
-        let close = file_handle.close().await;
-        read.ok()?;
-        close.ok()?;
+    pub async fn new(path: &Path) -> Result<Self, LoadError> {
+        let file = File::open(path, &[OpenFlags::Open, OpenFlags::ReadOnly]).await
+            .map_err(|error| match error.kind() {
+                ErrorKind::File(FileErrorKind::PathNotFound) => LoadError::NoFile,
+                _ => LoadError::Io(error),
+            })?;
+        let mut buffer = vec![0u8; file.size as usize].into_boxed_slice();
+        let read = file.read_exact_at(0, &mut buffer).await;
+        let close = file.close().await;
+        read.map_err(|failure| LoadError::Io(failure.error))?;
+        close.map_err(LoadError::Io)?;
 
-        let boxed: Box<[u8]> = file_data.into_boxed_slice();
-        let slice: &[u8] = &boxed;
+        let pe = PE::parse(&buffer).map_err(|error| LoadError::Parse(error.to_string()))?;
+        let opt_hdr = pe.header.optional_header.as_ref().ok_or(LoadError::MissingSections)?;
+        let image_size = opt_hdr.windows_fields.size_of_image;
+        if pe.sections.is_empty() || image_size == 0 {
+            return Err(LoadError::MissingSections);
+        }
+        for section in &pe.sections {
+            if section.pointer_to_raw_data.checked_add(section.size_of_raw_data)
+                .is_none_or(|end| end as usize > buffer.len())
+                || section.virtual_address.checked_add(section.virtual_size.max(section.size_of_raw_data))
+                    .is_none_or(|end| end > image_size)
+            {
+                return Err(LoadError::MissingSections);
+            }
+        }
+        if pe.imports.iter().any(|import| import.offset.checked_add(8)
+            .is_none_or(|end| end > image_size as usize))
+            || pe.exports.iter().any(|export| export.rva >= image_size as usize)
+        {
+            return Err(LoadError::MissingSections);
+        }
+        let relocations = match opt_hdr.data_directories.get_base_relocation_table() {
+            Some(directory) if directory.size != 0 => {
+                let start = pe.sections.iter().find_map(|section| {
+                    let offset = directory.virtual_address.checked_sub(section.virtual_address)?;
+                    if offset.checked_add(directory.size)? > section.size_of_raw_data {
+                        return None;
+                    }
+                    section.pointer_to_raw_data.checked_add(offset)
+                }).ok_or(LoadError::UnsupportedRelocationFormat)? as usize;
+                Some(start..start + directory.size as usize)
+            }
+            _ => None,
+        };
+        let pdb = (|| {
+            let debug = pe.debug_data.as_ref()?;
 
-        let pe = PE::parse(slice).ok()?;
-        let pe_static: PE<'static> = unsafe { transmute::<PE<'_>, PE<'static>>(pe) };
-        let base = VirtAddr::new(pe_static.image_base as u64);
+            if let Some(pdb) = debug.codeview_pdb70_debug_info {
+                return Some(PePdbInfo {
+                    format: PePdbFormat::Pdb70,
+                    path: pdb_path_to_string(pdb.filename),
+                    age: pdb.age,
+                    guid: Some(pdb.signature),
+                    signature: None,
+                    codeview_offset: None,
+                });
+            }
 
-        Some(Self {
-            buffer: boxed,
-            pe: pe_static,
+            if let Some(pdb) = debug.codeview_pdb20_debug_info {
+                return Some(PePdbInfo {
+                    format: PePdbFormat::Pdb20,
+                    path: pdb_path_to_string(pdb.filename),
+                    age: pdb.age,
+                    guid: None,
+                    signature: Some(pdb.signature),
+                    codeview_offset: Some(pdb.codeview_offset),
+                });
+            }
+
+            None
+        })();
+        let coff = &pe.header.coff_header;
+        let standard = &opt_hdr.standard_fields;
+        let windows = &opt_hdr.windows_fields;
+
+        let info = PeInfo {
+            is_64: pe.is_64,
+            is_dll: pe.is_lib,
+            machine: coff.machine,
+            characteristics: coff.characteristics,
+            time_date_stamp: coff.time_date_stamp,
+            optional_magic: standard.magic,
+            subsystem: windows.subsystem,
+            dll_characteristics: windows.dll_characteristics,
+            preferred_image_base: windows.image_base,
+            loaded_image_base: VirtAddr::new(windows.image_base),
+            entry_rva: pe.entry,
+            size_of_image: windows.size_of_image,
+            size_of_headers: windows.size_of_headers,
+            section_alignment: windows.section_alignment,
+            file_alignment: windows.file_alignment,
+            size_of_code: standard.size_of_code,
+            size_of_initialized_data: standard.size_of_initialized_data,
+            size_of_uninitialized_data: standard.size_of_uninitialized_data,
+            stack_reserve: windows.size_of_stack_reserve,
+            stack_commit: windows.size_of_stack_commit,
+            heap_reserve: windows.size_of_heap_reserve,
+            heap_commit: windows.size_of_heap_commit,
+            aslr: windows.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0,
+            relocated: false,
+            sections: pe
+                .sections
+                .iter()
+                .map(|section| PeSectionInfo {
+                    name: section.name().unwrap_or("unknown").to_string(),
+                    virtual_address: section.virtual_address,
+                    virtual_size: section.virtual_size,
+                    raw_offset: section.pointer_to_raw_data,
+                    raw_size: section.size_of_raw_data,
+                    characteristics: section.characteristics,
+                })
+                .collect(),
+            imports: pe
+                .imports
+                .iter()
+                .map(|import| PeImportInfo {
+                    dll: import.dll.to_string(),
+                    name: import.name.to_string(),
+                    ordinal: import.ordinal,
+                    import_address_table_rva: import.offset as u64,
+                    hint_name_table_rva: import.rva as u64,
+                    thunk_size: import.size,
+                })
+                .collect(),
+            exports: pe
+                .exports
+                .iter()
+                .map(|export| PeExportInfo {
+                    name: export.name.map(|name| name.to_string()),
+                    rva: export.rva as u64,
+                })
+                .collect(),
+            pdb,
+        };
+
+        Ok(Self {
+            pe: info,
+            buffer,
+            relocations,
             path: path.clone(),
-            current_base: base,
         })
     }
 
@@ -98,79 +231,35 @@ impl PELoader {
             .collect()
     }
 
-    pub fn is_aslr(&self) -> bool {
-        let dll_chars = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()
-            .map(|h| h.windows_fields.dll_characteristics)
-            .unwrap_or(0);
-
-        dll_chars & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0
-    }
-
-    pub fn reloc_table(
-        &self,
-    ) -> Option<impl Iterator<Item = Result<RelocationEntry, LoadError>> + '_> {
-        let directory = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()?
-            .data_directories
-            .get_base_relocation_table()?;
-        let size = directory.size as usize;
-        if size == 0 {
-            return None;
-        }
-        let section = self.pe.sections.iter().find(|section| {
-            directory
-                .virtual_address
-                .checked_sub(section.virtual_address)
-                .and_then(|offset| offset.checked_add(directory.size))
-                .is_some_and(|end| end <= section.size_of_raw_data)
-        })?;
-        let offset = directory
-            .virtual_address
-            .checked_sub(section.virtual_address)? as usize;
-        let start = (section.pointer_to_raw_data as usize).checked_add(offset)?;
-        let buffer = self.buffer.get(start..start.checked_add(size)?)?;
-
-        Some(parse_base_relocations(buffer))
+    fn reserve_image(
+        &mut self,
+        tracker: &Arc<RangeManager>,
+        size: u64,
+    ) -> Result<RangeReservation, LoadError> {
+        let preferred = self.pe.preferred_image_base;
+        let range = if (!self.pe.aslr || self.relocations.is_none())
+            && let Ok(range) = tracker.reserve(preferred, size)
+        {
+            range
+        } else if self.relocations.is_some() {
+            tracker.reserve_auto(size).map_err(|_| LoadError::NoMemory)?
+        } else {
+            return Err(LoadError::UnsupportedRelocationFormat);
+        };
+        self.pe.loaded_image_base = range.start();
+        self.pe.relocated = preferred != self.pe.loaded_image_base.as_u64();
+        Ok(range)
     }
 
     fn image_allocation_size(&self) -> Result<u64, LoadError> {
-        let opt_hdr = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()
-            .ok_or(LoadError::MissingSections)?;
-
-        align_up(
-            opt_hdr.windows_fields.size_of_image as u64,
-            base_page_size(),
-        )
-        .ok_or(LoadError::NoMemory)
+        align_up(self.pe.size_of_image as u64, base_page_size()).ok_or(LoadError::NoMemory)
     }
 
     fn process_layout(&self) -> Result<PeProcessLayout, LoadError> {
-        let opt_hdr = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()
-            .ok_or(LoadError::MissingSections)?;
-
         let page_size = base_page_size();
-
-        let image_size = align_up(opt_hdr.windows_fields.size_of_image as u64, page_size)
-            .ok_or(LoadError::NoMemory)?;
-        let stack_size = align_up(opt_hdr.windows_fields.size_of_stack_reserve, page_size)
-            .ok_or(LoadError::NoMemory)?;
-        let heap_size = align_up(opt_hdr.windows_fields.size_of_heap_reserve, page_size)
-            .ok_or(LoadError::NoMemory)?;
+        let image_size = self.image_allocation_size()?;
+        let stack_size = align_up(self.pe.stack_reserve, page_size).ok_or(LoadError::NoMemory)?;
+        let heap_size = align_up(self.pe.heap_reserve, page_size).ok_or(LoadError::NoMemory)?;
         let guard_size = page_size;
 
         let total_size = image_size
@@ -188,123 +277,47 @@ impl PELoader {
         })
     }
 
-    fn map_into_program(&mut self, program: &mut Program) -> Result<ModuleHandle, LoadError> {
-        let opt = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()
-            .ok_or(LoadError::MissingSections)?;
-
-        let image_size = self.image_allocation_size()?;
-        let preferred_base = opt.windows_fields.image_base;
-        let has_relocs = self.reloc_table().is_some();
-        let preferred_reserved = program.tracker.alloc(preferred_base, image_size).is_ok();
-        let wants_aslr = self.is_aslr() && has_relocs;
-        let need_reloc = !preferred_reserved || wants_aslr;
-
-        if need_reloc && !has_relocs {
-            return Err(LoadError::UnsupportedRelocationFormat);
-        }
-
-        if need_reloc {
-            if preferred_reserved {
-                unsafe { program.tracker.dealloc(preferred_base, image_size) };
-            }
-
-            let new_base = self.allocate_relocation_base_for_size(&program.tracker, image_size)?;
-            self.current_base = new_base;
-
-            unsafe {
-                program.virtual_map(new_base, image_size as usize)?;
-            }
-
-            self.load_sections(program)?;
-            self.relocate(program)?;
-        } else {
-            self.current_base = VirtAddr::new(preferred_base);
-
-            unsafe {
-                program.virtual_map(self.current_base, image_size as usize)?;
-            }
-
-            self.load_sections(program)?;
-        }
-        let exports = self.collect_exports();
-        let base = self.current_base.as_u64();
-        let relocated = base != preferred_base;
-        let pe_info = self.collect_pe_info(relocated)?;
-
-        let title = self.path.file_name().unwrap_or("unknown").to_string();
-        let pdb_path = pe_info
-            .pdb
-            .as_ref()
-            .map(|pdb| pdb.path.as_str())
-            .unwrap_or("<none>");
-
-        println!(
-            "DBG: Loaded DLL '{}' at VMM Range: {:#x} - {:#x} (Size: {:#x}) PDB at: {}",
-            title,
-            base,
-            base + image_size,
-            image_size,
-            pdb_path
-        );
-
-        {
-            let path_str = self.path.to_string();
-            let debug_sections: Vec<DebugLoadedSection<'_>> = pe_info
-                .sections
-                .iter()
-                .map(|s| DebugLoadedSection {
-                    name: s.name.as_str(),
-                    runtime_addr: base + s.virtual_address as u64,
-                    size: s.virtual_size as u64,
-                })
-                .collect();
-
-            module_loaded(&DebugLoadedModule {
-                name: title.as_str(),
-                path: Some(path_str.as_str()),
-                preferred_image_base: preferred_base,
-                loaded_image_base: base,
-                sections: &debug_sections,
-            });
-        }
-
-        let module = Module {
-            registrations_closed: false,
-            title,
-            image_path: self.path.clone(),
-            parent_pid: program.pid,
-            image_base: self.current_base.into(),
-            image_size,
-            exports,
-            pe_info: Some(pe_info),
-        };
-
-        let handle = Arc::new(RwLock::new(module));
-        program.modules.write().push(handle.clone());
-
-        Ok(handle)
-    }
-
     pub(crate) fn map_dll_unpatched(
         &mut self,
         program: &mut Program,
-    ) -> Result<ModuleHandle, LoadError> {
-        if !self.pe.is_lib {
+    ) -> Result<(MappedImage, ModuleHandle), LoadError> {
+        if !self.pe.is_dll {
             return Err(LoadError::NotDLL);
         }
         if !self.pe.is_64 {
             return Err(LoadError::Not64Bit);
         }
 
-        self.map_into_program(program)
+        let image_size = self.image_allocation_size()?;
+        let range = self.reserve_image(&program.tracker, image_size)?;
+        unsafe { program.virtual_map(range.start(), image_size as usize)? };
+        let mapped = MappedImage {
+            range: Some(range),
+            memory: program.user_memory.clone(),
+        };
+        self.load_sections(program)?;
+        if self.pe.relocated {
+            self.relocate(program)?;
+        }
+        let exports = self.collect_exports();
+        let module = Module {
+            registrations_closed: false,
+            title: self.file_name().to_string(),
+            image_path: self.path.clone(),
+            parent_pid: program.pid,
+            image_base: self.pe.loaded_image_base,
+            image_size,
+            exports,
+            pe_info: None,
+        };
+
+        let handle = Arc::new(RwLock::new(module));
+        program.modules.write().push(handle.clone());
+        Ok((mapped, handle))
     }
 
     pub async fn load(&mut self) -> Result<u64, LoadError> {
-        if self.pe.is_lib {
+        if self.pe.is_dll {
             return Err(LoadError::IsNotExecutable);
         }
 
@@ -312,20 +325,9 @@ impl PELoader {
             return Err(LoadError::Not64Bit);
         }
 
-        let entry = self.pe.entry;
-        if entry == 0 {
+        let entry = self.pe.entry_rva;
+        if entry == 0 || entry >= self.pe.size_of_image {
             return Err(LoadError::NoEntryPoint);
-        }
-
-        let opt_hdr = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()
-            .ok_or(LoadError::MissingSections)?;
-
-        if self.pe.sections.is_empty() {
-            return Err(LoadError::MissingSections);
         }
 
         let layout = self.process_layout()?;
@@ -335,47 +337,28 @@ impl PELoader {
             { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
         >()));
 
-        let preferred_image_base = opt_hdr.windows_fields.image_base;
-        let has_relocs = self.reloc_table().is_some();
-        let wants_aslr = self.is_aslr() && has_relocs;
-
-        let preferred_reserved = if wants_aslr {
-            false
-        } else {
-            range_tracker
-                .alloc(preferred_image_base, layout.total_size)
-                .is_ok()
-        };
-
-        if !preferred_reserved {
-            if !has_relocs {
-                return Err(LoadError::UnsupportedRelocationFormat);
-            }
-
-            self.current_base =
-                self.allocate_relocation_base_for_size(&range_tracker, layout.total_size)?;
-        } else {
-            self.current_base = VirtAddr::new(preferred_image_base);
-        }
-
-        let new_frame = create_user_address_space()?;
-
-        let stack_base = layout.stack_base(self.current_base);
-        let stack_top = layout.stack_top(self.current_base);
+        let range = self.reserve_image(&range_tracker, layout.total_size)?;
+        let stack_base = layout.stack_base(self.pe.loaded_image_base);
+        let stack_top = layout.stack_top(self.pe.loaded_image_base);
         let stack_heap_size = layout.stack_heap_size().ok_or(LoadError::NoMemory)?;
 
         let title = self.path.file_name().unwrap_or("unknown").to_string();
 
+        let new_frame = create_user_address_space()?;
         let mut program = Program::new(
             title,
             self.path.clone(),
-            self.current_base,
+            self.pe.loaded_image_base,
             new_frame,
             range_tracker,
         );
 
-        program.pe_info =
-            Some(self.collect_pe_info(self.current_base.as_u64() != preferred_image_base)?);
+        let mut pending = PendingProcess {
+            memory: program.user_memory.clone(),
+            tracker: Some(program.tracker.clone()),
+        };
+        range.into_allocated_range();
+        program.pe_info = Some(self.pe.clone());
 
         unsafe {
             program.virtual_map(program.image_base, layout.image_size as usize)?;
@@ -384,20 +367,18 @@ impl PELoader {
             }
         }
         self.load_sections(&program)?;
-        if self.current_base.as_u64() != preferred_image_base {
+        if self.pe.relocated {
             self.relocate(&program)?;
         }
 
-        let entry_addr = self
-            .current_base
+        let entry_addr = self.pe
+            .loaded_image_base
             .as_u64()
             .checked_add(entry as u64)
             .ok_or(LoadError::NoEntryPoint)?;
 
-        let entry_fn = unsafe { transmute::<usize, extern "C" fn(usize)>(entry_addr as usize) };
-
         let thread = Task::new_user_mode(
-            entry_fn,
+            entry_addr as usize,
             0,
             layout.stack_size,
             self.path
@@ -406,7 +387,7 @@ impl PELoader {
                 .unwrap_or_default(),
             stack_top,
             0,
-        );
+        )?;
 
         program.main_thread = Some(thread);
         program.exports = self.collect_exports();
@@ -414,8 +395,8 @@ impl PELoader {
 
         self.patch_imports(&mut program)?;
 
-        let pid = PROGRAM_MANAGER.add_program(program);
-        PROGRAM_MANAGER.start_pid(pid);
+        let pid = PROGRAM_MANAGER.add_program(program).map_err(LoadError::Publish)?;
+        pending.tracker = None;
 
         Ok(pid)
     }
@@ -437,7 +418,7 @@ impl PELoader {
     }
 
     pub fn load_sections(&self, program: &Program) -> Result<(), LoadError> {
-        let base = self.current_base;
+        let base = self.pe.loaded_image_base;
         let buffer = &self.buffer;
         let image_size = self.image_allocation_size()?;
         let mut memory = program.user_memory.lock();
@@ -445,8 +426,8 @@ impl PELoader {
         for section in &self.pe.sections {
             let virt_offset = section.virtual_address as u64;
             let virt_size = section.virtual_size as usize;
-            let raw_offset = section.pointer_to_raw_data as usize;
-            let raw_size = section.size_of_raw_data as usize;
+            let raw_offset = section.raw_offset as usize;
+            let raw_size = section.raw_size as usize;
 
             let raw_end = raw_offset
                 .checked_add(raw_size)
@@ -490,20 +471,9 @@ impl PELoader {
     }
 
     pub fn relocate(&mut self, program: &Program) -> Result<(), LoadError> {
-        let opt_hdr = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()
-            .ok_or(LoadError::MissingSections)?;
-
-        let old_base = opt_hdr.windows_fields.image_base;
-        let delta = self.current_base.as_u64().wrapping_sub(old_base);
-
-        let relocs = self
-            .reloc_table()
-            .ok_or(LoadError::UnsupportedRelocationFormat)?;
-
+        let delta = self.pe.loaded_image_base.as_u64().wrapping_sub(self.pe.preferred_image_base);
+        let range = self.relocations.clone().ok_or(LoadError::UnsupportedRelocationFormat)?;
+        let relocs = parse_base_relocations(&self.buffer[range]);
         let image_size = self.image_allocation_size()?;
         let mut memory = program.user_memory.lock();
         for entry in relocs {
@@ -515,7 +485,7 @@ impl PELoader {
                     if offset.checked_add(8).is_none_or(|end| end > image_size) {
                         return Err(LoadError::UnsupportedRelocationFormat);
                     }
-                    let target = self.current_base + offset;
+                    let target = self.pe.loaded_image_base + offset;
                     let mut bytes = [0u8; 8];
                     unsafe {
                         memory
@@ -544,144 +514,17 @@ impl PELoader {
         Ok(())
     }
 
-    fn allocate_relocation_base_for_size(
-        &mut self,
-        range_tracker: &Arc<RangeManager>,
-        alloc_size: u64,
-    ) -> Result<VirtAddr, LoadError> {
-        let alloc_size = align_up(alloc_size, base_page_size()).ok_or(LoadError::NoMemory)?;
-
-        let new_base = range_tracker
-            .alloc_auto(alloc_size)
-            .ok_or(LoadError::NoMemory)?;
-
-        Ok(new_base.into())
-    }
-
     fn collect_exports(&self) -> Vec<Export> {
         self.pe
             .exports
             .iter()
             .filter_map(|export| {
                 Some(Export {
-                    name: export.name?.to_string(),
-                    vaddr: self.current_base.as_u64() as usize + export.rva,
+                    name: export.name.clone()?,
+                    vaddr: self.pe.loaded_image_base.as_u64() as usize + export.rva as usize,
                 })
             })
             .collect()
-    }
-
-    fn collect_pe_info(&self, relocated: bool) -> Result<PeInfo, LoadError> {
-        let opt_hdr = self
-            .pe
-            .header
-            .optional_header
-            .as_ref()
-            .ok_or(LoadError::MissingSections)?;
-
-        let coff = &self.pe.header.coff_header;
-        let standard = &opt_hdr.standard_fields;
-        let windows = &opt_hdr.windows_fields;
-
-        Ok(PeInfo {
-            is_64: self.pe.is_64,
-            is_dll: self.pe.is_lib,
-            machine: coff.machine,
-            characteristics: coff.characteristics,
-            time_date_stamp: coff.time_date_stamp,
-            optional_magic: standard.magic,
-            subsystem: windows.subsystem,
-            dll_characteristics: windows.dll_characteristics,
-            preferred_image_base: windows.image_base,
-            loaded_image_base: self.current_base.into(),
-            entry_rva: self.pe.entry,
-            size_of_image: windows.size_of_image,
-            size_of_headers: windows.size_of_headers,
-            section_alignment: windows.section_alignment,
-            file_alignment: windows.file_alignment,
-            size_of_code: standard.size_of_code,
-            size_of_initialized_data: standard.size_of_initialized_data,
-            size_of_uninitialized_data: standard.size_of_uninitialized_data,
-            stack_reserve: windows.size_of_stack_reserve,
-            stack_commit: windows.size_of_stack_commit,
-            heap_reserve: windows.size_of_heap_reserve,
-            heap_commit: windows.size_of_heap_commit,
-            aslr: self.is_aslr(),
-            relocated,
-            sections: self.collect_section_info(),
-            imports: self.collect_import_info(),
-            exports: self.collect_export_info(),
-            pdb: self.collect_pdb_info(),
-        })
-    }
-
-    fn collect_section_info(&self) -> Vec<PeSectionInfo> {
-        self.pe
-            .sections
-            .iter()
-            .map(|section| PeSectionInfo {
-                name: section.name().unwrap_or("unknown").to_string(),
-                virtual_address: section.virtual_address,
-                virtual_size: section.virtual_size,
-                raw_offset: section.pointer_to_raw_data,
-                raw_size: section.size_of_raw_data,
-                characteristics: section.characteristics,
-            })
-            .collect()
-    }
-
-    fn collect_import_info(&self) -> Vec<PeImportInfo> {
-        self.pe
-            .imports
-            .iter()
-            .map(|import| PeImportInfo {
-                dll: import.dll.to_string(),
-                name: import.name.to_string(),
-                ordinal: import.ordinal,
-                import_address_table_rva: import.offset as u64,
-                hint_name_table_rva: import.rva as u64,
-                thunk_size: import.size,
-            })
-            .collect()
-    }
-
-    fn collect_export_info(&self) -> Vec<PeExportInfo> {
-        self.pe
-            .exports
-            .iter()
-            .map(|export| PeExportInfo {
-                name: export.name.map(|name| name.to_string()),
-                rva: export.rva as u64,
-            })
-            .collect()
-    }
-
-    fn collect_pdb_info(&self) -> Option<PePdbInfo> {
-        let debug = self.pe.debug_data.as_ref()?;
-
-        if let Some(pdb) = debug.codeview_pdb70_debug_info {
-            return Some(PePdbInfo {
-                format: PePdbFormat::Pdb70,
-                path: pdb_path_to_string(pdb.filename),
-                age: pdb.age,
-                guid: Some(pdb.signature),
-                signature: None,
-                codeview_offset: None,
-            });
-        }
-
-        if let Some(pdb) = debug.codeview_pdb20_debug_info {
-            return Some(PePdbInfo {
-                format: PePdbFormat::Pdb20,
-                path: pdb_path_to_string(pdb.filename),
-                age: pdb.age,
-                guid: None,
-                signature: Some(pdb.signature),
-                codeview_offset: Some(pdb.codeview_offset),
-            });
-        }
-
-        None
     }
 
     pub fn patch_imports(&mut self, program: &mut Program) -> Result<(), LoadError> {
@@ -692,9 +535,9 @@ impl PELoader {
             let symbol_name = &imp.name;
 
             let abs_addr =
-                program.find_import(dll_name.as_str(), symbol_name.to_string().as_str())?;
+                program.find_import(dll_name.as_str(), symbol_name.as_str())?;
 
-            let offset = imp.offset as u64;
+            let offset = imp.import_address_table_rva;
             if offset.checked_add(8).is_none_or(|end| end > image_size) {
                 return Err(LoadError::MissingSections);
             }
@@ -702,7 +545,7 @@ impl PELoader {
             unsafe {
                 memory
                     .access_bytes(
-                        self.current_base + offset,
+                        self.pe.loaded_image_base + offset,
                         bytes.len(),
                         true,
                         false,

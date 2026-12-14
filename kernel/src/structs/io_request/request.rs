@@ -1,5 +1,3 @@
-use alloc::format;
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::{fmt, mem};
@@ -7,20 +5,19 @@ use core::fmt::{Debug, Formatter};
 use core::future::Future;
 use core::ops::Deref;
 use core::pin::Pin;
-use core::ptr::copy_nonoverlapping;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use crate::executable::program::{Program, ProgramHandle, QueueHandle, UserHandle, UserMessage};
 use crate::file_system::file::{File, FileTransferError};
-use crate::memory::io_buffer::OwnedIoBuffer;
-use crate::memory::paging::layout::{base_page_size, kernel_space_base};
-use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
+use crate::object_manager::behavior::{CONFIGURE_BIT, MESSAGE_BIT, OBSERVE_BIT};
+use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::util::generate_guid;
-use kernel_executor::runtime::abort_task;
+use kernel_executor::runtime::abort_task_if;
 use kernel_sync::completion::TaskToken;
 use kernel_types::guid_to_string;
-use kernel_types::dma::{FromDevice, ToDevice};
+use kernel_types::object_manager::{ObjectTag, OmError};
+use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{DriverErrorKind, ErrorKind, FileErrorKind, KernelError};
 use kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
 use spin::{Mutex, RwLock};
@@ -77,32 +74,6 @@ impl IoOpcode {
             67 => Some(Self::ProcessWait),
             68 => Some(Self::Ioctl),
             _ => None,
-        }
-    }
-}
-
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IoRequestState {
-    Free = 0,
-    Submitted = 1,
-    Running = 2,
-    CancelRequested = 3,
-    CompleteQueued = 4,
-    Reaped = 5,
-}
-
-impl IoRequestState {
-    #[inline]
-    pub fn from_u8(raw: u8) -> Self {
-        match raw {
-            0 => Self::Free,
-            1 => Self::Submitted,
-            2 => Self::Running,
-            3 => Self::CancelRequested,
-            4 => Self::CompleteQueued,
-            5 => Self::Reaped,
-            _ => Self::Free,
         }
     }
 }
@@ -368,58 +339,49 @@ pub enum KernelIoOp {
         owner: ProgramHandle,
         path: Path,
         flags: OpenFlagsMask,
-        user_token: u64,
     },
     FileRead {
         file: Arc<FileObject>,
-        buffer: OwnedIoBuffer<FromDevice>,
+        buffer: IoBuffer<'static, 'static, FromDevice>,
         offset: u64,
-        user_token: u64,
     },
     FileWrite {
         file: Arc<FileObject>,
-        buffer: OwnedIoBuffer<ToDevice>,
+        buffer: IoBuffer<'static, 'static, ToDevice>,
         offset: u64,
-        user_token: u64,
     },
     FileDeleteHandle {
         file: Arc<FileObject>,
-        user_token: u64,
     },
     FileDeletePath {
         path: Path,
-        user_token: u64,
     },
     ListDir {
         owner: ProgramHandle,
         path: Path,
-        user_token: u64,
     },
     ChangeDirectory {
         owner: ProgramHandle,
         path: Path,
-        user_token: u64,
     },
     MqReceive {
+        owner: ProgramHandle,
         queue: QueueHandle,
-        buffer: OwnedIoBuffer<FromDevice>,
-        user_token: u64,
+        buffer: IoBuffer<'static, 'static, FromDevice>,
     },
     ObjectDestroy {
         object: Arc<Object>,
-        user_token: u64,
     },
     MessageSendAwait {
         target: ProgramHandle,
-        buffer: OwnedIoBuffer<ToDevice>,
-        sender: UserHandle,
-        user_token: u64,
+        buffer: IoBuffer<'static, 'static, ToDevice>,
+        sender: Arc<Object>,
+        sender_pid: u64,
     },
     ModuleLoad {
         owner: ProgramHandle,
         path: Path,
         search_dirs: Vec<Path>,
-        user_token: u64,
     },
 }
 
@@ -440,24 +402,6 @@ impl KernelIoOp {
         }
     }
 
-    #[inline]
-    pub fn user_token(&self) -> u64 {
-        match self {
-            Self::FileOpen { user_token, .. }
-            | Self::FileRead { user_token, .. }
-            | Self::FileWrite { user_token, .. }
-            | Self::FileDeleteHandle { user_token, .. }
-            | Self::FileDeletePath { user_token, .. }
-            | Self::ListDir { user_token, .. }
-            | Self::ChangeDirectory { user_token, .. }
-            | Self::MqReceive { user_token, .. }
-            | Self::ObjectDestroy { user_token, .. } => *user_token,
-            Self::MessageSendAwait { user_token, .. } | Self::ModuleLoad { user_token, .. } => {
-                *user_token
-            }
-        }
-    }
-
     pub async fn execute(self) -> IoRequestOutput {
         match self {
             Self::FileOpen {
@@ -465,39 +409,62 @@ impl KernelIoOp {
                 owner,
                 path,
                 flags,
-                ..
             } => run_file_open(owner_pid, owner, path, flags).await.into(),
             Self::FileRead {
                 file,
                 buffer,
                 offset,
-                ..
             } => run_file_read(file, buffer, offset).await.into(),
             Self::FileWrite {
                 file,
                 buffer,
                 offset,
-                ..
             } => run_file_write(file, buffer, offset).await.into(),
-            Self::FileDeleteHandle { file, .. } => run_file_delete_handle(file).await.into(),
-            Self::FileDeletePath { path, .. } => run_file_delete_path(path).await.into(),
-            Self::ListDir { owner, path, .. } => run_list_dir(owner, path).await.into(),
-            Self::ChangeDirectory { owner, path, .. } => run_change_directory(owner, path).await.into(),
-            Self::MqReceive { queue, buffer, .. } => {
-                let message = match queue.queue.recv().await {
-                    Ok(message) => message,
-                    Err(_) => return IoRequestOutput::error(IO_STATUS_CANCELLED),
-                };
+            Self::FileDeleteHandle { file } => run_file_delete_handle(file).await.into(),
+            Self::FileDeletePath { path } => run_file_delete_path(path).await.into(),
+            Self::ListDir { owner, path } => run_list_dir(owner, path).await.into(),
+            Self::ChangeDirectory { owner, path } => run_change_directory(owner, path).await.into(),
+            Self::MqReceive { owner, queue, mut buffer } => {
                 let size = size_of::<UserMessage>();
-                let mut buffer = buffer;
-                let result = buffer.copy_from_slice(&UserMessage::encode(&message).0);
-                drop(buffer);
-                match result {
-                    Ok(()) => IoRequestOutput::success(size as u64, 0),
-                    Err(_) => IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL),
+                if buffer.len() < size {
+                    return IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL);
                 }
+                let Ok(queued) = queue.queue.recv().await else {
+                    return IoRequestOutput::error(IO_STATUS_CANCELLED);
+                };
+                let owner = owner.read();
+                if owner.terminating || queued.recipient.is_some_and(|pid| pid != owner.pid) {
+                    return IoRequestOutput::error(IO_STATUS_CANCELLED);
+                }
+                let mut message = queued.message;
+                if let Some(sender) = queued.sender.and_then(|sender| sender.upgrade()).filter(|sender| sender.is_alive()) {
+                    let interface = InterfaceMask::new(ObjectTag::Program, OBSERVE_BIT | MESSAGE_BIT);
+                    let handle = owner.create_user_handle_with_interface(sender, interface);
+                    if handle == 0 {
+                        return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
+                    }
+                    message.sender = Some(handle);
+                }
+                if let Some(receipt) = queued.receipt {
+                    let interface = InterfaceMask::new(ObjectTag::Generic, CONFIGURE_BIT);
+                    let handle = owner.create_user_handle_with_interface(receipt, interface);
+                    if handle == 0 {
+                        if let Some(sender) = message.sender {
+                            owner.close_user_handle(sender);
+                        }
+                        return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
+                    }
+                    message.delivery = Some(handle);
+                }
+                if buffer.copy_from_slice(0, &UserMessage::encode(&message).0).is_err() {
+                    for handle in [message.sender, message.delivery].into_iter().flatten() {
+                        owner.close_user_handle(handle);
+                    }
+                    return IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL);
+                }
+                IoRequestOutput::success(size as u64, 0)
             }
-            Self::ObjectDestroy { object, .. } => {
+            Self::ObjectDestroy { object } => {
                 let output = object.destroy().await;
                 if output.status == IO_STATUS_SUCCESS {
                     let _ = OBJECT_MANAGER.unlink_object(&object);
@@ -509,19 +476,17 @@ impl KernelIoOp {
                 target,
                 buffer,
                 sender,
-                ..
+                sender_pid,
             } => {
                 let mut wire = UserMessage([0; 48]);
-                let result = buffer.copy_to_slice(&mut wire.0);
+                let result = buffer.copy_to_slice(0, &mut wire.0);
                 drop(buffer);
                 match result {
                     Ok(()) => {
-                        let Some(mut message) = wire.decode() else {
+                        let Some(message) = wire.decode() else {
                             return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
                         };
-                        message.sender = Some(sender);
-                        message.delivery = None;
-                        MessageSendFuture::new(target, message).await
+                        MessageSendFuture::new(target, message, sender_pid, sender).await
                     }
                     Err(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
                 }
@@ -530,34 +495,66 @@ impl KernelIoOp {
                 owner,
                 path,
                 search_dirs,
-                ..
             } => run_module_load(owner, path, search_dirs).await.into(),
         }
     }
 }
 
-pub struct IoRequestSlot {
-    pub request_id: AtomicU64,
-    pub state: AtomicU8,
-    pub task: AtomicUsize,
+const SLOT_BITS: u32 = 20;
+pub(crate) const SLOT_COUNT: usize = 1 << SLOT_BITS;
+const INDEX_MASK: u64 = (SLOT_COUNT - 1) as u64;
+const FREE: u64 = 0;
+const RESERVED: u64 = 1;
+const INSTALLING: u64 = 2;
+const SUBMITTED: u64 = 3;
+const CANCEL_REQUESTED: u64 = 4;
+const COMPLETED: u64 = 5;
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+struct IoRequestSlot {
+    lifecycle: AtomicU64,
+    task: AtomicUsize,
 }
 
 impl IoRequestSlot {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
-            request_id: AtomicU64::new(0),
-            state: AtomicU8::new(IoRequestState::Free as u8),
+            lifecycle: AtomicU64::new(FREE),
             task: AtomicUsize::new(0),
+        }
+    }
+
+    fn cancel(&self, generation: u64) -> Result<(), RequestTableError> {
+        let expected = generation | SUBMITTED;
+        if self.lifecycle.load(Ordering::Acquire) == expected {
+            let task = TaskToken::from_raw(self.task.load(Ordering::Relaxed))
+                .expect("submitted request missing its task");
+            let mut claimed = false;
+            abort_task_if::<KernelExecutorPlatform>(task, || {
+                claimed = self.lifecycle.compare_exchange(
+                    expected, generation | CANCEL_REQUESTED, Ordering::AcqRel, Ordering::Acquire,
+                ).is_ok();
+                claimed
+            });
+            if claimed {
+                return Ok(());
+            }
+        }
+        let state = self.lifecycle.load(Ordering::Acquire);
+        if state == (generation | CANCEL_REQUESTED) {
+            Ok(())
+        } else if state == (generation | COMPLETED) {
+            Err(RequestTableError::AlreadyComplete)
+        } else {
+            Err(RequestTableError::NotFound)
         }
     }
 }
 
-pub struct IoRequestTable {
-    slots: RwLock<Vec<Arc<IoRequestSlot>>>,
-    initial_slots: Box<[Arc<IoRequestSlot>]>,
-    initial_capacity: usize,
+pub(crate) struct IoRequestTable {
+    initial: Vec<IoRequestSlot>,
+    grown: RwLock<Vec<Arc<IoRequestSlot>>>,
     capacity: AtomicUsize,
-    next_generation: AtomicU32,
     live: AtomicUsize,
     maintenance: AtomicBool,
 }
@@ -579,419 +576,165 @@ impl Deref for IoRequestSlotRef<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestTableError {
+pub(crate) enum RequestTableError {
     Full,
     NotFound,
     AlreadyComplete,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompleteTransition {
-    Normal,
-    Cancelled,
+pub(crate) enum ReapReason {
+    Completed,
+    Rejected,
 }
 
 impl IoRequestTable {
-    pub fn new(capacity: usize) -> Self {
-        assert!(capacity <= u32::MAX as usize);
-        let mut slots = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            slots.push(Arc::new(IoRequestSlot::new()));
+    pub fn try_new(capacity: usize) -> Result<Self, RequestTableError> {
+        if !(1..=SLOT_COUNT).contains(&capacity) {
+            return Err(RequestTableError::Full);
         }
-
-        Self {
-            initial_slots: slots.clone().into_boxed_slice(),
-            slots: RwLock::new(slots),
-            initial_capacity: capacity,
+        let mut initial = Vec::new();
+        initial.try_reserve_exact(capacity).map_err(|_| RequestTableError::Full)?;
+        initial.resize_with(capacity, IoRequestSlot::new);
+        Ok(Self {
+            initial,
+            grown: RwLock::new(Vec::new()),
             capacity: AtomicUsize::new(capacity),
-            next_generation: AtomicU32::new(1),
             live: AtomicUsize::new(0),
             maintenance: AtomicBool::new(false),
-        }
+        })
     }
 
-    pub fn capacity(&self) -> usize {
-        self.capacity.load(Ordering::Acquire)
-    }
-
-    fn allocate_from(&self, slots: &[Arc<IoRequestSlot>], base: usize) -> Result<Option<RequestId>, RequestTableError> {
-
-        for (index, slot) in slots.iter().enumerate() {
-            if slot.state.load(Ordering::Acquire) != IoRequestState::Free as u8 {
+    fn allocate_from<'a>(
+        &self,
+        slots: impl Iterator<Item = &'a IoRequestSlot>,
+        base: usize,
+    ) -> Result<Option<RequestId>, RequestTableError> {
+        for (index, slot) in slots.enumerate() {
+            if slot.lifecycle.load(Ordering::Relaxed) != FREE {
                 continue;
             }
-            let generation = self.next_generation
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |next| next.checked_add(1))
-                .map_err(|_| RequestTableError::Full)?;
-            if slot
-                .state
-                .compare_exchange(
-                    IoRequestState::Free as u8,
-                    IoRequestState::Submitted as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                continue;
+            let generation = NEXT_GENERATION
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                    (next < (1 << (63 - SLOT_BITS))).then_some(next + 1)
+                })
+                .map_err(|_| RequestTableError::Full)? << SLOT_BITS;
+            if slot.lifecycle.compare_exchange(
+                FREE, generation | RESERVED, Ordering::AcqRel, Ordering::Relaxed,
+            ).is_ok() {
+                self.live.fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(generation | (base + index) as u64));
             }
-
-            let request_id = ((generation as u64) << 32) | ((base + index) as u64 + 1);
-            slot.request_id.store(request_id, Ordering::Release);
-            slot.task.store(0, Ordering::Release);
-            self.live.fetch_add(1, Ordering::AcqRel);
-            return Ok(Some(request_id));
         }
         Ok(None)
     }
 
     pub fn allocate(&self) -> Result<RequestId, RequestTableError> {
-
         loop {
-            if self.next_generation.load(Ordering::Acquire) == u32::MAX {
+            if let Some(id) = self.allocate_from(self.initial.iter(), 0)? {
+                return Ok(id);
+            }
+            let grown = self.grown.read();
+            if let Some(id) = self.allocate_from(grown.iter().map(Arc::as_ref), self.initial.len())? {
+                return Ok(id);
+            }
+            let current = self.initial.len() + grown.len();
+            drop(grown);
+            let add = current.div_ceil(2).min(SLOT_COUNT - current);
+            if add == 0 {
                 return Err(RequestTableError::Full);
             }
-            if let Some(request_id) = self.allocate_from(&self.initial_slots, 0)? {
-                return Ok(request_id);
-            }
-            let slots = self.slots.read();
-            if let Some(request_id) = self.allocate_from(
-                &slots[self.initial_capacity..],
-                self.initial_capacity,
-            )? {
-                return Ok(request_id);
-            }
-            let current = slots.len();
-            drop(slots);
-            let add = current.div_ceil(2).max(1);
-            if current.checked_add(add).is_none_or(|next| next > u32::MAX as usize) {
-                return Err(RequestTableError::Full);
-            }
-            let mut slots = self.slots.write();
-            if self.next_generation.load(Ordering::Acquire) == u32::MAX {
-                return Err(RequestTableError::Full);
-            }
-            if slots.len() != current {
+            let mut grown = self.grown.write();
+            if self.initial.len() + grown.len() != current {
                 continue;
             }
-            if slots.try_reserve(add).is_err() {
-                return Err(RequestTableError::Full);
-            }
-            let old_len = slots.len();
+            grown.try_reserve(add).map_err(|_| RequestTableError::Full)?;
             for _ in 0..add {
                 match Arc::try_new(IoRequestSlot::new()) {
-                    Ok(slot) => slots.push(slot),
+                    Ok(slot) => grown.push(slot),
                     Err(_) => {
-                        slots.truncate(old_len);
+                        grown.truncate(current - self.initial.len());
                         return Err(RequestTableError::Full);
                     }
                 }
             }
-            self.capacity.store(slots.len(), Ordering::Release);
-        }
-    }
-
-    pub fn mark_running_or_cancelled(
-        &self,
-        request_id: RequestId,
-    ) -> Result<CompleteTransition, RequestTableError> {
-
-        let slot = self.find_slot(request_id)?;
-
-        loop {
-            let state = IoRequestState::from_u8(slot.state.load(Ordering::Acquire));
-            match state {
-                IoRequestState::Submitted => {
-                    if slot
-                        .state
-                        .compare_exchange(
-                            IoRequestState::Submitted as u8,
-                            IoRequestState::Running as u8,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        return Ok(CompleteTransition::Normal);
-                    }
-                }
-                IoRequestState::Running => return Ok(CompleteTransition::Normal),
-                IoRequestState::CancelRequested => return Ok(CompleteTransition::Cancelled),
-                IoRequestState::CompleteQueued | IoRequestState::Reaped | IoRequestState::Free => {
-                    return Err(RequestTableError::AlreadyComplete);
-                }
-            }
-        }
-    }
-
-    pub fn complete(&self, request_id: RequestId) -> Result<CompleteTransition, RequestTableError> {
-
-        let slot = self.find_slot(request_id)?;
-        loop {
-            let state = IoRequestState::from_u8(slot.state.load(Ordering::Acquire));
-            let transition = match state {
-                IoRequestState::Submitted | IoRequestState::Running => CompleteTransition::Normal,
-                IoRequestState::CancelRequested => CompleteTransition::Cancelled,
-                IoRequestState::CompleteQueued | IoRequestState::Reaped | IoRequestState::Free => {
-                    return Err(RequestTableError::AlreadyComplete);
-                }
-            };
-
-            if slot
-                .state
-                .compare_exchange(
-                    state as u8,
-                    IoRequestState::CompleteQueued as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                slot.task.store(0, Ordering::Release);
-                return Ok(transition);
-            }
-        }
-    }
-
-    pub fn cancel(&self, request_id: RequestId) -> Result<(), RequestTableError> {
-
-        let slot = self.find_slot(request_id)?;
-        loop {
-            let state = IoRequestState::from_u8(slot.state.load(Ordering::Acquire));
-            match state {
-                IoRequestState::Submitted | IoRequestState::Running => {
-                    if slot
-                        .state
-                        .compare_exchange(
-                            state as u8,
-                            IoRequestState::CancelRequested as u8,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        if let Some(task) = TaskToken::from_raw(slot.task.load(Ordering::Acquire)) {
-                            let _ = abort_task::<KernelExecutorPlatform>(task);
-                        }
-                        return Ok(());
-                    }
-                }
-                IoRequestState::CancelRequested => return Ok(()),
-                IoRequestState::CompleteQueued | IoRequestState::Reaped | IoRequestState::Free => {
-                    return Err(RequestTableError::AlreadyComplete);
-                }
-            }
-        }
-    }
-
-    pub fn cancel_all(&self) {
-
-        let slots = self.slots.read();
-        for slot in slots.iter() {
-            loop {
-                let state = IoRequestState::from_u8(slot.state.load(Ordering::Acquire));
-                match state {
-                    IoRequestState::Submitted | IoRequestState::Running => {
-                        if slot
-                            .state
-                            .compare_exchange(
-                                state as u8,
-                                IoRequestState::CancelRequested as u8,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            if let Some(task) =
-                                TaskToken::from_raw(slot.task.load(Ordering::Acquire))
-                            {
-                                let _ = abort_task::<KernelExecutorPlatform>(task);
-                            }
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
+            self.capacity.store(current + add, Ordering::SeqCst);
         }
     }
 
     pub fn install_task(&self, request_id: RequestId, task: TaskToken) {
-        if let Ok(slot) = self.find_slot(request_id) {
-            slot.task.store(task.raw(), Ordering::Release);
-            if IoRequestState::from_u8(slot.state.load(Ordering::Acquire))
-                == IoRequestState::CancelRequested
-            {
-                let _ = abort_task::<KernelExecutorPlatform>(task);
+        let generation = request_id & !INDEX_MASK;
+        let slot = self.find_slot(request_id).expect("missing request reservation");
+        slot.lifecycle.compare_exchange(
+            generation | RESERVED, generation | INSTALLING, Ordering::AcqRel, Ordering::Acquire,
+        ).expect("invalid request reservation");
+        slot.task.store(task.raw(), Ordering::Relaxed);
+        slot.lifecycle.store(generation | SUBMITTED, Ordering::SeqCst);
+    }
+
+    pub fn complete(&self, request_id: RequestId) -> Result<(), RequestTableError> {
+        let slot = self.find_slot(request_id)?;
+        let generation = request_id & !INDEX_MASK;
+        match slot.lifecycle.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            (state == (generation | SUBMITTED) || state == (generation | CANCEL_REQUESTED))
+                .then_some(generation | COMPLETED)
+        }) {
+            Ok(_) => Ok(()),
+            Err(state) if state == (generation | COMPLETED) => Err(RequestTableError::AlreadyComplete),
+            Err(_) => Err(RequestTableError::NotFound),
+        }
+    }
+
+    pub fn cancel(&self, request_id: RequestId) -> Result<(), RequestTableError> {
+        self.find_slot(request_id)?.cancel(request_id & !INDEX_MASK)
+    }
+
+    pub fn cancel_all(&self) {
+        for index in 0..self.capacity.load(Ordering::SeqCst) {
+            let Ok(slot) = self.find_slot(index as u64) else { continue };
+            let state = slot.lifecycle.load(Ordering::SeqCst);
+            if state & INDEX_MASK == SUBMITTED {
+                let _ = slot.cancel(state & !INDEX_MASK);
             }
         }
     }
 
-    pub fn reap(&self, request_id: RequestId) {
-
-        let Ok(slot) = self.find_slot(request_id) else {
-            return;
+    pub fn reap(&self, request_id: RequestId, reason: ReapReason) {
+        let Ok(slot) = self.find_slot(request_id) else { return };
+        let expected = (request_id & !INDEX_MASK) | match reason {
+            ReapReason::Completed => COMPLETED,
+            ReapReason::Rejected => RESERVED,
         };
-
-        if slot
-            .state
-            .compare_exchange(
-                IoRequestState::CompleteQueued as u8,
-                IoRequestState::Reaped as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        if slot.lifecycle.compare_exchange(expected, FREE, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        let live = self.live.fetch_sub(1, Ordering::AcqRel) - 1;
+        let capacity = self.capacity.load(Ordering::Acquire);
+        if capacity <= self.initial.len() || live.saturating_mul(2) > capacity
+            || self.maintenance.swap(true, Ordering::AcqRel)
         {
-            slot.request_id.store(0, Ordering::Release);
-            slot.task.store(0, Ordering::Release);
-            slot.state
-                .store(IoRequestState::Free as u8, Ordering::Release);
-            self.live.fetch_sub(1, Ordering::AcqRel);
-            self.shrink_if_underused();
-        }
-    }
-
-    pub fn reap_submitted(&self, request_id: RequestId) {
-        let Ok(slot) = self.find_slot(request_id) else {
             return;
-        };
-        if slot
-            .state
-            .try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |state| {
-                    matches!(
-                        IoRequestState::from_u8(state),
-                        IoRequestState::Submitted | IoRequestState::CancelRequested
-                    )
-                    .then_some(IoRequestState::Reaped as u8)
-                },
-            )
-            .is_ok()
+        }
+        let target = capacity.saturating_sub(capacity.div_ceil(4)).max(live);
+        let mut grown = self.grown.write();
+        while self.initial.len() + grown.len() > target
+            && grown.last().is_some_and(|slot| slot.lifecycle.load(Ordering::Acquire) == FREE)
         {
-            slot.task.store(0, Ordering::Release);
-            slot.request_id.store(0, Ordering::Release);
-            slot.state.store(IoRequestState::Free as u8, Ordering::Release);
-            self.live.fetch_sub(1, Ordering::AcqRel);
-            self.shrink_if_underused();
+            grown.pop();
         }
-    }
-
-    fn shrink_if_underused(&self) {
-        let capacity = self.capacity();
-        let live = self.live.load(Ordering::Acquire);
-        if capacity <= self.initial_capacity || live.saturating_mul(2) > capacity {
-            return;
-        }
-        if self.maintenance.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let target = capacity
-            .saturating_sub(capacity.div_ceil(4))
-            .max(self.initial_capacity)
-            .max(live);
-        let mut slots = self.slots.write();
-        while slots.len() > target {
-            let removable = slots.last().is_some_and(|slot| {
-                slot.state.load(Ordering::Acquire) == IoRequestState::Free as u8
-            });
-            if !removable {
-                break;
-            }
-            slots.pop();
-        }
-        self.capacity.store(slots.len(), Ordering::Release);
+        self.capacity.store(self.initial.len() + grown.len(), Ordering::SeqCst);
         self.maintenance.store(false, Ordering::Release);
     }
 
     fn find_slot(&self, request_id: RequestId) -> Result<IoRequestSlotRef<'_>, RequestTableError> {
-
-        let raw_index = request_id as u32;
-        if raw_index == 0 {
-            return Err(RequestTableError::NotFound);
-        }
-        let index = raw_index as usize - 1;
-        let slot = if let Some(slot) = self.initial_slots.get(index) {
-            IoRequestSlotRef::Initial(slot)
+        let index = (request_id & INDEX_MASK) as usize;
+        if let Some(slot) = self.initial.get(index) {
+            Ok(IoRequestSlotRef::Initial(slot))
         } else {
-            IoRequestSlotRef::Grown(
-                self.slots
-                    .read()
-                    .get(index)
-                    .cloned()
-                    .ok_or(RequestTableError::NotFound)?,
-            )
-        };
-        if slot.request_id.load(Ordering::Acquire) == request_id {
-            Ok(slot)
-        } else {
-            Err(RequestTableError::NotFound)
+            self.grown.read().get(index - self.initial.len()).cloned()
+                .map(IoRequestSlotRef::Grown)
+                .ok_or(RequestTableError::NotFound)
         }
     }
-}
-#[inline(always)]
-fn is_user_addr(addr: u64) -> bool {
-    (base_page_size()..kernel_space_base().as_u64()).contains(&addr)
-}
-
-#[inline(always)]
-fn user_ptr_range_ok(addr: u64, bytes: usize) -> bool {
-    if bytes == 0 {
-        return true;
-    }
-
-    is_user_addr(addr)
-        && addr
-            .checked_add(bytes as u64)
-            .is_some_and(|end| is_user_addr(end - 1))
-}
-
-fn copy_to_user_bytes(owner: &ProgramHandle, dst: u64, bytes: &[u8]) -> Result<(), IoOperationError> {
-    if !user_ptr_range_ok(dst, bytes.len()) {
-        return Err(IoOperationError::InvalidParameter);
-    }
-    let program = owner.read();
-    unsafe {
-        program.user_memory.lock().access_bytes(
-            kernel_types::arch::VirtAddr::new(dst), bytes.len(), true, true, |target, offset, count| {
-                copy_nonoverlapping(bytes.as_ptr().add(offset), target, count);
-            },
-        ).map_err(|_| IoOperationError::InvalidParameter)
-    }
-}
-
-fn alloc_user_bytes(owner: &ProgramHandle, bytes: &[u8]) -> Result<u64, IoOperationError> {
-    let dst = owner
-        .read()
-        .virtual_map_auto_alloc(bytes.len())
-        .map_err(|_| IoOperationError::NoMemory)?;
-    copy_to_user_bytes(owner, dst.as_u64(), bytes)?;
-    Ok(dst.as_u64())
-}
-
-#[inline]
-fn create_file_handle(
-    owner_pid: u64,
-    owner: &ProgramHandle,
-    file: File,
-) -> Result<UserHandle, IoOperationError> {
-    let dir = format!("\\Process\\{}\\Resources\\IoEndpoints", owner_pid);
-    OBJECT_MANAGER
-        .mkdir_p(dir.clone())
-        .map_err(|_| IoOperationError::InvalidParameter)?;
-
-    let name = guid_to_string(&generate_guid());
-    let file_object = Arc::new(FileObject::new(file));
-    let object = Object::with_name(name.clone(),
-        ObjectPayload::File(file_object),
-    );
-    OBJECT_MANAGER
-        .link(format!("{}\\{}", dir, name), &object)
-        .map_err(|_| IoOperationError::InvalidParameter)?;
-
-    Ok(owner.read().create_user_handle_for_object(object))
 }
 
 async fn run_file_open(
@@ -1001,35 +744,45 @@ async fn run_file_open(
     flags: OpenFlagsMask,
 ) -> Result<IoOperationValue, IoOperationError> {
     let file = File::open(&path, flags).await?;
-    Ok(IoOperationValue::Handle(create_file_handle(owner_pid, &owner, file)?))
+    let program = owner.read();
+    if owner_pid != program.pid {
+        return Err(IoOperationError::InvalidHandle);
+    }
+    let handle = program.publish_resource(
+        "IoEndpoints",
+        guid_to_string(&generate_guid()),
+        ObjectPayload::File(Arc::new(FileObject::new(file))),
+    ).map_err(|error| match error {
+        OmError::OutOfMemory => IoOperationError::NoMemory,
+        _ => IoOperationError::InvalidHandle,
+    })?;
+    Ok(IoOperationValue::Handle(handle))
 }
 
 pub(crate) async fn run_file_read(
     file: Arc<FileObject>,
-    mut buffer: OwnedIoBuffer<FromDevice>,
+    buffer: IoBuffer<'static, 'static, FromDevice>,
     offset: u64,
 ) -> Result<IoOperationValue, IoOperationError> {
     if buffer.len() == 0 {
         return Ok(IoOperationValue::Bytes(0));
     }
     let lease = file.take().await.map_err(|_| IoOperationError::InvalidHandle)?;
-    let result = lease.file().read_iobuffer_at(offset, buffer.take()).await;
-    drop(buffer);
+    let result = lease.file().read_iobuffer_at(offset, buffer).await;
     drop(lease);
     Ok(IoOperationValue::Bytes(result?))
 }
 
 pub(crate) async fn run_file_write(
     file: Arc<FileObject>,
-    mut buffer: OwnedIoBuffer<ToDevice>,
+    buffer: IoBuffer<'static, 'static, ToDevice>,
     offset: u64,
 ) -> Result<IoOperationValue, IoOperationError> {
     if buffer.len() == 0 {
         return Ok(IoOperationValue::Bytes(0));
     }
     let mut lease = file.take().await.map_err(|_| IoOperationError::InvalidHandle)?;
-    let result = lease.file_mut().write_iobuffer_at(offset, buffer.take()).await;
-    drop(buffer);
+    let result = lease.file_mut().write_iobuffer_at(offset, buffer).await;
     drop(lease);
     Ok(IoOperationValue::Bytes(result?))
 }
@@ -1050,7 +803,17 @@ async fn run_list_dir(owner: ProgramHandle, path: Path) -> Result<IoOperationVal
     let entries = File::list_dir(&path).await?;
     let mut bytes = entries.join("\n").into_bytes();
     bytes.push(0);
-    let address = alloc_user_bytes(&owner, &bytes)?;
+    let program = owner.read();
+    if program.terminating {
+        return Err(IoOperationError::InvalidHandle);
+    }
+    let dst = program.virtual_map_auto_alloc(bytes.len()).map_err(|_| IoOperationError::NoMemory)?;
+    let address = dst.as_u64();
+    let copied = program.user_memory.lock().write_user(address, &bytes);
+    if copied.is_err() {
+        program.unmap_user_vm(dst, bytes.len()).map_err(|_| IoOperationError::NoMemory)?;
+        return Err(IoOperationError::InvalidParameter);
+    }
     Ok(IoOperationValue::Buffer { address, length: bytes.len() })
 }
 

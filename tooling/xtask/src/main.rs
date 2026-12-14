@@ -3,6 +3,7 @@ use artifacts::{
     PublishedKernel, StubArtifact, find_pdb,
 };
 use bench::BenchCommand;
+use cargo_data::{CargoMessage, CargoOutput};
 use config::{
     BuildPlan, HostPlan, LaunchPlan, load_host, load_launch, load_platform,
 };
@@ -11,7 +12,7 @@ use pgo::{configure, execute, PgoMode};
 use std::collections::BTreeMap;
 use rustos_boot_image::{ImageRequest, create_uefi_image};
 use rustos_build_support::{BootPackageEntry, BootPackageManifest, path_with_rust_linkers, find_tool_in_augmented_path};
-use serde_json::{Value, from_str, json, to_vec_pretty};
+use serde_json::{from_str, json, to_vec_pretty};
 use std::{env, fs};
 use std::env::{split_paths, var, var_os};
 use std::env::consts::{ARCH, OS};
@@ -20,7 +21,7 @@ use std::fs::{File, copy, create_dir_all, read_to_string, remove_file, write};
 use std::io::{Read, Seek, SeekFrom, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio, exit};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
@@ -32,6 +33,7 @@ use std::os::windows::process::CommandExt;
 
 mod artifacts;
 mod bench;
+mod cargo_data;
 mod config;
 mod driver;
 mod ide;
@@ -100,7 +102,7 @@ fn try_main() -> Result<(), String> {
                 let mut command = component.command(&root, "check", options.release, options.offline);
                 command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                 configure_irq_check(&mut command, &root, &plan, "drivers", &checker)?;
-                checks.push((component.package.name.clone(), plan.drivers.target.clone(), command));
+                checks.push((component.package.info.name.clone(), plan.drivers.target.clone(), command));
             }
             let mut results = Vec::new();
             let mut failed = 0;
@@ -114,19 +116,18 @@ fn try_main() -> Result<(), String> {
                     match command.output() {
                         Ok(output) => {
                             for line in String::from_utf8_lossy(&output.stdout).lines() {
-                                match from_str::<Value>(line) {
-                                    Ok(message) if message["reason"] == "compiler-message" => {
-                                        let diagnostic = &message["message"];
-                                        if matches!(diagnostic["level"].as_str(), Some("error" | "failure-note")) {
-                                            if let Some(rendered) = diagnostic["rendered"].as_str() {
+                                match from_str::<CargoMessage>(line) {
+                                    Ok(CargoMessage::CompilerMessage { message }) => {
+                                        if matches!(message.level.as_str(), "error" | "failure-note") {
+                                            if let Some(rendered) = message.rendered {
                                                 eprint!("{rendered}");
                                             } else {
-                                                eprintln!("{diagnostic}");
+                                                eprintln!("{line}");
                                             }
                                         }
                                     }
-                                    Ok(message) if message["reason"].is_string() => {}
-                                    _ => eprintln!("{line}"),
+                                    Ok(_) => {}
+                                    Err(_) => eprintln!("{line}"),
                                 }
                             }
                             let mut warning = false;
@@ -224,7 +225,7 @@ fn try_main() -> Result<(), String> {
                     }
                 }
                 CargoComponent::Stub => {
-                    let observations = std::sync::Mutex::new(Vec::new());
+                    let observations = Mutex::new(Vec::new());
                     let (kernel, _, _, package_manifest) = prepare_stub_inputs(
                         &root, &plan, &context, release, offline, &[], &observations,
                     )?;
@@ -568,7 +569,7 @@ fn prepare_stub_inputs(
     release: bool,
     offline: bool,
     kernel_features: &[String],
-    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
+    ide_output: &Mutex<Vec<CargoOutput>>,
 ) -> Result<(KernelArtifact, KernelSdkArtifact, Vec<DriverPackageArtifact>, PathBuf), String> {
     let output = artifact_root(root, plan, release, context);
     create_dir_all(&output).map_err(|error| error.to_string())?;
@@ -598,7 +599,7 @@ fn build_platform(
     offline: bool,
     kernel_features: &[String],
 ) -> Result<BootArtifact, String> {
-    let ide_output = std::sync::Mutex::new(Vec::new());
+    let ide_output = Mutex::new(Vec::new());
     let result = (|| {
         let output = artifact_root(root, plan, release, context);
         create_dir_all(&output)
@@ -698,7 +699,7 @@ fn build_kernel(
     release: bool,
     offline: bool,
     extra_features: &[String],
-    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
+    ide_output: &Mutex<Vec<CargoOutput>>,
 ) -> Result<KernelArtifact, String> {
     let (mut kernel, component) = kernel_command(root, plan, context, release, offline, extra_features, "build")?;
     kernel.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
@@ -754,7 +755,7 @@ fn build_stub(
     offline: bool,
     kernel: &KernelArtifact,
     boot_packages: &Path,
-    ide_output: &std::sync::Mutex<Vec<ide::CargoOutput>>,
+    ide_output: &Mutex<Vec<CargoOutput>>,
 ) -> Result<StubArtifact, String> {
     let (mut stub, component) = stub_command(root, plan, release, offline, "build", &kernel.pe, boot_packages)?;
     stub.args(["--message-format", "json-render-diagnostics", "--color", "always"]);

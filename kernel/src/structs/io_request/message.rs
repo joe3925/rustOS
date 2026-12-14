@@ -5,11 +5,9 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use crate::executable::program::{Message, ProgramHandle};
-use crate::object_manager::behavior::CONFIGURE_BIT;
-use crate::object_manager::manager::{InterfaceMask, Object, ObjectPayload};
-use kernel_types::object_manager::ObjectTag;
+use crate::object_manager::manager::{Object, ObjectPayload};
 use spin::Mutex;
-use super::request::{IO_STATUS_CANCELLED, IoRequestOutput};
+use super::request::{IO_STATUS_CANCELLED, IO_STATUS_MESSAGE_ERROR_BASE, IoRequestOutput};
 
 struct DeliveryInner {
     completion: Option<IoRequestOutput>,
@@ -67,17 +65,25 @@ impl MessageDelivery {
     }
 }
 
+pub(crate) struct MessageReceipt(pub Arc<MessageDelivery>);
+
+impl Drop for MessageReceipt {
+    fn drop(&mut self) {
+        self.0.complete(IoRequestOutput::error(IO_STATUS_CANCELLED));
+    }
+}
+
 pub(crate) struct MessageSendFuture {
     target: ProgramHandle,
-    message: Option<Message>,
+    message: Option<(Message, u64, Arc<Object>)>,
     delivery: Arc<MessageDelivery>,
 }
 
 impl MessageSendFuture {
-    pub fn new(target: ProgramHandle, message: Message) -> Self {
+    pub fn new(target: ProgramHandle, message: Message, sender_pid: u64, sender: Arc<Object>) -> Self {
         Self {
             target,
-            message: Some(message),
+            message: Some((message, sender_pid, sender)),
             delivery: MessageDelivery::new(),
         }
     }
@@ -87,18 +93,12 @@ impl Future for MessageSendFuture {
     type Output = IoRequestOutput;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(mut message) = self.message.take() {
-            let erased: Arc<dyn Any + Send + Sync> = self.delivery.clone();
+        if let Some((message, sender_pid, sender)) = self.message.take() {
+            let erased: Arc<dyn Any + Send + Sync> = Arc::new(MessageReceipt(self.delivery.clone()));
             let control = Object::new(ObjectPayload::Generic(erased));
-            let handle = self.target.read().create_user_handle_with_interface(
-                control,
-                InterfaceMask::new(ObjectTag::Generic, CONFIGURE_BIT),
-            );
-            if handle == 0 {
-                return Poll::Ready(IoRequestOutput::error(IO_STATUS_CANCELLED));
+            if let Err(error) = self.target.read().receive_message(message, sender_pid, sender, Some(control)) {
+                return Poll::Ready(IoRequestOutput::error(IO_STATUS_MESSAGE_ERROR_BASE | error as u64));
             }
-            message.delivery = Some(handle);
-            self.target.write().receive_message(message);
         }
 
         self.delivery.poll_completion(cx)

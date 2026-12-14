@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 
 
 [dependencies]
+device_tree = { path = "../../third_party/device_tree" }
 kernel_abi = { path = "../kernel_abi" }
 kernel_executor = { path = "../kernel_executor", default-features = false, features = ["blocking"] }
 kernel_sync = { path = "../kernel_sync", default-features = false }

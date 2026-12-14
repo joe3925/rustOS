@@ -5,7 +5,7 @@ use core::slice::Iter;
 use core::sync::atomic::Ordering;
 use crate::arch::unwind::PeUnwindModule;
 use crate::executable::program::PROGRAM_MANAGER;
-use crate::platform::{ActivePlatform, UnwindPlatform, current_cpu_id};
+use crate::platform::{ActivePlatform, CpuPlatform, UnwindPlatform};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::State;
 use crate::scheduling::task::TaskRef;
@@ -79,7 +79,7 @@ impl fmt::Debug for Backtrace {
 
 impl Backtrace {
     pub fn capture() -> Self {
-        let task = scheduler().get_current_task(current_cpu_id());
+        let task = scheduler().get_current_task(ActivePlatform::current_cpu_id());
         Self::capture_with_task(task.as_deref())
     }
 

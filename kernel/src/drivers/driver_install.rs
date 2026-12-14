@@ -6,7 +6,8 @@ use crate::alloc::string::ToString;
 use crate::drivers::pnp::driver_index::{FilterPosition, class_key, filter_key, service_key};
 use crate::error::error_with_message;
 use crate::file_system::file::File;
-use crate::registry::reg::{append_unique_string, create_key, get_value, set_value};
+use crate::registry::Edit;
+use crate::registry::reg::commit_batch;
 use kernel_types::error::{
     DriverErrorKind, KernelError, ResultErrorContext,
 };
@@ -255,64 +256,6 @@ fn invalid_manifest(field: &str) -> KernelError {
     error_with_message(DriverErrorKind::InvalidParameter, format_args!("driver manifest has an invalid `{field}`"))
 }
 
-async fn ensure_class_key(cls: &str) -> Result<(), KernelError> {
-    let class_key = class_key(cls);
-
-    create_key(class_key.clone()).await?;
-
-    create_key(format!("{}/UpperFilters", class_key)).await?;
-    create_key(format!("{}/LowerFilters", class_key)).await?;
-    Ok(())
-}
-
-async fn reg_add_filter_index(
-    tgt: &FilterTarget,
-    pos: FilterPosition,
-    order: u32,
-    service: &str,
-) -> Result<(), KernelError> {
-    let (kind, id) = match tgt {
-        FilterTarget::Hwid(s) => ("hwid", s.as_str()),
-        FilterTarget::Class(s) => ("class", s.as_str()),
-        FilterTarget::Driver(s) => ("driver", s.as_str()),
-    };
-    let pos_path = filter_key(kind, id, pos);
-    create_key(pos_path.clone()).await?;
-
-    let svc_path = format!("{}/{}", pos_path, service);
-    create_key(svc_path.clone()).await?;
-
-    set_value(&svc_path, "Order", Data::U32(order)).await?;
-    set_value(&svc_path, "Service", Data::Str(service.to_string())).await?;
-    Ok(())
-}
-
-async fn reg_append_class_filter(
-    class: &str,
-    pos: FilterPosition,
-    service: &str,
-) -> Result<(), KernelError> {
-    let class_key = class_key(class);
-    create_key(class_key.clone()).await?;
-
-    let list_key = format!("{}/{}", class_key, pos.class_list());
-
-    reg_append_service(&list_key, service).await
-}
-
-async fn reg_append_class_member(class: &str, service: &str) -> Result<(), KernelError> {
-    let class_key = class_key(class);
-    create_key(class_key.clone()).await?;
-
-    let members_key = format!("{}/Members", class_key);
-    reg_append_service(&members_key, service).await
-}
-
-async fn reg_append_service(key: &str, service: &str) -> Result<(), KernelError> {
-    create_key(key.to_string()).await?;
-    append_unique_string(key, service).await
-}
-
 fn service_name_from_image(image: &str) -> &str {
     image.rsplit_once('.').map(|(n, _)| n).unwrap_or(image)
 }
@@ -353,104 +296,85 @@ pub async fn install_driver_toml(toml_path: Path) -> Result<(), KernelError> {
     }
     toml_src.close().await?;
 
-    create_key(key_path.clone()).await?;
-    set_value(
-        &key_path,
-        "ImagePath",
-        Data::Str(img_target_path.to_string()),
-    )
-    .await?;
-    set_value(
-        &key_path,
-        "TomlPath",
-        Data::Str(toml_target_path.to_string()),
-    )
-    .await?;
-    set_value(&key_path, "Start", Data::U32(driver.start.as_u32())).await?;
-
-    let role_u32 = match driver.role {
+    let role = match driver.role {
         DriverRole::Service => 0,
         DriverRole::Function => 1,
         DriverRole::Filter => 2,
     };
-    set_value(&key_path, "Role", Data::U32(role_u32)).await?;
-    set_value(&key_path, "UnloadPolicy", Data::U32(driver.unload as u32)).await?;
-
+    let mut edits = vec![
+        Edit::Create(key_path.clone()),
+        Edit::set(&key_path, "ImagePath", Data::Str(img_target_path.to_string())),
+        Edit::set(&key_path, "TomlPath", Data::Str(toml_target_path.to_string())),
+        Edit::set(&key_path, "Start", Data::U32(driver.start.as_u32())),
+        Edit::set(&key_path, "Role", Data::U32(role)),
+        Edit::set(&key_path, "UnloadPolicy", Data::U32(driver.unload as u32)),
+    ];
     match driver.role {
         DriverRole::Function => {
-            if let Some(cls) = &driver.class {
-                set_value(&key_path, "Class", Data::Str(cls.clone())).await?;
-                ensure_class_key(cls).await?;
-                reg_append_class_member(cls, driver_name).await?;
-
+            if let Some(cls) = driver.class {
+                let class_path = class_key(&cls);
+                let members = format!("{class_path}/Members");
+                edits.extend([
+                    Edit::set(&key_path, "Class", Data::Str(cls.clone())),
+                    Edit::Create(format!("{class_path}/UpperFilters")),
+                    Edit::Create(format!("{class_path}/LowerFilters")),
+                    Edit::Create(members.clone()),
+                    Edit::Append(members, driver_name.to_string()),
+                ]);
                 if driver.hwids.is_empty() {
-                    let class_key = class_key(cls);
-                    set_value(&class_key, "Class", Data::Str(driver_name.to_string())).await?;
-                    if get_value(&class_key, "Version").await.is_none() {
-                        set_value(&class_key, "Version", Data::U32(1))
-                            .await
-                            .with_context(|| format!("setting class version for `{class_key}`"))?;
-                    }
-                    if get_value(&class_key, "Description").await.is_none() {
-                        let _ =
-                            set_value(&class_key, "Description", Data::Str(cls.clone())).await;
-                    }
+                    edits.extend([
+                        Edit::set(&class_path, "Class", Data::Str(driver_name.to_string())),
+                        Edit::set_default(&class_path, "Version", Data::U32(1)),
+                        Edit::set_default(&class_path, "Description", Data::Str(cls)),
+                    ]);
                 }
             }
-
             if !driver.hwids.is_empty() {
-                let hwk = format!("{}/Hwids", key_path.trim_end_matches('/'));
-                create_key(hwk.clone()).await?;
-                for (i, h) in driver.hwids.iter().enumerate() {
-                    set_value(&hwk, &format!("{}", i), Data::Str(h.clone())).await?;
+                let hwk = format!("{key_path}/Hwids");
+                edits.push(Edit::Create(hwk.clone()));
+                for (i, h) in driver.hwids.into_iter().enumerate() {
+                    edits.push(Edit::set(&hwk, &i.to_string(), Data::Str(h)));
                 }
             }
         }
-
         DriverRole::Filter => {
-            let f = driver.filter.as_ref().ok_or_else(|| {
-                error_with_message(
-                    DriverErrorKind::InvalidParameter,
-                    format_args!("filter driver is missing its filter table"),
-                )
-            })?;
-            let flt_key = format!("{}/Filter", key_path.trim_end_matches('/'));
-            create_key(flt_key.clone()).await?;
-            let pos_s = f.position.as_str();
-            set_value(&flt_key, "Position", Data::Str(pos_s.to_string())).await?;
-            set_value(&flt_key, "Order", Data::U32(f.order)).await?;
-            match &f.target {
-                FilterTarget::Hwid(s) => {
-                    set_value(&flt_key, "TargetKind", Data::Str("hwid".into())).await?;
-                    set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
-                }
-                FilterTarget::Class(s) => {
-                    set_value(&flt_key, "TargetKind", Data::Str("class".into())).await?;
-                    set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
-                    reg_append_class_filter(s, f.position, driver_name).await?;
+            let filter = driver.filter.ok_or_else(|| invalid_manifest("filter"))?;
+            let flt_key = format!("{key_path}/Filter");
+            let (kind, target) = match filter.target {
+                FilterTarget::Hwid(id) => ("hwid", id),
+                FilterTarget::Class(cls) => {
+                    let list = format!("{}/{}", class_key(&cls), filter.position.class_list());
+                    edits.push(Edit::Create(list.clone()));
+                    edits.push(Edit::Append(list, driver_name.to_string()));
                     if driver.start != BootType::Demand {
-                        set_value(&key_path, "Start", Data::U32(BootType::Demand.as_u32()))
-                            .await?;
+                        edits.push(Edit::set(&key_path, "Start", Data::U32(BootType::Demand.as_u32())));
                     }
+                    ("class", cls)
                 }
-                FilterTarget::Driver(s) => {
-                    set_value(&flt_key, "TargetKind", Data::Str("driver".into())).await?;
-                    set_value(&flt_key, "Target", Data::Str(s.clone())).await?;
-                }
-            }
-            reg_add_filter_index(&f.target, f.position, f.order, driver_name).await?;
+                FilterTarget::Driver(id) => ("driver", id),
+            };
+            let index = filter_key(kind, &target, filter.position);
+            let service = format!("{index}/{driver_name}");
+            edits.extend([
+                Edit::Create(flt_key.clone()),
+                Edit::set(&flt_key, "Position", Data::Str(filter.position.as_str().to_string())),
+                Edit::set(&flt_key, "Order", Data::U32(filter.order)),
+                Edit::set(&flt_key, "TargetKind", Data::Str(kind.to_string())),
+                Edit::set(&flt_key, "Target", Data::Str(target)),
+                Edit::Create(service.clone()),
+                Edit::set(&service, "Order", Data::U32(filter.order)),
+                Edit::set(&service, "Service", Data::Str(driver_name.to_string())),
+            ]);
         }
-
         DriverRole::Service => {}
     }
-
-    for rw in driver.reg_writes.iter() {
-        create_key(rw.path.clone()).await?;
-        for (name, val) in rw.values.iter() {
-            set_value(&rw.path, name, val.clone()).await?;
+    for rw in driver.reg_writes {
+        edits.push(Edit::Create(rw.path.clone()));
+        for (name, value) in rw.values {
+            edits.push(Edit::set(&rw.path, &name, value));
         }
     }
-
+    commit_batch(edits).await?;
     Ok(())
 }
 

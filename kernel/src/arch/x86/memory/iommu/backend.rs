@@ -82,15 +82,14 @@ pub(crate) fn alloc_zeroed_pages_contiguous(
     Ok((phys.into(), mapping))
 }
 
-pub enum X86DeviceMmu {
-    Intel {
-        backend: IntelVtdBackend,
-        domains: Mutex<X86DomainTable>,
-    },
-    Amd {
-        backend: AmdViBackend,
-        domains: Mutex<X86DomainTable>,
-    },
+pub struct X86DeviceMmu {
+    backend: X86Hardware,
+    domains: Mutex<X86DomainTable>,
+}
+
+enum X86Hardware {
+    Intel(IntelVtdBackend),
+    Amd(AmdViBackend),
 }
 
 struct X86DomainTable {
@@ -141,64 +140,11 @@ impl X86DeviceMmu {
     pub fn init_from_info(info: X86PlatformIommuInfo) -> DeviceMmuResult<Self> {
         init_table_arena()?;
 
-        match info {
-            X86PlatformIommuInfo::Intel(info) => {
-                let backend = IntelVtdBackend::init(&info)?;
-                Ok(Self::Intel {
-                    backend,
-                    domains: Mutex::new(X86DomainTable::new()),
-                })
-            }
-            X86PlatformIommuInfo::Amd(info) => {
-                let backend = AmdViBackend::init(&info)?;
-                Ok(Self::Amd {
-                    backend,
-                    domains: Mutex::new(X86DomainTable::new()),
-                })
-            }
-        }
-    }
-
-    fn create_pci_domain(
-        &self,
-        identity: DmaPciDeviceIdentity,
-    ) -> DeviceMmuResult<DeviceMmuDomainInfo> {
-        let (raw, domains) = match self {
-            Self::Intel { backend, domains } => (backend.create_domain(identity)?, domains),
-            Self::Amd { backend, domains } => (backend.create_domain(identity)?, domains),
+        let backend = match info {
+            X86PlatformIommuInfo::Intel(info) => X86Hardware::Intel(IntelVtdBackend::init(&info)?),
+            X86PlatformIommuInfo::Amd(info) => X86Hardware::Amd(AmdViBackend::init(&info)?),
         };
-        let (handle, raw) = domains.lock().insert(raw);
-        Ok(domain_info_from_raw(handle, &raw))
-    }
-
-    fn create_platform_domain(
-        &self,
-        identity: DeviceMmuPlatformDeviceIdentity,
-    ) -> DeviceMmuResult<DeviceMmuDomainInfo> {
-        validate_platform_translation_ids(identity)?;
-
-        let (raw, domains) = match self {
-            Self::Intel { backend, domains } => {
-                (backend.create_platform_domain(identity)?, domains)
-            }
-            Self::Amd { backend, domains } => (backend.create_platform_domain(identity)?, domains),
-        };
-        let (handle, raw) = domains.lock().insert(raw);
-        Ok(domain_info_from_raw(handle, &raw))
-    }
-
-    fn raw_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<Arc<IommuDomain>> {
-        match self {
-            Self::Intel { domains, .. } | Self::Amd { domains, .. } => domains.lock().get(domain),
-        }
-    }
-
-    fn remove_raw_domain(&self, domain: &DeviceMmuDomain) -> Option<Arc<IommuDomain>> {
-        match self {
-            Self::Intel { domains, .. } | Self::Amd { domains, .. } => {
-                domains.lock().remove(domain)
-            }
-        }
+        Ok(Self { backend, domains: Mutex::new(X86DomainTable::new()) })
     }
 
     fn map_pfns(
@@ -216,11 +162,11 @@ impl X86DeviceMmu {
             return Err(DeviceMmuError::InvalidRange);
         }
 
-        let format = match self {
-            Self::Intel { .. } => X86IommuPageTableFormat::Intel {
+        let format = match &self.backend {
+            X86Hardware::Intel(_) => X86IommuPageTableFormat::Intel {
                 levels: raw.page_table_levels,
             },
-            Self::Amd { .. } => X86IommuPageTableFormat::Amd,
+            X86Hardware::Amd(_) => X86IommuPageTableFormat::Amd,
         };
 
         page_table::map_range(raw.root_phys, iova, phys, len, permissions, format)
@@ -229,20 +175,20 @@ impl X86DeviceMmu {
 
 impl DeviceMmuBackend for X86DeviceMmu {
     fn service_faults(&self) {
-        match self {
-            Self::Intel { backend, .. } => backend.service_faults(),
-            Self::Amd { backend, .. } => backend.service_faults(),
+        match &self.backend {
+            X86Hardware::Intel(backend) => backend.service_faults(),
+            X86Hardware::Amd(backend) => backend.service_faults(),
         }
     }
 
     fn info(&self) -> DeviceMmuBackendInfo {
-        match self {
-            Self::Intel { .. } => DeviceMmuBackendInfo {
+        match &self.backend {
+            X86Hardware::Intel(_) => DeviceMmuBackendInfo {
                 public_vendor_code: DMA_IOMMU_VENDOR_INTEL_DMAR,
                 name: "x86 Intel VT-d",
                 capabilities: x86_iommu_capabilities(),
             },
-            Self::Amd { .. } => DeviceMmuBackendInfo {
+            X86Hardware::Amd(_) => DeviceMmuBackendInfo {
                 public_vendor_code: DMA_IOMMU_VENDOR_AMD_IVRS,
                 name: "x86 AMD-Vi",
                 capabilities: x86_iommu_capabilities(),
@@ -254,19 +200,30 @@ impl DeviceMmuBackend for X86DeviceMmu {
         &self,
         identity: DeviceMmuDeviceIdentity,
     ) -> DeviceMmuResult<DeviceMmuDomainInfo> {
-        match identity {
-            DeviceMmuDeviceIdentity::Pci(identity) => self.create_pci_domain(identity),
-            DeviceMmuDeviceIdentity::Platform(identity) => self.create_platform_domain(identity),
-        }
+        let raw = match identity {
+            DeviceMmuDeviceIdentity::Pci(identity) => match &self.backend {
+                X86Hardware::Intel(backend) => backend.create_domain(identity)?,
+                X86Hardware::Amd(backend) => backend.create_domain(identity)?,
+            },
+            DeviceMmuDeviceIdentity::Platform(identity) => {
+                validate_platform_translation_ids(identity)?;
+                match &self.backend {
+                    X86Hardware::Intel(backend) => backend.create_platform_domain(identity)?,
+                    X86Hardware::Amd(backend) => backend.create_platform_domain(identity)?,
+                }
+            }
+        };
+        let (handle, raw) = self.domains.lock().insert(raw);
+        Ok(domain_info_from_raw(handle, &raw))
     }
 
     fn destroy_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<()> {
-        let raw = self.raw_domain(domain)?;
-        match self {
-            Self::Intel { backend, .. } => backend.detach(&raw)?,
-            Self::Amd { backend, .. } => backend.detach(&raw)?,
+        let raw = self.domains.lock().get(domain)?;
+        match &self.backend {
+            X86Hardware::Intel(backend) => backend.detach(&raw)?,
+            X86Hardware::Amd(backend) => backend.detach(&raw)?,
         }
-        self.remove_raw_domain(domain);
+        self.domains.lock().remove(domain);
         Ok(())
     }
 
@@ -275,13 +232,13 @@ impl DeviceMmuBackend for X86DeviceMmu {
         domain: &DeviceMmuDomain,
         identity: DeviceMmuDeviceIdentity,
     ) -> DeviceMmuResult<DeviceMmuAttachment> {
-        let raw = self.raw_domain(domain)?;
+        let raw = self.domains.lock().get(domain)?;
 
         match identity {
             DeviceMmuDeviceIdentity::Pci(pci) => {
-                match self {
-                    Self::Intel { backend, .. } => backend.attach(&raw)?,
-                    Self::Amd { backend, .. } => backend.attach(&raw)?,
+                match &self.backend {
+                    X86Hardware::Intel(backend) => backend.attach(&raw)?,
+                    X86Hardware::Amd(backend) => backend.attach(&raw)?,
                 }
 
                 Ok(DeviceMmuAttachment {
@@ -294,9 +251,9 @@ impl DeviceMmuBackend for X86DeviceMmu {
             DeviceMmuDeviceIdentity::Platform(platform) => {
                 validate_platform_translation_ids(platform)?;
 
-                match self {
-                    Self::Intel { backend, .. } => backend.attach_platform(&raw, platform)?,
-                    Self::Amd { backend, .. } => backend.attach_platform(&raw, platform)?,
+                match &self.backend {
+                    X86Hardware::Intel(backend) => backend.attach_platform(&raw, platform)?,
+                    X86Hardware::Amd(backend) => backend.attach_platform(&raw, platform)?,
                 }
 
                 Ok(DeviceMmuAttachment {
@@ -311,10 +268,10 @@ impl DeviceMmuBackend for X86DeviceMmu {
 
     fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) -> DeviceMmuResult<()> {
         if attachment.domain_id != domain.domain_id() { return Err(DeviceMmuError::InvalidDomain); }
-        let raw = self.raw_domain(domain)?;
-        match self {
-            Self::Intel { backend, .. } => backend.detach(&raw),
-            Self::Amd { backend, .. } => backend.detach(&raw),
+        let raw = self.domains.lock().get(domain)?;
+        match &self.backend {
+            X86Hardware::Intel(backend) => backend.detach(&raw),
+            X86Hardware::Amd(backend) => backend.detach(&raw),
         }
     }
 
@@ -326,7 +283,8 @@ impl DeviceMmuBackend for X86DeviceMmu {
         len: u64,
         permissions: DeviceMmuMapPermissions,
     ) -> DeviceMmuResult<()> {
-        let raw = self.raw_domain(domain)?;
+        let raw = self.domains.lock().get(domain)?;
+        let _table = raw.page_table.lock();
         self.map_pfns(&raw, iova, phys, len, permissions)
     }
 
@@ -336,11 +294,12 @@ impl DeviceMmuBackend for X86DeviceMmu {
         iova: u64,
         page_count: u32,
     ) -> DeviceMmuResult<()> {
-        let raw = self.raw_domain(domain)?;
+        let raw = self.domains.lock().get(domain)?;
+        let _table = raw.page_table.lock();
 
-        match self {
-            Self::Intel { backend, .. } => backend.unmap_pages(&raw, iova, page_count),
-            Self::Amd { backend, .. } => backend.unmap_pages(&raw, iova, page_count),
+        match &self.backend {
+            X86Hardware::Intel(backend) => backend.unmap_pages(&raw, iova, page_count),
+            X86Hardware::Amd(backend) => backend.unmap_pages(&raw, iova, page_count),
         }
     }
 
@@ -350,25 +309,18 @@ impl DeviceMmuBackend for X86DeviceMmu {
         iova: u64,
         len: u64,
     ) -> DeviceMmuResult<()> {
-        let raw = self.raw_domain(domain)?;
+        let raw = self.domains.lock().get(domain)?;
 
-        match self {
-            Self::Intel { backend, .. } => backend.invalidate(&raw, iova, len)?,
-            Self::Amd { backend, .. } => backend.invalidate(&raw, iova, len)?,
+        match &self.backend {
+            X86Hardware::Intel(backend) => backend.invalidate(&raw, iova, len)?,
+            X86Hardware::Amd(backend) => backend.invalidate(&raw, iova, len)?,
         }
 
         Ok(())
     }
 
     fn invalidate_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<()> {
-        let raw = self.raw_domain(domain)?;
-
-        match self {
-            Self::Intel { backend, .. } => backend.invalidate(&raw, 0, 0)?,
-            Self::Amd { backend, .. } => backend.invalidate(&raw, 0, 0)?,
-        }
-
-        Ok(())
+        self.invalidate_range(domain, 0, 0)
     }
 }
 

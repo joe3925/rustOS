@@ -1,3 +1,4 @@
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -247,7 +248,7 @@ impl Object {
             }
             ObjectPayload::Program(program) => {
                 let pid = program.read().pid;
-                match PROGRAM_MANAGER.kill_program(pid) {
+                match PROGRAM_MANAGER.kill_program(pid).await {
                     Ok(()) => IoRequestOutput::success(0, 0),
                     Err(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
                 }
@@ -283,15 +284,22 @@ impl Object {
 
     #[inline]
     pub fn mark_dead(&self) {
+        let namespace = OBJECT_MANAGER.namespace.write();
         if self.state.swap(OBJECT_DEAD, Ordering::AcqRel) == OBJECT_DEAD {
             return;
         }
         let symlinks = take(&mut *self.symlinks.lock());
+        drop(namespace);
         for symlink in symlinks {
             if let Some(symlink) = symlink.upgrade() {
                 let _ = OBJECT_MANAGER.unlink_object(&symlink);
             }
         }
+    }
+
+    pub fn symlink_to(target: Arc<Self>) -> Arc<Self> {
+        let exposed = target.behavior().supported_interfaces();
+        Object::new(ObjectPayload::Symlink(SymlinkBody::new(target, exposed)))
     }
 
     pub fn canonical_path(&self) -> Option<Arc<str>> {
@@ -498,6 +506,7 @@ impl ObjectBehavior for TaskHandle {
 }
 
 pub struct ObjectManager {
+    namespace: RwLock<()>,
     root: Arc<Object>,
     next_id: AtomicU64,
     id_index: RwLock<HashMap<u64, Weak<Object>, OmBuildHasher>>,
@@ -511,6 +520,7 @@ impl ObjectManager {
         id_index.insert(1, Arc::downgrade(&root));
 
         ObjectManager {
+            namespace: RwLock::new(()),
             root,
             next_id: AtomicU64::new(2),
             id_index: RwLock::new(id_index),
@@ -534,8 +544,27 @@ impl ObjectManager {
     }
 
     pub fn open<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
+        let _namespace = self.namespace.read();
         let comps = split_path_borrowed(path.as_ref())?;
         self.walk_borrowed(&self.root, &comps)
+    }
+
+    pub fn process_resource(
+        &self,
+        path: &str,
+        expected: ObjectPayload,
+    ) -> Result<Arc<Object>, OmError> {
+        let object = self.namespace_entry(path)?;
+        let matches = match (&object.payload, expected) {
+            (ObjectPayload::Program(found), ObjectPayload::Program(expected)) => Arc::ptr_eq(found, &expected),
+            (ObjectPayload::Queue(found), ObjectPayload::Queue(expected)) => Arc::ptr_eq(found, &expected),
+            (ObjectPayload::Thread(found), ObjectPayload::Thread(expected)) => TaskHandle::ptr_eq(found, &expected),
+            _ => false,
+        };
+        if !matches || !object.is_alive() {
+            return Err(OmError::NotFound);
+        }
+        Ok(object)
     }
 
     pub fn open_by_id(&self, id: u64) -> Option<Arc<Object>> {
@@ -543,6 +572,7 @@ impl ObjectManager {
     }
 
     pub fn mkdir_p<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
+        let _namespace = self.namespace.write();
         let comps = split_path_borrowed(path.as_ref())?;
         let mut cur = self.root.clone();
         for name in comps {
@@ -553,22 +583,108 @@ impl ObjectManager {
 
 
     pub fn link<P: AsRef<str>>(&self, path: P, obj: &Arc<Object>) -> Result<(), OmError> {
-        let path = path.as_ref();
-        let (parent, leaf) = self.parent_and_leaf(path, true)?;
-        let dir = Self::as_directory(&parent)?;
+        self.link_many([(path.as_ref().to_string(), obj.clone())])
+    }
 
-        let mut map = dir.children.write();
-        let key = normalize_component(leaf.as_ref());
-        if map.contains_key(key.as_str()) {
-            return Err(OmError::AlreadyExists);
+    pub fn link_many(
+        &self,
+        entries: impl IntoIterator<Item = (String, Arc<Object>)>,
+    ) -> Result<(), OmError> {
+        self.publish_entries(entries, false)
+    }
+
+    fn publish_entries(
+        &self,
+        entries: impl IntoIterator<Item = (String, Arc<Object>)>,
+        replace_alias: bool,
+    ) -> Result<(), OmError> {
+        struct PreparedEntry {
+            parent: Arc<Object>,
+            key: Arc<str>,
+            name: Arc<str>,
+            path: Arc<str>,
+            object: Arc<Object>,
         }
 
-        obj.set_name_arc(leaf.clone());
-        *obj.canonical_path.write() = Some(Arc::<str>::from(path));
-        map.insert(Arc::<str>::from(key.into_boxed_str()), obj.clone());
-        drop(map);
+        let entries: Vec<_> = entries.into_iter().collect();
+        let _namespace = self.namespace.write();
+        let mut pending = Vec::<PreparedEntry>::new();
+        for (path, object) in &entries {
+            if object.canonical_path().is_some()
+                || pending.iter().any(|entry| Arc::ptr_eq(&entry.object, object))
+            {
+                return Err(OmError::AlreadyExists);
+            }
+            let parts = split_path_borrowed(path)?;
+            if parts.is_empty() || !object.is_alive() {
+                return Err(OmError::InvalidPath);
+            }
+            let mut parent = self.root.clone();
+            let mut full = String::new();
+            for (index, part) in parts.iter().copied().enumerate() {
+                full.push('\\');
+                full.push_str(part);
+                let directory = Self::as_directory(&parent)?;
+                let key = normalize_component(part);
+                let existing = directory.children.read().get(key.as_str()).cloned().or_else(|| {
+                    pending.iter().find(|entry| {
+                        entry.parent.id == parent.id && entry.key.as_ref() == key
+                    }).map(|entry| entry.object.clone())
+                });
+                let leaf = index + 1 == parts.len();
+                if let Some(child) = existing {
+                    if !leaf {
+                        parent = child;
+                        continue;
+                    }
+                    if !replace_alias || child.tag() != ObjectTag::Symlink {
+                        return Err(OmError::AlreadyExists);
+                    }
+                }
+                let child = if leaf { object.clone() } else { Object::new_directory_with_id(self.alloc_id()) };
+                pending.push(PreparedEntry {
+                    parent,
+                    key: Arc::from(key),
+                    name: Arc::from(part),
+                    path: Arc::from(full.as_str()),
+                    object: child.clone(),
+                });
+                parent = child;
+            }
+        }
 
-        self.index_object(obj);
+        let mut index = self.id_index.write();
+        index.try_reserve(pending.len()).map_err(|_| OmError::OutOfMemory)?;
+        for (i, entry) in pending.iter().enumerate() {
+            let required = pending[..=i].iter().filter(|other| other.parent.id == entry.parent.id).count();
+            Self::as_directory(&entry.parent)?.children.write()
+                .try_reserve(required).map_err(|_| OmError::OutOfMemory)?;
+            if let ObjectPayload::Symlink(link) = &entry.object.payload {
+                let mut aliases = link.target.symlinks.lock();
+                if !link.target.is_alive() {
+                    return Err(OmError::NotFound);
+                }
+                aliases.try_reserve(pending.len()).map_err(|_| OmError::OutOfMemory)?;
+            }
+        }
+        let mut replaced = None;
+        for entry in pending {
+            let ObjectPayload::Directory(directory) = &entry.parent.payload else { unreachable!() };
+            entry.object.set_name_arc(entry.name);
+            *entry.object.canonical_path.write() = Some(entry.path);
+            if let ObjectPayload::Symlink(link) = &entry.object.payload {
+                link.target.symlinks.lock().push(Arc::downgrade(&entry.object));
+            }
+            index.insert(entry.object.id, Arc::downgrade(&entry.object));
+            if let Some(old) = directory.children.write().insert(entry.key, entry.object) {
+                index.remove(&old.id);
+                old.canonical_path.write().take();
+                replaced = Some(old);
+            }
+        }
+        drop(index);
+        drop(_namespace);
+        drop(replaced);
         Ok(())
     }
 
@@ -578,6 +694,7 @@ impl ObjectManager {
         obj: ObjRef,
         auto_mkdir: bool,
     ) -> Result<Arc<Object>, OmError> {
+        let _namespace = self.namespace.write();
         let path = path.as_ref();
         let (parent, leaf) = self.parent_and_leaf(path, auto_mkdir)?;
         let node = self.insert_child_generic(parent, leaf, obj)?;
@@ -585,22 +702,20 @@ impl ObjectManager {
         Ok(node)
     }
 
-    pub fn symlink<P: AsRef<str>>(
+    pub fn symlink(
         &self,
-        link_path: P,
-        target: String,
-        auto_mkdir: bool,
-    ) -> Result<Arc<Object>, OmError> {
-        let link_path = link_path.as_ref();
-        let target = self.open(target)?;
+        link_path: String,
+        target_path: &str,
+        replace: bool,
+    ) -> Result<(), OmError> {
+        let target = self.open(target_path)?;
         if matches!(
             target.payload,
             ObjectPayload::Directory(_) | ObjectPayload::Symlink(_)
         ) {
             return Err(OmError::Unsupported);
         }
-        let exposed = target.behavior().supported_interfaces();
-        self.symlink_object(link_path, target, exposed, auto_mkdir)
+        self.publish_entries([(link_path, Object::symlink_to(target))], replace)
     }
 
     pub fn policy(&self) -> &dyn AccessPolicy {
@@ -621,6 +736,10 @@ impl ObjectManager {
         {
             return Err(OmError::Unsupported);
         }
+        let _namespace = self.namespace.write();
+        if !target.is_alive() {
+            return Err(OmError::NotFound);
+        }
         let link_path = link_path.as_ref();
         let (parent, leaf) = self.parent_and_leaf(link_path, auto_mkdir)?;
         let node = self.insert_child_symlink(parent, leaf, target, exposed)?;
@@ -629,6 +748,7 @@ impl ObjectManager {
     }
 
     pub fn namespace_entry<P: AsRef<str>>(&self, path: P) -> Result<Arc<Object>, OmError> {
+        let _namespace = self.namespace.read();
         let (parent, leaf) = self.parent_and_leaf(path.as_ref(), false)?;
         let directory = Self::as_directory(&parent)?;
         let key = normalize_component(leaf.as_ref());
@@ -641,17 +761,31 @@ impl ObjectManager {
     }
 
     pub fn unlink<P: AsRef<str>>(&self, path: P) -> Result<(), OmError> {
-        let (parent, leaf) = self.parent_and_leaf(path.as_ref(), false)?;
+        self.remove_entry(path.as_ref(), None)
+    }
+
+    fn remove_entry(&self, path: &str, expected_id: Option<u64>) -> Result<(), OmError> {
+        let _namespace = self.namespace.write();
+        let (parent, leaf) = self.parent_and_leaf(path, false)?;
         let dir = Self::as_directory(&parent)?;
 
         let key = normalize_component(leaf.as_ref());
-        let removed = dir.children.write().remove(key.as_str());
+        let removed = {
+            let mut children = dir.children.write();
+            if let Some(id) = expected_id
+                && children.get(key.as_str()).is_none_or(|object| object.id != id)
+            {
+                return Err(OmError::NotFound);
+            }
+            children.remove(key.as_str())
+        };
         let Some(removed) = removed else {
             return Err(OmError::NotFound);
         };
 
         self.unindex_tree(&removed);
         removed.canonical_path.write().take();
+        drop(_namespace);
         Ok(())
     }
 
@@ -665,13 +799,13 @@ impl ObjectManager {
 
     pub fn unlink_object(&self, object: &Arc<Object>) -> Result<(), OmError> {
         let path = object.canonical_path().ok_or(OmError::NotFound)?;
-        self.unlink(path.as_ref())
+        self.remove_entry(path.as_ref(), Some(object.id))
     }
 
     pub fn retire_subtree<P: AsRef<str>>(&self, path: P) -> Result<(), OmError> {
         let object = self.open(path.as_ref())?;
         self.mark_tree_dead(&object);
-        self.unlink(path)
+        self.remove_entry(path.as_ref(), Some(object.id))
     }
 
     fn mark_tree_dead(&self, object: &Arc<Object>) {
@@ -696,7 +830,9 @@ impl ObjectManager {
     }
 
     pub fn list<P: AsRef<str>>(&self, path: P) -> Result<Vec<String>, OmError> {
-        let obj = self.open(path)?;
+        let _namespace = self.namespace.read();
+        let components = split_path_borrowed(path.as_ref())?;
+        let obj = self.walk_borrowed(&self.root, &components)?;
         let dir = Self::as_directory(&obj)?;
         let map = dir.children.read();
 
@@ -759,7 +895,7 @@ impl ObjectManager {
         let nm: Arc<str> = Arc::<str>::from(name);
         *child.name.write() = Some(nm.clone());
         let parent_path = dir_obj.canonical_path.read();
-        let path = alloc::format!("{}\\{}", parent_path.as_deref().unwrap_or(""), name);
+        let path = format!("{}\\{}", parent_path.as_deref().unwrap_or(""), name);
         *child.canonical_path.write() = Some(Arc::from(path));
         map.insert(Arc::<str>::from(key.into_boxed_str()), child.clone());
         drop(map);

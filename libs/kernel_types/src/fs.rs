@@ -187,24 +187,17 @@ pub struct FsOpenParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsOpenResult {
+#[derive(Debug, Clone)]
+pub struct OpenedFile {
     pub fs_file_id: u64,
     pub is_dir: bool,
     pub size: u64,
-    pub error: Option<KernelError>,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, kernel_macros::RequestPayload)]
 pub struct FsCloseParams {
     pub fs_file_id: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsCloseResult {
-    pub error: Option<KernelError>,
 }
 
 #[repr(C)]
@@ -216,9 +209,9 @@ pub struct FsReadParams<'a> {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsReadResult {
-    pub bytes_read: usize,
+#[derive(Debug, Clone)]
+pub struct TransferOutcome {
+    pub bytes_transferred: usize,
     pub error: Option<KernelError>,
 }
 
@@ -229,13 +222,6 @@ pub struct FsWriteParams<'a> {
     pub offset: u64,
     pub buffer: Option<IoBuffer<'a, 'a, ToDevice>>,
     pub write_through: bool,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsWriteResult {
-    pub written: usize,
-    pub error: Option<KernelError>,
 }
 
 #[repr(C)]
@@ -256,21 +242,8 @@ pub struct FsSeekParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsSeekResult {
-    pub pos: u64,
-    pub error: Option<KernelError>,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
 pub struct FsFlushParams {
     pub fs_file_id: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsFlushResult {
-    pub error: Option<KernelError>,
 }
 
 #[repr(C)]
@@ -283,32 +256,14 @@ pub struct FsCreateParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsCreateResult {
-    pub error: Option<KernelError>,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
 pub struct FsRemoveDirParams {
     pub path: Path,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsRemoveDirResult {
-    pub error: Option<KernelError>,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
 pub struct FsDeleteParams {
     pub path: Path,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsDeleteResult {
-    pub error: Option<KernelError>,
 }
 
 #[repr(C)]
@@ -320,21 +275,10 @@ pub struct FsRenameParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsRenameResult {
-    pub error: Option<KernelError>,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
 pub struct FsListDirParams {
     pub path: Path,
 }
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsListDirResult {
-    pub names: Option<Vec<String>>,
-    pub error: Option<KernelError>,
-}
+
 #[repr(C)]
 #[derive(Debug, Clone, kernel_macros::RequestPayload)]
 pub struct FsGetInfoParams {
@@ -342,12 +286,11 @@ pub struct FsGetInfoParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsGetInfoResult {
+#[derive(Debug, Clone)]
+pub struct FileInfo {
     pub size: u64,
     pub is_dir: bool,
     pub attrs: u32,
-    pub error: Option<KernelError>,
 }
 
 #[repr(C)]
@@ -358,24 +301,18 @@ pub struct FsSetLenParams {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsSetLenResult {
-    pub error: Option<KernelError>,
-}
-
-#[repr(C)]
 #[derive(Debug, kernel_macros::RequestPayload)]
 pub struct FsAppendParams<'a> {
     pub fs_file_id: u64,
     pub buffer: Option<IoBuffer<'a, 'a, ToDevice>>,
     pub write_through: bool,
 }
+
 #[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsAppendResult {
-    pub written: usize,
+#[derive(Debug, Clone)]
+pub struct AppendOutcome {
+    pub transfer: TransferOutcome,
     pub new_size: u64,
-    pub error: Option<KernelError>,
 }
 
 #[repr(C)]
@@ -384,12 +321,6 @@ pub struct FsZeroRangeParams {
     pub fs_file_id: u64,
     pub offset: u64,
     pub len: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
-pub struct FsZeroRangeResult {
-    pub error: Option<KernelError>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

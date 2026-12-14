@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::println;
 use crate::error::error;
 use crate::executable::boot_packages::BootPkg;
-use kernel_types::error::FileErrorKind;
+use kernel_types::error::{FileErrorKind, KernelError};
 use kernel_types::fs::*;
 use spin::RwLock;
 
@@ -174,42 +174,18 @@ impl BootstrapProvider {
         }
     }
 
-    fn size_of(&self, path: &str) -> usize {
-        Self::file_data(&self.nodes.read(), path).map_or(0, <[u8]>::len)
-    }
-
     pub(crate) fn seek_handle_sync(
         &self,
         file_id: u64,
         offset: i64,
         origin: FsSeekWhence,
-    ) -> FsSeekResult {
-        let handles = self.handles.read();
-        let path = match handles.get(&file_id) {
-            Some(p) => p.clone(),
-            None => {
-                return FsSeekResult {
-                    pos: 0,
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
+    ) -> Result<u64, KernelError> {
+        let info = self.get_info_sync(file_id)?;
+        let base = match origin {
+            FsSeekWhence::Set | FsSeekWhence::Cur => 0,
+            FsSeekWhence::End => info.size,
         };
-
-        let size = self.size_of(&path) as i128;
-
-        let base: i128 = match origin {
-            FsSeekWhence::Set => 0,
-            FsSeekWhence::Cur => 0,
-            FsSeekWhence::End => size,
-        };
-
-        let new_pos_i = base + offset as i128;
-        let new_pos = if new_pos_i < 0 { 0 } else { new_pos_i as u64 };
-
-        FsSeekResult {
-            pos: new_pos,
-            error: None,
-        }
+        Ok(base.saturating_add_signed(offset))
     }
 
     pub(crate) fn read_into(
@@ -218,7 +194,7 @@ impl BootstrapProvider {
         offset: u64,
         len: usize,
         copy: impl FnOnce(&[u8]) -> Result<(), FileErrorKind>,
-    ) -> FsReadResult {
+    ) -> TransferOutcome {
         let result: Result<usize, FileErrorKind> = (|| {
             let handles = self.handles.read();
             let path = handles.get(&file_id).ok_or(FileErrorKind::PathNotFound)?;
@@ -230,30 +206,8 @@ impl BootstrapProvider {
             Ok(count)
         })();
         match result {
-            Ok(bytes_read) => FsReadResult { bytes_read, error: None },
-            Err(kind) => FsReadResult { bytes_read: 0, error: Some(error(kind)) },
-        }
-    }
-
-    fn write_slice(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, FileErrorKind> {
-        let mut map = self.nodes.write();
-        let node = map.get_mut(path).ok_or(FileErrorKind::PathNotFound)?;
-
-        if node.is_dir() {
-            return Err(FileErrorKind::BadPath);
-        }
-
-        match node {
-            Node::Ram(v) => {
-                let need = (offset as usize).saturating_add(data.len());
-                if v.len() < need {
-                    v.resize(need, 0);
-                }
-                v[offset as usize..offset as usize + data.len()].copy_from_slice(data);
-                Ok(data.len() as u32)
-            }
-
-            Node::Boot(_) | Node::Directory(_) => Err(FileErrorKind::AccessDenied),
+            Ok(bytes_transferred) => TransferOutcome { bytes_transferred, error: None },
+            Err(kind) => TransferOutcome { bytes_transferred: 0, error: Some(error(kind)) },
         }
     }
 
@@ -286,7 +240,7 @@ impl BootstrapProvider {
 }
 
 impl BootstrapProvider {
-    pub(crate) fn open_path_sync(&self, path: &str, flags: OpenOptions) -> FsOpenResult {
+    pub(crate) fn open_path_sync(&self, path: &str, flags: OpenOptions) -> Result<OpenedFile, KernelError> {
         let result = (|| {
             let path = self.must_c(path)?;
             let mut handles = self.handles.write();
@@ -308,156 +262,90 @@ impl BootstrapProvider {
             let size = Self::file_data(&nodes, &path).map_or(0, |bytes| bytes.len() as u64);
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             handles.insert(id, path);
-            Ok((id, is_dir, size))
+            Ok(OpenedFile { fs_file_id: id, is_dir, size })
         })();
-        match result {
-            Ok((fs_file_id, is_dir, size)) => FsOpenResult { fs_file_id, is_dir, size, error: None },
-            Err(kind) => FsOpenResult { fs_file_id: 0, is_dir: false, size: 0, error: Some(error(kind)) },
-        }
+        result.map_err(error)
     }
 
-    pub(crate) fn close_handle_sync(&self, file_id: u64) -> FsCloseResult {
-        let removed = self.handles.write().remove(&file_id).is_some();
-        FsCloseResult {
-            error: if removed {
-                None
-            } else {
-                Some(error(FileErrorKind::PathNotFound))
-            },
-        }
+    pub(crate) fn close_handle_sync(&self, file_id: u64) -> Result<(), KernelError> {
+        self.handles.write().remove(&file_id)
+            .map(|_| ())
+            .ok_or_else(|| error(FileErrorKind::PathNotFound))
     }
 
-    pub(crate) fn read_at_sync(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> FsReadResult {
+    pub(crate) fn read_at_sync(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> TransferOutcome {
         self.read_into(file_id, offset, buf.len(), |bytes| {
             buf[..bytes.len()].copy_from_slice(bytes);
             Ok(())
         })
     }
 
-    pub(crate) fn write_at_sync(&self, file_id: u64, offset: u64, data: &[u8]) -> FsWriteResult {
-        let handles = self.handles.read();
-        let path = match handles.get(&file_id) {
-            Some(p) => p.clone(),
-            None => {
-                return FsWriteResult {
-                    written: 0,
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
-        };
-        match self.write_slice(&path, offset, data) {
-            Ok(w) => {
-                FsWriteResult {
-                    written: w as usize,
-                    error: None,
-                }
-            }
-            Err(e) => {
-                FsWriteResult {
-                    written: 0,
-                    error: Some(error(e)),
-                }
-            }
-        }
-    }
-
-    pub(crate) fn flush_handle_sync(&self, _file_id: u64) -> FsFlushResult {
-        FsFlushResult { error: None }
-    }
-
-    pub(crate) fn get_info_sync(&self, file_id: u64) -> FsGetInfoResult {
-        let handles = self.handles.read();
-        let path = match handles.get(&file_id) {
-            Some(p) => p.clone(),
-            None => {
-                return FsGetInfoResult {
-                    size: 0,
-                    is_dir: false,
-                    attrs: 0,
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
-        };
-        let (exists, is_dir, size) = {
-            let map = self.nodes.read();
-            match map.get(&path) {
-                None => (false, false, 0u64),
-                Some(n) => (true, n.is_dir(), Self::file_data(&map, &path).map_or(0, |bytes| bytes.len() as u64)),
-            }
-        };
-        if !exists {
-            return FsGetInfoResult {
-                size: 0,
-                is_dir: false,
-                attrs: 0,
-                error: Some(error(FileErrorKind::PathNotFound)),
-            };
-        }
-        FsGetInfoResult {
-            size,
-            is_dir,
-            attrs: 0,
-            error: None,
-        }
-    }
-
-    pub(crate) fn list_dir_path_sync(&self, path: &str) -> FsListDirResult {
-        let p = match self.must_c(path) {
-            Ok(p) => p,
-            Err(e) => {
-                return FsListDirResult {
-                    names: None,
-                    error: Some(error(e)),
-                };
-            }
-        };
-        let (exists, is_dir, names) = {
-            let map = self.nodes.read();
-            match map.get(&p) {
-                Some(Node::Directory(children)) => {
-                    let mut v = Vec::new();
-                    for (name, _) in children.iter() {
-                        v.push(name.clone());
+    pub(crate) fn write_at_sync(&self, file_id: u64, offset: u64, data: &[u8]) -> TransferOutcome {
+        let result = (|| {
+            let handles = self.handles.read();
+            let path = handles.get(&file_id).ok_or(FileErrorKind::PathNotFound)?;
+            let mut map = self.nodes.write();
+            let node = map.get_mut(path).ok_or(FileErrorKind::PathNotFound)?;
+            match node {
+                Node::Ram(bytes) => {
+                    let start = usize::try_from(offset).map_err(|_| FileErrorKind::FileTooLarge)?;
+                    let end = start.checked_add(data.len()).ok_or(FileErrorKind::FileTooLarge)?;
+                    if bytes.len() < end {
+                        bytes.try_reserve(end - bytes.len()).map_err(|_| FileErrorKind::NoSpace)?;
+                        bytes.resize(end, 0);
                     }
-                    (true, true, v)
+                    bytes[start..end].copy_from_slice(data);
+                    Ok(data.len())
                 }
-                Some(_) => (true, false, Vec::new()),
-                None => (false, false, Vec::new()),
+                Node::Directory(_) => Err(FileErrorKind::BadPath),
+                Node::Boot(_) => Err(FileErrorKind::AccessDenied),
             }
-        };
-        if !exists {
-            return FsListDirResult {
-                names: None,
-                error: Some(error(FileErrorKind::PathNotFound)),
-            };
-        }
-        if !is_dir {
-            return FsListDirResult {
-                names: None,
-                error: Some(error(FileErrorKind::BadPath)),
-            };
-        }
-        FsListDirResult {
-            names: Some(names),
-            error: None,
+        })();
+        match result {
+            Ok(bytes_transferred) => TransferOutcome { bytes_transferred, error: None },
+            Err(kind) => TransferOutcome { bytes_transferred: 0, error: Some(error(kind)) },
         }
     }
 
-    pub(crate) fn make_dir_path_sync(&self, path: &str) -> FsCreateResult {
-        let r = self.ensure_dir(path).err();
-        FsCreateResult {
-            error: r.map(error),
+    pub(crate) fn flush_handle_sync(&self, file_id: u64) -> Result<(), KernelError> {
+        if self.handles.read().contains_key(&file_id) {
+            Ok(())
+        } else {
+            Err(error(FileErrorKind::PathNotFound))
         }
     }
 
-    pub(crate) fn remove_dir_path_sync(&self, _path: &str) -> FsCreateResult {
+    pub(crate) fn get_info_sync(&self, file_id: u64) -> Result<FileInfo, KernelError> {
+        let handles = self.handles.read();
+        let path = handles.get(&file_id).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
+        let map = self.nodes.read();
+        let node = map.get(path).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
+        Ok(FileInfo {
+            size: Self::file_data(&map, path).map_or(0, |bytes| bytes.len() as u64),
+            is_dir: node.is_dir(),
+            attrs: 0,
+        })
+    }
+
+    pub(crate) fn list_dir_path_sync(&self, path: &str) -> Result<Vec<String>, KernelError> {
+        let path = self.must_c(path).map_err(error)?;
+        match self.nodes.read().get(&path) {
+            Some(Node::Directory(children)) => Ok(children.keys().cloned().collect()),
+            Some(_) => Err(error(FileErrorKind::BadPath)),
+            None => Err(error(FileErrorKind::PathNotFound)),
+        }
+    }
+
+    pub(crate) fn make_dir_path_sync(&self, path: &str) -> Result<(), KernelError> {
+        self.ensure_dir(path).map_err(error)
+    }
+
+    pub(crate) fn remove_dir_path_sync(&self, _path: &str) -> Result<(), KernelError> {
         println!("remove_dir_path_sync");
-        FsCreateResult {
-            error: Some(error(FileErrorKind::UnknownFailure)),
-        }
+        Err(error(FileErrorKind::UnknownFailure))
     }
 
-    pub(crate) fn link_boot_image(&self, src: &str, dst: &str) -> FsRenameResult {
+    pub(crate) fn link_boot_image(&self, src: &str, dst: &str) -> Result<(), KernelError> {
         let result = (|| {
             let source = self.must_c(src)?;
             let destination = self.must_c(dst)?;
@@ -479,10 +367,10 @@ impl BootstrapProvider {
             nodes.insert(destination, Node::Boot(bytes));
             Ok(())
         })();
-        FsRenameResult { error: result.err().map(error) }
+        result.map_err(error)
     }
 
-    pub(crate) fn rename_path_sync(&self, src: &str, dst: &str) -> FsRenameResult {
+    pub(crate) fn rename_path_sync(&self, src: &str, dst: &str) -> Result<(), KernelError> {
         let result = (|| {
             let source = self.must_c(src)?;
             let destination = self.must_c(dst)?;
@@ -508,208 +396,75 @@ impl BootstrapProvider {
             }
             Ok(())
         })();
-        FsRenameResult { error: result.err().map(error) }
+        result.map_err(error)
     }
 
-    pub(crate) fn delete_path_sync(&self, path: &str) -> FsCreateResult {
-        let p = match self.must_c(path) {
-            Ok(p) => p,
-            Err(e) => {
-                return FsCreateResult {
-                    error: Some(error(e)),
-                };
-            }
-        };
-
+    pub(crate) fn delete_path_sync(&self, path: &str) -> Result<(), KernelError> {
+        let path = self.must_c(path).map_err(error)?;
         let mut map = self.nodes.write();
-
-        // Check if file exists and is not a directory
-        match map.get(&p) {
-            Some(n) if !n.is_dir() => {}
-            Some(_) => {
-                return FsCreateResult {
-                    error: Some(error(FileErrorKind::BadPath)),
-                };
-            }
-            None => {
-                return FsCreateResult {
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
+        match map.get(&path) {
+            Some(Node::Directory(_)) => return Err(error(FileErrorKind::BadPath)),
+            None => return Err(error(FileErrorKind::PathNotFound)),
+            Some(_) => {}
         }
-
-        // Remove from parent's children
-        let parent = parent_of(&p).to_string();
-        if let Some(parent_node) = map.get_mut(&parent) {
-            parent_node.children_mut().unwrap().retain(|_, path| path != &p);
+        if let Some(Node::Directory(children)) = map.get_mut(parent_of(&path)) {
+            children.retain(|_, child| child != &path);
         }
-
-        // Remove the node itself
-        map.remove(&p);
-
-        FsCreateResult { error: None }
+        map.remove(&path);
+        Ok(())
     }
 
-    pub(crate) fn set_len_sync(&self, file_id: u64, new_size: u64) -> FsSetLenResult {
+    pub(crate) fn set_len_sync(&self, file_id: u64, new_size: u64) -> Result<(), KernelError> {
         let handles = self.handles.read();
-        let path = match handles.get(&file_id) {
-            Some(p) => p.clone(),
-            None => {
-                return FsSetLenResult {
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
-        };
-
+        let path = handles.get(&file_id).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
         let mut map = self.nodes.write();
-        let node = match map.get_mut(&path) {
-            Some(n) => n,
-            None => {
-                return FsSetLenResult {
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
+        let node = map.get_mut(path).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
+        let Node::Ram(bytes) = node else {
+            return Err(error(FileErrorKind::AccessDenied));
         };
-
-        if node.is_dir() {
-            return FsSetLenResult {
-                error: Some(error(FileErrorKind::AccessDenied)),
-            };
-        }
-
-        match node {
-            Node::Ram(v) => {
-                v.resize(new_size as usize, 0);
-                FsSetLenResult { error: None }
-            }
-            Node::Boot(_) => {
-                FsSetLenResult {
-                    error: Some(error(FileErrorKind::AccessDenied)),
-                }
-            }
-            Node::Directory(_) => {
-                FsSetLenResult {
-                    error: Some(error(FileErrorKind::AccessDenied)),
-                }
-            }
-        }
+        let len = usize::try_from(new_size).map_err(|_| error(FileErrorKind::FileTooLarge))?;
+        bytes.try_reserve(len.saturating_sub(bytes.len())).map_err(|_| error(FileErrorKind::NoSpace))?;
+        bytes.resize(len, 0);
+        Ok(())
     }
 
-    pub(crate) fn append_sync(&self, file_id: u64, data: &[u8]) -> FsAppendResult {
+    pub(crate) fn append_sync(&self, file_id: u64, data: &[u8]) -> Result<AppendOutcome, KernelError> {
         let handles = self.handles.read();
-        let path = match handles.get(&file_id) {
-            Some(p) => p.clone(),
-            None => {
-                return FsAppendResult {
-                    written: 0,
-                    new_size: 0,
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
-        };
-
+        let path = handles.get(&file_id).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
         let mut map = self.nodes.write();
-        let node = match map.get_mut(&path) {
-            Some(n) => n,
-            None => {
-                return FsAppendResult {
-                    written: 0,
-                    new_size: 0,
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
+        let node = map.get_mut(path).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
+        let Node::Ram(bytes) = node else {
+            return Err(error(FileErrorKind::AccessDenied));
         };
-
-        if node.is_dir() {
-            return FsAppendResult {
-                written: 0,
-                new_size: 0,
-                error: Some(error(FileErrorKind::AccessDenied)),
-            };
-        }
-
-        match node {
-            Node::Ram(v) => {
-                v.extend_from_slice(data);
-                let new_size = v.len() as u64;
-                FsAppendResult {
-                    written: data.len(),
-                    new_size,
-                    error: None,
-                }
+        let transfer = match bytes.try_reserve(data.len()) {
+            Ok(()) => {
+                bytes.extend_from_slice(data);
+                TransferOutcome { bytes_transferred: data.len(), error: None }
             }
-            Node::Boot(_) => {
-                FsAppendResult {
-                    written: 0,
-                    new_size: 0,
-                    error: Some(error(FileErrorKind::AccessDenied)),
-                }
-            }
-            Node::Directory(_) => {
-                FsAppendResult {
-                    written: 0,
-                    new_size: 0,
-                    error: Some(error(FileErrorKind::AccessDenied)),
-                }
-            }
-        }
+            Err(_) => TransferOutcome {
+                bytes_transferred: 0,
+                error: Some(error(FileErrorKind::NoSpace)),
+            },
+        };
+        Ok(AppendOutcome {
+            transfer,
+            new_size: bytes.len() as u64,
+        })
     }
 
-    pub(crate) fn zero_range_sync(&self, file_id: u64, offset: u64, len: u64) -> FsZeroRangeResult {
+    pub(crate) fn zero_range_sync(&self, file_id: u64, offset: u64, len: u64) -> Result<(), KernelError> {
         let handles = self.handles.read();
-        let path = match handles.get(&file_id) {
-            Some(p) => p.clone(),
-            None => {
-                return FsZeroRangeResult {
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
-        };
-
+        let path = handles.get(&file_id).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
         let mut map = self.nodes.write();
-        let node = match map.get_mut(&path) {
-            Some(n) => n,
-            None => {
-                return FsZeroRangeResult {
-                    error: Some(error(FileErrorKind::PathNotFound)),
-                };
-            }
+        let node = map.get_mut(path).ok_or_else(|| error(FileErrorKind::PathNotFound))?;
+        let Node::Ram(bytes) = node else {
+            return Err(error(FileErrorKind::AccessDenied));
         };
-
-        if node.is_dir() {
-            return FsZeroRangeResult {
-                error: Some(error(FileErrorKind::AccessDenied)),
-            };
+        if offset > bytes.len() as u64 {
+            return Err(error(FileErrorKind::BadPath));
         }
-
-        match node {
-            Node::Ram(v) => {
-                let file_len = v.len() as u64;
-                if offset > file_len {
-                    return FsZeroRangeResult {
-                        error: Some(error(FileErrorKind::BadPath)),
-                    };
-                }
-                let end = (offset.saturating_add(len)).min(file_len);
-                let zero_len = end.saturating_sub(offset) as usize;
-                if zero_len > 0 {
-                    let start = offset as usize;
-                    for i in start..start + zero_len {
-                        v[i] = 0;
-                    }
-                }
-                FsZeroRangeResult { error: None }
-            }
-            Node::Boot(_) => {
-                FsZeroRangeResult {
-                    error: Some(error(FileErrorKind::AccessDenied)),
-                }
-            }
-            Node::Directory(_) => {
-                FsZeroRangeResult {
-                    error: Some(error(FileErrorKind::AccessDenied)),
-                }
-            }
-        }
+        let end = offset.saturating_add(len).min(bytes.len() as u64);
+        bytes[offset as usize..end as usize].fill(0);
+        Ok(())
     }
 }

@@ -105,6 +105,7 @@ impl PnpManager {
                 drop(self.request_removal(&node, Some(RemovalCause::DeviceFault)));
                 continue;
             };
+            device.wait_protocol_idle().await;
             let outcome = match unsafe { device.acquire_lifecycle() }.await {
                 Ok(execution) => {
                     let result = callback(device, &fault).await;

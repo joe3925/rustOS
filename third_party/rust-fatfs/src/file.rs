@@ -1,8 +1,9 @@
 use crate::IoKind;
+use alloc::vec::Vec;
 use core::convert::TryFrom;
 
 use crate::dir_entry::DirEntryEditor;
-use crate::error::Error;
+use crate::error::{Error, IoError};
 use crate::fs::{FileSystem, OemCpConverter, ReadWriteSeek};
 use crate::io::{IoBase, Read, ReadIoBuffer, SeekFrom, Write, WriteIoBuffer};
 use crate::time::{Date, DateTime, TimeProvider};
@@ -11,7 +12,7 @@ use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::request::Write as WriteRequest;
 
 pub const MAX_FILE_SIZE: u32 = u32::MAX;
-const WRITE_CHAIN_LIMIT: usize = 32;
+const WRITE_BATCH_LIMIT: usize = 32;
 
 /// A FAT filesystem file object used for reading and writing data.
 ///
@@ -656,12 +657,19 @@ where
             };
 
             let offset_in_fs = self.fs.offset_from_cluster(current_cluster) + u64::from(offset_in_cluster);
-            let read_bytes = {
+            let result = {
                 disk.seek(SeekFrom::Start(offset_in_fs))?;
-                disk.read_iobuffer(piece, kind).await?
+                disk.read_iobuffer(piece, kind).await
             };
-
+            let read_bytes = match &result {
+                Ok(bytes) => *bytes,
+                Err(error) => error.transferred(),
+            };
+            if read_bytes > read_size {
+                return Err(Error::InvalidInput);
+            }
             if read_bytes == 0 {
+                result?;
                 return Ok(total_read);
             }
 
@@ -671,6 +679,7 @@ where
             self.current_cluster = Some(current_cluster + cluster_advance);
             total_read += read_bytes;
 
+            result?;
             if read_bytes != read_size {
                 return Ok(total_read);
             }
@@ -829,11 +838,16 @@ where
             let physical =
                 self.fs.offset_from_cluster(current_cluster) + u64::from(offset_in_cluster);
             disk.seek(SeekFrom::Start(physical))?;
-            let written = disk.write_iobuffer(piece, kind).await?;
+            let result = disk.write_iobuffer(piece, kind).await;
+            let written = match &result {
+                Ok(bytes) => *bytes,
+                Err(error) => error.transferred(),
+            };
             if written > write_size {
                 return Err(Error::InvalidInput);
             }
             if written == 0 {
+                result?;
                 break;
             }
             let advance = ((u64::from(offset_in_cluster) + written as u64 - 1)
@@ -842,6 +856,7 @@ where
             self.current_cluster = Some(current_cluster + advance);
             self.update_dir_entry_after_write();
             total_written += written;
+            result?;
             if written != write_size {
                 break;
             }
@@ -884,13 +899,20 @@ where
             };
 
             let offset_in_fs = self.fs.offset_from_cluster(current_cluster) + u64::from(offset_in_cluster);
-            let written_bytes = {
+            let result = {
                 let mut disk = self.fs.disk.borrow_mut();
                 disk.seek(SeekFrom::Start(offset_in_fs))?;
-                disk.write_iobuffer(piece, kind).await?
+                disk.write_iobuffer(piece, kind).await
             };
-
+            let written_bytes = match &result {
+                Ok(bytes) => *bytes,
+                Err(error) => error.transferred(),
+            };
+            if written_bytes > write_size {
+                return Err(Error::InvalidInput);
+            }
             if written_bytes == 0 {
+                result?;
                 return Ok(total_written);
             }
 
@@ -901,6 +923,7 @@ where
             self.update_dir_entry_after_write();
             total_written += written_bytes;
 
+            result?;
             if written_bytes != write_size {
                 return Ok(total_written);
             }
@@ -910,7 +933,7 @@ where
         Ok(total_written)
     }
 
-    pub async fn write_iobuffer_chain<'buffer>(
+    pub async fn write_iobuffer_batch<'buffer>(
         &mut self,
         buffer_len: usize,
         total_len: usize,
@@ -929,17 +952,15 @@ where
         self.fs.set_dirty_flag(true).await?;
         let cluster_size = self.fs.cluster_size();
         let mut total_written = 0usize;
-        let mut requests: alloc::vec::Vec<Option<(WriteRequest<'_>, u32, u32, usize)>> =
-            alloc::vec::Vec::with_capacity(WRITE_CHAIN_LIMIT);
-        requests.resize_with(WRITE_CHAIN_LIMIT, || None);
+        let mut requests = Vec::with_capacity(WRITE_BATCH_LIMIT);
+        let mut spans = Vec::with_capacity(WRITE_BATCH_LIMIT);
 
         while total_written < total_len {
-            let mut count = 0usize;
             let mut planned_bytes = 0usize;
             let mut planned_offset = self.offset;
             let mut planned_cluster = self.current_cluster;
 
-            while count < requests.len() && total_written + planned_bytes < total_len {
+            while requests.len() < WRITE_BATCH_LIMIT && total_written + planned_bytes < total_len {
                 let offset_in_cluster = planned_offset % cluster_size;
                 let mut remaining = (total_len - total_written - planned_bytes).min(buffer_len);
                 if offset_in_cluster != 0 {
@@ -953,64 +974,49 @@ where
                     return Err(Error::InvalidInput);
                 }
                 let offset_in_fs = self.fs.offset_from_cluster(current_cluster) + u64::from(offset_in_cluster);
-                requests[count] = Some((
-                    WriteRequest::new(offset_in_fs, write_size, false, 0, Some(buffer)),
-                    current_cluster,
-                    offset_in_cluster,
-                    write_size,
-                ));
+                requests.push(WriteRequest::new(offset_in_fs, write_size, false, 0, Some(buffer)));
+                spans.push((current_cluster, offset_in_cluster, write_size));
                 let advance = ((u64::from(offset_in_cluster) + write_size as u64 - 1) / u64::from(cluster_size)) as u32;
                 planned_cluster = Some(current_cluster + advance);
                 planned_offset += write_size as u32;
                 planned_bytes += write_size;
-                count += 1;
             }
 
-            let head = {
-                let mut entries = requests[..count].iter_mut();
-                let head = &mut entries.next().unwrap().as_mut().unwrap().0;
-                let mut tail = head as *mut WriteRequest<'_>;
-                for entry in entries {
-                    let next = &mut entry.as_mut().unwrap().0 as *mut WriteRequest<'_>;
-                    unsafe {
-                        (*tail).append_next(next);
-                    }
-                    tail = next;
-                }
-                head
-            };
-            {
+            let result = {
                 let mut disk = self.fs.disk.borrow_mut();
-                disk.write_iobuffer_chain(head, kind).await?;
-            }
+                disk.write_iobuffer_batch(&mut requests, kind).await
+            };
 
-            for entry in requests[..count].iter() {
-                let (request, current_cluster, offset_in_cluster, expected) = entry.as_ref().unwrap();
-                let written = request.len;
-                if written > *expected {
+            for (request, (current_cluster, offset_in_cluster, expected)) in requests.drain(..).zip(spans.drain(..)) {
+                let written = if result.is_ok() { request.len } else { request.transferred };
+                if written > expected {
                     return Err(Error::InvalidInput);
                 }
                 if written == 0 {
+                    result?;
                     return Ok(total_written);
                 }
-                let advance = ((u64::from(*offset_in_cluster) + written as u64 - 1) / u64::from(cluster_size)) as u32;
+                let advance = ((u64::from(offset_in_cluster) + written as u64 - 1) / u64::from(cluster_size)) as u32;
                 self.offset += written as u32;
-                self.current_cluster = Some(*current_cluster + advance);
+                self.current_cluster = Some(current_cluster + advance);
                 self.update_dir_entry_after_write();
                 total_written += written;
-                if written != *expected {
+                if written != expected {
+                    result?;
                     return Ok(total_written);
                 }
             }
-            for entry in &mut requests[..count] {
-                *entry = None;
-            }
+            result?;
         }
         Ok(total_written)
     }
 }
 
 impl<IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> File<'_, IO, TP, OCC> {
+    pub fn position(&self) -> u64 {
+        u64::from(self.offset)
+    }
+
     pub async fn seek(&mut self, pos: SeekFrom) -> Result<u64, Error<IO::Error>> {
         let fs = self.fs;
         let mut disk = fs.disk.borrow_mut();

@@ -1,8 +1,11 @@
-use super::construction::{build_backing_into, validate_dma_mapping_layout, validate_snapshot};
-use super::descriptors::{DmaDropContext, DmaRecord, DmaRecordPayload};
+use super::construction::{build_backing_into, build_virtual_backing_from_iter, validate_dma_mapping_layout, validate_snapshot};
+use super::descriptors::{DmaRecord, DmaRecordPayload};
 use super::*;
+use crate::memory::KernelMapping;
 use crate::radix_map::{RadixMap, RadixMapError};
+use core::iter::once;
 use core::mem::forget;
+use core::sync::atomic::AtomicBool;
 use ptr::read;
 
 const LEASE_FREE: u8 = 0;
@@ -26,9 +29,15 @@ impl RetainedDmaRecord<'_> {
         index
     }
 
+    pub(super) fn recover_mapping(self) -> DmaMappedBuffer {
+        let record = self.record;
+        forget(self);
+        record.release().expect("unpublished DMA mapping had multiple owners")
+    }
+
     fn snapshot(&self) -> (usize, usize, IoBufferDmaMappingLayout) {
         let payload = unsafe { self.record.payload() };
-        (payload.mapped_start, payload.mapped_len, payload.layout)
+        (payload.mapped_start, payload.mapped_len, payload.mapping.layout())
     }
 }
 
@@ -36,7 +45,7 @@ impl Drop for RetainedDmaRecord<'_> {
     #[inline]
     fn drop(&mut self) {
         if let Some(context) = self.record.release() {
-            context.run();
+            let _ = context.unmap();
         }
     }
 }
@@ -49,6 +58,7 @@ pub(super) struct LeaseChunkRange {
 
 #[derive(Clone, Copy)]
 pub(super) enum BackingMemory<'data> {
+    Pinned { writable: bool },
     /// No CPU-addressable backing is available through this object.
     /// Used for physical-only buffers described by frames/extents.
     None,
@@ -279,7 +289,27 @@ pub(super) struct LeaseHandle {
     pub(super) range: LeaseChunkRange,
 }
 
+pub struct IoBufferStorage<T: ?Sized> {
+    quarantined: AtomicBool,
+    owner: T,
+}
+
+impl<T: ?Sized> IoBufferStorage<T> {
+    pub fn quarantine(&self) {
+        self.quarantined.store(true, Ordering::Release);
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
+    }
+}
+
+struct OwnedBytes(UnsafeCell<Box<[u8]>>);
+
+unsafe impl Sync for OwnedBytes {}
+
 pub struct IoBufferBacking<'data> {
+    pub(super) storage: Option<Arc<IoBufferStorage<dyn Send + Sync>>>,
     pub(super) memory: BackingMemory<'data>,
     byte_len: usize,
     pub(super) extents: Vec<IoBufferExtent>,
@@ -295,6 +325,103 @@ pub struct IoBufferBacking<'data> {
     overlap_granularity: usize,
 }
 
+impl IoBufferBacking<'static> {
+    pub fn from_bytes(
+        bytes: Box<[u8]>,
+        config: IoBufferBackingConfig,
+    ) -> Result<Arc<Self>, IoBufferError> {
+        let owner = Arc::try_new(IoBufferStorage {
+            quarantined: AtomicBool::new(false),
+            owner: OwnedBytes(UnsafeCell::new(bytes)),
+        }).map_err(|_| IoBufferError::AllocationFailed)?;
+        let bytes = unsafe { &mut *owner.owner.0.get() };
+        Self::from_storage(bytes.as_mut_ptr() as usize, bytes.len(), None, owner, config)
+    }
+
+    pub unsafe fn from_mapping(
+        mapping: Arc<KernelMapping>,
+        offset: usize,
+        len: usize,
+        config: IoBufferBackingConfig,
+    ) -> Result<Arc<Self>, IoBufferError> {
+        if offset.checked_add(len).is_none_or(|end| end as u64 > mapping.size()) {
+            return Err(IoBufferError::InvalidRange);
+        }
+        let address = mapping.address().as_u64() as usize + offset;
+        let storage = Arc::try_new(IoBufferStorage {
+            quarantined: AtomicBool::new(false),
+            owner: mapping,
+        }).map_err(|_| IoBufferError::AllocationFailed)?;
+        Self::from_storage(address, len, None, storage, config)
+    }
+
+    pub unsafe fn from_pinned_mapping(
+        mapping: KernelMapping,
+        pin: impl Send + Sync + 'static,
+        offset: usize,
+        len: usize,
+        writable: bool,
+        config: IoBufferBackingConfig,
+    ) -> Result<Arc<Self>, IoBufferError> {
+        if offset.checked_add(len).is_none_or(|end| end as u64 > mapping.size()) {
+            return Err(IoBufferError::InvalidRange);
+        }
+        let address = mapping.address().as_u64() as usize + offset;
+        let storage = Arc::try_new(IoBufferStorage {
+            quarantined: AtomicBool::new(false),
+            owner: (mapping, pin),
+        }).map_err(|_| IoBufferError::AllocationFailed)?;
+        Self::from_storage(address, len, Some(writable), storage, config)
+    }
+
+    fn from_storage(
+        ptr: usize,
+        len: usize,
+        pinned: Option<bool>,
+        owner: Arc<IoBufferStorage<dyn Send + Sync>>,
+        config: IoBufferBackingConfig,
+    ) -> Result<Arc<Self>, IoBufferError> {
+        let mut scratch = IoBufferBackingScratch::with_capacity(config)?;
+        build_virtual_backing_from_iter(once((ptr, len)), &mut scratch.extents, &mut scratch.frames)?;
+        let memory = match pinned {
+            Some(writable) => BackingMemory::Pinned { writable },
+            None => BackingMemory::SingleWrite { ptr, len, _data: PhantomData },
+        };
+        let backing = Self::finish_backing(memory, len, config, scratch, Some(owner))?;
+        Arc::try_new(backing).map_err(|_| IoBufferError::AllocationFailed)
+    }
+
+    pub fn lease_to_device(
+        self: &Arc<Self>,
+        offset: usize,
+        len: usize,
+    ) -> Result<IoBuffer<'static, 'static, ToDevice>, IoBufferError> {
+        self.ensure_virtual_backed()?;
+        let lease = self.create_lease(offset, len, ACCESS_TO_DEVICE)?;
+        Ok(IoBuffer::new_owned(self.clone(), lease, offset, len))
+    }
+
+    pub fn lease_from_device(
+        self: &Arc<Self>,
+        offset: usize,
+        len: usize,
+    ) -> Result<IoBuffer<'static, 'static, FromDevice>, IoBufferError> {
+        self.ensure_writable_virtual_backed()?;
+        let lease = self.create_lease(offset, len, ACCESS_FROM_DEVICE)?;
+        Ok(IoBuffer::new_owned(self.clone(), lease, offset, len))
+    }
+
+    pub fn lease_bidirectional(
+        self: &Arc<Self>,
+        offset: usize,
+        len: usize,
+    ) -> Result<IoBuffer<'static, 'static, Bidirectional>, IoBufferError> {
+        self.ensure_writable_virtual_backed()?;
+        let lease = self.create_lease(offset, len, ACCESS_BIDIRECTIONAL)?;
+        Ok(IoBuffer::new_owned(self.clone(), lease, offset, len))
+    }
+}
+
 impl<'data> IoBufferBacking<'data> {
     pub fn new(
         desc: IoBufferBackingDesc<'data>,
@@ -302,34 +429,33 @@ impl<'data> IoBufferBacking<'data> {
     ) -> Result<Self, IoBufferError> {
         Self::from_scratch(desc, config, IoBufferBackingScratch::new())
     }
+    pub fn ensure_available(&self) -> Result<(), IoBufferError> {
+        if self.storage.as_ref().is_some_and(|storage| storage.is_quarantined()) {
+            return Err(IoBufferError::DmaCleanupRetained);
+        }
+        Ok(())
+    }
+
     pub fn attach_persistent_dma_mapping(
         &self,
         mapped_start: usize,
         mapped_len: usize,
         access: u8,
-        layout: IoBufferDmaMappingLayout,
-        mapped_by: Arc<DeviceObject>,
-        unmap: DmaUnmapFn,
-        cookie: usize,
-    ) -> Result<(), IoBufferError> {
-        self.validate_range(mapped_start, mapped_len)?;
-        validate_dma_mapping_layout(&layout)?;
-
-        let payload = DmaRecordPayload {
+        mapping: DmaMappedBuffer,
+    ) -> Result<(), (IoBufferError, DmaMappedBuffer)> {
+        if let Err(err) = self.validate_range(mapped_start, mapped_len) {
+            return Err((err, mapping));
+        }
+        self.insert_dma_record(DmaRecordPayload {
             mapped_start,
             mapped_len,
             access,
-            layout,
-            drop_ctx: DmaDropContext {
-                mapped_by,
-                unmap,
-                cookie,
-            },
-        };
-        self.insert_dma_record(payload, true)?;
+            mapping,
+        }, true)?;
         self.persistent_dma_count.fetch_add(1, Ordering::Release);
         Ok(())
     }
+
     #[inline(always)]
     pub fn from_scratch(
         desc: IoBufferBackingDesc<'data>,
@@ -341,6 +467,16 @@ impl<'data> IoBufferBacking<'data> {
 
         let (memory, byte_len) =
             build_backing_into(desc, &mut scratch.extents, &mut scratch.frames)?;
+        Self::finish_backing(memory, byte_len, config, scratch, None)
+    }
+
+    fn finish_backing(
+        memory: BackingMemory<'data>,
+        byte_len: usize,
+        config: IoBufferBackingConfig,
+        mut scratch: IoBufferBackingScratch,
+        storage: Option<Arc<IoBufferStorage<dyn Send + Sync>>>,
+    ) -> Result<Self, IoBufferError> {
         let overlap = match scratch.overlap.take() {
             Some(overlap)
                 if overlap.len() == byte_len
@@ -362,6 +498,7 @@ impl<'data> IoBufferBacking<'data> {
 
         let lease_scan_end = usize::from(!leases.is_empty());
         Ok(Self {
+            storage,
             memory,
             byte_len,
             extents,
@@ -393,6 +530,7 @@ impl<'data> IoBufferBacking<'data> {
             return Err(self);
         }
 
+        drop(self.storage.take());
         let this = ManuallyDrop::new(self);
 
         unsafe {
@@ -444,6 +582,7 @@ impl<'data> IoBufferBacking<'data> {
         self.reject_active_dma_records()?;
         let old_byte_len = self.byte_len;
 
+        drop(self.storage.take());
         self.memory = BackingMemory::None;
         self.byte_len = 0;
         self.extents.clear();
@@ -533,6 +672,9 @@ impl<'data> IoBufferBacking<'data> {
         'data: 'backing,
     {
         self.ensure_phys_backed()?;
+        if matches!(self.memory, BackingMemory::Pinned { writable: false }) {
+            return Err(IoBufferError::InvalidBackingKind);
+        }
         let handle = self.create_lease(offset, len, ACCESS_FROM_DEVICE)?;
         Ok(IoBuffer::new(self, handle, offset, len))
     }
@@ -546,6 +688,9 @@ impl<'data> IoBufferBacking<'data> {
         'data: 'backing,
     {
         self.ensure_phys_backed()?;
+        if matches!(self.memory, BackingMemory::Pinned { writable: false }) {
+            return Err(IoBufferError::InvalidBackingKind);
+        }
         let handle = self.create_lease(offset, len, ACCESS_BIDIRECTIONAL)?;
         Ok(IoBuffer::new(self, handle, offset, len))
     }
@@ -582,6 +727,7 @@ impl<'data> IoBufferBacking<'data> {
         len: usize,
         access: u8,
     ) -> Result<LeaseHandle, IoBufferError> {
+        self.ensure_available()?;
         let range = self.lease_chunk_range(start, len)?;
 
         let (index, generation, slot) = self.reserve_lease_slot()?;
@@ -667,6 +813,7 @@ impl<'data> IoBufferBacking<'data> {
 
         self.persistent_dma_record_snapshot_for_range(snapshot.start, snapshot.len, snapshot.access)
     }
+    #[inline(always)]
     pub(super) fn split_lease(
         &self,
         handle: LeaseHandle,
@@ -676,16 +823,24 @@ impl<'data> IoBufferBacking<'data> {
             .leases
             .get(handle.index)
             .ok_or(IoBufferError::InvalidLease)?;
-        let snapshot = validate_snapshot(parent, handle, self.overlap_granularity, self.byte_len)?;
-
-        if mid > snapshot.len {
-            return Err(IoBufferError::InvalidRange);
+        let snapshot = parent.snapshot().ok_or(IoBufferError::InvalidLease)?;
+        if snapshot.generation as usize != handle.generation
+            || snapshot.range.first != handle.range.first
+            || snapshot.range.count != handle.range.count
+        {
+            return Err(IoBufferError::InvalidLease);
         }
         if mid & (self.overlap_granularity - 1) != 0 {
             return Err(IoBufferError::InvalidRange);
         }
 
-        let left_count = mid >> self.overlap_granularity.trailing_zeros();
+        let shift = self.overlap_granularity.trailing_zeros();
+        let left_count = mid >> shift;
+        if left_count > handle.range.count || mid > self.byte_len
+            || handle.range.first > (self.byte_len - mid) >> shift
+        {
+            return Err(IoBufferError::InvalidRange);
+        }
         let right_range = LeaseChunkRange {
             first: handle
                 .range
@@ -732,7 +887,7 @@ impl<'data> IoBufferBacking<'data> {
             return;
         };
         if dma_record != NO_DMA_RECORD {
-            self.release_dma_record(dma_record);
+            let _ = self.release_dma_record(dma_record);
         }
         unsafe {
             self.overlap
@@ -753,21 +908,19 @@ impl<'data> IoBufferBacking<'data> {
         validate_snapshot(slot, handle, self.overlap_granularity, self.byte_len)
     }
 
-    pub(super) fn set_lease_dma_record(
+    pub(super) fn replace_dma_record(
         &self,
         handle: LeaseHandle,
-        record: Option<RetainedDmaRecord<'_>>,
+        record: Option<&RetainedDmaRecord<'_>>,
     ) -> Result<(), IoBufferError> {
-        let slot = self
-            .leases
-            .get(handle.index)
-            .ok_or(IoBufferError::InvalidLease)?;
-        validate_snapshot(slot, handle, self.overlap_granularity, self.byte_len)?;
-
-        let index = record.map_or(NO_DMA_RECORD, RetainedDmaRecord::into_lease);
+        let slot = &self.leases[handle.index];
+        let index = record.map_or(NO_DMA_RECORD, |record| record.index);
         let old = slot.dma_record.swap(index, Ordering::AcqRel);
         if old != NO_DMA_RECORD {
-            self.release_dma_record(old);
+            if let Err(err) = self.release_dma_record(old) {
+                slot.dma_record.store(NO_DMA_RECORD, Ordering::Release);
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -776,23 +929,13 @@ impl<'data> IoBufferBacking<'data> {
         &self,
         mapped_start: usize,
         mapped_len: usize,
-        layout: IoBufferDmaMappingLayout,
-        mapped_by: Arc<DeviceObject>,
-        unmap: DmaUnmapFn,
-        cookie: usize,
-    ) -> Result<RetainedDmaRecord<'_>, IoBufferError> {
-        validate_dma_mapping_layout(&layout)?;
-
+        mapping: DmaMappedBuffer,
+    ) -> Result<RetainedDmaRecord<'_>, (IoBufferError, DmaMappedBuffer)> {
         let payload = DmaRecordPayload {
             mapped_start,
             mapped_len,
             access: ACCESS_BIDIRECTIONAL,
-            layout,
-            drop_ctx: DmaDropContext {
-                mapped_by,
-                unmap,
-                cookie,
-            },
+            mapping,
         };
         let index = self.insert_dma_record(payload, false)?;
         Ok(RetainedDmaRecord {
@@ -805,7 +948,10 @@ impl<'data> IoBufferBacking<'data> {
         &self,
         mut payload: DmaRecordPayload,
         persistent: bool,
-    ) -> Result<usize, IoBufferError> {
+    ) -> Result<usize, (IoBufferError, DmaMappedBuffer)> {
+        if let Err(err) = self.ensure_available().and_then(|_| validate_dma_mapping_layout(&payload.mapping.layout())) {
+            return Err((err, payload.mapping));
+        }
         let capacity = self.dma_records.len();
         let start = self.dma_alloc_cursor.fetch_add(1, Ordering::Relaxed);
         for offset in 0..capacity {
@@ -815,7 +961,7 @@ impl<'data> IoBufferBacking<'data> {
                 Err(returned) => payload = returned,
             }
         }
-        Err(IoBufferError::DmaRecordCapacityExceeded { capacity })
+        Err((IoBufferError::DmaRecordCapacityExceeded { capacity }, payload.mapping))
     }
 
     pub(super) fn retain_dma_record(
@@ -832,13 +978,12 @@ impl<'data> IoBufferBacking<'data> {
         Ok(RetainedDmaRecord { record, index })
     }
 
-    pub(super) fn release_dma_record(&self, index: usize) {
-        let Some(record) = self.dma_records.get(index) else {
-            return;
-        };
-        if let Some(ctx) = record.release() {
-            ctx.run();
+    pub(super) fn release_dma_record(&self, index: usize) -> Result<(), IoBufferError> {
+        let record = self.dma_records.get(index).ok_or(IoBufferError::InvalidLease)?;
+        if let Some(mapping) = record.release() {
+            mapping.unmap().map_err(|_| IoBufferError::DmaCleanupRetained)?;
         }
+        Ok(())
     }
 
     pub(super) fn dma_record_snapshot(
@@ -881,7 +1026,7 @@ impl<'data> IoBufferBacking<'data> {
 
     fn ensure_writable_virtual_backed(&self) -> Result<(), IoBufferError> {
         match self.memory {
-            BackingMemory::SingleWrite { .. } | BackingMemory::SegmentedWrite(_) => Ok(()),
+            BackingMemory::SingleWrite { .. } | BackingMemory::SegmentedWrite(_) | BackingMemory::Pinned { writable: true } => Ok(()),
             _ => Err(IoBufferError::InvalidBackingKind),
         }
     }
@@ -971,7 +1116,7 @@ impl<'data> Drop for IoBufferBacking<'data> {
     fn drop(&mut self) {
         for record in self.dma_records.iter_mut() {
             if let Some(ctx) = record.take_exclusive() {
-                ctx.run();
+                let _ = ctx.unmap();
             }
         }
     }

@@ -13,7 +13,8 @@ use kernel_types::error::DriverErrorKind;
 pub use kernel_types::irq::{
     HardwareInterruptId, IRQ_WAIT_FAILED, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqHandle,
     IrqHandleRef, IrqHandler, IrqHandlerDescriptor, IrqIsrFn, IrqMeta, IrqSoftFn, IrqTopFn,
-    IrqWaitResult, MsiBinding, MsiBindingRequest, MsiMessage, MsiRequest, MsiRequester, MsiTarget,
+    IrqRegistrationError, IrqWaitResult, MsiBindError, MsiBinding, MsiBindingRequest, MsiMessage,
+    MsiRequest, MsiRequester, MsiTarget,
 };
 
 pub trait IrqHandleExt {
@@ -79,7 +80,7 @@ pub fn bind_msi_interrupt(
     request: &MsiBindingRequest,
     handler: IrqHandler,
     ctx: usize,
-) -> Option<MsiBinding> {
+) -> Result<MsiBinding, MsiBindError> {
     bind_msi_interrupt_raw(request, &handler.descriptor(), ctx)
 }
 
@@ -87,16 +88,8 @@ pub fn bind_msi_interrupt_raw(
     request: &MsiBindingRequest,
     handler: &IrqHandlerDescriptor,
     ctx: usize,
-) -> Option<MsiBinding> {
-    let mut binding = MsiBinding {
-        handle: IrqHandle::null(),
-        message: MsiMessage::default(),
-    };
-    if unsafe { kernel_interrupt_bind_msi(request, handler, ctx, &mut binding) } {
-        Some(binding)
-    } else {
-        None
-    }
+) -> Result<MsiBinding, MsiBindError> {
+    unsafe { kernel_interrupt_bind_msi(request, handler, ctx) }
 }
 
 pub fn platform_cpu_ids() -> Vec<PlatformCpuId> {

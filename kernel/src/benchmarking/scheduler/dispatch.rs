@@ -4,10 +4,7 @@ use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure};
-use crate::platform::{
-    current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
-    timer_tick_count,
-};
+use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::domain::{KERNEL_DOMAIN_ID, USER_DOMAIN_ID};
 use crate::scheduling::fifo_scheduler::{FifoPriority, FifoTaskState};
 use crate::scheduling::runtime::yield_now;
@@ -51,8 +48,8 @@ struct Result {
 pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         clock_cost(handle);
-        let cpus = processor_count();
-        let hz = cycle_counter_frequency_hz();
+        let cpus = ActivePlatform::processor_count();
+        let hz = ActivePlatform::cycle_counter_frequency_hz();
         let workers = (cpus * 4).min(256);
         let mut cases = vec![
             ("yield.initial-cpu0.1", 1, true, Placement::CpuZero, 0),
@@ -131,16 +128,16 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                                 scheduler().park_current();
                             }
                             let end = gate.end.load(Ordering::Relaxed);
-                            result.first = ordered_cycle_counter();
-                            result.first_cpu = current_cpu_id();
+                            result.first = ActivePlatform::ordered_cycle_counter();
+                            result.first_cpu = ActivePlatform::current_cpu_id();
                             let mut previous = result.first;
                             let mut previous_cpu = result.first_cpu;
                             let mut random = (index as u64 + 1) * 0x9e37_79b9;
                             let mut value = index as u64;
                             let mut observed = 0;
                             while previous < end {
-                                let call_cpu = current_cpu_id();
-                                let started = ordered_cycle_counter();
+                                let call_cpu = ActivePlatform::current_cpu_id();
+                                let started = ActivePlatform::ordered_cycle_counter();
                                 if started >= end {
                                     previous = started;
                                     break;
@@ -157,8 +154,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                                         );
                                     }
                                 }
-                                let now = ordered_cycle_counter();
-                                let cpu = current_cpu_id();
+                                let now = ActivePlatform::ordered_cycle_counter();
+                                let cpu = ActivePlatform::current_cpu_id();
                                 if now <= end {
                                     result.operations += 1;
                                     result.cpu_operations[cpu] += 1;
@@ -218,8 +215,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 for task in &tasks {
                     targets[task.target_cpu()] += 1;
                 }
-                let start = ordered_cycle_counter();
-                let ticks = timer_tick_count();
+                let start = ActivePlatform::ordered_cycle_counter();
+                let ticks = ActivePlatform::timer_tick_count();
                 gate.end.store(start + hz / 4, Ordering::Relaxed);
                 gate.open.store(true, Ordering::Release);
                 for task in &tasks {
@@ -227,8 +224,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 }
                 let mut results: Vec<_> =
                     (0..workers).map(|_| finished_rx.recv().unwrap()).collect();
-                let wall = ordered_cycle_counter().saturating_sub(start);
-                let ticks = timer_tick_count().wrapping_sub(ticks);
+                let wall = ActivePlatform::ordered_cycle_counter().saturating_sub(start);
+                let ticks = ActivePlatform::timer_tick_count().wrapping_sub(ticks);
                 retire(tasks);
                 if trial == 0 {
                     continue;

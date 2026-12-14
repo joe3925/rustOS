@@ -15,7 +15,7 @@ use crate::pnp::DriverStep;
 use crate::request::{
     DeviceControl, Flush, FlushDirty, FlushOwner, Fs, FsAppend, FsClose, FsCreate, FsDelete,
     FsFlush, FsGetInfo, FsOpen, FsRead, FsReadDir, FsRemoveDir, FsRename, FsSeek, FsSetLen, FsWrite,
-    FsZeroRange, Read, Write,
+    FsZeroRange, Read, RequestBatch, Write,
 };
 use kernel_sync::queues::waiter_queue::RawWaiterQueue;
 
@@ -178,7 +178,7 @@ pub trait DeviceRead {
 
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
-        req: &'a mut Read<'io>,
+        req: RequestBatch<'a, Read<'io>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 }
 
@@ -187,7 +187,7 @@ pub trait DeviceWrite {
 
     extern "C" fn handler<'a, 'io>(
         dev: &'a Arc<DeviceObject>,
-        req: &'a mut Write<'io>,
+        req: RequestBatch<'a, Write<'io>>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 }
 

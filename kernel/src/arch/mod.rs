@@ -1,3 +1,5 @@
+use crate::platform::{ActivePlatform, CpuPlatform};
+
 pub(crate) mod unwind;
 pub(crate) mod debug_transport;
 pub(crate) mod tls;
@@ -13,7 +15,7 @@ compile_error!("kernel does not have an implementation for this target architect
 
 #[inline]
 pub(crate) unsafe fn save_fpu_with_exception_frame<T>(state: &mut T, save_hardware: impl FnOnce(&mut T)) {
-    let active = crate::platform::current_percpu()
+    let active = ActivePlatform::current_percpu()
         .active_exception_fpu
         .load(core::sync::atomic::Ordering::Relaxed);
     if active == 0 {
@@ -25,7 +27,7 @@ pub(crate) unsafe fn save_fpu_with_exception_frame<T>(state: &mut T, save_hardwa
 
 #[inline]
 pub(crate) unsafe fn restore_fpu_with_exception_frame<T>(state: &T, restore_hardware: impl FnOnce(&T)) {
-    let active = crate::platform::current_percpu()
+    let active = ActivePlatform::current_percpu()
         .active_exception_fpu
         .load(core::sync::atomic::Ordering::Relaxed);
     if active == 0 {

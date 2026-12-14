@@ -1,6 +1,6 @@
 use alloc::format;
 use alloc::string::ToString;
-use crate::platform::processor_count;
+use crate::platform::{ActivePlatform, CpuPlatform};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{BenchRunHandle, BenchSuiteStatus};
 use super::{bench_case_end, bench_case_fail, bench_case_start};
@@ -11,7 +11,7 @@ pub(super) extern "C" fn executor_suite(handle: BenchRunHandle) -> AbiFuture<'st
         if !bench_case_start(handle, "correctness".to_string()) {
             return BenchSuiteStatus::Failed;
         }
-        let task_count = 2_048usize.saturating_mul(processor_count().max(1));
+        let task_count = 2_048usize.saturating_mul(ActivePlatform::processor_count().max(1));
         let expected = (0..task_count as u64).fold(0u64, |sum, value| {
             sum.wrapping_add(correctness_value(value))
         });

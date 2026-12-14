@@ -6,9 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::memory::heap::mimalloc::{MIMALLOC_INITIAL_COMMITTED, committed_heap_bytes};
 use crate::memory::paging::stack::StackSize;
-use crate::platform::{
-    current_cpu_id, cycle_counter_frequency_hz, ordered_cycle_counter, processor_count,
-};
+use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
 use crate::sync_platform::{MpmcSender, mpmc_channel};
@@ -61,8 +59,8 @@ extern "C" fn worker_entry(context: usize) {
             },
             |layout| alloc(layout),
             |ptr, layout| dealloc(ptr, layout),
-            ordered_cycle_counter,
-            || current_cpu_id() as u32,
+            ActivePlatform::ordered_cycle_counter,
+            || ActivePlatform::current_cpu_id() as u32,
         )
     };
     worker.result.send(samples).unwrap();
@@ -70,8 +68,8 @@ extern "C" fn worker_entry(context: usize) {
 
 pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
-        let workers = processor_count();
-        let hz = cycle_counter_frequency_hz();
+        let workers = ActivePlatform::processor_count();
+        let hz = ActivePlatform::cycle_counter_frequency_hz();
         let before = committed_heap_bytes();
         bench_case_start(handle, "physical-heap".into());
         for (metric, bytes) in [

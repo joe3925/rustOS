@@ -4,7 +4,7 @@ use core::arch::asm;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use crate::platform::{MAX_CPUS, TimerPlatform, current_percpu};
+use crate::platform::{CpuPlatform, MAX_CPUS, TimerPlatform};
 use crate::util::KERNEL_INITIALIZED;
 use kernel_types::irq::{IrqHandleRef, IrqFrame};
 use super::platform::Aarch64Platform;
@@ -71,7 +71,7 @@ pub(crate) extern "C" fn timer_interrupt(
 
     TIMER_TICKS.fetch_add(1, Ordering::Relaxed);
     faults::tick();
-    current_percpu()
+    Aarch64Platform::current_percpu()
         .timer_reschedule_pending
         .store(true, Ordering::Relaxed);
     true

@@ -8,9 +8,9 @@ use core::cell::UnsafeCell;
 use core::future::Future;
 use core::hint::{cold_path, spin_loop};
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, replace, size_of};
 use core::pin::Pin;
-use core::ptr::{drop_in_place, with_exposed_provenance_mut};
+use core::ptr::with_exposed_provenance_mut;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use crate::cancellation::TaskCancellationGuard;
 use crate::future_allocation::FutureAllocation;
@@ -433,13 +433,6 @@ pub fn spawn_detached_in_executor_domain<E: ExecutorPlatform, F>(
     });
 }
 
-unsafe fn release_unpublished_future<F>(allocation: FutureAllocation) {
-    unsafe {
-        drop_in_place(allocation.ptr.as_ptr().cast::<F>());
-        allocation.release();
-    }
-}
-
 enum FutureSlot<F: Future> {
     Running(F),
     Done(Option<F::Output>),
@@ -651,11 +644,12 @@ fn join_all_take_output<F: Future>(slots: &mut [FutureSlot<F>]) -> Vec<F::Output
 
 struct PortFuture<F, P: CompletionPermit<T>, T> {
     future: F,
+    terminal: PortTerminal<P, T>,
+}
+
+struct PortTerminal<P: CompletionPermit<T>, T> {
     permit: Option<P>,
-    key: u64,
-    token: usize,
-    completed: bool,
-    _output: PhantomData<T>,
+    completion: TaskCompletion<T>,
 }
 
 impl<F, P, T> Future for PortFuture<F, P, T>
@@ -667,38 +661,20 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = unsafe { self.get_unchecked_mut() };
-        match unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(output) => {
-                this.completed = true;
-                let permit = this.permit.take().expect("completion permit missing");
-                permit.complete(TaskCompletion {
-                    task: TaskToken::from_raw(this.token).expect("invalid task token"),
-                    key: this.key,
-                    outcome: TaskOutcome::Completed(output),
-                });
-                Poll::Ready(())
-            }
-        }
+        unsafe { Pin::new_unchecked(&mut this.future) }.poll(cx).map(|output| {
+            this.terminal.completion.outcome = TaskOutcome::Completed(output);
+        })
     }
 }
 
-impl<F, P, T> Drop for PortFuture<F, P, T>
-where
-    P: CompletionPermit<T>,
-{
+impl<P: CompletionPermit<T>, T> Drop for PortTerminal<P, T> {
     fn drop(&mut self) {
-        if !self.completed {
-            if let (Some(permit), Some(task)) =
-                (self.permit.take(), TaskToken::from_raw(self.token))
-            {
-                permit.complete(TaskCompletion {
-                    task,
-                    key: self.key,
-                    outcome: TaskOutcome::Cancelled,
-                });
-            }
-        }
+        let outcome = replace(&mut self.completion.outcome, TaskOutcome::Cancelled);
+        self.permit.take().expect("completion permit missing").complete(TaskCompletion {
+            task: self.completion.task,
+            key: self.completion.key,
+            outcome,
+        });
     }
 }
 
@@ -711,60 +687,67 @@ pub enum SpawnToPortError {
     TaskAllocationFailed,
 }
 
-pub fn try_spawn_to_port_in_executor_domain<E: ExecutorPlatform, F, P, T>(
+pub fn try_spawn_to_port_in_executor_domain<E: ExecutorPlatform, O, F, P, T>(
     domain: &ExecutorDomain<E>,
-    make_future: impl FnOnce() -> F,
+    operation: O,
+    make_future: impl FnOnce(O) -> F,
     completion_key: u64,
     permit: P,
     prefer_shared_queue: bool,
     on_spawn: impl FnOnce(TaskToken),
-) -> Result<TaskToken, SpawnToPortError>
+) -> Result<TaskToken, (O, P, SpawnToPortError)>
 where
     F: Future<Output = T> + Send + 'static,
     P: CompletionPermit<T>,
     T: Send + 'static,
 {
     if E::in_interrupt_context() {
-        return Err(SpawnToPortError::InterruptContext);
+        return Err((operation, permit, SpawnToPortError::InterruptContext));
     }
     let executor = GlobalAsyncExecutor::<E>::global();
+    let mut pending = Some((operation, permit));
     executor.with_active_executor_domain(domain.id(), |domain, local| {
         let allocation = FutureAllocation::allocate(
             size_of::<PortFuture<F, P, T>>(),
             align_of::<PortFuture<F, P, T>>(),
         )
         .ok_or(SpawnToPortError::FutureAllocationFailed)?;
-        unsafe {
-            allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>().write(PortFuture {
-                future: make_future(),
-                permit: Some(permit),
-                key: completion_key,
-                token: 0,
-                completed: false,
-                _output: PhantomData,
-            });
-        }
         let slab = executor.task_table.get().expect("task table not initialized");
-        let reserved = slab.allocate_with_refs::<true>(2, Some(local));
-        let Some((handle, slot)) = reserved else {
-            unsafe { release_unpublished_future::<PortFuture<F, P, T>>(allocation) };
+        let Some((handle, slot)) = slab.allocate_with_refs::<true>(2, Some(local)) else {
+            unsafe { allocation.release() };
             return Err(SpawnToPortError::TaskAllocationFailed);
         };
         let token = handle.token();
-        unsafe { (*allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>()).token = token.raw() };
-        unsafe { slot.init_detached::<PortFuture<F, P, T>>(ExecutorDomainId::from_raw(0), allocation) };
+        let (operation, permit) = pending.take().expect("missing port submission");
+        unsafe {
+            allocation.ptr.as_ptr().cast::<PortFuture<F, P, T>>().write(PortFuture {
+                future: make_future(operation),
+                terminal: PortTerminal {
+                    permit: Some(permit),
+                    completion: TaskCompletion {
+                        task: token,
+                        key: completion_key,
+                        outcome: TaskOutcome::Cancelled,
+                    },
+                },
+            });
+            slot.init_detached::<PortFuture<F, P, T>>(ExecutorDomainId::from_raw(0), allocation);
+        }
         on_spawn(token);
-            slot.domain_id.store(domain.id().raw(), Ordering::Release);
-            if prefer_shared_queue {
-                executor.enqueue_task::<SpawnShared>(domain, local, slot);
-            } else {
-                executor.enqueue_task::<SpawnLocal>(domain, local, slot);
-            }
+        slot.domain_id.store(domain.id().raw(), Ordering::Release);
+        if prefer_shared_queue {
+            executor.enqueue_task::<SpawnShared>(domain, local, slot);
+        } else {
+            executor.enqueue_task::<SpawnLocal>(domain, local, slot);
+        }
         Ok(token)
-    })?
+    }).flatten().map_err(|error| {
+        let (operation, permit) = pending.expect("rejected an accepted port submission");
+        (operation, permit, error)
+    })
 }
 
-pub fn abort_task<E: ExecutorPlatform>(token: TaskToken) -> bool {
+pub fn abort_task_if<E: ExecutorPlatform>(token: TaskToken, claim: impl FnOnce() -> bool) -> bool {
     let Some((shard, local, generation)) = decode_slab_task_ptr(token.raw())
     else {
         return false;
@@ -775,7 +758,7 @@ pub fn abort_task<E: ExecutorPlatform>(token: TaskToken) -> bool {
     }
     let result = slab
         .get_slot(shard, local, generation)
-        .is_some_and(|slot| slot.request_abort());
+        .is_some_and(|slot| claim() && slot.request_abort());
     if result {
         enqueue_slab_task::<E>(shard, local, generation);
     }

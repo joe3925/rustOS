@@ -1,5 +1,5 @@
 use core::time::Duration;
-use crate::platform::{cycle_counter, cycle_counter_frequency_hz};
+use crate::platform::{ActivePlatform, TimerPlatform};
 use kernel_types::runtime;
 
 #[repr(C)]
@@ -10,16 +10,16 @@ pub struct Stopwatch {
 impl Stopwatch {
     #[inline(always)]
     pub fn start() -> Self {
-        let freq = cycle_counter_frequency_hz();
+        let freq = ActivePlatform::cycle_counter_frequency_hz();
         assert!(freq != 0, "platform cycle counter not calibrated");
 
         Stopwatch {
-            inner: runtime::Stopwatch::new(cycle_counter(), freq),
+            inner: runtime::Stopwatch::new(ActivePlatform::cycle_counter(), freq),
         }
     }
     #[inline(always)]
     pub fn from_cycles(cycles: u64) -> Duration {
-        let freq = cycle_counter_frequency_hz();
+        let freq = ActivePlatform::cycle_counter_frequency_hz();
         assert!(freq != 0, "platform cycle counter not calibrated");
 
         runtime::Stopwatch::duration_from_cycles(cycles, freq)
@@ -30,11 +30,11 @@ impl Stopwatch {
     }
     #[inline(always)]
     pub fn elapsed(&self) -> Duration {
-        self.inner.elapsed_at(cycle_counter())
+        self.inner.elapsed_at(ActivePlatform::cycle_counter())
     }
     #[inline(always)]
     pub fn elapsed_cycles(&self) -> u64 {
-        cycle_counter() - self.inner.start_cycles()
+        ActivePlatform::cycle_counter() - self.inner.start_cycles()
     }
 
     #[inline(always)]

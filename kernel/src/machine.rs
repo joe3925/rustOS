@@ -2,11 +2,11 @@ use acpi::AcpiTables;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use crate::drivers::ACPI::{ACPIImpl, AcpiFirmware};
-use crate::memory::device_mmu::DeviceMmuSystem;
-use crate::platform::discover_machine;
-use device_tree::DeviceTree;
+use crate::platform::{ActivePlatform, MachinePlatform};
+use core::mem::size_of;
+use core::slice::from_raw_parts;
 use crate::util::boot_info;
-use kernel_types::fdt::FdtHeader;
+use kernel_types::fdt::{DeviceTree, FdtHeader};
 use kernel_types::irq::PlatformCpuId;
 use spin::Once;
 
@@ -25,7 +25,7 @@ pub struct MachineInfo {
 impl MachineInfo {
     pub(crate) fn discover() -> Self {
         let firmware = FirmwareResources::discover();
-        let (cpu_topology, interrupt_info) = discover_machine(&firmware)
+        let (cpu_topology, interrupt_info) = ActivePlatform::discover_machine(&firmware)
             .unwrap_or_else(|error| panic!("CPU topology discovery failed: {:?}", error));
 
         Self {
@@ -74,15 +74,26 @@ impl FirmwareResources {
             let Some(header_ptr) = self.fdt else {
                 return Ok(None);
             };
+            if header_ptr.is_null() || !header_ptr.is_aligned() {
+                return Err(CpuTopologyError { reason: "FDT header address is invalid" });
+            }
             let header = unsafe { &*header_ptr };
             if header.magic() != FdtHeader::MAGIC {
                 return Err(CpuTopologyError { reason: "FDT has an invalid magic value" });
             }
             let length = header.total_size() as usize;
-            if length < core::mem::size_of::<FdtHeader>() {
-                return Err(CpuTopologyError { reason: "FDT is shorter than its header" });
+            let structure = header.struct_offset() as usize;
+            let strings = header.strings_offset() as usize;
+            let reservations = u32::from_be(header.off_mem_rsvmap) as usize;
+            if length < size_of::<FdtHeader>() || header_ptr.addr().checked_add(length).is_none()
+                || reservations < size_of::<FdtHeader>() || !reservations.is_multiple_of(8)
+                || reservations + 16 > structure || !structure.is_multiple_of(4)
+                || structure + header.struct_size() as usize > strings
+                || strings + header.strings_size() as usize > length
+            {
+                return Err(CpuTopologyError { reason: "FDT block bounds are invalid" });
             }
-            let blob = unsafe { core::slice::from_raw_parts(header_ptr.cast::<u8>(), length) };
+            let blob = unsafe { from_raw_parts(header_ptr.cast::<u8>(), length) };
             DeviceTree::load(blob).map(Some).map_err(|_| CpuTopologyError {
                 reason: "FDT parsing failed",
             })
@@ -90,10 +101,6 @@ impl FirmwareResources {
             Ok(tree) => Ok(tree.as_ref()),
             Err(error) => Err(*error),
         }
-    }
-
-    pub fn fdt_header(&self) -> Option<*const FdtHeader> {
-        self.fdt
     }
 }
 

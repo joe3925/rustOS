@@ -13,7 +13,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use crate::{platform, println, vec};
+use crate::{println, vec};
 use crate::alloc::format;
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::executable::program::PROGRAM_MANAGER;
@@ -25,9 +25,7 @@ use crate::memory::heap::mimalloc::MIMALLOC_ARENA_COMMITTED;
 use crate::memory::paging::frame_alloc;
 use crate::memory::paging::frame_alloc::total_usable_bytes;
 use crate::memory::paging::stack::StackSize;
-use crate::platform::{
-    context_switch_count, current_cpu_id, processor_count, scheduler_time_ns,
-};
+use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::profiling::backtrace::{Backtrace, BacktraceStatus, MAX_BACKTRACE_DEPTH};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
@@ -487,7 +485,7 @@ struct BenchState {
 
 impl BenchState {
     fn new() -> Self {
-        let cores = processor_count().max(1);
+        let cores = ActivePlatform::processor_count().max(1);
         let mut rings = Vec::with_capacity(cores);
         let mut drained_events = Vec::with_capacity(cores);
         let mut sample_drops = Vec::with_capacity(cores);
@@ -737,8 +735,8 @@ fn bench_metrics_event(core_id: usize, timestamp_ns: u64) -> BenchEvent {
             total_bytes: total_usable_bytes(),
             heap_used_bytes,
             heap_total_bytes: heap_capacity_bytes(),
-            core_sched_ns: scheduler_time_ns(core_id),
-            core_switches: context_switch_count(core_id),
+            core_sched_ns: ActivePlatform::scheduler_time_ns(core_id),
+            core_switches: ActivePlatform::context_switch_count(core_id),
         }),
     }
 }
@@ -1036,7 +1034,7 @@ pub fn bench_submit_rip_sample_current_core(rip: u64) {
         return;
     }
 
-    let core_id = current_cpu_id();
+    let core_id = ActivePlatform::current_cpu_id();
     let ts = bench_now_ns();
     let callchain = callchain_from_external_stack(rip, &[]);
 
@@ -1052,7 +1050,7 @@ pub fn bench_submit_interrupt_sample_current_core(state: &State) {
         return;
     }
 
-    let core_id = current_cpu_id();
+    let core_id = ActivePlatform::current_cpu_id();
     let task = scheduler().get_current_task(core_id);
     if task.is_none() {
         if let Some(state) = bench_state_get() {
@@ -1098,7 +1096,7 @@ fn bench_log_span_begin(span_id: u32, tag: &'static str) {
         return;
     }
 
-    let core_id = current_cpu_id();
+    let core_id = ActivePlatform::current_cpu_id();
     let ts = bench_now_ns();
 
     let event = BenchEvent {
@@ -1121,7 +1119,7 @@ pub fn bench_log_span_end(span_id: u32, tag: &'static str) {
         return;
     }
 
-    let core_id = current_cpu_id();
+    let core_id = ActivePlatform::current_cpu_id();
     let ts = bench_now_ns();
 
     let event = BenchEvent {
@@ -2067,7 +2065,7 @@ impl BenchWindow {
         if let Some(timeout) = timeout_opt {
             let this = self.clone();
             spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
-                platform::wait_duration(timeout);
+                ActivePlatform::wait_duration(timeout);
                 this.stop();
                 println!("starting timeout persist");
                 block_on::<KernelExecutorPlatform, _>(this.persist());
@@ -2082,7 +2080,7 @@ impl BenchWindow {
                 let this_arc = Arc::new(self.clone());
                 spawn_blocking::<KernelExecutorPlatform, _, _>(move || {
                     loop {
-                        platform::wait_duration(interval);
+                        ActivePlatform::wait_duration(interval);
 
                         if !BENCH_ENABLED {
                             return;

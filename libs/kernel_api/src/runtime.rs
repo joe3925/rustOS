@@ -30,6 +30,10 @@ where
     let future = async move { run(owned).await };
     unsafe { kernel_sys::kernel_spawn_device_task(context, future.into_abi()) }
 }
+pub fn yield_now() {
+    unsafe { kernel_yield_now() };
+}
+
 pub async fn yield_once() {
     let mut yielded = false;
     poll_fn(|cx| {
@@ -99,7 +103,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 
     kernel_executor::thread_state::drive_future(future, &waker, || {
         if !state.take_ready() {
-            unsafe { kernel_yield_now() };
+            yield_now();
         }
     })
 }

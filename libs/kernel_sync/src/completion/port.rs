@@ -1,6 +1,8 @@
 use crate::sync::Arc;
 use alloc::vec::Vec;
+use core::future::poll_fn;
 use core::hint;
+use core::pin::pin;
 use crate::channels::mpmc::{RecvError, TryRecvError};
 use crate::completion::{CompletionPermit, TaskCompletion};
 use crate::platform::contract::Platform;
@@ -8,7 +10,10 @@ use crate::queues::bounded_mpmc::{BoundedMpmcPopError, BoundedMpmcPushError, Mpm
 use crate::queues::slot_wait_queue::{
     SlotWaitQueue, SlotWaitQueueEnqueue, SlotWaitQueueError,
 };
+use crate::queues::waiter_queue::WaiterQueue;
 use crate::sync::RwLock;
+#[cfg(any(loom, feature = "loom"))]
+use crate::sync::atomic::AtomicTryUpdate;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 struct PortChunk<T> {
@@ -18,12 +23,16 @@ struct PortChunk<T> {
 }
 
 impl<T> PortChunk<T> {
-    fn try_new(capacity: usize) -> Result<Self, PortResizeError> {
-        Ok(Self {
+    fn try_new(capacity: usize) -> Result<Arc<Self>, PortResizeError> {
+        let chunk = Self {
             queue: MpmcRing::try_new(capacity).map_err(|_| PortResizeError::AllocationFailed)?,
             available: AtomicUsize::new(capacity),
             capacity,
-        })
+        };
+        #[cfg(not(any(loom, feature = "loom")))]
+        { Arc::try_new(chunk).map_err(|_| PortResizeError::AllocationFailed) }
+        #[cfg(any(loom, feature = "loom"))]
+        { Ok(Arc::new(chunk)) }
     }
 
     fn try_reserve(&self) -> bool {
@@ -40,6 +49,7 @@ impl<T> PortChunk<T> {
 pub struct CompletionPort<P: Platform, T> {
     chunks: RwLock<Vec<Arc<PortChunk<T>>>>,
     waiters: SlotWaitQueue<P>,
+    async_waiters: WaiterQueue,
     chunk_capacity: usize,
     capacity: AtomicUsize,
     reserve_hint: AtomicUsize,
@@ -70,32 +80,43 @@ pub enum PortResizeError {
 
 impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
     pub fn new(initial_capacity: usize, chunk_capacity: usize) -> Arc<Self> {
-        assert!(initial_capacity > 0);
-        assert!(chunk_capacity > 0);
-        assert!(chunk_capacity <= isize::MAX as usize);
-        let count = initial_capacity.div_ceil(chunk_capacity);
-        let initial_capacity = count.checked_mul(chunk_capacity).expect("port capacity overflow");
-        let mut chunks = Vec::with_capacity(count);
-        for _ in 0..count {
-            chunks.push(Arc::new(PortChunk::try_new(chunk_capacity).expect("port allocation failed")));
+        Self::try_new(initial_capacity, chunk_capacity).expect("completion port allocation failed")
+    }
+
+    pub fn try_new(initial_capacity: usize, chunk_capacity: usize) -> Result<Arc<Self>, PortResizeError> {
+        if initial_capacity == 0 || !(1..=isize::MAX as usize).contains(&chunk_capacity) {
+            return Err(PortResizeError::InvalidTarget);
         }
-        Arc::new(Self {
+        let count = initial_capacity.div_ceil(chunk_capacity);
+        let initial_capacity = count.checked_mul(chunk_capacity).ok_or(PortResizeError::CapacityOverflow)?;
+        let mut chunks = Vec::new();
+        chunks.try_reserve_exact(count).map_err(|_| PortResizeError::AllocationFailed)?;
+        for _ in 0..count {
+            chunks.push(PortChunk::try_new(chunk_capacity)?);
+        }
+        let port = Self {
             chunks: RwLock::new(chunks),
-            waiters: SlotWaitQueue::new_chunked(chunk_capacity, chunk_capacity),
+            waiters: SlotWaitQueue::try_new_chunked(chunk_capacity, chunk_capacity)
+                .map_err(|_| PortResizeError::AllocationFailed)?,
+            async_waiters: WaiterQueue::new(),
             chunk_capacity,
             capacity: AtomicUsize::new(initial_capacity),
             reserve_hint: AtomicUsize::new(0),
             recv_hint: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
-        })
+        };
+        #[cfg(not(any(loom, feature = "loom")))]
+        { Arc::try_new(port).map_err(|_| PortResizeError::AllocationFailed) }
+        #[cfg(any(loom, feature = "loom"))]
+        { Ok(Arc::new(port)) }
     }
 
     #[cfg_attr(irq_check, irq::forbidden)]
     pub fn try_reserve(self: &Arc<Self>) -> Result<PortPermit<P, T>, PortReserveError> {
+        let chunks = self.chunks.read();
         if self.closed.load(Ordering::Acquire) {
             return Err(PortReserveError::Closed);
         }
-        let chunks = self.chunks.read();
         let count = chunks.len();
         let start = self.reserve_hint.fetch_add(1, Ordering::Relaxed);
         for offset in 0..count {
@@ -116,10 +137,10 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         if additional_capacity == 0 {
             return Ok(self.capacity());
         }
+        let mut chunks = self.chunks.write();
         if self.closed.load(Ordering::Acquire) {
             return Err(PortResizeError::Closed);
         }
-        let mut chunks = self.chunks.write();
         let current = self.capacity.load(Ordering::Acquire);
         let count = additional_capacity.div_ceil(self.chunk_capacity);
         let additional_capacity = count.checked_mul(self.chunk_capacity)
@@ -134,13 +155,7 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         let old_len = chunks.len();
         while remaining != 0 {
             let size = remaining.min(self.chunk_capacity);
-            let chunk = PortChunk::try_new(size).and_then(|chunk| {
-                #[cfg(not(any(loom, feature = "loom")))]
-                { Arc::try_new(chunk).map_err(|_| PortResizeError::AllocationFailed) }
-                #[cfg(any(loom, feature = "loom"))]
-                { Ok(Arc::new(chunk)) }
-            });
-            match chunk {
+            match PortChunk::try_new(size) {
                 Ok(chunk) => chunks.push(chunk),
                 Err(error) => {
                     chunks.truncate(old_len);
@@ -194,7 +209,11 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
             loop {
                 match chunk.queue.try_pop_wait_free() {
                     Ok(value) => {
-                        chunk.available.fetch_add(1, Ordering::Release);
+                        let returned = chunk.available.fetch_add(1, Ordering::Release) + 1;
+                        if returned == chunk.capacity && self.closed.load(Ordering::Acquire) {
+                            drop(chunks);
+                            self.wake_all();
+                        }
                         return Ok(value);
                     }
                     Err(BoundedMpmcPopError::Empty) => break,
@@ -202,7 +221,7 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
                 }
             }
         }
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) && chunks.iter().all(|chunk| chunk.is_idle()) {
             Err(TryRecvError::Disconnected)
         } else {
             Err(TryRecvError::Empty)
@@ -210,13 +229,15 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
     }
 
     #[cfg_attr(irq_check, irq::forbidden)]
-    pub fn recv(&self) -> Result<TaskCompletion<T>, RecvError> {
+    pub fn recv_until(&self, stop: impl Fn() -> bool) -> Result<TaskCompletion<T>, RecvError> {
         loop {
-            if let Ok(value) = self.try_recv() {
-                return Ok(value);
-            }
-            if self.closed.load(Ordering::Acquire) {
+            if stop() {
                 return Err(RecvError);
+            }
+            match self.try_recv() {
+                Ok(value) => return Ok(value),
+                Err(TryRecvError::Disconnected) => return Err(RecvError),
+                Err(TryRecvError::Empty) => {}
             }
             match self.waiters.enqueue_current() {
                 Ok(SlotWaitQueueEnqueue::Queued) => {}
@@ -233,6 +254,10 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
                 }
             }
             fence(Ordering::SeqCst);
+            if stop() {
+                self.waiters.clear_current_if_queued();
+                return Err(RecvError);
+            }
             match self.try_recv() {
                 Ok(value) => {
                     self.waiters.clear_current_if_queued();
@@ -251,6 +276,18 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         }
     }
 
+    #[cfg_attr(irq_check, irq::forbidden)]
+    pub async fn recv_async(&self) -> Result<TaskCompletion<T>, RecvError> {
+        let mut waiter = pin!(self.async_waiters.registration());
+        poll_fn(|cx| {
+            waiter.as_mut().poll_until(cx, || match self.try_recv() {
+                Ok(value) => Some(Ok(value)),
+                Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
+                Err(TryRecvError::Empty) => None,
+            })
+        }).await
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity.load(Ordering::Acquire)
     }
@@ -265,8 +302,18 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
 
     #[cfg_attr(irq_check, irq::forbidden)]
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Release);
+        let chunks = self.chunks.write();
+        self.closed.store(true, Ordering::SeqCst);
+        drop(chunks);
+        self.wake_all();
+    }
+}
+
+impl<P: Platform, T> CompletionPort<P, T> {
+    fn wake_all(&self) {
+        fence(Ordering::SeqCst);
         self.waiters.wake_all();
+        self.async_waiters.notify_all();
     }
 }
 
@@ -284,6 +331,7 @@ impl<P: Platform, T: Send + 'static> CompletionPermit<T> for PortPermit<P, T> {
         }
         self.consumed = true;
         fence(Ordering::SeqCst);
+        self.port.async_waiters.notify_all();
         if !self.port.waiters.is_empty() {
             self.port.waiters.wake_one();
         }
@@ -293,7 +341,10 @@ impl<P: Platform, T: Send + 'static> CompletionPermit<T> for PortPermit<P, T> {
 impl<P: Platform, T> Drop for PortPermit<P, T> {
     fn drop(&mut self) {
         if !self.consumed {
-            self.chunk.available.fetch_add(1, Ordering::Release);
+            self.chunk.available.fetch_add(1, Ordering::SeqCst);
+            if self.port.closed.load(Ordering::SeqCst) {
+                self.port.wake_all();
+            }
         }
     }
 }

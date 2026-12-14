@@ -3,28 +3,38 @@
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
 use ::aml::AcpiTables;
+use ::aml::sdt::mcfg::Mcfg;
+#[cfg(target_arch = "aarch64")]
+use ::aml::{Handler, aml::namespace::NameSeg, sdt::{SdtHeader, fadt::Fadt}};
+#[cfg(target_arch = "aarch64")]
+use core::{iter::once, mem::size_of, slice::from_raw_parts};
 use ::aml::aml::Interpreter;
 use ::aml::aml::namespace::{AmlName, NamespaceLevelKind};
 use ::aml::aml::object::{Object, WrappedObject};
 use ::aml::platform::AcpiPlatform;
 use alloc::vec;
-use alloc::collections::BTreeMap;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use aml::{AmlContext, KernelAmlHandler, create_pnp_bus_from_acpi};
+use aml::{KernelAmlHandler, create_pnp_bus_from_acpi};
 use core::str::FromStr;
-use dev_ext::DevExt;
+use dev_ext::{AcpiContext, DevExt};
 use kernel_api::{println, request_handler};
-use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
-use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
+use kernel_api::kernel_types::pci::EcamSegment;
+#[cfg(target_arch = "x86_64")]
+use kernel_api::kernel_types::pnp::DeviceIds;
+use kernel_api::kernel_types::pnp::{RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice, get_rsdp, create_child_with_init,
+    DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice, get_rsdp,
 };
-use kernel_api::runtime::{TaskOutcome, spawn_blocking_owned};
-use spin::{Mutex, RwLock};
+#[cfg(target_arch = "x86_64")]
+use kernel_api::pnp::create_child_with_init;
+use kernel_api::runtime::{TaskOutcome, cycle_counter_frequency_hz, spawn_blocking_owned};
+use kernel_api::task::get_current_task_id;
+use spin::RwLock;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
 #[cfg(not(test))]
@@ -72,28 +82,107 @@ pub async fn bus_driver_prepare_hardware(
 ) -> Result<DriverStep, KernelError> {
     let Some(rsdp) = get_rsdp() else { return Ok(DriverStep::Continue); };
 
-    let parsed = spawn_blocking_owned(device, move || -> Result<AmlContext, ()> {
-        let handler = KernelAmlHandler {
-            mappings: Arc::new(Mutex::new(BTreeMap::new())),
+    let parsed = spawn_blocking_owned(device, move || -> Result<AcpiContext, DriverErrorKind> {
+        if get_current_task_id().is_none() || cycle_counter_frequency_hz() == 0 {
+            println!("[ACPI] AML requires a preemptible task and a calibrated timer");
+            return Err(DriverErrorKind::NotImplemented);
+        }
+        let handler = KernelAmlHandler::default();
+        let report = |failure| {
+            println!("[ACPI] Initialization failed with {:?}", failure);
+            DriverErrorKind::DeviceError
         };
-        let tables = unsafe { AcpiTables::from_rsdp(handler.clone(), rsdp as usize) }.map_err(|e| { println!("[ACPI] ERROR: parse tables: {:?}", e); })?;
-        let platform = AcpiPlatform::new(tables, handler).map_err(|e| { println!("[ACPI] ERROR: create platform: {:?}", e); })?;
-        let aml_ctx = Interpreter::new_from_platform(&platform).map_err(|e| { println!("[ACPI] ERROR: parse AML: {:?}", e); })?;
+        let tables = unsafe { AcpiTables::from_rsdp(handler.clone(), rsdp as usize) }.map_err(report)?;
+        let config = handler.config.clone();
+        if let Some(table) = tables.find_table::<Mcfg>() {
+            let mut cache = config.lock();
+            for entry in table.get().entries() {
+                let segment = EcamSegment::new(entry.base_address, entry.pci_segment_group,
+                    entry.bus_number_start, entry.bus_number_end);
+                if segment.start_bus > segment.end_bus || segment.base & 4095 != 0
+                    || segment.base.checked_add((u64::from(segment.end_bus) + 1) << 20).is_none()
+                    || cache.mcfg.iter().any(|old| old.seg == segment.seg
+                        && old.start_bus <= segment.end_bus && segment.start_bus <= old.end_bus)
+                {
+                    return Err(DriverErrorKind::InvalidParameter);
+                }
+                cache.mcfg.push(segment);
+            }
+        }
+        let platform = AcpiPlatform::new(tables, handler).map_err(report)?;
+        #[cfg(target_arch = "x86_64")]
+        let aml_ctx = Interpreter::new_from_platform(&platform).map_err(report)?;
+        #[cfg(target_arch = "aarch64")]
+        let aml_ctx = {
+            let fadt = platform.tables.find_table::<Fadt>().ok_or(DriverErrorKind::InvalidParameter)?;
+            let flags = fadt.flags;
+            if !flags.system_is_hw_reduced_acpi() || fadt.facs_address().is_ok() {
+                println!("[ACPI] AArch64 AML requires hardware-reduced ACPI without a firmware lock");
+                return Err(DriverErrorKind::NotImplemented);
+            }
+            let dsdt = platform.tables.dsdt().map_err(report)?;
+            let mut streams = Vec::new();
+            for table in once(dsdt).chain(platform.tables.ssdts()) {
+                let length = table.length as usize;
+                if length < size_of::<SdtHeader>() || table.phys_address.checked_add(length).is_none() {
+                    return Err(DriverErrorKind::InvalidParameter);
+                }
+                let mapping = unsafe { platform.handler.map_physical_region::<u8>(table.phys_address, length) };
+                let bytes = unsafe { from_raw_parts(mapping.virtual_start.as_ptr(), length) };
+                let code = bytes[size_of::<SdtHeader>()..].to_vec();
+                for (offset, op) in code.windows(2).enumerate() {
+                    if op != [0x5b, 0x80] {
+                        continue;
+                    }
+                    let mut name = &code[offset + 2..];
+                    if let Some(rest) = name.strip_prefix(b"\\") {
+                        name = rest;
+                    } else {
+                        while let Some(rest) = name.strip_prefix(b"^") {
+                            name = rest;
+                        }
+                    }
+                    let (prefix, segments) = match name {
+                        [0, ..] => (1, 0),
+                        [0x2e, ..] => (1, 2),
+                        [0x2f, count, ..] => (2, usize::from(*count)),
+                        _ => (0, 1),
+                    };
+                    let end = prefix + 4 * segments;
+                    if name.get(end) == Some(&1) && name[prefix..end].as_chunks::<4>().0
+                        .iter().all(|segment| NameSeg::from_bytes(*segment).is_ok())
+                    {
+                        println!("[ACPI] AArch64 cannot evaluate a SystemIO operation region");
+                        return Err(DriverErrorKind::NotImplemented);
+                    }
+                }
+                streams.push(code);
+            }
+            let interpreter = Interpreter::new(platform.handler.clone(), dsdt.revision, platform.registers.clone(), None);
+            for stream in streams {
+                interpreter.load_table(&stream).map_err(|failure| {
+                    println!("[ACPI] Failed to load AML table with {:?}", failure);
+                    DriverErrorKind::DeviceError
+                })?;
+            }
+            interpreter
+        };
         aml_ctx.initialize_namespace();
         if let Ok(pic_path) = AmlName::from_str("\\_PIC") {
             let _ = aml_ctx.evaluate(pic_path, vec![WrappedObject::new(Object::Integer(1))]);
         }
 
-        Ok(aml_ctx)
+        Ok(AcpiContext { interpreter: RwLock::new(aml_ctx), config })
     }).map_err(error)?
     .await;
 
-    let TaskOutcome::Completed(Ok(aml_ctx)) = parsed else {
+    let TaskOutcome::Completed(result) = parsed else {
         return Err(error(DriverErrorKind::DeviceError));
     };
+    let aml_ctx = result.map_err(error)?;
 
     let dev_ext: &DevExt = &device.try_devext().expect("Failed to get dev ext ACPI");
-    dev_ext.ctx.call_once(|| Arc::new(RwLock::new(aml_ctx)));
+    dev_ext.ctx.call_once(|| aml_ctx);
 
     Ok(DriverStep::Continue)
 }
@@ -106,13 +195,13 @@ pub async fn enumerate_bus(
 ) -> Result<DriverStep, KernelError> {
     let dev_ext: &DevExt = &device.try_devext().expect("Failed to get dev ext ACPI");
 
-    let parent_dev_node = device
-        .devnode()
-        .expect("ACPI PDO has no DevNode");
+    if device.devnode().is_none() {
+        return Err(error(DriverErrorKind::NoSuchDevice));
+    }
     let ctx = dev_ext.ctx.get().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
     let devices_to_report: Vec<AmlName> = {
         let mut v = Vec::new();
-        let _ = ctx
+        let _ = ctx.interpreter
             .write()
             .namespace.lock()
             .traverse(|name, level| {
@@ -133,25 +222,30 @@ pub async fn enumerate_bus(
     };
 
     for dev_name in devices_to_report {
-        create_pnp_bus_from_acpi(ctx, device, dev_name)?;
+        create_pnp_bus_from_acpi(ctx, device, dev_name).await?;
     }
-    create_synthetic_i8042_pdo(device)?;
+    #[cfg(target_arch = "x86_64")]
+    create_synthetic_i8042_pdo(device).await?;
 
     Ok(DriverStep::Complete)
 }
-fn create_synthetic_i8042_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
+#[cfg(target_arch = "x86_64")]
+async fn create_synthetic_i8042_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
     let ids = DeviceIds {
         hardware: vec!["ACPI\\I8042".to_string()],
         compatible: vec![],
     };
 
-    let child_init = DeviceInit::with_pnp(Some(PnpOps { remove: Some(remove), force_remove: Some(force_remove), ..PnpOps::new() }));
-
     let name = "\\Device\\ACPI_I8042".to_string();
     let instance = "ACPI\\I8042\\0".to_string();
 
-    let _ =
-        create_child_with_init(parent, name, instance, ids, None, child_init)?;
+    create_child_with_init(
+        parent, name, instance, ids, None,
+        async {
+            let child_init = DeviceInit::with_pnp(Some(PnpOps { remove: Some(remove), force_remove: Some(force_remove), ..PnpOps::new() }));
+            Ok(child_init)
+        },
+    ).await?;
     Ok(())
 }
 

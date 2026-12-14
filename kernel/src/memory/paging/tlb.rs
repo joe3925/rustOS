@@ -5,8 +5,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use crate::KERNEL_INITIALIZED;
 use crate::memory::paging::layout::kernel_space_base;
 use crate::platform::{
-    ActivePlatform, AddressSpacePlatform, MAX_CPUS, PagingPlatform, current_cpu_id,
-    interrupts_enabled, processor_count,
+    ActivePlatform, AddressSpacePlatform, CpuPlatform, InterruptPlatform, MAX_CPUS, PagingPlatform,
 };
 use kernel_types::arch::{AddressSpaceRoot, VirtAddr};
 use kernel_types::irq::{IrqHandleRef, IrqFrame};
@@ -54,7 +53,7 @@ pub extern "C" fn handle_remote_tlb_shootdown(
 ) -> bool {
     flush_current_tlb_shootdown_request();
 
-    let cpu = current_cpu_id();
+    let cpu = ActivePlatform::current_cpu_id();
     if cpu < MAX_CPUS {
         let sequence = TLB_SHOOTDOWN_SEQUENCE.load(Ordering::SeqCst);
         TLB_SHOOTDOWN_ACKS[cpu].store(sequence, Ordering::SeqCst);
@@ -68,7 +67,7 @@ fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbSho
             range.start.as_u64() >= kernel_space_base().as_u64()
         })
     });
-    let cpu_count = processor_count();
+    let cpu_count = ActivePlatform::processor_count();
     if cpu_count <= 1 || !KERNEL_INITIALIZED.load(Ordering::Acquire) {
         flush_tlb_shootdown_request(root, kernel_shared, ranges);
         return;
@@ -81,7 +80,7 @@ fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbSho
         MAX_CPUS
     );
     assert!(
-        interrupts_enabled(),
+        ActivePlatform::interrupts_enabled(),
         "synchronous TLB shootdown attempted with interrupts disabled"
     );
 
@@ -102,7 +101,7 @@ fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbSho
     }
 
     let sequence = TLB_SHOOTDOWN_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
-    let current_cpu = current_cpu_id();
+    let current_cpu = ActivePlatform::current_cpu_id();
 
     let sent = <ActivePlatform as PagingPlatform>::broadcast_tlb_shootdown();
     flush_tlb_shootdown_request(root, kernel_shared, ranges);

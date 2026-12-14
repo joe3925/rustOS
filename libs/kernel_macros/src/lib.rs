@@ -4,7 +4,7 @@ use quote::{format_ident, quote};
 use std::collections::BTreeSet;
 use syn::{
     Attribute, Data, DeriveInput, Error, FnArg, GenericParam, Generics, ImplItemFn, ItemFn, Pat,
-    ReturnType, Signature, Token, Type, TypePath, WhereClause, WherePredicate, parse2,
+    ReturnType, Signature, Token, Type, WhereClause, WherePredicate, parse2,
     parse_macro_input, parse_quote, visit,
 };
 use syn::parse::{Parse, ParseStream};
@@ -17,17 +17,20 @@ struct GenericUseCollector {
     lifetimes: BTreeSet<String>,
 }
 
-impl<'ast> Visit<'ast> for GenericUseCollector {
-    fn visit_type_path(&mut self, node: &'ast TypePath) {
-        for segment in &node.path.segments {
-            self.idents.insert(segment.ident.to_string());
+impl GenericUseCollector {
+    fn contains(&self, param: &GenericParam) -> bool {
+        match param {
+            GenericParam::Type(param) => self.idents.contains(&param.ident.to_string()),
+            GenericParam::Const(param) => self.idents.contains(&param.ident.to_string()),
+            GenericParam::Lifetime(param) => self.lifetimes.contains(&param.lifetime.ident.to_string()),
         }
-        visit::visit_type_path(self, node);
     }
+}
 
+impl<'ast> Visit<'ast> for GenericUseCollector {
     fn visit_path(&mut self, node: &'ast syn::Path) {
-        for segment in &node.segments {
-            self.idents.insert(segment.ident.to_string());
+        if node.leading_colon.is_none() && let Some(first) = node.segments.first() {
+            self.idents.insert(first.ident.to_string());
         }
         visit::visit_path(self, node);
     }
@@ -108,126 +111,77 @@ fn request_view_attrs(attrs: &[Attribute]) -> syn::Result<Vec<RequestViewSpec>> 
     Ok(specs)
 }
 
-fn where_predicates(
-    base: Option<&WhereClause>,
-    extra: Option<&WhereClause>,
-) -> Vec<WherePredicate> {
-    let mut predicates = Vec::new();
-
-    if let Some(where_clause) = base {
-        predicates.extend(where_clause.predicates.iter().cloned());
-    }
-    if let Some(where_clause) = extra {
-        predicates.extend(where_clause.predicates.iter().cloned());
-    }
-
-    predicates
+struct ProjectionGenerics {
+    base: Generics,
+    specialized: Generics,
+    source_predicates: Vec<WherePredicate>,
+    check_where: WhereClause,
 }
 
-fn check_where_clause(predicates: &[WherePredicate]) -> proc_macro2::TokenStream {
-    if predicates.is_empty() {
-        quote! {}
-    } else {
-        quote! { where #(#predicates,)* }
-    }
-}
+impl ProjectionGenerics {
+    fn prepare(generics: &Generics, spec: &RequestViewSpec) -> Self {
+        let mut base = generics.clone();
+        base.params.insert(0, parse_quote!('__request_payload_data));
 
-fn collect_type_uses(ty: &Type) -> GenericUseCollector {
-    let mut collector = GenericUseCollector::default();
-    collector.visit_type(ty);
-    collector
-}
-
-fn collect_predicate_uses(predicate: &WherePredicate) -> GenericUseCollector {
-    let mut collector = GenericUseCollector::default();
-    collector.visit_where_predicate(predicate);
-    collector
-}
-
-fn original_generic_names(
-    generics: &Generics,
-) -> (
-    BTreeSet<String>,
-    BTreeSet<String>,
-) {
-    let mut idents = BTreeSet::new();
-    let mut lifetimes = BTreeSet::new();
-
-    for param in &generics.params {
-        match param {
-            GenericParam::Type(param) => {
-                idents.insert(param.ident.to_string());
+        let mut used = GenericUseCollector::default();
+        used.visit_type(&spec.source);
+        used.visit_type(&spec.target);
+        let mut check_where = generics.where_clause.clone().unwrap_or_else(|| WhereClause {
+            where_token: parse_quote!(where),
+            predicates: Punctuated::new(),
+        });
+        let mut predicates = Vec::new();
+        for predicate in &check_where.predicates {
+            let mut subject = GenericUseCollector::default();
+            match predicate {
+                WherePredicate::Lifetime(bound) => subject.visit_lifetime(&bound.lifetime),
+                WherePredicate::Type(bound) => subject.visit_type(&bound.bounded_ty),
+                _ => {}
             }
-            GenericParam::Const(param) => {
-                idents.insert(param.ident.to_string());
-            }
-            GenericParam::Lifetime(param) => {
-                lifetimes.insert(param.lifetime.ident.to_string());
+            let params: Vec<_> = generics.params.iter().filter(|param| subject.contains(param)).collect();
+            predicates.push((params, predicate.clone()));
+        }
+        if let Some(extra) = &spec.where_clause {
+            used.visit_where_clause(extra);
+            check_where.predicates.extend(extra.predicates.iter().cloned());
+        }
+
+        let mut specialized = base.clone();
+        for param in &mut specialized.params {
+            match param {
+                GenericParam::Type(param) => param.default = None,
+                GenericParam::Const(param) => param.default = None,
+                GenericParam::Lifetime(_) => {}
             }
         }
-    }
-
-    (idents, lifetimes)
-}
-
-fn filtered_impl_generics_and_predicates(
-    generics: &Generics,
-    source: &Type,
-    predicates: &[WherePredicate],
-) -> (proc_macro2::TokenStream, Vec<WherePredicate>) {
-    let source_uses = collect_type_uses(source);
-    let (generic_idents, generic_lifetimes) = original_generic_names(generics);
-    let used_idents: BTreeSet<_> = source_uses
-        .idents
-        .intersection(&generic_idents)
-        .cloned()
-        .collect();
-    let used_lifetimes: BTreeSet<_> = source_uses
-        .lifetimes
-        .intersection(&generic_lifetimes)
-        .cloned()
-        .collect();
-    let mut params = vec![quote! { '__request_payload_data }];
-
-    for param in &generics.params {
-        match param {
-            GenericParam::Type(param) if used_idents.contains(&param.ident.to_string()) => {
-                params.push(quote! { #param });
+        loop {
+            let before = (used.idents.len(), used.lifetimes.len());
+            for param in &specialized.params {
+                if used.contains(param) {
+                    used.visit_generic_param(param);
+                }
             }
-            GenericParam::Const(param) if used_idents.contains(&param.ident.to_string()) => {
-                params.push(quote! { #param });
+            for (params, predicate) in &predicates {
+                if params.is_empty() || params.iter().any(|param| used.contains(param)) {
+                    used.visit_where_predicate(predicate);
+                }
             }
-            GenericParam::Lifetime(param)
-                if used_lifetimes.contains(&param.lifetime.ident.to_string()) =>
-            {
-                params.push(quote! { #param });
+            if before == (used.idents.len(), used.lifetimes.len()) {
+                break;
             }
-            _ => {}
         }
+        specialized.params = specialized.params.into_iter().enumerate()
+            .filter_map(|(i, param)| (i == 0 || used.contains(&param)).then_some(param))
+            .collect();
+        let source_predicates = predicates.into_iter()
+            .filter_map(|(params, predicate)| {
+                params.iter().all(|param| used.contains(param)).then_some(predicate)
+            })
+            .chain(spec.where_clause.iter().flat_map(|clause| clause.predicates.iter().cloned()))
+            .collect();
+
+        Self { base, specialized, source_predicates, check_where }
     }
-
-    let impl_generics = quote! { <#(#params),*> };
-
-    let filtered_predicates = predicates
-        .iter()
-        .filter(|predicate| {
-            let uses = collect_predicate_uses(predicate);
-            let predicate_generic_idents: BTreeSet<_> =
-                uses.idents.intersection(&generic_idents).collect();
-            let predicate_generic_lifetimes: BTreeSet<_> =
-                uses.lifetimes.intersection(&generic_lifetimes).collect();
-
-            predicate_generic_idents
-                .iter()
-                .all(|ident| used_idents.contains(*ident))
-                && predicate_generic_lifetimes
-                    .iter()
-                    .all(|lifetime| used_lifetimes.contains(*lifetime))
-        })
-        .cloned()
-        .collect();
-
-    (impl_generics, filtered_predicates)
 }
 
 fn request_view_case_items(
@@ -236,20 +190,13 @@ fn request_view_case_items(
     spec: &RequestViewSpec,
     index: usize,
 ) -> (syn::Ident, proc_macro2::TokenStream) {
-    let mut generics_with_data = generics.clone();
-    generics_with_data
-        .params
-        .insert(0, parse_quote!('__request_payload_data));
-    let (impl_generics_with_data, _, _) = generics_with_data.split_for_impl();
+    let ProjectionGenerics { base, specialized, source_predicates, check_where } =
+        ProjectionGenerics::prepare(generics, spec);
+    let (impl_generics_with_data, _, _) = base.split_for_impl();
     let (impl_generics, ty_generics, base_where_clause) = generics.split_for_impl();
-
+    let (source_impl_generics_with_data, _, _) = specialized.split_for_impl();
     let source = &spec.source;
     let target = &spec.target;
-    let predicates = where_predicates(generics.where_clause.as_ref(), spec.where_clause.as_ref());
-    let (source_impl_generics_with_data, source_predicates) =
-        filtered_impl_generics_and_predicates(generics, source, &predicates);
-
-    let check_where = check_where_clause(&predicates);
     let case_ident = match spec.kind {
         RequestViewKind::Shared => {
             format_ident!("__request_payload_view_case_for_{}_{}", ident, index)
@@ -362,20 +309,13 @@ fn request_into_case_items(
     spec: &RequestViewSpec,
     index: usize,
 ) -> (syn::Ident, proc_macro2::TokenStream) {
-    let mut generics_with_data = generics.clone();
-    generics_with_data
-        .params
-        .insert(0, parse_quote!('__request_payload_data));
-    let (impl_generics_with_data, _, _) = generics_with_data.split_for_impl();
+    let ProjectionGenerics { base, specialized, source_predicates, check_where } =
+        ProjectionGenerics::prepare(generics, spec);
+    let (impl_generics_with_data, _, _) = base.split_for_impl();
     let (impl_generics, ty_generics, base_where_clause) = generics.split_for_impl();
-
+    let (source_impl_generics_with_data, _, _) = specialized.split_for_impl();
     let source = &spec.source;
     let target = &spec.target;
-    let predicates = where_predicates(generics.where_clause.as_ref(), spec.where_clause.as_ref());
-    let (source_impl_generics_with_data, source_predicates) =
-        filtered_impl_generics_and_predicates(generics, source, &predicates);
-
-    let check_where = check_where_clause(&predicates);
     let case_ident = format_ident!("__request_payload_into_case_for_{}_{}", ident, index);
     let check_ident = format_ident!("__request_payload_into_check_for_{}_{}", ident, index);
 
@@ -853,10 +793,19 @@ fn transform_handler(
         sig.generics.params.insert(0, parse_quote!('__request));
         lifetime
     });
+    let mut batches = Vec::new();
     for arg in &mut sig.inputs {
         if let FnArg::Typed(input) = arg {
             if let Type::Reference(reference) = &mut *input.ty {
                 reference.lifetime = Some(lifetime.clone());
+                if reference.mutability.is_some() && let Type::Slice(slice) = &*reference.elem {
+                    let Pat::Ident(name) = &*input.pat else {
+                        return Error::new_spanned(&input.pat, "expected a batch identifier").to_compile_error();
+                    };
+                    let element = &slice.elem;
+                    input.ty = parse_quote!(::kernel_api::request::RequestBatch<#lifetime, #element>);
+                    batches.push(name.ident.clone());
+                }
             }
         }
     }
@@ -867,6 +816,7 @@ fn transform_handler(
     quote! {
         #(#attrs)*
         #vis #sig {
+            #(let #batches = #batches.into_slice();)*
             ::kernel_api::async_ffi::FutureExt::into_abi(async move {
                 let _bench_span = ::kernel_api::benchmark::span(stringify!(#fn_ident));
                 #(#statements)*

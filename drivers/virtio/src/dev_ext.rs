@@ -1,5 +1,6 @@
 use alloc::sync::{Arc, Weak};
 use kernel_api::device::DeviceObject;
+use kernel_api::error::{DriverErrorKind, KernelError, error};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
@@ -11,7 +12,7 @@ use core::task::Waker;
 
 use crate::blk::BlkIoSlots;
 use crate::completion::CompletionTable;
-use crate::outstanding::{PendingOpPool, SubmittedCompletionPool};
+use crate::outstanding::{Pending, SlotPool, Submitted};
 use crate::virtqueue::Virtqueue;
 use crate::pci::VirtioPciCaps;
 use crate::CompletionPollPolicy;
@@ -25,9 +26,9 @@ pub struct QueueState {
     pub irq_handle: Once<IrqHandle>,
     pub completion_slots: CompletionTable,
     pub completion_poll: Arc<CompletionPollPolicy>,
-    pub read_ops: PendingOpPool<FromDevice>,
-    pub write_ops: PendingOpPool<ToDevice>,
-    pub submitted_completions: SubmittedCompletionPool,
+    pub read_ops: SlotPool<Pending<FromDevice>>,
+    pub write_ops: SlotPool<Pending<ToDevice>>,
+    pub submitted_completions: SlotPool<Submitted>,
     pub(crate) used_idx: *const AtomicU16,
     pub last_drained_used_idx: AtomicU16,
 }
@@ -52,10 +53,39 @@ impl QueueState {
 
 #[repr(C)]
 pub struct DevExt {
-    inner: Once<Arc<DevExtInner>>,
+    pub inner: Mutex<Option<Arc<DevExtInner>>>,
+    transition: AtomicBool,
+}
+
+pub const CLOSED: usize = 1 << (usize::BITS - 1);
+
+pub struct Transition<'a>(&'a AtomicBool);
+
+impl Drop for Transition<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub struct RequestPermit<'a>(&'a AtomicUsize);
+
+impl Drop for RequestPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Active,
+    Disconnected,
+    Quiesced,
 }
 
 pub struct DevExtInner {
+    pub controller: Arc<DeviceObject>,
+    pub operations: AtomicUsize,
+    pub transport: Mutex<Transport>,
     pub caps: VirtioPciCaps,
     pub queues: Vec<QueueState>,
     pub rr_counter: AtomicUsize,
@@ -64,6 +94,13 @@ pub struct DevExtInner {
 }
 
 impl DevExtInner {
+    pub fn admit(&self) -> Result<RequestPermit<'_>, KernelError> {
+        self.operations.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            (state < CLOSED - 1).then(|| state + 1)
+        }).map_err(|_| error(DriverErrorKind::DeviceRemoving))?;
+        Ok(RequestPermit(&self.operations))
+    }
+
     #[inline]
     pub fn select_queue(&self) -> usize {
         let count = self.queues.len();
@@ -86,25 +123,21 @@ pub struct ChildExt {
     pub disk_info: DiskInfo,
 }
 
-unsafe impl Send for DevExt {}
-unsafe impl Sync for DevExt {}
-unsafe impl Send for DevExtInner {}
-unsafe impl Sync for DevExtInner {}
-unsafe impl Send for ChildExt {}
-unsafe impl Sync for ChildExt {}
-
 impl DevExt {
-    pub fn inner(&self) -> Option<&Arc<DevExtInner>> {
-        self.inner.get()
+    pub fn transition(&self) -> Result<Transition<'_>, KernelError> {
+        self.transition.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+        Ok(Transition(&self.transition))
     }
 
-    pub fn initialize(&self, inner: DevExtInner) {
-        self.inner.call_once(|| Arc::new(inner));
+    pub fn inner(&self) -> Option<Arc<DevExtInner>> {
+        self.inner.lock().clone()
     }
 
     pub fn new() -> Self {
         Self {
-            inner: Once::new(),
+            inner: Mutex::new(None),
+            transition: AtomicBool::new(false),
         }
     }
 }

@@ -8,51 +8,69 @@ use aml::{Handle, Handler, PciAddress, PhysicalMapping};
 use aml::aml::{AmlError, Interpreter};
 use aml::aml::namespace::AmlName;
 use aml::aml::object::{Object, WrappedObject};
-use aml::sdt::mcfg::Mcfg;
 use core::hint::spin_loop;
 use core::mem::{size_of, take};
 use core::ptr::{NonNull, read_volatile, write_volatile};
-use core::slice::from_raw_parts;
 use core::str::FromStr;
 use crate::alloc::format;
+use crate::dev_ext::AcpiContext;
 use crate::pdo::AcpiPdoExt;
 use kernel_api::{println, request_handler};
-use kernel_api::device::{DevNode, DeviceInit, DeviceObject};
+use kernel_api::device::{DeviceInit, DeviceObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
-use kernel_api::kernel_types::pci::EcamSegment;
+use kernel_api::kernel_types::aml::AmlMutexes;
+use kernel_api::kernel_types::pci::{EcamSegment, PciBusResources, PciConfiguration, PciWindow, PrtEntry};
+use kernel_api::pci::{PciConfig, PciConfigAddress, PciConfigWidth};
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::memory::{KernelMapping, PhysAddr, PhysicalMappingCache, map_physical_pages};
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, QueryId, QueryResources, ResourceKind, ResourceSet,
-    StartDevice, get_acpi_tables, create_child_with_init,
+    DriverStep, PnpOp, PnpOps, QueryId, QueryResources, ResourceSet,
+    StartDevice, create_child_with_init,
 };
-use spin::{Mutex, RwLock};
+use kernel_api::kernel_types::runtime::Stopwatch;
+use kernel_api::runtime::{cycle_counter, cycle_counter_frequency_hz, yield_now};
+use kernel_api::task::get_current_task_id;
+use kernel_api::util::wait_duration;
+use core::time::Duration;
+use spin::Mutex;
+#[cfg(target_arch = "x86_64")]
+use kernel_api::kernel_types::port::Port;
+use kernel_api::kernel_types::port::PortValue;
 
 pub const PAGE_SIZE: usize = 4096;
-#[derive(Clone)]
+
+#[derive(Default)]
+pub struct AmlPciConfig {
+    pub mcfg: Vec<EcamSegment>,
+    overrides: Vec<EcamSegment>,
+    functions: BTreeMap<(u16, u8, u8, u8), PciConfig>,
+}
+
+#[derive(Clone, Default)]
 #[repr(C)]
 pub struct KernelAmlHandler {
+    mutexes: Arc<AmlMutexes>,
+    pub config: Arc<Mutex<AmlPciConfig>>,
     pub mappings: Arc<Mutex<BTreeMap<usize, KernelMapping>>>,
 }
 pub type AmlContext = Interpreter<KernelAmlHandler>;
 
-pub type McfgSeg = EcamSegment;
 
 #[inline]
-fn read_io_port<T: kernel_api::kernel_types::port::PortValue>(port: u16) -> T {
+fn read_io_port<T: PortValue>(port: u16) -> T {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        kernel_api::kernel_types::port::Port::<T>::new(port).read()
+        Port::<T>::new(port).read()
     }
     #[cfg(not(target_arch = "x86_64"))]
     panic!("ACPI: I/O-port read is unsupported on this platform: port={port:#x}")
 }
 
 #[inline]
-fn write_io_port<T: kernel_api::kernel_types::port::PortValue>(port: u16, value: T) {
+fn write_io_port<T: PortValue>(port: u16, value: T) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        kernel_api::kernel_types::port::Port::<T>::new(port).write(value);
+        Port::<T>::new(port).write(value);
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -121,21 +139,22 @@ unsafe fn mmio_write<T: Copy>(paddr: usize, val: T) {
     unsafe { write_volatile_unaligned::<T>(ptr, val) };
 }
 
-#[inline]
-fn ecam_cfg_phys_addr(seg: u16, bus: u8, dev: u8, func: u8, off: u16) -> Option<usize> {
-    let tables = get_acpi_tables();
-    let map = tables.find_table::<Mcfg>()?;
-    let raw = unsafe {
-        from_raw_parts(
-            map.virtual_start.as_ptr() as *const u8,
-            map.region_length,
-        )
-    };
-
-    parse_mcfg(raw)
-        .into_iter()
-        .find(|entry| entry.seg == seg && entry.contains_bus(bus))
-        .map(|entry| entry.config_space_phys_addr(bus, dev, func, off) as usize)
+impl KernelAmlHandler {
+    fn pci_access(&self, address: PciAddress, offset: u16, width: PciConfigWidth, write: Option<u32>) -> Result<u32, KernelError> {
+        let key = (address.segment(), address.bus(), address.device(), address.function());
+        let mut cache = self.config.lock();
+        if !cache.functions.contains_key(&key) {
+            let physical = cache.overrides.iter().chain(&cache.mcfg)
+                .find(|entry| entry.seg == key.0 && entry.contains_bus(key.1))
+                .map(|entry| entry.config_space_phys_addr(key.1, key.2, key.3, 0));
+            cache.functions.insert(key, PciConfig::new(PciConfigAddress::new(key.0, key.1, key.2, key.3, 0), physical)?);
+        }
+        let config = &cache.functions[&key];
+        match write {
+            Some(value) => config.write(offset, width, value).map(|()| value),
+            None => config.read(offset, width),
+        }
+    }
 }
 
 impl Handler for KernelAmlHandler {
@@ -222,51 +241,33 @@ impl Handler for KernelAmlHandler {
         write_io_port(port, value);
     }
 
-    #[inline]
     fn read_pci_u32(&self, address: PciAddress, off: u16) -> u32 {
-        ecam_cfg_phys_addr(address.segment(), address.bus(), address.device(), address.function(), off & !3)
-            .map(|addr| unsafe { mmio_read::<u32>(addr) })
-            .unwrap_or(u32::MAX)
+        self.pci_access(address, off, PciConfigWidth::Dword, None).unwrap_or(u32::MAX)
     }
 
-    #[inline]
     fn read_pci_u16(&self, address: PciAddress, off: u16) -> u16 {
-        let d = self.read_pci_u32(address, off & !3);
-        let sh = (off & 2) * 8;
-        ((d >> sh) & 0xFFFF) as u16
+        self.pci_access(address, off, PciConfigWidth::Word, None).unwrap_or(u32::MAX) as u16
     }
 
-    #[inline]
     fn read_pci_u8(&self, address: PciAddress, off: u16) -> u8 {
-        let d = self.read_pci_u32(address, off & !3);
-        let sh = (off & 3) * 8;
-        ((d >> sh) & 0xFF) as u8
+        self.pci_access(address, off, PciConfigWidth::Byte, None).unwrap_or(u32::MAX) as u8
     }
 
-    #[inline]
     fn write_pci_u32(&self, address: PciAddress, off: u16, val: u32) {
-        if let Some(addr) = ecam_cfg_phys_addr(address.segment(), address.bus(), address.device(), address.function(), off & !3) {
-            unsafe { mmio_write::<u32>(addr, val) };
-        }
+        self.pci_access(address, off, PciConfigWidth::Dword, Some(val)).expect("ACPI PCI configuration write failed");
     }
 
-    #[inline]
     fn write_pci_u16(&self, address: PciAddress, off: u16, val: u16) {
-        if let Some(addr) = ecam_cfg_phys_addr(address.segment(), address.bus(), address.device(), address.function(), off) {
-            unsafe { mmio_write::<u16>(addr, val) };
-        }
+        self.pci_access(address, off, PciConfigWidth::Word, Some(u32::from(val))).expect("ACPI PCI configuration write failed");
     }
 
-    #[inline]
     fn write_pci_u8(&self, address: PciAddress, off: u16, val: u8) {
-        if let Some(addr) = ecam_cfg_phys_addr(address.segment(), address.bus(), address.device(), address.function(), off) {
-            unsafe { mmio_write::<u8>(addr, val) };
-        }
+        self.pci_access(address, off, PciConfigWidth::Byte, Some(u32::from(val))).expect("ACPI PCI configuration write failed");
     }
 
     fn nanos_since_boot(&self) -> u64 {
-        let duration = kernel_api::kernel_types::runtime::Stopwatch::duration_from_cycles(
-            kernel_api::runtime::cycle_counter(), kernel_api::runtime::cycle_counter_frequency_hz(),
+        let duration = Stopwatch::duration_from_cycles(
+            cycle_counter(), cycle_counter_frequency_hz(),
         );
         duration.as_nanos().min(u64::MAX as u128) as u64
     }
@@ -276,11 +277,17 @@ impl Handler for KernelAmlHandler {
         while self.nanos_since_boot().wrapping_sub(start) < wait { spin_loop(); }
     }
     fn sleep(&self, milliseconds: u64) {
-        kernel_api::util::wait_duration(core::time::Duration::from_millis(milliseconds));
+        wait_duration(Duration::from_millis(milliseconds));
     }
-    fn create_mutex(&self) -> Handle { Handle(0) }
-    fn acquire(&self, _: Handle, _: u16) -> Result<(), AmlError> { Err(AmlError::LibUnimplemented) }
-    fn release(&self, _: Handle) {}
+    fn create_mutex(&self) -> Handle {
+        self.mutexes.create()
+    }
+    fn acquire(&self, handle: Handle, timeout: u16) -> Result<(), AmlError> {
+        self.mutexes.acquire(handle, timeout, get_current_task_id(), || self.nanos_since_boot(), yield_now)
+    }
+    fn release(&self, handle: Handle) {
+        self.mutexes.release(handle, get_current_task_id());
+    }
 }
 
 fn sta_present(ctx: &mut AmlContext, dev: &AmlName) -> bool {
@@ -357,12 +364,12 @@ fn read_uid(ctx: &mut AmlContext, dev: &AmlName) -> Option<String> {
     }
 }
 
-pub fn create_pnp_bus_from_acpi(
-    ctx_lock: &Arc<RwLock<AmlContext>>,
+pub async fn create_pnp_bus_from_acpi(
+    context: &AcpiContext,
     parent_dev_node: &Arc<DeviceObject>,
     dev_name: AmlName,
 ) -> Result<bool, KernelError> {
-    let mut ctx = ctx_lock.write();
+    let mut ctx = context.interpreter.write();
     if !sta_present(&mut ctx, &dev_name) {
         return Ok(false);
     }
@@ -399,57 +406,75 @@ pub fn create_pnp_bus_from_acpi(
         dev_name.as_string()
     };
 
-    let mut vt = PnpOps::new();
-    vt.remove = Some(remove);
-    vt.force_remove = Some(force_remove);
-    vt.query_resources.set(acpi_pdo_query_resources);
-    vt.query_id.set(acpi_pdo_query_id);
-    vt.start_device.set(acpi_pdo_start);
-
-    let mut init = DeviceInit::with_pnp(Some(vt));
-    let mut ext = AcpiPdoExt {
-        acpi_path: dev_name.clone(),
-        ctx: ctx_lock.clone(),
-        ecam: Vec::new(),
-        prt: Vec::new(),
-    };
-
-    // Compute ECAM coverage, then write into the dev-ext
-    let seg = read_int_method(&mut ctx, &dev_name, "_SEG").unwrap_or(0) as u16;
-    let bbn = read_int_method(&mut ctx, &dev_name, "_BBN").unwrap_or(0) as u8;
-    let (sb, eb) = bus_range_from_crs(&mut ctx, &dev_name).unwrap_or((bbn, 0xFF));
-
-    let tables = get_acpi_tables();
-    let mut ecam = Vec::new();
-    if let Some(map) = tables.find_table::<Mcfg>() {
-        let raw = unsafe {
-            from_raw_parts(
-                map.virtual_start.as_ptr() as *const u8,
-                map.region_length,
-            )
-        };
-        for e in parse_mcfg(raw) {
-            if e.seg == seg && !(e.end_bus < sb || e.start_bus > eb) {
-                let csb = sb.max(e.start_bus);
-                let ceb = eb.min(e.end_bus);
-                ecam.push(McfgSeg::new(e.base, e.seg, csb, ceb));
-            }
-        }
-    }
-    ext.ecam = ecam;
-    ext.prt = evaluate_prt(&mut ctx, &dev_name);
-    init.set_dev_ext_from(ext);
-
-    let (_dn, _pdo) = create_child_with_init(
+    drop(ctx);
+    create_child_with_init(
         parent_dev_node,
         short_name,
         instance_path,
         device_ids,
         None,
-        init,
-    )?;
+        async {
+            let mut ctx = context.interpreter.write();
+            let mut vt = PnpOps::new();
+            vt.remove = Some(remove);
+            vt.force_remove = Some(force_remove);
+            vt.query_resources.set(acpi_pdo_query_resources);
+            vt.query_id.set(acpi_pdo_query_id);
+            vt.start_device.set(acpi_pdo_start);
 
-    drop(ctx);
+            let mut init = DeviceInit::with_pnp(Some(vt));
+            let seg = u16::try_from(read_int_method(&mut ctx, &dev_name, "_SEG").unwrap_or(0))
+                .map_err(|_| error(DriverErrorKind::InvalidParameter))?;
+            let bbn = u8::try_from(read_int_method(&mut ctx, &dev_name, "_BBN").unwrap_or(0))
+                .map_err(|_| error(DriverErrorKind::InvalidParameter))?;
+            let (windows, range) = bridge_windows(&mut ctx, &dev_name)
+                .ok_or_else(|| error(DriverErrorKind::InvalidParameter).with_context("invalid ACPI PCI bridge resources"))?;
+            let (start_bus, end_bus) = range.unwrap_or((bbn, 255));
+            let mut segments = Vec::new();
+            let cba = read_int_method(&mut ctx, &dev_name, "_CBA");
+            if let Some(base) = cba {
+                segments.push(EcamSegment::new(base, seg, start_bus, end_bus));
+            } else {
+                for entry in &context.config.lock().mcfg {
+                    if entry.seg == seg && entry.end_bus >= start_bus && entry.start_bus <= end_bus {
+                        segments.push(EcamSegment::new(entry.base, seg, start_bus.max(entry.start_bus), end_bus.min(entry.end_bus)));
+                    }
+                }
+            }
+            segments.sort_unstable_by_key(|entry| entry.start_bus);
+            if start_bus > end_bus || segments.windows(2).any(|pair| pair[0].end_bus >= pair[1].start_bus)
+                || segments.iter().any(|entry| entry.start_bus > entry.end_bus || entry.base & 0xfff != 0
+                    || entry.base.checked_add((u64::from(entry.end_bus) + 1) << 20).is_none())
+            {
+                return Err(error(DriverErrorKind::InvalidParameter));
+            }
+            if cba.is_some() {
+                let mut config = context.config.lock();
+                let segment = segments[0];
+                if config.overrides.iter().any(|entry| entry.seg == seg && entry.start_bus <= end_bus
+                    && start_bus <= entry.end_bus && *entry != segment)
+                {
+                    return Err(error(DriverErrorKind::InvalidParameter));
+                }
+                if !config.overrides.contains(&segment) {
+                    config.functions.retain(|&(group, bus, _, _), _| {
+                        group != seg || !segment.contains_bus(bus)
+                    });
+                    config.overrides.push(segment);
+                }
+            }
+            let configuration = if segments.is_empty() {
+                PciConfiguration::Platform { segment: seg, start_bus, end_bus }
+            } else {
+                PciConfiguration::Ecam(segments)
+            };
+            init.set_dev_ext_from(AcpiPdoExt {
+                resources: PciBusResources { configuration, routes: evaluate_prt(&mut ctx, &dev_name), windows },
+            });
+            Ok(init)
+        },
+    ).await?;
+
     Ok(true)
 }
 
@@ -472,33 +497,6 @@ pub fn pnp_id_from_u32(id: u32) -> String {
 }
 
 #[inline]
-fn le32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn tlv(out: &mut Vec<u8>, kind: ResourceKind, payload: impl AsRef<[u8]>) {
-    let p = payload.as_ref();
-    le32(out, kind as u32);
-    le32(out, p.len() as u32);
-    out.extend_from_slice(p);
-}
-
-fn ser_mem_port(start: u64, length: u64, flags: u32) -> [u8; 20] {
-    let mut buf = [0u8; 20];
-    buf[0..8].copy_from_slice(&start.to_le_bytes());
-    buf[8..16].copy_from_slice(&length.to_le_bytes());
-    buf[16..20].copy_from_slice(&flags.to_le_bytes());
-    buf
-}
-
-fn ser_irq(vector: u32, level: bool, sharable: bool) -> [u8; 12] {
-    let mut buf = [0u8; 12];
-    buf[0..4].copy_from_slice(&vector.to_le_bytes());
-    buf[4..8].copy_from_slice(&(level as u32).to_le_bytes());
-    buf[8..12].copy_from_slice(&(sharable as u32).to_le_bytes());
-    buf
-}
-
-#[inline]
 fn read_int_method(ctx: &mut AmlContext, dev: &AmlName, suffix: &str) -> Option<u64> {
     let p = AmlName::from_str(&(dev.as_string() + "." + suffix)).ok()?;
     let value = ctx.evaluate(p, vec![]).ok()?;
@@ -506,16 +504,6 @@ fn read_int_method(ctx: &mut AmlContext, dev: &AmlName, suffix: &str) -> Option<
         Object::Integer(n) => Some(*n),
         _ => None,
     }
-}
-
-#[inline]
-fn append_ecam(out: &mut Vec<u8>, base: u64, seg: u16, sb: u8, eb: u8) {
-    out.extend_from_slice(b"ECAM");
-    out.extend_from_slice(&1u32.to_le_bytes()); // count
-    out.extend_from_slice(&base.to_le_bytes());
-    out.extend_from_slice(&seg.to_le_bytes());
-    out.push(sb);
-    out.push(eb);
 }
 
 struct CrsDescriptor<'a> {
@@ -580,14 +568,6 @@ fn irqs_from_crs(ctx: &mut AmlContext, link: &AmlName) -> Option<Vec<u32>> {
     Some(irqs)
 }
 
-/// A single PCI interrupt routing entry from _PRT.
-#[derive(Clone, Copy, Debug)]
-pub struct PrtEntry {
-    pub device: u8,
-    pub pin: u8,
-    pub gsi: u16,
-}
-
 /// Evaluate the _PRT method for a PCI host bridge and return routing entries.
 /// Hardwired GSIs (Source == 0) are used directly; link devices are resolved via their _CRS.
 pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
@@ -617,11 +597,12 @@ pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
             Object::Integer(n) => *n,
             _ => continue,
         };
-        let device = ((address >> 16) & 0xFF) as u8;
+        if address >> 16 >= 32 { continue; }
+        let device = (address >> 16) as u8;
 
         // Field 1: Pin (0=INTA, 1=INTB, 2=INTC, 3=INTD)
         let pin = match &*fields[1] {
-            Object::Integer(n) => *n as u8,
+            Object::Integer(n) if *n < 4 => *n as u8,
             _ => continue,
         };
 
@@ -654,20 +635,6 @@ pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
     out
 }
 
-/// Serialize PRT entries into a blob section with magic "PIRT".
-pub fn append_prt_list(out: &mut Vec<u8>, entries: &[PrtEntry]) {
-    if entries.is_empty() {
-        return;
-    }
-    out.extend_from_slice(b"PIRT");
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for e in entries {
-        out.push(e.device);
-        out.push(e.pin);
-        out.extend_from_slice(&e.gsi.to_le_bytes());
-    }
-}
-
 fn address_resource(typ: u8, body: &[u8]) -> Option<(u8, u8, u64, u64, u64)> {
     let width = match typ { 0x08 => 2, 0x07 => 4, 0x0A => 8, _ => return None };
     let fields = body.get(3..3 + width * 5)?;
@@ -684,180 +651,66 @@ fn address_resource(typ: u8, body: &[u8]) -> Option<(u8, u8, u64, u64, u64)> {
     Some((body[0], body[1], start, end, length))
 }
 
-fn bus_range_from_crs(ctx: &mut AmlContext, dev: &AmlName) -> Option<(u8, u8)> {
-    let crs = AmlName::from_str(&(dev.as_string() + "._CRS")).ok()?;
-    let value = ctx.evaluate(crs, vec![]).ok()?;
-    let Object::Buffer(b) = &*value else {
-        return None;
-    };
-    let mut lo = None;
-    let mut hi = None;
-    for descriptor in CrsDescriptors(b.as_slice()) {
-        let descriptor = descriptor.ok()?;
-        if descriptor.large {
-            if let Some((2, _, start, end, _)) = address_resource(descriptor.kind, descriptor.body) {
-                lo = Some(u8::try_from(start).ok()?);
-                hi = Some(u8::try_from(end).ok()?);
-            }
-        }
-    }
-    Some((lo?, hi?))
-}
-
-fn parse_mcfg(raw: &[u8]) -> Vec<McfgSeg> {
-    let mut v = Vec::new();
-    if raw.len() < 44 {
-        return v;
-    }
-    let mut off = 44;
-    while off + 16 <= raw.len() {
-        let base = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
-        let seg = u16::from_le_bytes(raw[off + 8..off + 10].try_into().unwrap());
-        let sb = raw[off + 10];
-        let eb = raw[off + 11];
-        v.push(McfgSeg::new(base, seg, sb, eb));
-        off += 16;
-    }
-    v
-}
-
-pub fn append_ecam_list(out: &mut Vec<u8>, segs: &[McfgSeg]) {
-    out.extend_from_slice(b"ECAM");
-    out.extend_from_slice(&(segs.len() as u32).to_le_bytes());
-    for s in segs {
-        out.extend_from_slice(&s.base.to_le_bytes());
-        out.extend_from_slice(&s.seg.to_le_bytes());
-        out.push(s.start_bus);
-        out.push(s.end_bus);
-    }
-}
-
-pub(crate) fn build_query_resources_blob(ctx: &mut AmlContext, dev: &AmlName) -> Option<Vec<u8>> {
-
+fn bridge_windows(ctx: &mut AmlContext, dev: &AmlName) -> Option<(Vec<PciWindow>, Option<(u8, u8)>)> {
     let crs_path = AmlName::from_str(&(dev.as_string() + "._CRS")).ok()?;
-    let val = ctx.evaluate(crs_path, vec![]).ok()?;
-    let buf = match &*val {
-        Object::Buffer(b) => b,
-        _ => return None,
-    };
-
+    let Ok(val) = ctx.evaluate(crs_path, vec![]) else { return Some((Vec::new(), None)); };
+    let Object::Buffer(buf) = &*val else { return None; };
     let mut out = Vec::new();
-
-    let mut bus_lo: Option<u8> = None;
-    let mut bus_hi: Option<u8> = None;
-
+    let mut range = None;
     for descriptor in CrsDescriptors(buf.as_slice()) {
-        let CrsDescriptor { large, kind: typ, body } = descriptor.ok()?;
-        let len = body.len();
-        if large {
-            match typ {
-                0x06 => {
-                    if body.len() >= 9 {
-                        let info = body[0];
-                        let base = u32::from_le_bytes([body[1], body[2], body[3], body[4]]) as u64;
-                        let length =
-                            u32::from_le_bytes([body[5], body[6], body[7], body[8]]) as u64;
-                        let mut flags = 0u32;
-                        if (info & 0x1) != 0 {
-                            flags |= 1;
-                        }
-                        tlv(
-                            &mut out,
-                            ResourceKind::Memory,
-                            ser_mem_port(base, length, flags),
-                        );
-                    }
-                }
-                0x07 | 0x08 | 0x0A => {
-                    if let Some((res_type, general, start, end, length)) = address_resource(typ, body) {
-                        let flags = if general & 0b10 != 0 { 1 << 1 } else { 0 };
-                        match res_type {
-                            0 => tlv(&mut out, ResourceKind::Memory, ser_mem_port(start, length, flags)),
-                            1 => tlv(&mut out, ResourceKind::Port, ser_mem_port(start, length, flags)),
-                            2 => {
-                                bus_lo = Some(u8::try_from(start).ok()?);
-                                bus_hi = Some(u8::try_from(end).ok()?);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                0x09 => {
-                    if body.len() >= 2 + 4 {
-                        let flags = body[0];
-                        let count = body[1] as usize;
-                        if count >= 1 && body.len() >= 2 + 4 * count {
-                            let vec0 = u32::from_le_bytes([body[2], body[3], body[4], body[5]]);
-                            let level = (flags & (1 << 1)) == 0;
-                            let sharable = (flags & (1 << 3)) != 0;
-                            tlv(
-                                &mut out,
-                                ResourceKind::Interrupt,
-                                ser_irq(vec0, level, sharable),
-                            );
-                        }
-                    }
-                }
-                _ => {}
+        let CrsDescriptor { large, kind, body } = descriptor.ok()?;
+        match (large, kind) {
+            (true, 0x06) => {
+                let flags = u32::from(body.first()? & 1);
+                let start = u64::from(u32::from_le_bytes(body.get(1..5)?.try_into().ok()?));
+                let length = u64::from(u32::from_le_bytes(body.get(5..9)?.try_into().ok()?));
+                out.push(PciWindow::Memory { start, length, flags });
             }
-
-        } else {
-            match typ {
-                0x04 => {
-                    if len >= 2 {
-                        let mask = u16::from_le_bytes([body[0], body[1]]);
-                        if mask != 0 {
-                            let info = if len >= 3 { Some(body[2]) } else { None };
-                            let vector = mask.trailing_zeros().min(15);
-                            let level = info.map(|i| (i & 0x01) == 0).unwrap_or(false);
-                            let sharable = info.map(|i| (i & (1 << 4)) != 0).unwrap_or(false);
-                            tlv(
-                                &mut out,
-                                ResourceKind::Interrupt,
-                                ser_irq(vector, level, sharable),
-                            );
-                        }
+            (true, 0x07 | 0x08 | 0x0A) => {
+                let (resource, general, start, end, length) = address_resource(kind, body)?;
+                let flags = u32::from(general & 2);
+                match resource {
+                    0 => out.push(PciWindow::Memory { start, length, flags }),
+                    1 => out.push(PciWindow::Port { start, length, flags }),
+                    2 => {
+                        let buses = (u8::try_from(start).ok()?, u8::try_from(end).ok()?);
+                        if range.is_some_and(|previous| previous != buses) { return None; }
+                        range = Some(buses);
                     }
+                    _ => {}
                 }
-                0x08 => {
-                    if len >= 7 {
-                        let decodes_full = (body[0] & 1) != 0;
-                        let min = u16::from_le_bytes([body[1], body[2]]) as u64;
-                        let _max = u16::from_le_bytes([body[3], body[4]]) as u64;
-                        let _aln = body[5];
-                        let rng_len = body[6] as u64;
-                        let mut flags = 0u32;
-                        if decodes_full {
-                            flags |= 1;
-                        }
-                        tlv(
-                            &mut out,
-                            ResourceKind::Port,
-                            ser_mem_port(min, rng_len, flags),
-                        );
-                    }
-                }
-                // EndTag
-                0x0F => break,
-                _ => {}
             }
-
+            (true, 0x09) => {
+                let flags = *body.first()?;
+                let count = usize::from(*body.get(1)?);
+                let level = flags & 2 == 0;
+                let sharable = flags & 8 != 0;
+                for bytes in body.get(2..2 + count * 4)?.chunks_exact(4) {
+                    let vector = u32::from_le_bytes(bytes.try_into().ok()?);
+                    out.push(PciWindow::Interrupt { vector, level, sharable });
+                }
+            }
+            (false, 0x04) => {
+                let mask = u16::from_le_bytes(body.get(..2)?.try_into().ok()?);
+                let info = body.get(2).copied().unwrap_or(1);
+                let level = info & 1 == 0;
+                let sharable = info & 16 != 0;
+                for vector in 0..16 {
+                    if mask & (1 << vector) != 0 {
+                        out.push(PciWindow::Interrupt { vector, level, sharable });
+                    }
+                }
+            }
+            (false, 0x08) => {
+                let flags = u32::from(body.first()? & 1);
+                let start = u64::from(u16::from_le_bytes(body.get(1..3)?.try_into().ok()?));
+                let length = u64::from(*body.get(6)?);
+                out.push(PciWindow::Port { start, length, flags });
+            }
+            _ => {}
         }
     }
-
-    let seg = read_int_method(ctx, dev, "_SEG").unwrap_or(0) as u16;
-    let bbn = read_int_method(ctx, dev, "_BBN").unwrap_or(0) as u8;
-    let base = read_int_method(ctx, dev, "_CBA");
-
-    if let Some(cba) = base {
-        let (sb, eb) = match (bus_lo, bus_hi) {
-            (Some(lo), Some(hi)) => (lo, hi),
-            _ => (bbn, 0xFF),
-        };
-        append_ecam(&mut out, cba, seg, sb, eb);
-    }
-
-    Some(out)
+    Some((out, range))
 }
 
 #[request_handler]
@@ -866,24 +719,9 @@ pub async fn acpi_pdo_query_resources(
     _op: PnpOp,
     req: &mut QueryResources,
 ) -> Result<DriverStep, KernelError> {
-    let pext: &AcpiPdoExt = &dev.try_devext().expect("Failed to get devext");
+    let pext = dev.try_devext::<AcpiPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
 
-    let ctx_lock = &pext.ctx;
-
-    let mut guard = ctx_lock.write();
-    let mut blob = build_query_resources_blob(&mut guard, &pext.acpi_path).unwrap_or_default();
-    drop(guard);
-
-    if !pext.ecam.is_empty() {
-        append_ecam_list(&mut blob, &pext.ecam);
-    }
-
-    if !pext.prt.is_empty() {
-        append_prt_list(&mut blob, &pext.prt);
-    }
-
-    req.resources = ResourceSet::Encoded(blob);
-
+    req.resources = ResourceSet::PciBus(pext.resources.clone());
     Ok(DriverStep::Complete)
 }
 

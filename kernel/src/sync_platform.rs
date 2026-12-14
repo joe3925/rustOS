@@ -1,6 +1,6 @@
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering};
-use crate::platform;
+use crate::platform::{ActivePlatform, CpuPlatform};
 use crate::memory::paging::stack::StackSize;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
@@ -41,12 +41,12 @@ impl Platform for KernelPlatform {
 
     #[inline]
     fn current_cpu_id() -> usize {
-        platform::current_cpu_id()
+        ActivePlatform::current_cpu_id()
     }
 
     #[inline]
     fn processor_count() -> usize {
-        platform::processor_count()
+        ActivePlatform::processor_count()
     }
 
     #[inline]

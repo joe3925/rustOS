@@ -15,7 +15,7 @@ use crate::platform::InterruptPlatform;
 use crate::structs::per_cpu::PERCPU_IS_IN_INTERRUPT_OFF;
 use kernel_types::irq::{
     HardwareInterruptId, MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
-    MsiBindingRequest, MsiMessage, PlatformCpuId,
+    MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId,
 };
 use super::apic::controller::APIC;
 use super::apic::local::{IpiDest, IpiKind, LAPIC};
@@ -142,26 +142,26 @@ impl InterruptPlatform for X86Platform {
         }
     }
 
-    fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage> {
+    fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Result<MsiMessage, MsiBindError> {
         match request.kind {
             MSI_KIND_MSI | MSI_KIND_MSIX => {}
-            _ => return None,
+            _ => return Err(MsiBindError::InvalidKind),
         }
 
         let destination = match request.target.mode {
             MSI_TARGET_ANY => platform_cpu_id() as u32,
             MSI_TARGET_PLATFORM_CPU => request.target.platform_cpu_id,
-            _ => return None,
+            _ => return Err(MsiBindError::InvalidTargetMode),
         };
 
         if destination > u8::MAX as u32 {
-            return None;
+            return Err(MsiBindError::DestinationOutOfRange);
         }
 
         let address = 0xFEE0_0000u64 | ((destination as u64) << 12);
         let data = vector as u32;
 
-        Some(MsiMessage::new(address, data))
+        Ok(MsiMessage::new(address, data))
     }
 
     fn unbind_msi(_vector: u8) {}

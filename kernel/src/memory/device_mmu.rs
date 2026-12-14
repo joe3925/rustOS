@@ -197,7 +197,7 @@ impl DeviceMmuDomain {
     }
 
     #[inline]
-    pub fn alloc_iova(&self, size: u64) -> Option<u64> {
+    pub fn alloc_iova(&self, size: u64, fixed: Option<u64>) -> Option<u64> {
         let granularity = self.device_page_size();
         let size = size.checked_add(granularity - 1)? & !(granularity - 1);
         let preferred_alignment = self
@@ -210,6 +210,16 @@ impl DeviceMmuDomain {
             .unwrap_or(granularity);
         let mut allocations = self.iova_allocations.lock();
         let free_slot = allocations.iter().position(|slot| slot.is_none())?;
+        if let Some(base) = fixed {
+            let end = base.checked_add(size)?;
+            if base % granularity != 0 || end > self.iova_end || allocations.iter().flatten().any(|range| {
+                range.base < end && base < range.base + range.size
+            }) {
+                return None;
+            }
+            allocations[free_slot] = Some(CachedIovaRange { base, size });
+            return Some(base);
+        }
         for alignment in [preferred_alignment, granularity] {
             let mut candidate = self.iova_start;
             loop {
@@ -428,21 +438,6 @@ impl DeviceMmuSystem {
         }
 
         self.backend.unmap_range(domain, iova, page_count)
-    }
-
-    pub fn unmap_record(
-        &self,
-        domain: &DeviceMmuDomain,
-        rec: MappingRecord,
-    ) -> DeviceMmuResult<()> {
-        self.unmap_range(domain, rec.iova_base, rec.page_count)?;
-
-        let len = rec.page_count as u64 * domain.device_page_size();
-
-        if !rec.is_identity {
-            domain.free_iova(rec.iova_base, len);
-        }
-        Ok(())
     }
 
     pub fn invalidate_range(

@@ -1,5 +1,11 @@
 use core::arch::naked_asm;
 use core::mem::size_of;
+use core::sync::atomic::Ordering;
+use crate::platform::{ActivePlatform, InterruptPlatform};
+use crate::scheduling::runtime::yield_now;
+use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::task::{SYSCALL_ACTIVE, SYSCALL_EXIT_PENDING};
+use crate::structs::per_cpu::{PERCPU_EXCEPTION_STACK_TOP_OFF, PERCPU_SYSCALL_USER_RSP_OFF};
 use crate::executable::program::{UserHandle, UserMessage};
 use crate::structs::io_request::request::{RequestId, UserIoCompletion, UserIoOp};
 use crate::syscalls::syscall_impl::*;
@@ -10,11 +16,13 @@ use super::super::interrupts::entry::FPU_STATE_OFFSET;
 use super::super::scheduling::state::FpuState;
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Efer, EferFlags};
-use x86_64::registers::model_specific::{LStar, Star};
+use x86_64::registers::model_specific::{LStar, SFMask, Star};
+use x86_64::registers::rflags::RFlags;
 
 pub fn syscall_init() {
     let gdt = PER_CPU_GDT.lock();
     unsafe { Efer::update(|e| e.set(EferFlags::SYSTEM_CALL_EXTENSIONS, true)) };
+    SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG | RFlags::ALIGNMENT_CHECK);
     LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
     let id = platform_cpu_id() as usize;
     let selectors = unsafe { gdt.selectors_per_cpu.get_by_id(id) };
@@ -40,6 +48,9 @@ pub struct SyscallFrame {
 #[unsafe(naked)]
 pub unsafe extern "C" fn syscall_entry() -> ! {
     naked_asm!(
+        "mov qword ptr gs:[{user_rsp}], rsp",
+        "mov rsp, qword ptr gs:[{stack_top}]",
+        "push qword ptr gs:[{user_rsp}]",
         "push rax",
         "push rbx",
         "push rcx",
@@ -65,8 +76,11 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         "pop  rcx",
         "pop  rbx",
         "pop  rax",
-
+        "pop  rsp",
         "sysretq",
+
+        user_rsp = const PERCPU_SYSCALL_USER_RSP_OFF,
+        stack_top = const PERCPU_EXCEPTION_STACK_TOP_OFF,
 
         entry_frame_size = const FPU_STATE_OFFSET
             + size_of::<FpuState>(),
@@ -74,29 +88,25 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         handler = sym syscall_handler,
     );
 }
-type Handler = unsafe fn(u64, u64, u64, u64, *const u64) -> u64;
+type Handler = fn([u64; 4]) -> Result<u64, SyscallError>;
 
 macro_rules! make_wrapper {
+    ($wrap:ident, $real:path,) => {
+        #[inline(always)]
+        fn $wrap(_: [u64; 4]) -> Result<u64, SyscallError> {
+            $real()
+        }
+    };
     ($wrap:ident, $real:path $(, $t:ty )* $(,)?) => {
         #[inline(always)]
-        unsafe fn $wrap(rcx: u64, rdx: u64, r8: u64, r9: u64,
-                        rest: *const u64) -> u64 { unsafe {
-            let regs = [rcx, rdx, r8, r9];
-            let mut idx = 0usize;
-            #[inline(always)]
-            unsafe fn next(regs: &[u64;4], rest: *const u64, idx: &mut usize) -> u64 { unsafe {
-                let v = if *idx < 4 { regs[*idx] } else { *rest.add(*idx - 4) };
-                *idx += 1;
-                v
-            }}
-            $real(
-                $( next(&regs, rest, &mut idx) as $t ),*
-            ) as u64
-        }}
+        fn $wrap(args: [u64; 4]) -> Result<u64, SyscallError> {
+            let mut args = args.into_iter();
+            $real($(args.next().expect("syscall register count") as $t),*)
+        }
     };
 }
 
-make_wrapper!(wrap_print, sys_print, *const u8);
+make_wrapper!(wrap_print, sys_print, *const u8, usize);
 make_wrapper!(wrap_destroy, sys_destroy_task, u64);
 make_wrapper!(wrap_create, sys_create_task, usize);
 make_wrapper!(
@@ -126,22 +136,7 @@ make_wrapper!(
     *mut u8,
     usize
 );
-make_wrapper!(
-    wrap_io_enqueue,
-    sys_io_enqueue::<false>,
-    UserHandle,
-    *const UserIoOp,
-    *mut UserIoCompletion,
-    u64
-);
-make_wrapper!(
-    wrap_io_enqueue_wait,
-    sys_io_enqueue::<true>,
-    UserHandle,
-    *const UserIoOp,
-    *mut UserIoCompletion,
-    u64
-);
+make_wrapper!(wrap_io_enqueue, sys_io_enqueue, UserHandle, *const UserIoOp);
 make_wrapper!(
     wrap_io_enqueue_many,
     sys_io_enqueue_many,
@@ -231,18 +226,27 @@ const SYSCALL_TABLE: &[Handler] = &[
     wrap_executor_domain_create,
     wrap_executor_domain_configure,
     wrap_object_query,
-    wrap_io_enqueue_wait,
 ];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn syscall_handler(frame: &mut SyscallFrame) {
-    let num = frame.rax as usize;
-    // stack args start immediately after the pushed register block
-    let rest_ptr = unsafe { (frame as *const SyscallFrame).add(1) } as *const u64;
-
-    frame.rax = if let Some(h) = SYSCALL_TABLE.get(num) {
-        unsafe { h(frame.r10, frame.rdx, frame.r8, frame.r9, rest_ptr) }
-    } else {
-        0
-    };
+    let task = scheduler().get_local_current_task().expect("syscall without a running task");
+    if task.syscall_state.compare_exchange(0, SYSCALL_ACTIVE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        ActivePlatform::enable_interrupts();
+        let num = frame.rax as usize;
+        frame.rax = SYSCALL_TABLE.get(num)
+            .ok_or(SyscallError::Common(CommonErr::NotImplemented, num as u32))
+            .and_then(|handler| handler([frame.r10, frame.rdx, frame.r8, frame.r9]))
+            .unwrap_or_else(SyscallError::encode);
+        ActivePlatform::disable_interrupts();
+        if task.syscall_state.fetch_and(!SYSCALL_ACTIVE, Ordering::AcqRel) & SYSCALL_EXIT_PENDING == 0 {
+            return;
+        }
+    }
+    task.terminate();
+    drop(task);
+    ActivePlatform::enable_interrupts();
+    loop {
+        yield_now();
+    }
 }

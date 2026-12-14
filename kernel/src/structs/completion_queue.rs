@@ -1,10 +1,12 @@
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
-use core::cell::Cell;
 use core::fmt::{Debug, Formatter};
 use core::future::Future;
 use core::hint::spin_loop;
+use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, Ordering};
+use crate::platform::current_is_in_interrupt;
 use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
 use crate::structs::executor_domain::UserExecutorDomain;
 use crate::structs::stopwatch::Stopwatch;
@@ -12,46 +14,84 @@ use crate::sync_platform::{CompletionPort, CompletionPortPermit};
 use kernel_executor::global_async::ExecutorDomainId;
 use kernel_executor::runtime::{SpawnToPortError, try_spawn_to_port_in_executor_domain};
 use kernel_sync::channels::mpmc::TryRecvError;
-use kernel_sync::completion::{CompletionPermit, PortReserveError, TaskCompletion, TaskOutcome};
+use kernel_sync::completion::{CompletionPermit, PortReserveError, PortResizeError, TaskCompletion, TaskOutcome};
 use super::io_request::request::{
-    CompleteTransition, IO_STATUS_CANCELLED, IoOpcode, IoRequestOutput, IoRequestTable, KernelIoOp,
-    RequestId, RequestTableError, UserIoCompletion, run_file_read, run_file_write,
+    IO_STATUS_CANCELLED, IoOpcode, IoRequestOutput,
+    IoRequestTable, KernelIoOp, ReapReason, RequestId, RequestTableError, SLOT_COUNT, UserIoCompletion,
+    run_file_read, run_file_write,
 };
 
-pub struct CompletionQueue {
+pub struct CompletionQueue<C: Send + 'static = u64> {
     pub owner_pid: u64,
     pub bound_executor_domain: ExecutorDomainId,
-    executor_domain: Arc<UserExecutorDomain>,
     pub request_capacity: usize,
     pub completion_capacity: usize,
     pub flags: u64,
-
-    request_table: IoRequestTable,
-    completion_port: Arc<CompletionPort<UserIoCompletion>>,
+    requests: Arc<QueueRequests>,
+    completion_port: Arc<CompletionPort<Completed<C>>>,
     completion_chunk_capacity: usize,
     resizing_completion_port: AtomicBool,
+}
+
+struct QueueRequests {
+    executor_domain: Arc<UserExecutorDomain>,
+    table: IoRequestTable,
     closed: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
-struct DirectCompletion {
-    queue: *const CompletionQueue,
-    request_id: RequestId,
-    output: *const Cell<Option<UserIoCompletion>>,
+pub struct Completed<C> {
+    pub context: C,
+    pub opcode: IoOpcode,
+    pub result: Result<IoRequestValue, IoRequestFailure>,
 }
 
-#[thread_local]
-static DIRECT_COMPLETION: Cell<Option<DirectCompletion>> = Cell::new(None);
+#[derive(Debug)]
+pub struct IoRequestValue {
+    pub value: u64,
+    pub extra: u64,
+}
 
-struct DirectCompletionGuard(Option<DirectCompletion>);
+#[derive(Debug)]
+pub struct IoRequestFailure {
+    pub status: NonZeroU64,
+    pub value: u64,
+    pub extra: u64,
+}
 
-impl Drop for DirectCompletionGuard {
-    fn drop(&mut self) {
-        DIRECT_COMPLETION.set(self.0);
+pub struct SubmitError<C> {
+    pub operation: KernelIoOp,
+    pub context: C,
+    pub cause: CompletionQueueError,
+}
+
+pub struct BatchSubmission<C, I> {
+    pub accepted: Vec<Cancellation>,
+    pub rejected: Option<SubmitError<C>>,
+    pub remaining: I,
+}
+
+pub struct Cancellation {
+    requests: Arc<QueueRequests>,
+    request_id: RequestId,
+}
+
+impl Cancellation {
+    pub fn request(&self) {
+        let _ = self.requests.table.cancel(self.request_id);
+    }
+
+    pub(crate) fn into_wire(self) -> RequestId {
+        self.request_id
     }
 }
 
-impl Debug for CompletionQueue {
+impl<C: Send + 'static> Drop for CompletionQueue<C> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl<C: Send + 'static> Debug for CompletionQueue<C> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompletionQueue")
             .field("owner_pid", &self.owner_pid)
@@ -88,7 +128,7 @@ impl From<SpawnToPortError> for CompletionQueueError {
     }
 }
 
-impl CompletionQueue {
+impl<C: Send + 'static> CompletionQueue<C> {
     pub fn new(
         owner_pid: u64,
         executor_domain: Arc<UserExecutorDomain>,
@@ -96,210 +136,165 @@ impl CompletionQueue {
         completion_capacity: usize,
         flags: u64,
     ) -> Result<Arc<Self>, CompletionQueueError> {
-        if request_capacity == 0 || completion_capacity == 0 {
+        if !(1..=SLOT_COUNT).contains(&request_capacity)
+            || !(1..=SLOT_COUNT).contains(&completion_capacity)
+        {
             return Err(CompletionQueueError::InvalidCapacity);
         }
 
-        let completion_chunk_capacity = completion_capacity.div_ceil(4).max(1);
-        Ok(Arc::new(Self {
-            owner_pid,
-            bound_executor_domain: executor_domain.id(),
+        let completion_chunk_capacity = completion_capacity.div_ceil(4);
+        let table = IoRequestTable::try_new(request_capacity)
+            .map_err(|_| CompletionQueueError::AllocationFailed)?;
+        let bound_executor_domain = executor_domain.id();
+        let requests = Arc::try_new(QueueRequests {
             executor_domain,
+            table,
+            closed: AtomicBool::new(false),
+        }).map_err(|_| CompletionQueueError::AllocationFailed)?;
+        let completion_port = CompletionPort::try_new(completion_capacity, completion_chunk_capacity)
+            .map_err(|_| CompletionQueueError::AllocationFailed)?;
+        Arc::try_new(Self {
+            owner_pid,
+            bound_executor_domain,
             request_capacity,
             completion_capacity,
             flags,
-            request_table: IoRequestTable::new(request_capacity),
-            completion_port: CompletionPort::new(
-                completion_capacity,
-                completion_chunk_capacity,
-            ),
+            requests,
+            completion_port,
             completion_chunk_capacity,
             resizing_completion_port: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        }))
+        }).map_err(|_| CompletionQueueError::AllocationFailed)
     }
 
-    pub fn enqueue(self: &Arc<Self>, op: KernelIoOp) -> Result<RequestId, CompletionQueueError> {
-        self.enqueue_inner(op, None)
-    }
-
-    fn enqueue_inner(
-        self: &Arc<Self>,
-        op: KernelIoOp,
-        direct: Option<&Cell<Option<UserIoCompletion>>>,
-    ) -> Result<RequestId, CompletionQueueError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(CompletionQueueError::Closed);
-        }
-        if self.executor_domain.is_draining() {
-            return Err(CompletionQueueError::DomainUnavailable);
-        }
-        let port_permit = self.reserve_completion_slot()?;
-
-        let request_id = self
-            .request_table
-            .allocate()
-            .map_err(|_| CompletionQueueError::RequestTableFull)?;
-
-        let _guard = direct.map(|output| {
-            DirectCompletionGuard(DIRECT_COMPLETION.replace(Some(DirectCompletion {
-                queue: Arc::as_ptr(self),
-                request_id,
-                output,
-            })))
-        });
-
-        let opcode = op.opcode();
-        let user_token = op.user_token();
+    pub fn submit(
+        &self,
+        operation: KernelIoOp,
+        context: C,
+    ) -> Result<Cancellation, SubmitError<C>> {
+        let (port, request_id) = match self.reserve_submission() {
+            Ok(reservation) => reservation,
+            Err(cause) => return Err(SubmitError { operation, context, cause }),
+        };
         let permit = IoCompletionPermit {
-            port_permit: Some(port_permit),
-            queue: self.clone(),
-            opcode,
-            user_token,
+            port,
+            requests: self.requests.clone(),
+            opcode: operation.opcode(),
+            context,
         };
-        match op {
-            KernelIoOp::FileRead { file, buffer, offset, .. } => {
-                self.enqueue_future(request_id, permit, true, move || {
+        match operation {
+            KernelIoOp::FileRead { .. } => self.submit_future(
+                request_id, operation, permit, true, |op| {
+                    let KernelIoOp::FileRead { file, buffer, offset } = op else { unreachable!() };
                     async move { run_file_read(file, buffer, offset).await.into() }
-                })
-            }
-            KernelIoOp::FileWrite { file, buffer, offset, .. } => {
-                self.enqueue_future(request_id, permit, true, move || {
+                },
+            ),
+            KernelIoOp::FileWrite { .. } => self.submit_future(
+                request_id, operation, permit, true, |op| {
+                    let KernelIoOp::FileWrite { file, buffer, offset } = op else { unreachable!() };
                     async move { run_file_write(file, buffer, offset).await.into() }
-                })
-            }
-            op => self.enqueue_future(request_id, permit, false, move || op.execute()),
+                },
+            ),
+            _ => self.submit_future(request_id, operation, permit, false, KernelIoOp::execute),
         }
-    }
-
-    pub fn enqueue_wait(
-        self: &Arc<Self>,
-        op: KernelIoOp,
-        timeout_ns: u64,
-    ) -> Result<(RequestId, Option<UserIoCompletion>), CompletionQueueError> {
-        let completed = Cell::new(None);
-        let request = self.enqueue_inner(op, Some(&completed))?;
-        let completion = if let Some(completion) = completed.take() {
-            Some(completion)
-        } else {
-            let mut out = [UserIoCompletion::default()];
-            (self.wait_completions(&mut out, timeout_ns) != 0).then_some(out[0])
-        };
-        Ok((request, completion))
     }
 
     #[inline(never)]
-    fn enqueue_future<F: Future<Output = IoRequestOutput> + Send + 'static>(
-        self: &Arc<Self>,
+    fn submit_future<F: Future<Output = IoRequestOutput> + Send + 'static>(
+        &self,
         request_id: RequestId,
-        permit: IoCompletionPermit,
+        operation: KernelIoOp,
+        permit: IoCompletionPermit<C>,
         prefer_shared_queue: bool,
-        make_future: impl FnOnce() -> F,
-    ) -> Result<RequestId, CompletionQueueError> {
-        if let Err(error) = try_spawn_to_port_in_executor_domain::<KernelExecutorPlatform, _, _, _>(
-            &self.executor_domain.domain,
+        make_future: impl FnOnce(KernelIoOp) -> F,
+    ) -> Result<Cancellation, SubmitError<C>> {
+        let result = try_spawn_to_port_in_executor_domain::<KernelExecutorPlatform, _, _, _, _>(
+            &self.requests.executor_domain.domain,
+            operation,
             make_future,
             request_id,
             permit,
             prefer_shared_queue,
-            |task| self.request_table.install_task(request_id, task),
-        ) {
-            self.request_table.reap_submitted(request_id);
-            return Err(error.into());
-        }
-        Ok(request_id)
-    }
-
-    pub fn enqueue_many(
-        self: &Arc<Self>,
-        ops: impl IntoIterator<Item = KernelIoOp>,
-        out_ids: &mut [RequestId],
-    ) -> usize {
-        let mut submitted = 0usize;
-
-        for (output, op) in out_ids.iter_mut().zip(ops) {
-            match self.enqueue(op) {
-                Ok(request_id) => {
-                    *output = request_id;
-                    submitted += 1;
+            |task| {
+                self.requests.table.install_task(request_id, task);
+                if self.requests.closed.load(Ordering::SeqCst) {
+                    let _ = self.requests.table.cancel(request_id);
                 }
-                Err(_) => break,
+            },
+        );
+        match result {
+            Ok(_) => Ok(Cancellation { requests: self.requests.clone(), request_id }),
+            Err((operation, permit, cause)) => {
+                self.requests.table.reap(request_id, ReapReason::Rejected);
+                Err(SubmitError { operation, context: permit.context, cause: cause.into() })
             }
-        }
-
-        submitted
-    }
-
-    pub fn poll_completions(&self, out: &mut [UserIoCompletion]) -> usize {
-        let mut count = 0usize;
-
-        while count < out.len() {
-            let completion = match self.completion_port.try_recv() {
-                Ok(completion) => self.consume_completion(completion),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            };
-            out[count] = completion;
-            count += 1;
-        }
-
-        count
-    }
-
-    pub fn wait_completions(&self, out: &mut [UserIoCompletion], timeout_ns: u64) -> usize {
-        if out.is_empty() {
-            return 0;
-        }
-
-        let count = self.poll_completions(out);
-        if count != 0 || timeout_ns == 0 {
-            return count;
-        }
-
-        if timeout_ns == u64::MAX {
-            let first = match self.completion_port.recv() {
-                Ok(completion) => self.consume_completion(completion),
-                Err(_) => return 0,
-            };
-            out[0] = first;
-            return 1 + self.poll_completions(&mut out[1..]);
-        }
-
-        let timer = Stopwatch::start();
-        loop {
-            let count = self.poll_completions(out);
-            if count != 0 {
-                return count;
-            }
-            if timer.elapsed_nanos() >= timeout_ns {
-                return 0;
-            }
-
-            yield_now();
         }
     }
 
-    pub fn cancel(&self, request_id: RequestId) -> Result<(), CompletionQueueError> {
-        self.request_table
-            .cancel(request_id)
-            .map_err(|err| match err {
-                RequestTableError::NotFound => CompletionQueueError::RequestNotFound,
-                RequestTableError::AlreadyComplete => CompletionQueueError::RequestAlreadyComplete,
-                RequestTableError::Full => CompletionQueueError::RequestTableFull,
-            })
+    pub fn submit_many<I: IntoIterator<Item = (KernelIoOp, C)>>(
+        &self,
+        submissions: I,
+    ) -> BatchSubmission<C, I::IntoIter> {
+        let mut batch = BatchSubmission {
+            accepted: Vec::new(),
+            rejected: None,
+            remaining: submissions.into_iter(),
+        };
+        for (operation, context) in batch.remaining.by_ref() {
+            let interrupt = current_is_in_interrupt();
+            if interrupt || batch.accepted.try_reserve(1).is_err() {
+                batch.rejected = Some(SubmitError {
+                    operation,
+                    context,
+                    cause: if interrupt {
+                        CompletionQueueError::InterruptContext
+                    } else {
+                        CompletionQueueError::AllocationFailed
+                    },
+                });
+                break;
+            }
+            match self.submit(operation, context) {
+                Ok(cancel) => batch.accepted.push(cancel),
+                Err(error) => {
+                    batch.rejected = Some(error);
+                    break;
+                }
+            }
+        }
+        batch
+    }
+
+    pub async fn next(&self) -> Option<Completed<C>> {
+        let completion = self.completion_port.recv_async().await.ok()?;
+        Some(self.consume_completion(completion))
     }
 
     pub fn shutdown(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.request_table.cancel_all();
+        if !self.requests.closed.swap(true, Ordering::SeqCst) {
+            self.completion_port.close();
+            self.requests.table.cancel_all();
         }
     }
 
-    fn reserve_completion_slot(
-        self: &Arc<Self>,
-    ) -> Result<CompletionPortPermit<UserIoCompletion>, CompletionQueueError> {
+    fn reserve_submission(
+        &self,
+    ) -> Result<(CompletionPortPermit<Completed<C>>, RequestId), CompletionQueueError> {
+        if current_is_in_interrupt() {
+            return Err(CompletionQueueError::InterruptContext);
+        }
+        if self.requests.closed.load(Ordering::Acquire) {
+            return Err(CompletionQueueError::Closed);
+        }
+        if self.requests.executor_domain.is_draining() {
+            return Err(CompletionQueueError::DomainUnavailable);
+        }
         loop {
             match self.completion_port.try_reserve() {
-                Ok(permit) => return Ok(permit),
+                Ok(permit) => {
+                    let request_id = self.requests.table.allocate()
+                        .map_err(|_| CompletionQueueError::RequestTableFull)?;
+                    return Ok((permit, request_id));
+                }
                 Err(PortReserveError::Closed) => return Err(CompletionQueueError::Closed),
                 Err(PortReserveError::Full) => {}
             }
@@ -317,7 +312,11 @@ impl CompletionQueue {
                 let result = self.completion_port.try_grow(additional);
                 self.resizing_completion_port
                     .store(false, Ordering::Release);
-                result.map_err(|_| CompletionQueueError::CompletionQueueFull)?;
+                result.map_err(|error| match error {
+                    PortResizeError::Closed => CompletionQueueError::Closed,
+                    PortResizeError::AllocationFailed => CompletionQueueError::AllocationFailed,
+                    _ => CompletionQueueError::CompletionQueueFull,
+                })?;
             } else {
                 spin_loop();
             }
@@ -360,69 +359,101 @@ impl CompletionQueue {
             .store(false, Ordering::Release);
     }
 
-    fn consume_completion(
-        &self,
-        completion: TaskCompletion<UserIoCompletion>,
-    ) -> UserIoCompletion {
-        let completion = match completion.outcome {
-            TaskOutcome::Completed(completion) => completion,
-            TaskOutcome::Cancelled => unreachable!("mapped I/O permit emitted cancellation"),
-        };
-        self.request_table.reap(completion.request_id);
+    fn consume_completion(&self, completion: TaskCompletion<Completed<C>>) -> Completed<C> {
+        self.requests.table.reap(completion.key, ReapReason::Completed);
         self.reclaim_completion_capacity();
-        completion
+        completion.outcome.expect("mapped I/O permit emitted cancellation")
     }
 }
 
-struct IoCompletionPermit {
-    port_permit: Option<CompletionPortPermit<UserIoCompletion>>,
-    queue: Arc<CompletionQueue>,
-    opcode: IoOpcode,
-    user_token: u64,
+impl CompletionQueue<u64> {
+    pub(crate) fn cancel_wire(&self, request_id: RequestId) -> Result<(), CompletionQueueError> {
+        self.requests.table.cancel(request_id).map_err(|err| match err {
+            RequestTableError::NotFound => CompletionQueueError::RequestNotFound,
+            RequestTableError::AlreadyComplete => CompletionQueueError::RequestAlreadyComplete,
+            RequestTableError::Full => CompletionQueueError::RequestTableFull,
+        })
+    }
+
+    pub(crate) fn wait_completions(
+        &self,
+        out: &mut [UserIoCompletion],
+        timeout_ns: u64,
+        stop: impl Fn() -> bool,
+    ) -> usize {
+        let mut count = 0;
+        let mut timer = None;
+        while count < out.len() {
+            let completion = if count == 0 && timeout_ns == u64::MAX {
+                let Ok(completion) = self.completion_port.recv_until(&stop) else { break };
+                completion
+            } else {
+                match self.completion_port.try_recv() {
+                    Ok(completion) => completion,
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {
+                        if count != 0 || timeout_ns == 0 || stop()
+                            || timer.get_or_insert_with(Stopwatch::start).elapsed_nanos() >= timeout_ns
+                        {
+                            break;
+                        }
+                        yield_now();
+                        continue;
+                    }
+                }
+            };
+            let request_id = completion.key;
+            let completed = self.consume_completion(completion);
+            let output = match completed.result {
+                Ok(value) => IoRequestOutput::success(value.value, value.extra),
+                Err(error) => IoRequestOutput {
+                    status: error.status.get(),
+                    result: error.value,
+                    extra: error.extra,
+                },
+            };
+            out[count] = UserIoCompletion {
+                request_id,
+                user_token: completed.context,
+                opcode: completed.opcode as u32,
+                reserved: 0,
+                status: output.status,
+                result: output.result,
+                extra: output.extra,
+            };
+            count += 1;
+        }
+        count
+    }
 }
 
-impl CompletionPermit<IoRequestOutput> for IoCompletionPermit {
-    fn complete(mut self, completion: TaskCompletion<IoRequestOutput>) {
+struct IoCompletionPermit<C> {
+    port: CompletionPortPermit<Completed<C>>,
+    requests: Arc<QueueRequests>,
+    opcode: IoOpcode,
+    context: C,
+}
+
+impl<C: Send + 'static> CompletionPermit<IoRequestOutput> for IoCompletionPermit<C> {
+    fn complete(self, completion: TaskCompletion<IoRequestOutput>) {
+        self.requests.table.complete(completion.key)
+            .expect("accepted operation lost its request slot");
         let output = match completion.outcome {
             TaskOutcome::Completed(output) => output,
             TaskOutcome::Cancelled => IoRequestOutput::error(IO_STATUS_CANCELLED),
         };
-        let transition = self
-            .queue
-            .request_table
-            .complete(completion.key)
-            .unwrap_or(CompleteTransition::Cancelled);
-        let output = if self.queue.executor_domain.is_draining() {
-            IoRequestOutput::error(IO_STATUS_CANCELLED)
-        } else { match transition {
-            CompleteTransition::Normal => output,
-            CompleteTransition::Cancelled => IoRequestOutput::error(IO_STATUS_CANCELLED),
-        }};
-        let user = UserIoCompletion {
-            request_id: completion.key,
-            user_token: self.user_token,
-            opcode: self.opcode as u32,
-            reserved: 0,
-            status: output.status,
-            result: output.result,
-            extra: output.extra,
+        let result = match NonZeroU64::new(output.status) {
+            None => Ok(IoRequestValue { value: output.result, extra: output.extra }),
+            Some(status) => Err(IoRequestFailure { status, value: output.result, extra: output.extra }),
         };
-        if let Some(direct) = DIRECT_COMPLETION.get() {
-            if direct.queue == Arc::as_ptr(&self.queue) && direct.request_id == completion.key {
-                drop(self.port_permit.take().expect("I/O port permit missing"));
-                self.queue.request_table.reap(completion.key);
-                self.queue.reclaim_completion_capacity();
-                unsafe { (*direct.output).set(Some(user)) };
-                return;
-            }
-        }
-        self.port_permit
-            .take()
-            .expect("I/O port permit missing")
-            .complete(TaskCompletion {
-                task: completion.task,
-                key: completion.key,
-                outcome: TaskOutcome::Completed(user),
-            });
+        self.port.complete(TaskCompletion {
+            task: completion.task,
+            key: completion.key,
+            outcome: TaskOutcome::Completed(Completed {
+                context: self.context,
+                opcode: self.opcode,
+                result,
+            }),
+        });
     }
 }

@@ -5,8 +5,7 @@ use core::cell::Cell;
 use crate::static_handlers;
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{
-    current_is_in_interrupt, cycle_counter, cycle_counter_frequency_hz, processor_count,
-    request_task_yield,
+    ActivePlatform, CpuPlatform, TaskPlatform, TimerPlatform, current_is_in_interrupt,
 };
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{Task, TaskHandle};
@@ -20,8 +19,6 @@ use spin::Once;
 use core::sync::atomic::Ordering;
 #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
 use crate::benchmarking::scheduler_wake::ACTIVE_SIGNAL;
-#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-use crate::platform::current_cpu_id;
 
 static RUNTIME_POOL: Once<RuntimePool<KernelExecutorPlatform>> = Once::new();
 static KERNEL_NORMAL: Once<Arc<ExecutorDomain<KernelExecutorPlatform>>> = Once::new();
@@ -29,7 +26,7 @@ static DRIVER: Once<Arc<ExecutorDomain<KernelExecutorPlatform>>> = Once::new();
 static BLOCKING_POOL: Once<Arc<ThreadPool>> = Once::new();
 
 pub fn yield_now() {
-    request_task_yield();
+    ActivePlatform::request_task_yield();
 }
 
 pub enum KernelExecutorPlatform {}
@@ -67,7 +64,7 @@ impl WorkerPlatform for KernelExecutorPlatform {
         let task = wait_handle.get().expect("runtime worker not initialized");
         #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
         if current_is_in_interrupt() {
-            let pointer = ACTIVE_SIGNAL[current_cpu_id()]
+            let pointer = ACTIVE_SIGNAL[ActivePlatform::current_cpu_id()]
                 .load(Ordering::Relaxed);
             if let Some(sample) = unsafe { pointer.as_ref() } {
                 sample.signal_calls.fetch_add(1, Ordering::Relaxed);
@@ -93,7 +90,7 @@ impl WorkerPlatform for KernelExecutorPlatform {
             format!("executor_worker_{index}"),
             0,
         );
-        scheduler().add_task_on(task, Some(index % processor_count().max(1)));
+        scheduler().add_task_on(task, Some(index % ActivePlatform::processor_count().max(1)));
     }
 
     fn worker_index() -> usize {
@@ -104,9 +101,9 @@ impl WorkerPlatform for KernelExecutorPlatform {
 
 impl ExecutorPlatform for KernelExecutorPlatform {
     fn scheduler_time_ns() -> u64 {
-        let frequency = cycle_counter_frequency_hz();
+        let frequency = ActivePlatform::cycle_counter_frequency_hz();
         assert!(frequency != 0);
-        (cycle_counter() as u128 * 1_000_000_000 / frequency as u128) as u64
+        (ActivePlatform::cycle_counter() as u128 * 1_000_000_000 / frequency as u128) as u64
     }
 
 
@@ -205,6 +202,6 @@ impl ExecutorPlatform for KernelExecutorPlatform {
     }
 
     fn yield_now() {
-        request_task_yield();
+        ActivePlatform::request_task_yield();
     }
 }

@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use crate::arch::aarch64::memory::device_mmu::prepare_msi_message;
 use crate::arch::aarch64::platform::Aarch64Platform;
 use crate::platform::{CpuPlatform, InterruptPlatform};
-use kernel_types::irq::{HardwareInterruptId, MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::irq::{HardwareInterruptId, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
 use super::controller::{
     PANIC_STOP_SGI, SCHEDULER_SGI, SPI_END, SPI_START, TLB_SHOOTDOWN_SGI, VIRTUAL_TIMER_PPI,
 };
@@ -74,7 +74,7 @@ impl InterruptPlatform for Aarch64Platform {
     fn broadcast_panic_stop() {
         controller().broadcast_ipi(PANIC_STOP_SGI);
     }
-    fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Option<MsiMessage> {
+    fn bind_msi(request: &MsiBindingRequest, vector: u8) -> Result<MsiMessage, MsiBindError> {
         let message = controller().bind_msi(request, vector)?;
 
         prepare_msi_message(request, message)

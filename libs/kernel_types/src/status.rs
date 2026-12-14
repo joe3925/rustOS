@@ -1,4 +1,6 @@
 use alloc::string::String;
+use crate::error::KernelError;
+use crate::object_manager::OmError;
 
 #[derive(Debug)]
 #[repr(C)]
@@ -21,6 +23,11 @@ pub enum LoadError {
     PageError(PageMapError),
     UnloadPinned,
     UnloadBusy,
+    Io(KernelError),
+    Parse(String),
+    Publish(OmError),
+    TerminationPending,
+    TerminationUnavailable,
 }
 
 impl From<PageMapError> for LoadError {

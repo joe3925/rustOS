@@ -7,9 +7,7 @@ use crate::memory::paging::layout::{
     align_up_to_base_page, base_page_size, heap_range_end, heap_range_start, paging_capabilities,
 };
 use crate::memory::paging::map::{commit_heap_range, decommit_heap_range};
-use crate::platform::{
-    cycle_counter, cycle_counter_frequency_hz, enable_interrupts_and_halt, interrupts_enabled,
-};
+use crate::platform::{ActivePlatform, InterruptPlatform, TimerPlatform};
 use crate::println;
 use crate::structs::linked_list::{LinkedList, ListNode};
 use crate::util::boot_info;
@@ -403,13 +401,13 @@ pub unsafe fn mimalloc_realloc(ptr: *mut u8, layout: Layout, new_size: usize) ->
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_stats_start() -> u64 {
-    cycle_counter()
+    ActivePlatform::cycle_counter()
 }
 
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_alloc(size: usize, start: u64) {
-    let elapsed = cycle_counter().wrapping_sub(start);
+    let elapsed = ActivePlatform::cycle_counter().wrapping_sub(start);
     ALLOC_STATS.alloc_calls.fetch_add(1, Ordering::Relaxed);
     ALLOC_STATS.alloc_bytes.fetch_add(size, Ordering::Relaxed);
     ALLOC_STATS
@@ -420,7 +418,7 @@ fn mimalloc_record_alloc(size: usize, start: u64) {
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_dealloc(size: usize, start: u64) {
-    let elapsed = cycle_counter().wrapping_sub(start);
+    let elapsed = ActivePlatform::cycle_counter().wrapping_sub(start);
     ALLOC_STATS.dealloc_calls.fetch_add(1, Ordering::Relaxed);
     ALLOC_STATS.dealloc_bytes.fetch_add(size, Ordering::Relaxed);
     ALLOC_STATS
@@ -431,7 +429,7 @@ fn mimalloc_record_dealloc(size: usize, start: u64) {
 #[inline(always)]
 #[cfg(debug_assertions)]
 fn mimalloc_record_realloc(old_size: usize, new_size: usize, start: u64) {
-    let elapsed = cycle_counter().wrapping_sub(start);
+    let elapsed = ActivePlatform::cycle_counter().wrapping_sub(start);
     ALLOC_STATS.realloc_calls.fetch_add(1, Ordering::Relaxed);
     ALLOC_STATS
         .realloc_old_bytes
@@ -837,7 +835,7 @@ impl Drop for CommitDuration {
     fn drop(&mut self) {
         COMMIT_STATS
             .cycles
-            .fetch_add(cycle_counter().wrapping_sub(self.0), Ordering::Relaxed);
+            .fetch_add(ActivePlatform::cycle_counter().wrapping_sub(self.0), Ordering::Relaxed);
     }
 }
 
@@ -896,8 +894,8 @@ pub extern "C" fn rustos_mi_physical_memory_kib() -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rustos_mi_clock_now() -> u64 {
-    let cycles = cycle_counter();
-    let hz = cycle_counter_frequency_hz();
+    let cycles = ActivePlatform::cycle_counter();
+    let hz = ActivePlatform::cycle_counter_frequency_hz();
     if hz == 0 {
         cycles
     } else {
@@ -912,7 +910,7 @@ pub unsafe extern "C" fn rustos_mi_random_buf(buf: *mut c_void, len: usize) -> b
             return false;
         }
 
-        let mut state = cycle_counter()
+        let mut state = ActivePlatform::cycle_counter()
             ^ (buf as u64).rotate_left(17)
             ^ (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let bytes = from_raw_parts_mut(buf.cast::<u8>(), len);
@@ -929,8 +927,8 @@ pub unsafe extern "C" fn rustos_mi_out_stderr(_msg: *const i8) {}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rustos_mi_thread_yield() {
-    if interrupts_enabled() {
-        enable_interrupts_and_halt();
+    if ActivePlatform::interrupts_enabled() {
+        ActivePlatform::enable_interrupts_and_halt();
     } else {
         spin_loop();
     }

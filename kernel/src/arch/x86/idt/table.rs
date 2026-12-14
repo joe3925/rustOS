@@ -2,7 +2,7 @@ use core::ptr::addr_of_mut;
 use crate::x86_interrupt_entry;
 use crate::arch::x86::scheduling::state::State;
 use crate::idt::interrupt_impl::{InterruptGuard, irq_dispatch};
-use crate::platform::disable_interrupts;
+use crate::platform::{ActivePlatform, InterruptPlatform};
 use spin::Once;
 use super::super::exception_handlers::exception_handlers::{
     alignment_check_exception, bound_range_exceeded_exception, breakpoint_exception,
@@ -34,7 +34,7 @@ extern "C" fn irq_interrupt_handler_c(
         let frame =
             unsafe { &mut *addr_of_mut!((*state).rip).cast::<InterruptStackFrame>() };
         irq_dispatch(vector as u32, frame);
-        disable_interrupts();
+        ActivePlatform::disable_interrupts();
     }
 }
 

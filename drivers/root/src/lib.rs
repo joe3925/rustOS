@@ -11,7 +11,7 @@ use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice,
-    get_device_tree_blob, get_rsdp,
+    get_device_tree, get_rsdp,
     create_child_with_init,
 };
 use kernel_api::util::panic_common;
@@ -66,13 +66,13 @@ pub async fn root_query_devrels(
         return Ok(DriverStep::Continue);
     }
 
-    let Some(root_dn) = device.devnode() else {
+    if device.devnode().is_none() {
         return Err(error(DriverErrorKind::NoSuchDevice));
-    };
+    }
 
     for (present, name, instance, hardware, compatible) in [
         (get_rsdp().is_some(), "ACPI", "ACPI\\ROOT\\0", "ACPI\\ROOT", None),
-        (get_device_tree_blob().is_some(), "devicetree", "FDT\\ROOT\\0", "FDT\\ROOT", Some("OF\\root")),
+        (get_device_tree().map_err(error)?.is_some(), "devicetree", "FDT\\ROOT\\0", "FDT\\ROOT", Some("OF\\root")),
     ] {
         if !present {
             continue;
@@ -81,14 +81,20 @@ pub async fn root_query_devrels(
             hardware: vec![hardware.to_string()],
             compatible: compatible.into_iter().map(ToString::to_string).collect(),
         };
-        let _ = create_child_with_init(
+        create_child_with_init(
             device,
             name.to_string(),
             instance.to_string(),
             ids,
             None,
-            DeviceInit::with_pnp(Some(PnpOps { remove: Some(remove), force_remove: Some(force_remove), ..PnpOps::new() })),
-        )?;
+            async {
+                Ok(DeviceInit::with_pnp(Some(PnpOps {
+                    remove: Some(remove),
+                    force_remove: Some(force_remove),
+                    ..PnpOps::new()
+                })))
+            },
+        ).await?;
     }
 
     Ok(DriverStep::Complete)

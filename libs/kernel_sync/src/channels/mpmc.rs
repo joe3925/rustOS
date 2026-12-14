@@ -9,6 +9,8 @@ use crate::platform::contract::Platform;
 use crate::queues::bounded_mpmc::{
     BoundedMpmcPopError, BoundedMpmcPushError, MpmcQueue, wait_for_segment_writer,
 };
+#[cfg(any(loom, feature = "loom"))]
+use crate::sync::atomic::AtomicTryUpdate;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

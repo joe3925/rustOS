@@ -8,6 +8,7 @@ pub enum OmError {
     IsSymlink,
     LoopDetected,
     Unsupported,
+    OutOfMemory,
 }
 
 #[repr(u32)]

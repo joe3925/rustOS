@@ -660,6 +660,7 @@ impl<'frames> DmaBufferRegion<'frames> {
 }
 
 pub struct DmaBufferView<'a> {
+    storage: Option<&'a Arc<IoBufferStorage<dyn Send + Sync>>>,
     extents: &'a [IoBufferExtent],
     frames: &'a [PhysicalFrameExtent],
     start: usize,
@@ -667,13 +668,19 @@ pub struct DmaBufferView<'a> {
 }
 
 impl<'a> DmaBufferView<'a> {
+    pub fn storage(&self) -> Option<Arc<IoBufferStorage<dyn Send + Sync>>> {
+        self.storage.cloned()
+    }
+
     pub(super) const fn from_iobuffer_parts(
+        storage: Option<&'a Arc<IoBufferStorage<dyn Send + Sync>>>,
         extents: &'a [IoBufferExtent],
         frames: &'a [PhysicalFrameExtent],
         start: usize,
         len: usize,
     ) -> Self {
         Self {
+            storage,
             extents,
             frames,
             start,

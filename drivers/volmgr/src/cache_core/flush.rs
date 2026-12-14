@@ -1,15 +1,12 @@
 use super::notify::WritebackNotifier;
 use super::page::CachePage;
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::array::from_fn;
 use core::mem::take;
 use core::sync::atomic::Ordering;
-use kernel_api::request::Write;
 use spin::Mutex;
 
-pub(super) const MAX_WRITE_CHAIN: usize = 64;
+pub(super) const MAX_WRITE_BATCH: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(super) enum FlushFilter {
@@ -57,7 +54,6 @@ pub(super) struct FlushScratch {
     pub(super) keys: Vec<u64>,
     pub(super) prepared: Vec<PreparedFlushExtent>,
     pub(super) runs: Vec<PreparedRun>,
-    pub(super) writes: Option<Box<[Option<Write<'static>>; MAX_WRITE_CHAIN]>>,
 }
 
 impl FlushScratch {
@@ -80,7 +76,6 @@ impl FlushScratch {
             keys,
             prepared,
             runs,
-            writes: Some(Box::new(from_fn(|_| None))),
         })
     }
 }
@@ -103,35 +98,25 @@ impl Drop for FlushSnapshotLease<'_> {
     }
 }
 
-pub(super) struct FlushRunScratchLease<'a> {
+pub(super) struct FlushKeysLease<'a> {
     pub(super) scratch: &'a Mutex<FlushScratch>,
-    pub(super) writes: Option<Box<[Option<Write<'static>>; MAX_WRITE_CHAIN]>>,
+    pub(super) keys: Vec<u64>,
 }
 
-impl<'a> FlushRunScratchLease<'a> {
-    pub(super) fn new(scratch: &'a Mutex<FlushScratch>) -> Self {
-        let writes = {
-            let mut scratch = scratch.lock();
-            scratch
-                .writes
-                .take()
-                .unwrap_or_else(|| Box::new(from_fn(|_| None)))
-        };
-
-        Self {
-            scratch,
-            writes: Some(writes),
+impl Drop for FlushKeysLease<'_> {
+    fn drop(&mut self) {
+        self.keys.clear();
+        let mut scratch = self.scratch.lock();
+        if scratch.keys.capacity() < self.keys.capacity() {
+            scratch.keys = take(&mut self.keys);
         }
     }
 }
 
-impl Drop for FlushRunScratchLease<'_> {
+impl Drop for PreparedFlushExtent {
     fn drop(&mut self) {
-        let writes = self.writes.take();
-
-        let mut scratch = self.scratch.lock();
-        if writes.is_some() && scratch.writes.is_none() {
-            scratch.writes = writes;
-        }
+        self.page
+            .writeback_mask
+            .fetch_and(!self.bits, Ordering::AcqRel);
     }
 }

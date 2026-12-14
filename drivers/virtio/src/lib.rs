@@ -21,14 +21,14 @@ use core::panic::PanicInfo;
 use core::ptr::read_volatile;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering, fence};
 use core::time::Duration;
-use dev_ext::{ChildExt, DevExt, DevExtInner, QueueState};
+use dev_ext::{CLOSED, ChildExt, DevExt, DevExtInner, QueueState, Transport};
 use io::VirtioPdoIo;
 use kernel_api::{println, request_handler};
 use kernel_api::device::{
     DeviceInit, DeviceObject, DriverObject, open_protocol_to_next_lower, publish_stack_protocol,
     register_protocol,
 };
-use kernel_api::dma::{map_buffer, map_persistent_contiguous_backing};
+use kernel_api::dma::{map_buffer, map_persistent_contiguous_backing, query_device_state};
 use kernel_api::error::{
     DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
@@ -36,14 +36,14 @@ use kernel_api::irq::{
     HardwareInterruptId, IrqAction, IrqHandleRef, IrqHandle,
     IrqHandleExt, IrqHandler, MsiRequest, bind_wired_interrupt, irq_wait_closed, platform_cpu_ids,
 };
-use kernel_api::kernel_types::dma::{DmaMappingStrategy, IoBuffer, IoBufferAccess, ToDevice};
+use kernel_api::kernel_types::dma::{DmaMappingStrategy, IoBuffer, IoBufferAccess};
 use kernel_api::kernel_types::io::{
-    DeviceControlOp, DeviceFlushOp, DeviceReadOp, DeviceWriteOp, DiskInfo, ReadSlot,
+    DeviceControlOp, DeviceFlushOp, DeviceReadOp, DeviceWriteOp, DiskInfo,
 };
 use kernel_api::kernel_types::irq::{
-    IRQ_WAIT_FAILED, IrqFrame, IrqMeta, MsiBindingRequest, MsiTarget,
+    IRQ_WAIT_FAILED, IrqFrame, IrqMeta, MsiTarget,
 };
-use kernel_api::kernel_types::pci::BarKind;
+use kernel_api::kernel_types::pci::{BarKind, PciConfigWidth};
 use kernel_api::kernel_types::mmio::MmioRegion;
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtocolVTable};
@@ -51,13 +51,12 @@ use kernel_api::kernel_types::protocol::pci::PciProtocol;
 use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
-    QueryResources, RegisterDmaBacking, RemoveDevice, StartDevice,
+    RegisterDmaBacking, StartDevice,
     create_child_with_init,
 };
-use kernel_api::request::DeviceControl;
 use kernel_api::runtime::{KernelStopwatch, cycle_counter, spawn_owned, yield_once};
 use kernel_api::util::panic_common;
-use outstanding::{PendingOpPool, SubmittedCompletionPool};
+use outstanding::SlotPool;
 use pci::{
     COMMON_DEVICE_STATUS, COMMON_MSIX_CONFIG, COMMON_QUEUE_MSIX_VECTOR, COMMON_QUEUE_SELECT,
     common_read_u16, common_read_u8, common_write_u16, parse_virtio_caps,
@@ -95,40 +94,57 @@ const _: () = {
     assert!(4 * count.pow(3) * x.pow(2) * y <= i128::MAX as u128);
 };
 
-fn cleanup_failed_queue_init(
-    queue_states: &[QueueState],
-    current: &mut Virtqueue,
-    remaining: &mut impl Iterator<Item = Virtqueue>,
-    msix_allocations: &mut [Option<(IrqHandle, u16)>],
-    line_irq_handle: &mut Option<IrqHandle>,
-    common_cfg: VirtAddr,
-) {
-    unsafe { reset_device(common_cfg); }
-    while unsafe { common_read_u8(common_cfg, COMMON_DEVICE_STATUS) } != 0 {
+fn reset_and_wait(common: VirtAddr) -> Result<(), KernelError> {
+    let timer = KernelStopwatch::start();
+    unsafe { reset_device(common) };
+    while unsafe { common_read_u8(common, COMMON_DEVICE_STATUS) } != 0 {
+        if timer.elapsed() >= Duration::from_secs(1) {
+            return Err(error(DriverErrorKind::Timeout).with_context("waiting for virtio device reset"));
+        }
         spin_loop();
     }
-    for state in queue_states {
-        if let Some(handle) = state.irq_handle.get() {
-            handle.unregister();
+    fence(Ordering::SeqCst);
+    Ok(())
+}
+
+fn quiesce(inner: &DevExtInner, forced: bool) -> Result<(), KernelError> {
+    inner.operations.fetch_or(CLOSED, Ordering::AcqRel);
+    let mut transport = inner.transport.lock();
+    if *transport != Transport::Quiesced {
+        for queue in &inner.queues {
+            {
+                let _gate = queue.queue.write();
+                queue.closed.store(true, Ordering::Release);
+            }
+            queue.wake_drain();
         }
-        state
-            .queue
-            .try_write()
-            .expect("queue not locked during cleanup")
-            .destroy();
-    }
-    for allocation in msix_allocations {
-        if let Some((handle, _)) = allocation.take() {
-            handle.unregister();
+        if forced { *transport = Transport::Disconnected; }
+        if !query_device_state(&inner.controller).is_some_and(|state| state.quiesced != 0) {
+            if *transport == Transport::Disconnected {
+                return Err(error(DriverErrorKind::DeviceNotReady));
+            }
+            reset_and_wait(inner.caps.common_cfg.address())?;
         }
+        *transport = Transport::Quiesced;
     }
-    if let Some(handle) = line_irq_handle.take() {
-        handle.unregister();
+    drop(transport);
+    for queue in &inner.queues {
+        queue.completion_slots.cancel_all();
     }
-    current.destroy();
-    for mut queue in remaining {
-        queue.destroy();
+    Ok(())
+}
+
+async fn stop_controller(dx: &DevExt, inner: &DevExtInner, forced: bool) -> Result<(), KernelError> {
+    quiesce(inner, forced)?;
+    for queue in &inner.queues {
+        if let Some(handle) = queue.irq_handle.get() { handle.unregister(); }
     }
+    while inner.operations.load(Ordering::Acquire) != CLOSED {
+        yield_once().await;
+    }
+    inner.controller.join_tasks().await;
+    dx.inner.lock().take();
+    Ok(())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -245,10 +261,10 @@ fn virtio_completion_should_poll(policy: &CompletionPollPolicy, byte_len: usize)
     }
 }
 pub(crate) async fn wait_completion_hybrid(
-    qs: &QueueState,
-    completion: CompletionToken<'_>,
+    completion: &mut CompletionToken<'_>,
     byte_len: usize,
 ) -> Result<u8, CompletionError> {
+    let qs = completion.queue;
     let profile_timer = KernelStopwatch::start();
     if byte_len >= 4 * 1024 * 1024 && !completion.is_ready() {
         yield_once().await;
@@ -258,25 +274,22 @@ pub(crate) async fn wait_completion_hybrid(
         let poll_ns = virtio_completion_should_poll(&qs.completion_poll, byte_len);
         if poll_ns.is_some() || qs.irq_handle.get().is_none() {
             let poll_timer = KernelStopwatch::start();
-            let poll_cycles = poll_ns.map(|ns| {
-                (ns as u128 * poll_timer.cycle_counter_frequency_hz() as u128)
-                    .div_ceil(1_000_000_000) as u64
-            });
+            let poll_cycles = (poll_ns.unwrap_or(COMPLETION_POLL_MAX_NS as usize) as u128
+                * poll_timer.cycle_counter_frequency_hz() as u128).div_ceil(1_000_000_000) as u64;
+            let mut poll_start = poll_timer.start_cycles();
             {
                 let queue = qs.queue.read();
                 if !qs.closed.load(Ordering::Acquire) { queue.set_interrupts(false); }
             }
             loop {
                 drain_queue_completions(qs);
-                if completion.is_ready() {
+                if completion.is_ready() || qs.closed.load(Ordering::Acquire) {
                     break;
                 }
-                if let Some(poll_cycles) = poll_cycles {
-                    if cycle_counter().wrapping_sub(poll_timer.start_cycles()) >= poll_cycles
-                        && qs.irq_handle.get().is_some()
-                    {
-                        break;
-                    }
+                if cycle_counter().wrapping_sub(poll_start) >= poll_cycles {
+                    if qs.irq_handle.get().is_some() { break; }
+                    yield_once().await;
+                    poll_start = cycle_counter();
                 }
                 spin_loop();
             }
@@ -393,25 +406,6 @@ extern "C" fn virtio_signal_interrupt(
     handle.signal_n(IrqMeta::new(), count);
 }
 
-fn setup_msix_via_pci(
-    dev: &Arc<DeviceObject>,
-    request: MsiRequest,
-    table_index: u16,
-) -> Result<IrqHandle, KernelError> {
-    let proto = open_protocol_to_next_lower::<PciProtocol>(dev)
-        .map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
-    let handle = proto.setup_msix(
-        request,
-        IrqHandler::Soft(virtio_signal_interrupt),
-        0,
-    )?;
-    if !handle.is_null() {
-        Ok(handle)
-    } else {
-        Err(error(DriverErrorKind::DeviceError))
-            .with_context(|| format!("configuring virtio MSI-X table index {table_index}"))
-    }
-}
 #[request_handler]
 async fn virtio_pnp_start(
     _dev: &Arc<DeviceObject>,
@@ -425,8 +419,11 @@ async fn virtio_pnp_start(
 async fn virtio_init_complete(
     dev: &Arc<DeviceObject>,
     _op: PnpOp,
-    req: &mut InitComplete,
+    _req: &mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
+    let dx = dev.try_devext::<DevExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    let _transition = dx.transition()?;
+    if dx.inner().is_some() { return Err(error(DriverErrorKind::DeviceNotReady)); }
     let proto = match open_protocol_to_next_lower::<PciProtocol>(dev) {
         Ok(p) => p,
         Err(e) => {
@@ -462,42 +459,13 @@ async fn virtio_init_complete(
     let gsi = proto.get_gsi()?;
     let int_line = proto.get_interrupt_line()?;
 
-    let (cfg_phys, cfg_len) = match proto.get_config_space_phys()? {
-        Some(v) => v,
-        None => {
-            println!("virtio-blk: no PCI config space resource");
-            return Err(error_with_message(
-                DriverErrorKind::DeviceError,
-                format_args!("virtio-blk: no PCI config space resource"),
-            ));
-        }
-    };
-
-    let cfg_base = match map_mmio_region(PhysAddr::new(cfg_phys), cfg_len) {
-        Ok(va) => va,
-        Err(_) => {
-            println!("virtio-blk: failed to map PCI config space");
-            return Err(error_with_message(
-                DriverErrorKind::DeviceError,
-                format_args!(
-                    "virtio-blk: failed to map PCI config space at {cfg_phys:#x} for {cfg_len} bytes"
-                ),
-            ));
-        }
-    };
-
-    let caps = match unsafe { parse_virtio_caps(cfg_base.address(), &mapped_bars) } {
-        Some(c) => c,
-        None => {
-            println!("virtio-blk: failed to parse virtio PCI capabilities");
-            return Err(error_with_message(
-                DriverErrorKind::DeviceError,
-                format_args!("virtio-blk: failed to parse virtio PCI capabilities"),
-            ));
-        }
-    };
-
-    drop(cfg_base);
+    let caps = parse_virtio_caps(&proto, &mapped_bars)
+        .ok_or_else(|| error(DriverErrorKind::DeviceError).with_context("parsing virtio PCI capabilities"))?;
+    drop(mapped_bars);
+    let command = proto.read_config(4, PciConfigWidth::Word)?;
+    proto.write_config(4, PciConfigWidth::Word, command | 0x06)?;
+    let common = caps.common_cfg.address();
+    reset_and_wait(common)?;
 
     let init_result = match unsafe { init_device(caps.common_cfg.address(), caps.device_cfg.address(), caps.device_cfg.len()) } {
         Ok(r) => r,
@@ -506,6 +474,7 @@ async fn virtio_init_complete(
                 "virtio-blk: device init / feature negotiation failed: {}",
                 message
             );
+            reset_and_wait(common).with_context(|| format!("resetting after failed feature negotiation: {message}"))?;
             return Err(error_with_message(
                 DriverErrorKind::DeviceError,
                 format_args!("virtio-blk: device init / feature negotiation failed: {message}"),
@@ -517,352 +486,133 @@ async fn virtio_init_complete(
     let cpu_count = cpu_ids.len().max(1);
     let target_queue_count = (init_result.num_queues as usize).min(cpu_count).max(1);
 
-    let mut virtqueues: Vec<Virtqueue> = Vec::with_capacity(target_queue_count);
-    for queue_idx in 0..target_queue_count {
-        match unsafe { Virtqueue::new(queue_idx as u16, caps.common_cfg.address(), &caps.notify, caps.notify_off_multiplier, &dev) } {
-            Ok(vq) => virtqueues.push(vq),
-            Err(e) => {
-                println!(
-                    "virtio-blk: failed to create queue {} with error {}",
-                    queue_idx, e
-                );
-                break;
-            }
-        }
-    }
-
-    if virtqueues.is_empty() {
-        println!("virtio-blk: no queues created");
-        unsafe { reset_device(caps.common_cfg.address()) };
-        return Err(error_with_message(
-            DriverErrorKind::DeviceError,
-            format_args!("virtio-blk: no queues created; requested {target_queue_count}"),
-        ));
-    }
-
-    let actual_queue_count = virtqueues.len();
-    let mut msix_allocations: Vec<Option<(IrqHandle, u16)>> = Vec::new();
-
-    if msix_cap.is_some() {
-        for queue_idx in 0..actual_queue_count {
-            let target_cpu = cpu_ids[queue_idx % cpu_count];
-            let table_index = queue_idx as u16;
-
-            let request = MsiRequest::pci_msix(MsiTarget::platform_cpu(target_cpu), table_index);
-
-            match setup_msix_via_pci(&dev, request, table_index) {
-                Ok(handle) => {
-                    unsafe {
-                        common_write_u16(
-                            caps.common_cfg.address(),
-                            COMMON_QUEUE_SELECT,
-                            queue_idx as u16,
-                        );
-
-                        common_write_u16(
-                            caps.common_cfg.address(),
-                            COMMON_QUEUE_MSIX_VECTOR,
-                            table_index,
-                        );
-                    }
-
-                    let readback = unsafe {
-                        common_read_u16(caps.common_cfg.address(), COMMON_QUEUE_MSIX_VECTOR)
-                    };
-
-                    if readback == 0xFFFF {
-                        println!("virtio-blk: device rejected MSI-X for queue {}", queue_idx);
-
-                        handle.unregister();
-                        break;
-                    }
-
-                    if let Err(error) = handle.set_device(dev) {
-                        handle.unregister();
-                        println!("virtio-blk: cannot register MSI-X owner: {error:?}");
-                        break;
-                    }
-                    msix_allocations.push(Some((handle, table_index)));
-                }
-
-                Err(e) => {
-                    println!(
-                        "virtio-blk: MSI-X setup failed for queue {}: {}",
-                        queue_idx, e,
-                    );
-
-                    break;
-                }
-            }
-        }
-
-        if !msix_allocations.is_empty() {
-            unsafe {
-                common_write_u16(caps.common_cfg.address(), COMMON_MSIX_CONFIG, 0);
-            }
-        }
-    }
-
-    let (final_queue_count, use_msix) =
-        if msix_allocations.len() == actual_queue_count && !msix_allocations.is_empty() {
-            (actual_queue_count, true)
-        } else if msix_allocations.is_empty() {
-            (1, false)
-        } else {
-            for vq in virtqueues.iter_mut().skip(msix_allocations.len()) {
-                vq.destroy();
-            }
-            (msix_allocations.len().max(1), true)
-        };
-
-    virtqueues.truncate(final_queue_count);
-
-    let mut line_irq_handle: Option<IrqHandle> = if !use_msix {
-        if let Some(g) = gsi {
-            let handle = bind_wired_interrupt(
-                HardwareInterruptId(g as u32),
-                IrqHandler::Split {
-                    hard: virtio_isr,
-                    soft: virtio_signal_interrupt,
-                },
-                caps.isr_cfg.address().as_u64() as usize,
-            );
-            let handle = handle.filter(|handle| {
-                if handle.set_device(dev).is_ok() { true } else { handle.unregister(); false }
-            });
-            if handle.is_none() {
-                println!("virtio-blk: failed to bind INTx GSI {g}; using polling");
-            }
-            handle
-        } else {
-            println!(
-                "virtio-blk: no interrupt route (PCI line {:?}); using polling",
-                int_line
-            );
-            None
-        }
-    } else {
-        None
-    };
-
-    let completion_poll = Arc::new(CompletionPollPolicy::default());
-    let mut queue_states: Vec<QueueState> = Vec::with_capacity(final_queue_count);
-    let mut virtqueue_iter = virtqueues.into_iter();
-
-    for i in 0..final_queue_count {
-        let mut vq = virtqueue_iter
-            .next()
-            .expect("virtio-blk: virtqueue missing during init");
-
-        let arena = match BlkIoSlots::new(vq.size as usize, &dev) {
-            Ok(a) => a,
-            Err(err) => {
-                println!(
-                    "virtio-blk: failed to create slots for queue {} with size {}",
-                    i, vq.size
-                );
-
-                cleanup_failed_queue_init(
-                    &queue_states,
-                    &mut vq,
-                    &mut virtqueue_iter,
-                    &mut msix_allocations,
-                    &mut line_irq_handle,
-                    caps.common_cfg.address(),
-                );
-
-                return Err(err).with_context(|| {
-                    format!("allocating descriptor storage for virtio queue {i}")
-                });
-            }
-        };
-        let vq_capacity = vq.size as usize;
-
-        let completion_slots = match CompletionTable::new(vq_capacity) {
-            Some(slots) => slots,
-            None => {
-                println!(
-                    "virtio-blk: failed to create completion slots for queue {} with size {}",
-                    i, vq.size
-                );
-
-                cleanup_failed_queue_init(
-                    &queue_states,
-                    &mut vq,
-                    &mut virtqueue_iter,
-                    &mut msix_allocations,
-                    &mut line_irq_handle,
-                    caps.common_cfg.address(),
-                );
-                return Err(error_with_message(
-                    DriverErrorKind::DeviceError,
-                    format_args!(
-                        "virtio-blk: failed to create {vq_capacity} completion slots for queue {i}"
-                    ),
-                ));
-            }
-        };
-
-        let read_ops = match PendingOpPool::new(vq_capacity) {
-            Some(pool) => pool,
-            None => {
-                println!(
-                    "virtio-blk: failed to create read outstanding pool for queue {} with size {}",
-                    i, vq.size
-                );
-
-                cleanup_failed_queue_init(
-                    &queue_states,
-                    &mut vq,
-                    &mut virtqueue_iter,
-                    &mut msix_allocations,
-                    &mut line_irq_handle,
-                    caps.common_cfg.address(),
-                );
-                return Err(error(DriverErrorKind::InsufficientResources)).with_context(|| {
-                    format!(
-                        "allocating {vq_capacity} outstanding read slots for virtio queue {i}"
-                    )
-                });
-            }
-        };
-
-        let write_ops = match PendingOpPool::new(vq_capacity) {
-            Some(pool) => pool,
-            None => {
-                println!(
-                    "virtio-blk: failed to create write outstanding pool for queue {} with size {}",
-                    i, vq.size
-                );
-
-                cleanup_failed_queue_init(
-                    &queue_states,
-                    &mut vq,
-                    &mut virtqueue_iter,
-                    &mut msix_allocations,
-                    &mut line_irq_handle,
-                    caps.common_cfg.address(),
-                );
-                return Err(error(DriverErrorKind::InsufficientResources)).with_context(|| {
-                    format!(
-                        "allocating {vq_capacity} outstanding write slots for virtio queue {i}"
-                    )
-                });
-            }
-        };
-
-        let submitted_completions = match SubmittedCompletionPool::new(vq_capacity) {
-            Some(pool) => pool,
-            None => {
-                println!(
-                    "virtio-blk: failed to create submitted completion pool for queue {} with size {}",
-                    i, vq.size
-                );
-
-                cleanup_failed_queue_init(
-                    &queue_states,
-                    &mut vq,
-                    &mut virtqueue_iter,
-                    &mut msix_allocations,
-                    &mut line_irq_handle,
-                    caps.common_cfg.address(),
-                );
-                return Err(error(DriverErrorKind::InsufficientResources)).with_context(|| {
-                    format!(
-                        "allocating {vq_capacity} submitted-completion slots for virtio queue {i}"
-                    )
-                });
-            }
-        };
-
-        let used_idx = vq.used_idx_ptr();
-
-        let irq_handle = if use_msix && i < msix_allocations.len() {
-            msix_allocations[i].take().map(|(handle, _)| handle)
-        } else if i == 0 && !use_msix {
-            line_irq_handle.take()
-        } else {
-            None
-        };
-        let irq_handle_once = Once::new();
-        if let Some(handle) = irq_handle {
-            irq_handle_once.call_once(|| handle);
-        }
-
-        queue_states.push(QueueState {
-            closed: AtomicBool::new(false),
-            polling: AtomicBool::new(false),
-            drain_waker: Mutex::new(None),
-            queue: RwLock::new(vq),
-            arena,
-            irq_handle: irq_handle_once,
-            completion_slots,
-            completion_poll: completion_poll.clone(),
-            read_ops,
-            write_ops,
-            submitted_completions,
-            used_idx,
-            last_drained_used_idx: AtomicU16::new(0),
-        });
-    }
-
-    for (idx, qs) in queue_states.iter().enumerate() {
-        unsafe {
-            common_write_u16(caps.common_cfg.address(), COMMON_QUEUE_SELECT, idx as u16);
-        }
-        let vq = qs.queue.try_write().expect("queue not locked during init");
-        unsafe { vq.enable(caps.common_cfg.address()) };
-    }
-
-    unsafe { set_driver_ok(caps.common_cfg.address()) };
-
-    let status = unsafe { common_read_u8(caps.common_cfg.address(), COMMON_DEVICE_STATUS) };
-    if status & VIRTIO_STATUS_FAILED != 0 || status & VIRTIO_STATUS_DRIVER_OK == 0 {
-        println!(
-            "virtio-blk: device status bad after DRIVER_OK: status={:#x}",
-            status
-        );
-        unsafe { reset_device(caps.common_cfg.address()) };
-        while unsafe { common_read_u8(caps.common_cfg.address(), COMMON_DEVICE_STATUS) } != 0 {
-            yield_once().await;
-        }
-        for qs in queue_states.iter() {
-            if let Some(h) = qs.irq_handle.get() {
-                h.unregister();
-            }
-            qs.queue
-                .try_write()
-                .expect("queue not locked during cleanup")
-                .destroy();
-        }
-        return Err(error_with_message(
-            DriverErrorKind::DeviceError,
-            format_args!("virtio-blk: device status bad after DRIVER_OK: status={status:#x}"),
-        ));
-    }
-
-    let dx = dev.try_devext::<DevExt>().expect("virtio: DevExt missing");
-    dx.initialize(DevExtInner {
+    let mut init = DevExtInner {
+        controller: dev.clone(),
         caps,
-        queues: queue_states,
+        queues: Vec::with_capacity(target_queue_count),
+        operations: AtomicUsize::new(CLOSED),
+        transport: Mutex::new(Transport::Active),
         rr_counter: AtomicUsize::new(0),
         capacity: init_result.capacity,
         flush_supported: init_result.flush_supported,
-    });
-    if let Some(inner) = dx.inner() {
-        for queue_idx in 0..inner.queues.len() {
-            if let Some(handle) = inner.queues[queue_idx].irq_handle.get().copied() {
-                spawn_owned(dev, move |context| async move {
-                    if let Ok(state) = context.try_devext::<DevExt>() {
-                        if let Some(inner) = state.inner() {
-                            queue_drain_loop(inner, queue_idx, handle).await;
-                        }
+    };
+    let completion_poll = Arc::new(CompletionPollPolicy::default());
+    let prepared = (|| -> Result<(), KernelError> {
+        for index in 0..target_queue_count {
+            let vq = match unsafe {
+                Virtqueue::new(index as u16, common, &init.caps.notify, init.caps.notify_off_multiplier, dev)
+            } {
+                Ok(vq) => vq,
+                Err(failure) if index == 0 => return Err(failure),
+                Err(failure) => {
+                    println!("virtio-blk: queue {index} unavailable: {failure}");
+                    break;
+                }
+            };
+            let capacity = vq.size as usize;
+            let unavailable = || error(DriverErrorKind::InsufficientResources)
+                .with_context(format!("allocating {capacity} slots for virtio queue {index}"));
+            init.queues.push(QueueState {
+                closed: AtomicBool::new(false),
+                polling: AtomicBool::new(false),
+                drain_waker: Mutex::new(None),
+                used_idx: vq.used_idx_ptr(),
+                queue: RwLock::new(vq),
+                arena: BlkIoSlots::new(capacity, dev)?,
+                irq_handle: Once::new(),
+                completion_slots: CompletionTable::new(capacity).ok_or_else(unavailable)?,
+                completion_poll: completion_poll.clone(),
+                read_ops: SlotPool::new(capacity).ok_or_else(unavailable)?,
+                write_ops: SlotPool::new(capacity).ok_or_else(unavailable)?,
+                submitted_completions: SlotPool::new(capacity).ok_or_else(unavailable)?,
+                last_drained_used_idx: AtomicU16::new(0),
+            });
+        }
+
+        let mut vectors = 0;
+        if let Some(msix) = msix_cap {
+            for (index, queue) in init.queues.iter().enumerate().take(msix.table_size as usize) {
+                let Some(&cpu) = cpu_ids.get(index) else { break; };
+                let vector = index as u16;
+                let request = MsiRequest::pci_msix(MsiTarget::platform_cpu(cpu), vector);
+                let handle = match proto.setup_msix(request, IrqHandler::Soft(virtio_signal_interrupt), 0) {
+                    Ok(handle) => handle,
+                    Err(failure) => {
+                        println!("virtio-blk: MSI-X setup failed for queue {index}: {failure}");
+                        break;
                     }
+                };
+                if let Err(failure) = handle.set_device(dev) {
+                    handle.unregister();
+                    println!("virtio-blk: cannot register MSI-X owner for queue {index}: {failure:?}");
+                    break;
+                }
+                unsafe {
+                    common_write_u16(common, COMMON_QUEUE_SELECT, vector);
+                    common_write_u16(common, COMMON_QUEUE_MSIX_VECTOR, vector);
+                }
+                if unsafe { common_read_u16(common, COMMON_QUEUE_MSIX_VECTOR) } != vector {
+                    handle.unregister();
+                    println!("virtio-blk: device rejected MSI-X for queue {index}");
+                    break;
+                }
+                queue.irq_handle.call_once(|| handle);
+                vectors += 1;
+            }
+            if vectors != 0 {
+                unsafe { common_write_u16(common, COMMON_MSIX_CONFIG, 0) };
+            } else {
+                let control = proto.read_config(msix.cap_offset + 2, PciConfigWidth::Word)?;
+                proto.write_config(msix.cap_offset + 2, PciConfigWidth::Word, control & !0x8000)?;
+            }
+        }
+        init.queues.truncate(vectors.max(1));
+        if vectors == 0 {
+            let line = gsi.and_then(|g| bind_wired_interrupt(
+                HardwareInterruptId(u32::from(g)),
+                IrqHandler::Split { hard: virtio_isr, soft: virtio_signal_interrupt },
+                init.caps.isr_cfg.address().as_u64() as usize,
+            )).filter(|handle| {
+                if handle.set_device(dev).is_ok() { true } else { handle.unregister(); false }
+            });
+            if let Some(handle) = line {
+                init.queues[0].irq_handle.call_once(|| handle);
+            } else {
+                println!("virtio-blk: no interrupt route (GSI {gsi:?}, PCI line {int_line:?}); using polling");
+            }
+        }
+        Ok(())
+    })();
+
+    let inner = Arc::new(init);
+    *dx.inner.lock() = Some(inner.clone());
+    let enabled = prepared.and_then(|()| {
+        for (index, queue) in inner.queues.iter().enumerate() {
+            if let Some(handle) = queue.irq_handle.get().copied() {
+                let owner = inner.clone();
+                spawn_owned(dev, move |_| async move {
+                    queue_drain_loop(&owner, index, handle).await;
                 }).map_err(error)?;
             }
         }
+        for queue in &inner.queues {
+            unsafe { queue.queue.write().enable(common) };
+        }
+        unsafe { set_driver_ok(common) };
+        let status = unsafe { common_read_u8(common, COMMON_DEVICE_STATUS) };
+        if status & (VIRTIO_STATUS_FAILED | VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0
+            || status & VIRTIO_STATUS_DRIVER_OK == 0 {
+            return Err(error_with_message(DriverErrorKind::DeviceError,
+                format_args!("virtio-blk: invalid device status after DRIVER_OK: {status:#x}")));
+        }
+        Ok(())
+    });
+    if let Err(failure) = enabled {
+        stop_controller(dx, &inner, false).await
+            .with_context(|| format!("rolling back virtio initialization after {failure}"))?;
+        return Err(failure);
     }
-
+    inner.operations.store(0, Ordering::Release);
     Ok(DriverStep::Complete)
 }
 
@@ -886,18 +636,18 @@ async fn virtio_device_error(
         println!("virtio-blk: interrupt error does not match a queue; removing device");
         return Ok(DeviceErrorOutcome::Remove);
     };
+    let _permit = inner.admit()?;
+    let _gate = queue.queue.write();
+    if queue.closed.load(Ordering::Acquire) { return Ok(DeviceErrorOutcome::Remove); }
     let status = unsafe { common_read_u8(inner.caps.common_cfg.address(), COMMON_DEVICE_STATUS) };
     if status & VIRTIO_STATUS_DRIVER_OK == 0
         || status & (VIRTIO_STATUS_FAILED | VIRTIO_STATUS_DEVICE_NEEDS_RESET) != 0 {
         println!("virtio-blk: cannot recover interrupt delivery with device status {status:#x}");
         return Ok(DeviceErrorOutcome::Remove);
     }
-    {
-        let vq = queue.queue.write();
-        if queue.closed.load(Ordering::Acquire) { return Ok(DeviceErrorOutcome::Remove); }
-        queue.polling.store(true, Ordering::Release);
-        vq.set_interrupts(false);
-    }
+    queue.polling.store(true, Ordering::Release);
+    _gate.set_interrupts(false);
+    drop(_gate);
     queue.wake_drain();
     drain_queue_completions(queue);
     println!("virtio-blk: recovered queue {index} interrupt failure {:?}; using completion polling", interrupt.reason);
@@ -906,26 +656,11 @@ async fn virtio_device_error(
 
 #[lifecycle_handler]
 async fn virtio_pnp_remove(dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {
-    if let Ok(dx) = dev.try_devext::<DevExt>() {
-        if let Some(inner) = dx.inner() {
-            unsafe { reset_device(inner.caps.common_cfg.address()) };
-            while unsafe { common_read_u8(inner.caps.common_cfg.address(), COMMON_DEVICE_STATUS) } != 0 {
-                yield_once().await;
-            }
-            for queue in &inner.queues {
-                let _queue = queue.queue.write();
-                queue.closed.store(true, Ordering::Release);
-                queue.wake_drain();
-                if let Some(handle) = queue.irq_handle.get() { handle.unregister(); }
-            }
-            dev.join_tasks().await;
-            for queue in &inner.queues {
-                queue.queue.write().destroy();
-                queue.completion_slots.cancel_all();
-            }
-        }
+    let Ok(dx) = dev.try_devext::<DevExt>() else { return Ok(()); };
+    let _transition = dx.transition().map_err(RemovalError::Incomplete)?;
+    if let Some(inner) = dx.inner() {
+        stop_controller(dx, &inner, false).await.map_err(RemovalError::Incomplete)?;
     }
-
     Ok(())
 }
 
@@ -936,22 +671,9 @@ async fn virtio_force_remove(dev: &Arc<DeviceObject>, _cause: &RemovalCause) -> 
         Err(_) => dev.clone(),
     };
     let dx = controller.try_devext::<DevExt>().map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
-    let Some(inner) = dx.inner() else { return Ok(()); };
-    if !kernel_api::dma::query_device_state(&controller).is_some_and(|state| state.quiesced != 0) {
-        return Err(error(DriverErrorKind::DeviceNotReady));
-    }
-    for queue in &inner.queues {
-        let _queue = queue.queue.write();
-        queue.closed.store(true, Ordering::Release);
-        queue.wake_drain();
-        queue.completion_slots.cancel_all();
-    }
-    if Arc::ptr_eq(dev, &controller) {
-        for queue in &inner.queues {
-            if let Some(handle) = queue.irq_handle.get() { handle.unregister(); }
-        }
-        dev.join_tasks().await;
-        for queue in &inner.queues { queue.queue.write().destroy(); }
+    let _transition = dx.transition()?;
+    if let Some(inner) = dx.inner() {
+        stop_controller(dx, &inner, true).await?;
     }
     Ok(())
 }
@@ -964,19 +686,20 @@ async fn virtio_pnp_query_devrels(
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
     if relation == DeviceRelationType::BusRelations {
-        create_child_pdo(dev)?;
+        create_child_pdo(dev).await?;
         return Ok(DriverStep::Complete);
     }
     Ok(DriverStep::Continue)
 }
 
-fn create_child_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
+async fn create_child_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
     let dx = match parent.try_devext::<DevExt>() {
         Ok(x) => x,
         Err(_) => return Err(error(DriverErrorKind::DeviceNotReady)),
     };
 
     let Some(inner) = dx.inner() else { return Err(error(DriverErrorKind::DeviceNotReady)); };
+    let _permit = inner.admit()?;
     let capacity = inner.capacity;
     let Some(total_bytes) = capacity.checked_mul(512) else { return Err(error(DriverErrorKind::DeviceNotReady)); };
 
@@ -985,48 +708,47 @@ fn create_child_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
         compatible: vec!["VirtIO\\Disk".into(), "GenDisk".into()],
     };
 
-    let mut pnp_vt = PnpOps::new();
-    pnp_vt.query_id.set(virtio_pdo_query_id);
-    pnp_vt.remove = Some(virtio_pnp_remove);
-    pnp_vt.force_remove = Some(virtio_force_remove);
-
-    pnp_vt.start_device.set(virtio_pdo_start);
-    pnp_vt
-        .register_dma_backing
-        .set(virtio_pdo_register_dma_backing);
-
-    let disk_info = DiskInfo {
-        logical_block_size: 512,
-        physical_block_size: 512,
-        total_logical_blocks: capacity,
-        total_bytes_low: total_bytes,
-        total_bytes_high: 0,
-    };
-
-    let mut child_init = DeviceInit::with_pnp(Some(pnp_vt));
-    child_init.ops.register::<DeviceReadOp, VirtioPdoIo>();
-    child_init.ops.register::<DeviceWriteOp, VirtioPdoIo>();
-    child_init.ops.register::<DeviceControlOp, VirtioPdoIo>();
-    child_init.ops.register::<DeviceFlushOp, VirtioPdoIo>();
-    child_init.set_dev_ext_from(ChildExt {
-        parent_device: Arc::downgrade(parent),
-        disk_info,
-    });
-
     let parent_dn = parent.devnode().unwrap();
-    let (devnode, pdo) = create_child_with_init(
+    create_child_with_init(
         parent,
         "VirtIO_Disk_0".into(),
         format!("{}\\VirtIO\\Disk_0", parent_dn.instance_path),
         ids,
         Some("disk".into()),
-        child_init,
-    )?;
+        async {
+            let mut pnp_vt = PnpOps::new();
+            pnp_vt.query_id.set(virtio_pdo_query_id);
+            pnp_vt.remove = Some(virtio_pnp_remove);
+            pnp_vt.force_remove = Some(virtio_force_remove);
+
+            pnp_vt.start_device.set(virtio_pdo_start);
+            pnp_vt
+                .register_dma_backing
+                .set(virtio_pdo_register_dma_backing);
+
+            let disk_info = DiskInfo {
+                logical_block_size: 512,
+                physical_block_size: 512,
+                total_logical_blocks: capacity,
+                total_bytes_low: total_bytes,
+                total_bytes_high: 0,
+            };
+
+            let mut child_init = DeviceInit::with_pnp(Some(pnp_vt));
+            child_init.ops.register::<DeviceReadOp, VirtioPdoIo>();
+            child_init.ops.register::<DeviceWriteOp, VirtioPdoIo>();
+            child_init.ops.register::<DeviceControlOp, VirtioPdoIo>();
+            child_init.ops.register::<DeviceFlushOp, VirtioPdoIo>();
+            child_init.set_dev_ext_from(ChildExt {
+                parent_device: Arc::downgrade(parent),
+                disk_info,
+            });
+            Ok(child_init)
+        },
+    ).await?;
     Ok(())
 }
 
-/// Tracks concurrent submitters on a queue so only the last one kicks.
-/// Notify happens automatically in Drop — no manual finish call required.
 pub(crate) fn drain_queue_completions(qs: &QueueState) -> usize {
     if likely(!qs.has_pending_used()) {
         return 0;
@@ -1149,6 +871,9 @@ pub async fn virtio_pdo_register_dma_backing<'data>(
     let child = pdo.try_devext::<ChildExt>().map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
     let parent = child.parent_device.upgrade().ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
 
+    let dx = parent.try_devext::<DevExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    let inner = dx.inner().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
+    let _permit = inner.admit()?;
     let backing = req.backing;
 
     map_persistent_contiguous_backing(&parent, backing)

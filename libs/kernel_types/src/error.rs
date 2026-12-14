@@ -5,6 +5,7 @@ use core::fmt;
 use core::fmt::{Arguments, Debug, Display, Error, Formatter, Write};
 use core::panic::Location;
 use crate::dma::IoBufferError;
+use crate::irq::MsiBindError;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use core::arch::asm;
 
@@ -44,6 +45,7 @@ pub enum DriverErrorKind {
     DeviceError,
     Timeout,
     DeviceRemoving,
+    MsiBind(MsiBindError),
 }
 
 #[repr(C)]

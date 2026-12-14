@@ -1,8 +1,9 @@
 use crate::artifacts::{DriverPackageArtifact, DriverProvenance, KernelSdkArtifact, find_pdb};
+use crate::cargo_data::{BuildOutputs, CargoMessage, CargoMetadata, CargoOutput, CargoPackage};
 use crate::config::{BootPackageSource, BuildPlan};
 use dunce::canonicalize;
 use serde::Deserialize;
-use serde_json::{Value, from_slice};
+use serde_json::from_slice;
 use std::{io, thread};
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
@@ -18,26 +19,6 @@ use std::thread::{available_parallelism, spawn};
 use super::{build_std_args, cargo, BuildContext};
 use super::pgo::configure;
 use toml::from_str;
-
-#[derive(Debug, Deserialize)]
-struct CargoMetadata {
-    packages: Vec<CargoPackage>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CargoPackage {
-    id: String,
-    pub name: String,
-    manifest_path: PathBuf,
-    metadata: Value,
-    targets: Vec<CargoTarget>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CargoTarget {
-    name: String,
-    crate_types: Vec<String>,
-}
 
 pub enum TargetKind {
     Binary { name: String, extension: &'static str },
@@ -64,22 +45,26 @@ impl ResolvedComponent {
     ) -> Result<Self, String> {
         let package = package_metadata(manifest, offline)?;
         if let Some(expected) = expected_package {
-            if package.name != expected {
-                return Err(format!("Manifest {} contains package `{}`, expected `{expected}`", manifest.display(), package.name));
+            if package.info.name != expected {
+                return Err(format!("Manifest {} contains package `{}`, expected `{expected}`", manifest.display(), package.info.name));
             }
         }
         let (selected, crate_type) = match &kind {
             TargetKind::Binary { name, .. } => (Some(name.as_str()), "bin"),
-            TargetKind::Driver => (package.metadata.get("rustos-driver")
-                .and_then(|meta| meta.get("target")).and_then(Value::as_str), "cdylib"),
+            TargetKind::Driver => (
+                package.metadata.as_ref()
+                    .and_then(|meta| meta.driver.as_ref())
+                    .and_then(|driver| driver.target.as_deref()),
+                "cdylib",
+            ),
         };
         let mut targets = package.targets.iter().filter(|target|
             target.crate_types.iter().any(|kind| kind == crate_type)
                 && selected.is_none_or(|name| target.name == name));
         let target_name = targets.next().ok_or_else(||
-            format!("Package `{}` has no selected {crate_type} target", package.name))?.name.clone();
+            format!("Package `{}` has no selected {crate_type} target", package.info.name))?.name.clone();
         if targets.next().is_some() {
-            return Err(format!("Package `{}` has more than one selected {crate_type} target", package.name));
+            return Err(format!("Package `{}` has more than one selected {crate_type} target", package.info.name));
         }
         Ok(Self { manifest: canonicalize(manifest).map_err(|error| error.to_string())?,
             package, target_name, target: target.to_owned(), output_directory, kind })
@@ -130,7 +115,7 @@ pub fn resolve_all(
     sdk: &KernelSdkArtifact,
     release: bool,
     offline: bool,
-    ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
+    ide_output: &Mutex<Vec<CargoOutput>>,
 ) -> Result<Vec<DriverPackageArtifact>, String> {
     let cpu_count = available_parallelism().map_or(1, usize::from);
     let worker_count = cpu_count.min(plan.drivers.boot_packages.len());
@@ -239,25 +224,27 @@ fn build_cargo_driver(
     release: bool,
     offline: bool,
     jobs: usize,
-    ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
+    ide_output: &Mutex<Vec<CargoOutput>>,
     provenance: DriverProvenance,
 ) -> Result<DriverPackageArtifact, String> {
     let component = ResolvedComponent::resolve(manifest, None, plan.drivers.target.as_os_str(),
         cargo_target_dir(root, &plan.id, manifest), TargetKind::Driver, offline)?;
     let package = &component.package;
-    let driver_meta = package.metadata.get("rustos-driver").ok_or_else(|| {
-        format!(
-            "driver package `{}` is missing [package.metadata.rustos-driver]",
-            package.name
-        )
-    })?;
+    let driver_meta = package.metadata.as_ref()
+        .and_then(|meta| meta.driver.as_ref())
+        .ok_or_else(|| {
+            format!(
+                "driver package `{}` is missing [package.metadata.rustos-driver]",
+                package.info.name
+            )
+        })?;
     let configuration = driver_meta
-        .get("configuration")
-        .and_then(Value::as_str)
+        .configuration
+        .as_deref()
         .ok_or_else(|| {
             format!(
                 "driver package `{}` is missing rustos-driver.configuration",
-                package.name
+                package.info.name
             )
         })?;
     let configuration = canonicalize(
@@ -275,7 +262,7 @@ fn build_cargo_driver(
     let binary = cargo_artifact(
         command,
         &component,
-        &format!("building driver `{}`", package.name),
+        &format!("building driver `{}`", package.info.name),
         ide_output,
     )?;
     resolve_files(&configuration, &binary, provenance)
@@ -328,7 +315,7 @@ fn package_metadata(manifest: &Path, offline: bool) -> Result<CargoPackage, Stri
         .packages
         .into_iter()
         .find(|package| {
-            canonicalize(&package.manifest_path).is_ok_and(|path| path == canonical)
+            canonicalize(&package.info.manifest_path).is_ok_and(|path| path == canonical)
         })
         .ok_or_else(|| {
             format!(
@@ -397,7 +384,7 @@ pub fn cargo_artifact(
     mut command: Command,
     component: &ResolvedComponent,
     step: &str,
-    ide_output: &Mutex<Vec<crate::ide::CargoOutput>>,
+    ide_output: &Mutex<Vec<CargoOutput>>,
 ) -> Result<PathBuf, String> {
     let package_id = component.package.id.as_str();
     let target_name = component.target_name.as_str();
@@ -405,7 +392,7 @@ pub fn cargo_artifact(
         TargetKind::Binary { extension, .. } => extension,
         TargetKind::Driver => "dll",
     };
-    let mut observation = crate::ide::CargoOutput {
+    let mut observation = CargoOutput {
         args: command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
@@ -417,7 +404,11 @@ pub fn cargo_artifact(
                 value.map(|value| value.to_string_lossy().into_owned()),
             ))
             .collect(),
-        messages: Vec::new(),
+        outputs: BuildOutputs {
+            target_dir: component.output_directory.clone(),
+            scripts: Vec::new(),
+            proc_macros: Vec::new(),
+        },
     };
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -474,59 +465,40 @@ pub fn cargo_artifact(
                 continue;
             }
 
-            let Ok(message) = serde_json::from_str::<Value>(trimmed) else {
-                println!("{trimmed}");
-                continue;
-            };
-
-            if matches!(
-                message["reason"].as_str(),
-                Some("compiler-artifact" | "build-script-executed")
-            ) {
-                observation.messages.push(message.clone());
-            }
-
-            if let Some(rendered) = message
-                .get("message")
-                .and_then(|value| value.get("rendered"))
-                .and_then(Value::as_str)
-            {
-                print!("{rendered}");
-                let _ = io::stdout().flush();
-            }
-
-            if message.get("reason").and_then(Value::as_str) != Some("compiler-artifact")
-                || message.get("package_id").and_then(Value::as_str) != Some(package_id)
-                || message
-                    .get("target")
-                    .and_then(|target| target.get("name"))
-                    .and_then(Value::as_str)
-                    != Some(target_name)
-            {
-                continue;
-            }
-
-            let Some(path) = message
-                .get("filenames")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .find(|path| {
-                    if extension.is_empty() {
-                        path.file_name().and_then(|value| value.to_str()) == Some(target_name)
-                    } else {
-                        path.extension()
-                            .and_then(|value| value.to_str())
-                            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+            match from_slice::<CargoMessage>(trimmed.as_bytes()) {
+                Ok(CargoMessage::CompilerArtifact(message)) => {
+                    if message.package_id == package_id && message.target.name == target_name {
+                        if let Some(path) = message.filenames.iter().find(|path| {
+                            if extension.is_empty() {
+                                path.file_name().and_then(|value| value.to_str()) == Some(target_name)
+                            } else {
+                                path.extension()
+                                    .and_then(|value| value.to_str())
+                                    .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+                            }
+                        }) {
+                            artifact = Some(path.clone());
+                        }
                     }
-                })
-            else {
-                continue;
-            };
-
-            artifact = Some(path);
+                    if message.target.is_proc_macro() {
+                        observation.outputs.proc_macros.push(message);
+                    }
+                }
+                Ok(CargoMessage::BuildScriptExecuted(script)) => {
+                    observation.outputs.scripts.push(script);
+                }
+                Ok(CargoMessage::CompilerMessage { message }) => {
+                    if let Some(rendered) = message.rendered {
+                        print!("{rendered}");
+                        let _ = io::stdout().flush();
+                    }
+                }
+                Ok(CargoMessage::Other) => {}
+                Err(error) if error.is_data() => {
+                    return Err(format!("Invalid Cargo message for {step}: {error}"));
+                }
+                Err(_) => println!("{trimmed}"),
+            }
         }
 
         Ok(())

@@ -1,74 +1,46 @@
 use alloc::boxed::Box;
 use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
-use crate::sync::UnsafeCell;
+use core::marker::PhantomData;
 use core::mem::MaybeUninit;
-use core::ptr::null_mut;
-use crate::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::ptr::with_exposed_provenance_mut;
+use crate::sync::{AtomicU128, UnsafeCell};
+use crate::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::atomic::Ordering::SeqCst;
 
-#[repr(C)]
+const HEAD_REF: u128 = 1 << 64;
+
 struct TreiberNode<T> {
     data: UnsafeCell<MaybeUninit<T>>,
-    next: AtomicPtr<TreiberNode<T>>,
-    retired_next: AtomicPtr<TreiberNode<T>>,
+    next: u128,
+    internal_refs: AtomicIsize,
 }
 
 #[repr(C)]
 pub struct TreiberStack<T> {
-    head: AtomicPtr<TreiberNode<T>>,
-    retired: AtomicPtr<TreiberNode<T>>,
+    head: AtomicU128,
     len: AtomicUsize,
+    marker: PhantomData<T>,
 }
 
-struct DetachedTreiberValues<'a, T> {
-    stack: &'a TreiberStack<T>,
-    values: Vec<T>,
-}
-
-impl<T> Drop for DetachedTreiberValues<'_, T> {
-    fn drop(&mut self) {
-        let count = self.values.len();
-        let mut head = null_mut();
-        let mut tail: *mut TreiberNode<T> = null_mut();
-
-        while let Some(data) = self.values.pop() {
-            let node = Box::into_raw(Box::new(TreiberNode {
-                data: UnsafeCell::new(MaybeUninit::new(data)),
-                next: AtomicPtr::new(head),
-                retired_next: AtomicPtr::new(null_mut()),
-            }));
-            if tail.is_null() {
-                tail = node;
-            }
-            head = node;
-        }
-
-        if count != 0 {
-            self.stack.len.fetch_add(count, Ordering::Release);
-            unsafe { TreiberStack::push_raw(&self.stack.head, head, tail) };
-        }
-    }
-}
-
-unsafe impl<T: Send> Send for TreiberStack<T> {}
 unsafe impl<T: Send> Sync for TreiberStack<T> {}
 
 impl<T> TreiberStack<T> {
     #[cfg(not(any(loom, feature = "loom")))]
     pub const fn new() -> Self {
         Self {
-            head: AtomicPtr::new(null_mut()),
-            retired: AtomicPtr::new(null_mut()),
+            head: AtomicU128::new(0),
             len: AtomicUsize::new(0),
+            marker: PhantomData,
         }
     }
 
     #[cfg(any(loom, feature = "loom"))]
     pub fn new() -> Self {
         Self {
-            head: AtomicPtr::new(null_mut()),
-            retired: AtomicPtr::new(null_mut()),
+            head: AtomicU128::new(0),
             len: AtomicUsize::new(0),
+            marker: PhantomData,
         }
     }
 
@@ -77,137 +49,69 @@ impl<T> TreiberStack<T> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire).is_null()
+        self.head.load(SeqCst) == 0
     }
 
     pub fn push(&self, data: T) {
         let node = Box::into_raw(Box::new(TreiberNode {
             data: UnsafeCell::new(MaybeUninit::new(data)),
-            next: AtomicPtr::new(null_mut()),
-            retired_next: AtomicPtr::new(null_mut()),
+            next: self.head.load(SeqCst),
+            internal_refs: AtomicIsize::new(0),
         }));
-
+        let new = HEAD_REF | node.expose_provenance() as u128;
         self.len.fetch_add(1, Ordering::Release);
-        unsafe { Self::push_raw(&self.head, node, node) };
+        loop {
+            let head = unsafe { (*node).next };
+            match self.head.compare_exchange_weak(head, new, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(current) => unsafe { (*node).next = current },
+            }
+        }
     }
 
     pub fn pop(&self) -> Option<T> {
-        let node = loop {
-            let head = self.head.load(Ordering::Acquire);
-            if head.is_null() {
-                return None;
+        let mut head = self.head.load(SeqCst);
+        while head != 0 {
+            assert!(head >> 64 < isize::MAX as u128);
+            let mut pinned = head + HEAD_REF;
+            match self.head.compare_exchange_weak(head, pinned, SeqCst, SeqCst) {
+                Ok(_) => {}
+                Err(current) => {
+                    head = current;
+                    continue;
+                }
             }
 
-            let next = unsafe { (*head).next.load(Ordering::Relaxed) };
-            if self
-                .head
-                .compare_exchange_weak(head, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break head;
+            let node = with_exposed_provenance_mut::<TreiberNode<T>>(pinned as usize);
+            let next = unsafe { (*node).next };
+            let (value, delta) = loop {
+                match self.head.compare_exchange_weak(pinned, next, SeqCst, SeqCst) {
+                    Ok(_) => {
+                        self.len.fetch_sub(1, Ordering::AcqRel);
+                        let data = unsafe { (*node).data.with_mut(|value| (*value).assume_init_read()) };
+                        break (Some(data), (pinned >> 64) as isize - 2);
+                    }
+                    Err(current) if current as usize == pinned as usize => pinned = current,
+                    Err(current) => {
+                        head = current;
+                        break (None, -1);
+                    }
+                }
+            };
+            if unsafe { (*node).internal_refs.fetch_add(delta, Ordering::AcqRel) } == -delta {
+                unsafe { drop(Box::from_raw(node)) };
             }
-        };
-
-        self.len.fetch_sub(1, Ordering::AcqRel);
-
-        let data = unsafe {
-            let data = (*node).data.with_mut(|value| (*value).assume_init_read());
-            self.retire_node(node);
-            data
-        };
-
-        Some(data)
-    }
-
-    pub fn drain_fifo<F>(&self, mut f: F)
-    where
-        F: FnMut(T),
-    {
-        let mut detached = self.detach_values();
-        while let Some(data) = detached.values.pop() {
-            f(data);
-        }
-    }
-
-    pub fn remove_one_by<F>(&self, mut pred: F) -> Option<T>
-    where
-        F: FnMut(&T) -> bool,
-    {
-        let mut detached = self.detach_values();
-        let index = detached.values.iter().position(&mut pred)?;
-        Some(detached.values.remove(index))
-    }
-
-    fn detach_values(&self) -> DetachedTreiberValues<'_, T> {
-        let mut node = self.head.swap(null_mut(), Ordering::AcqRel);
-        let mut detached = DetachedTreiberValues {
-            stack: self,
-            values: Vec::new(),
-        };
-
-        while !node.is_null() {
-            unsafe {
-                let next = (*node).next.load(Ordering::Relaxed);
-                detached.values.push((*node).data.with_mut(|value| (*value).assume_init_read()));
-                self.retire_node(node);
-                node = next;
+            if value.is_some() {
+                return value;
             }
         }
-
-        self.len.fetch_sub(detached.values.len(), Ordering::AcqRel);
-        detached
-    }
-
-    unsafe fn push_raw(
-        stack: &AtomicPtr<TreiberNode<T>>,
-        node: *mut TreiberNode<T>,
-        tail: *mut TreiberNode<T>,
-    ) {
-        loop {
-            let head = stack.load(Ordering::Acquire);
-
-            unsafe {
-                (*tail).next.store(head, Ordering::Relaxed);
-            }
-
-            if stack
-                .compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
-            }
-        }
-    }
-
-    unsafe fn retire_node(&self, node: *mut TreiberNode<T>) {
-        loop {
-            let head = self.retired.load(Ordering::Acquire);
-            unsafe {
-                (*node).retired_next.store(head, Ordering::Relaxed);
-            }
-            if self
-                .retired
-                .compare_exchange_weak(head, node, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return;
-            }
-        }
+        None
     }
 }
 
 impl<T> Drop for TreiberStack<T> {
     fn drop(&mut self) {
         while self.pop().is_some() {}
-
-        let mut node = self.retired.load(Ordering::Relaxed);
-        while !node.is_null() {
-            unsafe {
-                let next = (*node).retired_next.load(Ordering::Relaxed);
-                drop(Box::from_raw(node));
-                node = next;
-            }
-        }
     }
 }
 

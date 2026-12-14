@@ -410,6 +410,18 @@ pub struct ProtocolHandle<P: Protocol> {
     _protocol: PhantomData<P>,
 }
 
+pub(crate) struct ProtocolDispatch<'a> {
+    device: &'a DeviceObject,
+}
+
+impl Drop for ProtocolDispatch<'_> {
+    fn drop(&mut self) {
+        if self.device.protocol_calls.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.device.protocol_idle.notify_all();
+        }
+    }
+}
+
 impl<P: Protocol> Clone for ProtocolHandle<P> {
     fn clone(&self) -> Self {
         Self {
@@ -422,11 +434,13 @@ impl<P: Protocol> Clone for ProtocolHandle<P> {
 }
 
 impl<P: Protocol> ProtocolHandle<P> {
-    pub(crate) fn acquire(&self) -> Result<DeviceDispatch<'_>, KernelError> {
+    pub(crate) fn acquire(&self) -> Result<(DeviceDispatch<'_>, ProtocolDispatch<'_>), KernelError> {
+        self.provider.protocol_calls.fetch_add(1, Ordering::AcqRel);
+        let protocol = ProtocolDispatch { device: &self.provider };
         let dispatch = self.provider.acquire_dispatch()
             .map_err(|kind| KernelError::from_parts(ErrorKind::Driver(kind), None, None))?;
         self.validate().map_err(|kind| KernelError::from_parts(ErrorKind::Driver(kind), None, None))?;
-        Ok(dispatch)
+        Ok((dispatch, protocol))
     }
 
     pub fn entry_generation(&self) -> u64 {
@@ -493,6 +507,8 @@ pub struct DeviceObject {
     lifecycle_active: AtomicBool,
     protocols: RwLock<Vec<ProtocolEntry>>,
     protocol_generation: AtomicU64,
+    protocol_calls: AtomicUsize,
+    protocol_idle: WaiterQueue,
     generation: AtomicU64,
     idle_waiter: WaiterQueue,
     tasks: Mutex<(bool, Vec<Arc<DeviceTaskState>>)>,
@@ -526,6 +542,8 @@ impl DeviceObject {
             lifecycle_active: AtomicBool::new(false),
             protocols: RwLock::new(Vec::new()),
             protocol_generation: AtomicU64::new(1),
+            protocol_calls: AtomicUsize::new(0),
+            protocol_idle: WaiterQueue::new(),
             generation: AtomicU64::new(1),
             idle_waiter: WaiterQueue::new(),
             tasks: Mutex::new((false, Vec::new())),
@@ -679,6 +697,13 @@ impl DeviceObject {
         let mut waiter = pin!(self.idle_waiter.registration());
         poll_fn(|context| waiter.as_mut().poll_until(context, || {
             self.dispatch_idle().then_some(())
+        })).await
+    }
+
+    pub async fn wait_protocol_idle(&self) {
+        let mut waiter = pin!(self.protocol_idle.registration());
+        poll_fn(|context| waiter.as_mut().poll_until(context, || {
+            (self.protocol_calls.load(Ordering::Acquire) == 0).then_some(())
         })).await
     }
 

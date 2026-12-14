@@ -63,12 +63,23 @@ impl<T: core::fmt::Display> core::fmt::Display for Error<T> {
 ///
 /// Implementations for `()` are provided by this crate.
 pub trait IoError: core::fmt::Debug {
+    fn transferred(&self) -> usize {
+        0
+    }
+
     fn is_interrupted(&self) -> bool;
     fn new_unexpected_eof_error() -> Self;
     fn new_write_zero_error() -> Self;
 }
 
 impl<T: core::fmt::Debug + IoError> IoError for Error<T> {
+    fn transferred(&self) -> usize {
+        match self {
+            Self::Io(error) => error.transferred(),
+            _ => 0,
+        }
+    }
+
     fn is_interrupted(&self) -> bool {
         match self {
             Error::<T>::Io(io_error) => io_error.is_interrupted(),

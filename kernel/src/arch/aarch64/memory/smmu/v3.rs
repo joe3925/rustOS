@@ -22,7 +22,7 @@ use aarch64_vmsa::attrs::{
 };
 use aarch64_vmsa::config::regime::smmu_v3::NonSecureIpaStage2;
 use aarch64_vmsa::mapper::{Mapper, Offline};
-use aarch64_vmsa::table::{RootTable, RootTableGeometry, TableFrameProvider, TableShape};
+use aarch64_vmsa::table::{RootTable, RootTableGeometry, TableAddr};
 use aarch64_vmsa::translation::{WalkInputAddr, WalkOutputAddr};
 use acpi::AcpiTable;
 use acpi::sdt::{SdtHeader, Signature};
@@ -35,7 +35,7 @@ use core::mem::size_of;
 use core::ptr::{read_volatile, write_volatile};
 use core::slice::from_raw_parts;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
-use device_tree::Node;
+use kernel_types::fdt::{Node, ResourceError, compatible_node, interrupts, property_u32, registers};
 use kernel_types::arch::PhysAddr;
 use kernel_types::dma::{
     DMA_IOMMU_VENDOR_ARM_SMMU, DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity,
@@ -79,7 +79,6 @@ const IORT_ID_MAPPING_FLAGS_OFFSET: usize = 16;
 const IORT_ID_MAPPING_FLAGS_SINGLE: u32 = 1;
 const MAX_ID_MAPPINGS: usize = 256;
 const SMMU_INTERRUPT_COUNT: usize = 4;
-const FDT_INTERRUPT_TYPE_SPI: u32 = 0;
 const GIC_SPI_BASE: u32 = 32;
 const PCI_CONFIG_SPACE_SIZE: u64 = 4096;
 const PCI_EXTENDED_CAPABILITIES_OFFSET: u64 = 0x100;
@@ -238,11 +237,16 @@ struct State {
     attached: Box<[Option<AttachedStream>]>,
 }
 
-#[derive(Clone, Copy)]
 struct AttachedStream {
     sid: u32,
     domain_id: u64,
-    ats_control: u64,
+    ats: Option<AtsMapping>,
+}
+
+struct AtsMapping {
+    control: u64,
+    enabled: bool,
+    _configuration: KernelMapping,
 }
 
 #[derive(Clone, Copy)]
@@ -295,7 +299,6 @@ pub struct SmmuV3 {
     interrupt_enable: AtomicU32,
     interrupt_handles: Mutex<[Option<IrqHandle>; SMMU_INTERRUPT_COUNT]>,
     command_producer: Mutex<u32>,
-    ats_mappings: Mutex<BTreeMap<u64, KernelMapping>>,
     state: Mutex<State>,
 }
 
@@ -429,9 +432,33 @@ pub(crate) fn discover(machine: &MachineInfo) -> DeviceMmuDiscoveryResult<Option
     else {
         return Ok(None);
     };
-    let Some(mut description) = find_smmuv3(&tree.root, 2, 2) else {
+    let Some(node) = compatible_node(&tree.root, b"arm,smmu-v3") else {
         return Ok(None);
     };
+    let decode_error = |failure| match failure {
+        ResourceError::Malformed => DeviceMmuDiscoveryError::MalformedFirmware,
+        _ => DeviceMmuDiscoveryError::Unsupported,
+    };
+    let regions = registers(tree, node).map_err(decode_error)?;
+    let register = regions.first().ok_or(DeviceMmuDiscoveryError::MalformedFirmware)?;
+    if register.length < REGISTER_SIZE {
+        return Err(DeviceMmuDiscoveryError::MalformedFirmware);
+    }
+    let mut description = FirmwareDescription {
+        base: register.address,
+        coherent: node.has_prop("dma-coherent"),
+        firmware_node: property_u32(node, "phandle").map_err(decode_error)?
+            .or(property_u32(node, "linux,phandle").map_err(decode_error)?)
+            .unwrap_or(0),
+        interrupts: [0; SMMU_INTERRUPT_COUNT],
+        mappings: vec![None; MAX_ID_MAPPINGS].into_boxed_slice(),
+    };
+    for (index, irq) in interrupts(tree, node).map_err(decode_error)?.into_iter().enumerate() {
+        if irq.number < GIC_SPI_BASE || index >= SMMU_INTERRUPT_COUNT {
+            return Err(DeviceMmuDiscoveryError::Unsupported);
+        }
+        description.interrupts[index] = irq.number;
+    }
     collect_fdt_mappings(
         &tree.root,
         description.firmware_node,
@@ -489,72 +516,6 @@ impl RecordHeader for IortNodeHeader {
         };
         (header, length)
     }
-}
-
-fn find_smmuv3(
-    node: &Node,
-    parent_address_cells: u32,
-    parent_size_cells: u32,
-) -> Option<FirmwareDescription> {
-    let address_cells = node
-        .prop_raw("#address-cells")
-        .and_then(|value| value.get(0..4))
-        .and_then(|value| value.try_into().ok().map(u32::from_be_bytes))
-        .unwrap_or(parent_address_cells);
-    let size_cells = node
-        .prop_raw("#size-cells")
-        .and_then(|value| value.get(0..4))
-        .and_then(|value| value.try_into().ok().map(u32::from_be_bytes))
-        .unwrap_or(parent_size_cells);
-    if node.prop_raw("compatible").is_some_and(|value| {
-        value
-            .split(|byte| *byte == 0)
-            .any(|part| part == b"arm,smmu-v3")
-    }) {
-        let reg = node.prop_raw("reg")?;
-        if parent_address_cells == 0 || parent_address_cells > 2 {
-            return None;
-        }
-        let mut result = 0u64;
-        for index in 0..parent_address_cells as usize {
-            result = result << 32
-                | u32::from_be_bytes(reg.get(index * 4..index * 4 + 4)?.try_into().ok()?) as u64;
-        }
-        return Some(FirmwareDescription {
-            base: result,
-            coherent: node.prop_raw("dma-coherent").is_some(),
-            firmware_node: node
-                .prop_raw("phandle")
-                .or_else(|| node.prop_raw("linux,phandle"))
-                .and_then(|value| value.get(0..4))
-                .and_then(|value| value.try_into().ok().map(u32::from_be_bytes))
-                .unwrap_or(0),
-            interrupts: fdt_smmu_interrupts(node),
-            mappings: vec![None; MAX_ID_MAPPINGS].into_boxed_slice(),
-        });
-    }
-    node.children
-        .iter()
-        .find_map(|child| find_smmuv3(child, address_cells, size_cells))
-}
-
-fn fdt_smmu_interrupts(node: &Node) -> [u32; SMMU_INTERRUPT_COUNT] {
-    let mut result = [0; SMMU_INTERRUPT_COUNT];
-    let Some(interrupts) = node.prop_raw("interrupts") else {
-        return result;
-    };
-    for (index, entry) in interrupts
-        .chunks_exact(12)
-        .take(SMMU_INTERRUPT_COUNT)
-        .enumerate()
-    {
-        let interrupt_type = u32::from_be_bytes(entry[0..4].try_into().unwrap());
-        let interrupt_number = u32::from_be_bytes(entry[4..8].try_into().unwrap());
-        if interrupt_type == FDT_INTERRUPT_TYPE_SPI {
-            result[index] = interrupt_number + GIC_SPI_BASE;
-        }
-    }
-    result
 }
 
 fn collect_fdt_mappings(
@@ -658,18 +619,18 @@ impl SmmuV3 {
             .checked_add(stream_bytes)
             .ok_or(DeviceMmuError::NoBackingFrame)?;
         let arena = Arc::new(TableArena::new(arena_size)?);
-        let tables = TableMemory(arena);
-        let stream_table_phys = tables.0.allocate(stream_bytes, 64)?;
+        let tables = TableMemory { arena, root: None };
+        let stream_table_phys = tables.arena.allocate(stream_bytes, 64)?;
         let command_queue_phys = tables
-            .0
+            .arena
             .allocate(command_queue_entries as u64 * CMDQ_BYTES, PAGE_SIZE)?;
         let event_queue_phys = tables
-            .0
+            .arena
             .allocate(event_queue_entries * EVTQ_BYTES, PAGE_SIZE)?;
         let pri_queue_phys = if idr0 & IDR0_PRI != 0 {
             Some(
                 tables
-                    .0
+                    .arena
                     .allocate((1u64 << pri_queue_log2size) * PRIQ_BYTES, PAGE_SIZE)?,
             )
         } else {
@@ -702,12 +663,11 @@ impl SmmuV3 {
             interrupt_enable: AtomicU32::new(0),
             interrupt_handles: Mutex::new([None; SMMU_INTERRUPT_COUNT]),
             command_producer: Mutex::new(0),
-            ats_mappings: Mutex::new(BTreeMap::new()),
             state: Mutex::new(State {
                 next_domain: 1,
                 next_vmid: 1,
                 domains: BTreeMap::new(),
-                attached: vec![None; MAX_ATTACHED_STREAMS].into_boxed_slice(),
+                attached: (0..MAX_ATTACHED_STREAMS).map(|_| None).collect(),
             }),
         };
         smmu.initialize_hardware()?;
@@ -848,7 +808,7 @@ impl SmmuV3 {
         let index = *producer & (self.command_queue_entries - 1);
         let address = self
             .command_queue
-            .0
+            .arena
             .virtual_address(self.command_queue_phys)
             + index as u64 * CMDQ_BYTES;
         unsafe {
@@ -978,7 +938,7 @@ impl SmmuV3 {
         while *consumer & pointer_mask != producer & pointer_mask {
             let index = *consumer & (entries - 1);
             let address =
-                self.stream_table.0.virtual_address(physical) + index as u64 * entry_bytes;
+                self.stream_table.arena.virtual_address(physical) + index as u64 * entry_bytes;
             if !self.coherent {
                 clean_to_poc(address, entry_bytes as usize);
             }
@@ -1001,16 +961,15 @@ impl SmmuV3 {
     }
 
     fn stream_entry(&self, sid: u32, allocate: bool) -> DeviceMmuResult<Option<u64>> {
-        let _lock = self.stream_table_lock.lock();
         match self.stream_table_format {
             StreamTableFormat::Linear => Ok(Some(
-                self.stream_table.0.virtual_address(self.stream_table_phys)
+                self.stream_table.arena.virtual_address(self.stream_table_phys)
                     + sid as u64 * STE_BYTES,
             )),
             StreamTableFormat::TwoLevel => {
                 let l1_index = sid as u64 >> STRTAB_SPLIT;
                 let l2_index = sid as u64 & ((1u64 << STRTAB_SPLIT) - 1);
-                let l1 = self.stream_table.0.virtual_address(self.stream_table_phys)
+                let l1 = self.stream_table.arena.virtual_address(self.stream_table_phys)
                     + l1_index * STRTAB_L1_DESC_BYTES;
                 let mut descriptor = unsafe { read_volatile(l1 as *const u64) };
                 if descriptor & STRTAB_L1_DESC_L2PTR_MASK == 0 {
@@ -1018,7 +977,7 @@ impl SmmuV3 {
                         return Ok(None);
                     }
                     let l2_bytes = (1u64 << STRTAB_SPLIT) * STE_BYTES;
-                    let l2 = self.stream_table.0.allocate(l2_bytes, l2_bytes)?;
+                    let l2 = self.stream_table.arena.allocate(l2_bytes, l2_bytes)?;
                     descriptor = l2 & STRTAB_L1_DESC_L2PTR_MASK | STRTAB_L1_DESC_SPAN;
                     unsafe { write_volatile(l1 as *mut u64, descriptor) };
                     self.publish(l1, STRTAB_L1_DESC_BYTES);
@@ -1026,7 +985,7 @@ impl SmmuV3 {
                 }
                 let l2 = descriptor & STRTAB_L1_DESC_L2PTR_MASK;
                 Ok(Some(
-                    self.stream_table.0.virtual_address(l2) + l2_index * STE_BYTES,
+                    self.stream_table.arena.virtual_address(l2) + l2_index * STE_BYTES,
                 ))
             }
         }
@@ -1036,16 +995,15 @@ impl SmmuV3 {
         if !matches!(self.stream_table_format, StreamTableFormat::TwoLevel) {
             return Ok(());
         }
-        let _lock = self.stream_table_lock.lock();
         let l1_index = sid as u64 >> STRTAB_SPLIT;
-        let l1 = self.stream_table.0.virtual_address(self.stream_table_phys)
+        let l1 = self.stream_table.arena.virtual_address(self.stream_table_phys)
             + l1_index * STRTAB_L1_DESC_BYTES;
         let descriptor = unsafe { read_volatile(l1 as *const u64) };
         let l2 = descriptor & STRTAB_L1_DESC_L2PTR_MASK;
         if l2 == 0 {
             return Ok(());
         }
-        let l2_virtual = self.stream_table.0.virtual_address(l2);
+        let l2_virtual = self.stream_table.arena.virtual_address(l2);
         for index in 0..1u64 << STRTAB_SPLIT {
             let word0 =
                 unsafe { read_volatile((l2_virtual + index * STE_BYTES + STE_0) as *const u64) };
@@ -1055,10 +1013,14 @@ impl SmmuV3 {
         }
         unsafe { write_volatile(l1 as *mut u64, 0) };
         self.publish(l1, STRTAB_L1_DESC_BYTES);
-        self.invalidate_stream_table()?;
+        if let Err(err) = self.invalidate_stream_table() {
+            unsafe { write_volatile(l1 as *mut u64, descriptor) };
+            self.publish(l1, STRTAB_L1_DESC_BYTES);
+            return Err(err);
+        }
         let l2_bytes = (1u64 << STRTAB_SPLIT) * STE_BYTES;
         self.stream_table
-            .0
+            .arena
             .reclaim_allocation(l2, l2_bytes, l2_bytes);
         Ok(())
     }
@@ -1102,19 +1064,16 @@ impl SmmuV3 {
         Ok(input)
     }
 
-    fn enable_ats(&self, identity: DeviceMmuDeviceIdentity) -> DeviceMmuResult<u64> {
+    fn enable_ats(&self, identity: DeviceMmuDeviceIdentity) -> DeviceMmuResult<Option<AtsMapping>> {
         if !self.ats {
-            return Ok(0);
+            return Ok(None);
         }
         let DeviceMmuDeviceIdentity::Pci(DmaPciDeviceIdentity {
-            config_space_phys, ..
+            config_space_phys: Some(config_space_phys), ..
         }) = identity
         else {
-            return Ok(0);
+            return Ok(None);
         };
-        if config_space_phys == 0 {
-            return Ok(0);
-        }
         let config_mapping = map_physical_pages(
             PhysAddr::new(config_space_phys),
             PCI_CONFIG_SPACE_SIZE,
@@ -1132,8 +1091,11 @@ impl SmmuV3 {
                 let control = config + offset + PCI_ATS_CAPABILITY_CONTROL_OFFSET;
                 let value = unsafe { read_volatile(control as *const u32) };
                 unsafe { write_volatile(control as *mut u32, value | PCI_ATS_CONTROL_ENABLE) };
-                self.ats_mappings.lock().insert(control, config_mapping);
-                return Ok(control);
+                return Ok(Some(AtsMapping {
+                    control,
+                    enabled: true,
+                    _configuration: config_mapping,
+                }));
             }
             let next =
                 (header & PCI_EXTENDED_CAPABILITY_NEXT_MASK) >> PCI_EXTENDED_CAPABILITY_NEXT_SHIFT;
@@ -1142,7 +1104,7 @@ impl SmmuV3 {
             }
             offset = next as u64;
         }
-        Ok(0)
+        Ok(None)
     }
 
     fn invalidate_domain_atc(&self, domain_id: u64) -> DeviceMmuResult<()> {
@@ -1151,7 +1113,7 @@ impl SmmuV3 {
             .attached
             .iter()
             .flatten()
-            .filter(|attached| attached.domain_id == domain_id && attached.ats_control != 0)
+            .filter(|attached| attached.domain_id == domain_id && attached.ats.as_ref().is_some_and(|ats| ats.enabled))
         {
             self.issue_command(
                 CMDQ_0_OP_ATC_INV | (attached.sid as u64) << CMDQ_0_SID_SHIFT,
@@ -1217,29 +1179,52 @@ impl SmmuV3 {
                 )
                 .is_err()
             {
-                for rollback_page in 0..page {
-                    let _ = unsafe {
-                        mapper.unmap(WalkInputAddr::new(iova + rollback_page * PAGE_SIZE))
-                    };
-                }
-                drop(mapper);
-                let _ = self.invalidate_range(domain, iova, page * PAGE_SIZE);
                 return Err(DeviceMmuError::HardwareError);
             }
         }
         drop(mapper);
         if !self.coherent {
-            self.stream_table.0.clean_allocated();
+            self.stream_table.arena.clean_allocated();
         }
         self.invalidate_range(domain, iova, len)
     }
 
-    fn disable_ats(&self, control: u64) {
-        if control != 0 {
-            let value = unsafe { read_volatile(control as *const u32) };
-            unsafe { write_volatile(control as *mut u32, value & !PCI_ATS_CONTROL_ENABLE) };
-            self.ats_mappings.lock().remove(&control);
+    fn detach_stream(&self, domain_id: u64, sid: u32) -> DeviceMmuResult<()> {
+        let mut state = self.state.lock();
+        let Some(index) = state.attached.iter().position(|slot| {
+            slot.as_ref().is_some_and(|entry| entry.sid == sid && entry.domain_id == domain_id)
+        }) else {
+            return Err(DeviceMmuError::InvalidDevice);
+        };
+        let ste = self.stream_entry(sid, false)?.ok_or(DeviceMmuError::InvalidDevice)?;
+        unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
+        self.publish(ste, STE_BYTES);
+        self.invalidate_stream(sid)?;
+        if let Some(ats) = state.attached[index].as_mut().and_then(|entry| entry.ats.as_mut()) {
+            if ats.enabled {
+                self.issue_command_and_sync(
+                    CMDQ_0_OP_ATC_INV | (sid as u64) << CMDQ_0_SID_SHIFT,
+                    CMDQ_1_ATC_INV_SIZE_ALL,
+                )?;
+                let control = ats.control as *mut u32;
+                let value = unsafe { read_volatile(control) };
+                unsafe { write_volatile(control, value & !PCI_ATS_CONTROL_ENABLE) };
+                if unsafe { read_volatile(control) } & PCI_ATS_CONTROL_ENABLE != 0 {
+                    return Err(DeviceMmuError::HardwareError);
+                }
+                ats.enabled = false;
+            }
         }
+        self.service_queues()?;
+        if !state.attached.iter().flatten().any(|other| {
+            other.sid != sid && other.sid >> STRTAB_SPLIT == sid >> STRTAB_SPLIT
+        }) {
+            self.reclaim_stream_block(sid)?;
+        }
+        let detached = state.attached[index].take();
+        drop(state);
+        drop(detached);
+        Ok(())
     }
 }
 
@@ -1290,32 +1275,38 @@ impl DeviceMmuBackend for SmmuV3 {
     ) -> DeviceMmuResult<DeviceMmuDomainInfo> {
         let mut memory = self.stream_table.clone();
         let input_bits = self.output_bits.min(48);
-        let shape = TableShape::<Format, Granule>::root_for_addr_bits(Level::L0, input_bits)
-            .map_err(|_| DeviceMmuError::InvalidDomain)?;
-        let root = memory.allocate_zeroed_table(
-            shape
-                .alloc_layout()
-                .map_err(|_| DeviceMmuError::InvalidDomain)?,
-        )?;
-        let geometry =
-            RootTableGeometry::<Format, Granule>::new(root, input_bits, self.output_bits)
-                .map_err(|_| DeviceMmuError::InvalidDomain)?;
-        let mapper = Mapper::new_offline(
-            RootTable::<Format, NonSecureIpaStage2, Granule>::from_geometry(geometry),
-            memory.clone(),
-            memory,
-        )
-        .map_err(|_| DeviceMmuError::InvalidDomain)?;
         let mut state = self.state.lock();
         let id = state.next_domain;
-        state.next_domain = state.next_domain.wrapping_add(1).max(1);
+        state.next_domain = id.checked_add(1).ok_or(DeviceMmuError::InvalidDomain)?;
+        let first = state.next_vmid;
+        while state.domains.values().any(|active| active.vmid == state.next_vmid) {
+            state.next_vmid = state.next_vmid.wrapping_add(1).max(1);
+            if state.next_vmid == first {
+                return Err(DeviceMmuError::InvalidDomain);
+            }
+        }
         let vmid = state.next_vmid;
         state.next_vmid = state.next_vmid.wrapping_add(1).max(1);
+        let root = memory.arena.allocate(PAGE_SIZE, PAGE_SIZE)?;
+        memory.root = Some(root);
+        let mapper = TableAddr::<Granule>::new(root).ok()
+            .and_then(|address| RootTableGeometry::<Format, Granule>::new(
+                address, input_bits, self.output_bits,
+            ).ok())
+            .and_then(|geometry| Mapper::new_offline(
+                RootTable::<Format, NonSecureIpaStage2, Granule>::from_geometry(geometry),
+                memory.clone(),
+                memory,
+            ).ok());
+        let Some(mapper) = mapper else {
+            self.stream_table.arena.reclaim_allocation(root, PAGE_SIZE, PAGE_SIZE);
+            return Err(DeviceMmuError::InvalidDomain);
+        };
         state.domains.insert(
             id,
             Arc::new(DomainState {
                 vmid,
-                root: root.raw(),
+                root,
                 input_bits,
                 mapper: Mutex::new(mapper),
             }),
@@ -1330,21 +1321,20 @@ impl DeviceMmuBackend for SmmuV3 {
     }
 
     fn destroy_domain(&self, domain: &DeviceMmuDomain) -> DeviceMmuResult<()> {
+        let _streams = self.stream_table_lock.lock();
         loop {
-            let attached = self.state.lock().attached.iter().flatten()
-                .find(|attached| attached.domain_id == domain.domain_id()).copied();
-            let Some(attached) = attached else { break; };
-            self.detach_device(domain, DeviceMmuAttachment {
-                attachment_id: attached.sid as u64,
-                domain_id: domain.domain_id(), translation_unit_index: 0, reserved: 0,
-            })?;
+            let sid = self.state.lock().attached.iter().flatten()
+                .find(|attached| attached.domain_id == domain.domain_id()).map(|entry| entry.sid);
+            let Some(sid) = sid else { break; };
+            self.detach_stream(domain.domain_id(), sid)?;
         }
         let raw = self.raw_domain(domain)?;
         self.issue_command_and_sync(CMDQ_0_OP_TLBI_S12_VMALL | (raw.vmid as u64) << CMDQ_0_VMID_SHIFT, 0)?;
         self.service_queues()?;
         self.state.lock().domains.remove(&domain.domain_id());
         drop(raw.mapper.lock());
-        self.stream_table.0.reclaim_translation_tree(raw.root);
+        self.stream_table.arena.complete_invalidation(raw.root);
+        self.stream_table.arena.reclaim_translation_tree(raw.root);
         Ok(())
     }
 
@@ -1358,32 +1348,23 @@ impl DeviceMmuBackend for SmmuV3 {
         if sid as u64 >= 1u64 << self.sid_bits {
             return Err(DeviceMmuError::InvalidDevice);
         }
+        let _streams = self.stream_table_lock.lock();
         let raw = self.raw_domain(domain)?;
-        let ste = self
-            .stream_entry(sid, true)?
-            .ok_or(DeviceMmuError::InvalidDevice)?;
-        let ats_control = self.enable_ats(identity)?;
-        {
-            let mut state = self.state.lock();
-            if state
-                .attached
-                .iter()
-                .flatten()
-                .any(|attached| attached.sid == sid)
-            {
-                self.disable_ats(ats_control);
+        let index = {
+            let state = self.state.lock();
+            if state.attached.iter().flatten().any(|attached| attached.sid == sid) {
                 return Err(DeviceMmuError::InvalidDevice);
             }
-            let Some(slot) = state.attached.iter_mut().find(|slot| slot.is_none()) else {
-                self.disable_ats(ats_control);
-                return Err(DeviceMmuError::NoBackingFrame);
-            };
-            *slot = Some(AttachedStream {
-                sid,
-                domain_id: domain.domain_id(),
-                ats_control,
-            });
-        }
+            state.attached.iter().position(Option::is_none).ok_or(DeviceMmuError::NoBackingFrame)?
+        };
+        let ste = self.stream_entry(sid, true)?.ok_or(DeviceMmuError::InvalidDevice)?;
+        let ats = self.enable_ats(identity)?;
+        let ats_enabled = ats.is_some();
+        self.state.lock().attached[index] = Some(AttachedStream {
+            sid,
+            domain_id: domain.domain_id(),
+            ats,
+        });
         let vtcr = (64 - raw.input_bits as u64)
             | VTCR_SL0_LEVEL_0
             | VTCR_IRGN0_WBWA
@@ -1402,7 +1383,7 @@ impl DeviceMmuBackend for SmmuV3 {
             write_volatile(
                 (ste + STE_1) as *mut u64,
                 STE_1_SHCFG_INCOMING
-                    | if ats_control != 0 {
+                    | if ats_enabled {
                         STE_1_EATS_TRANSLATE
                     } else {
                         0
@@ -1434,24 +1415,9 @@ impl DeviceMmuBackend for SmmuV3 {
 
     fn detach_device(&self, domain: &DeviceMmuDomain, attachment: DeviceMmuAttachment) -> DeviceMmuResult<()> {
         if attachment.domain_id != domain.domain_id() { return Err(DeviceMmuError::InvalidDomain); }
-        let sid = attachment.attachment_id as u32;
-        let attached = self.state.lock().attached.iter().flatten()
-            .find(|attached| attached.sid == sid && attached.domain_id == domain.domain_id()).copied();
-        let Some(attached) = attached else { return Ok(()); };
-        let ste = self.stream_entry(sid, false)?.ok_or(DeviceMmuError::InvalidDevice)?;
-        unsafe { write_volatile((ste + STE_0) as *mut u64, 0) };
-        self.publish(ste, STE_BYTES);
-        self.invalidate_stream(sid)?;
-        if attached.ats_control != 0 {
-            self.issue_command_and_sync(CMDQ_0_OP_ATC_INV | (sid as u64) << CMDQ_0_SID_SHIFT, CMDQ_1_ATC_INV_SIZE_ALL)?;
-            self.disable_ats(attached.ats_control);
-        }
-        self.service_queues()?;
-        let mut state = self.state.lock();
-        if let Some(slot) = state.attached.iter_mut().find(|slot| slot.is_some_and(|entry| entry.sid == sid && entry.domain_id == domain.domain_id())) {
-            *slot = None;
-        }
-        Ok(())
+        let sid = u32::try_from(attachment.attachment_id).map_err(|_| DeviceMmuError::InvalidDevice)?;
+        let _streams = self.stream_table_lock.lock();
+        self.detach_stream(domain.domain_id(), sid)
     }
 
     fn map_range(
@@ -1510,14 +1476,18 @@ impl DeviceMmuBackend for SmmuV3 {
         let raw = self.raw_domain(domain)?;
         let mut mapper = raw.mapper.lock();
         for page in 0..page_count as u64 {
-            unsafe { mapper.unmap(WalkInputAddr::new(iova + page * PAGE_SIZE)) }
-                .map_err(|_| DeviceMmuError::NotMapped)?;
+            let address = WalkInputAddr::new(iova + page * PAGE_SIZE);
+            if mapper.translate(address).map_err(|_| DeviceMmuError::HardwareError)?.is_some() {
+                unsafe { mapper.unmap(address) }.map_err(|_| DeviceMmuError::NotMapped)?;
+            }
         }
-        drop(mapper);
         if !self.coherent {
-            self.stream_table.0.clean_allocated();
+            self.stream_table.arena.clean_allocated();
         }
-        self.invalidate_range(domain, iova, page_count as u64 * PAGE_SIZE)
+        self.invalidate_domain(domain)?;
+        self.stream_table.arena.complete_invalidation(raw.root);
+        drop(mapper);
+        Ok(())
     }
 
     fn invalidate_range(

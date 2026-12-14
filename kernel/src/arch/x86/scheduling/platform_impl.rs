@@ -1,11 +1,9 @@
-use alloc::sync::Arc;
 use core::arch::asm;
 use crate::arch::tls::mimalloc_heap_for_thread;
 use crate::platform::{CpuPlatform, TaskPlatform};
 use crate::scheduling::task::{IDLE_MAGIC_LOWER, IDLE_UUID_UPPER};
 use crate::structs::per_cpu::{PERCPU_MIMALLOC_HEAP_OFF, PERCPU_TLS_ARRAY_POINTER_OFF};
 use kernel_types::arch::VirtAddr;
-use kernel_types::runtime::BlockOnThreadState;
 use super::tls;
 use super::state::{FpuState, State};
 use super::super::gdt::PER_CPU_GDT;
@@ -20,15 +18,12 @@ const C_SHADOW_SPACE_BYTES: u64 = 32;
 const RETURN_ADDRESS_BYTES: u64 = 8;
 const C_ENTRY_FRAME_BYTES: u64 = RETURN_ADDRESS_BYTES + C_SHADOW_SPACE_BYTES;
 
-fn new_task_context(entry_point: TaskEntry, context: usize, stack_top: VirtAddr) -> State {
+fn new_task_context(entry_point: usize, context: usize, stack_top: VirtAddr) -> State {
     let mut state = State::new();
     state.rip = entry_point as u64;
     state.rcx = context as u64;
     state.rsp = initial_c_entry_rsp(stack_top.as_u64());
     state.rflags = 0x0000_0202;
-    unsafe {
-        *(state.rsp as *mut u64) = task_return_trampoline as *const () as u64;
-    }
     state
 }
 
@@ -43,7 +38,7 @@ impl TaskPlatform for X86Platform {
     }
 
     fn new_user_task_context(
-        entry_point: Self::TaskEntry,
+        entry_point: usize,
         context: usize,
         stack_top: VirtAddr,
     ) -> Self::TaskContext {
@@ -64,8 +59,11 @@ impl TaskPlatform for X86Platform {
     ) -> Self::TaskContext {
         let gdt = PER_CPU_GDT.lock();
         let platform_cpu_id = Self::current_platform_cpu_id() as usize;
-        let mut state = new_task_context(entry_point, context, stack_top);
+        let mut state = new_task_context(entry_point as usize, context, stack_top);
 
+        unsafe {
+            *(state.rsp as *mut u64) = task_return_trampoline as *const () as u64;
+        }
         let selectors = unsafe { gdt.selectors_per_cpu.get_by_id(platform_cpu_id) };
         state.cs = selectors.kernel_code_selector.0 as u64;
         state.ss = selectors.kernel_data_selector.0 as u64;
@@ -113,14 +111,6 @@ impl TaskPlatform for X86Platform {
                 options(nostack, preserves_flags)
             );
         }
-    }
-
-    fn ensure_current_thread_runtime_initialized() {
-        crate::scheduling::tls::ensure_current_thread_runtime_initialized();
-    }
-
-    fn current_block_on_thread_state() -> Arc<BlockOnThreadState> {
-        crate::scheduling::tls::current_block_on_thread_state()
     }
 
     fn request_task_yield() {

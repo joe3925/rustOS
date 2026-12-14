@@ -2,15 +2,12 @@ use alloc::format;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::str::from_utf8_unchecked;
-use core::sync::atomic::{AtomicU64, Ordering};
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::error::{error, error_with_message};
 use kernel_routing::IoRequest;
 use kernel_routing::io::send_down_stack;
-use kernel_sync::locks::AsyncRwLock;
 use spin::RwLock;
 use kernel_types::error::{
     DriverErrorKind, ErrorKind, FileErrorKind, KernelError, ResultErrorContext,
@@ -18,8 +15,7 @@ use kernel_types::error::{
 use kernel_types::fs::{*, Path};
 use kernel_types::io::IoTarget;
 use kernel_types::request::{
-    Fs, FsAppend, FsClose, FsCreate, FsDelete, FsFlush, FsGetInfo, FsOpen, FsOperation, FsPayload,
-    FsRead, FsReadDir, FsRemoveDir, FsRename, FsSeek, FsSetLen, FsWrite, FsZeroRange,
+    Fs, FsClose, FsCreate, FsDelete, FsOpen, FsOperation, FsPayload, FsReadDir, FsRemoveDir, FsRename,
 };
 
 #[derive(Clone, Debug)]
@@ -29,21 +25,17 @@ pub struct MountedVolume {
     pub object_name: String,
 }
 
-#[derive(Clone)]
-struct VfsHandle {
-    pub volume_symlink: Arc<str>,
-    pub inner_id: u64,
-    pub is_dir: bool,
-    pub target: Option<IoTarget>,
+#[derive(Debug)]
+pub(crate) struct VfsHandle {
+    volume_symlink: String,
+    inner_id: u64,
+    target: IoTarget,
 }
 
 /// Resolves labels to mount symlinks and forwards FsOps to FS drivers.
-/// Keeps a VFS-handle -> FS-handle table.
 pub struct Vfs {
     label_map: RwLock<BTreeMap<String, String>>,
     target_cache: RwLock<BTreeMap<String, IoTarget>>,
-    next_vh: AtomicU64,
-    handles: AsyncRwLock<BTreeMap<u64, VfsHandle>>,
 }
 
 impl Vfs {
@@ -51,8 +43,6 @@ impl Vfs {
         Self {
             label_map: RwLock::new(BTreeMap::new()),
             target_cache: RwLock::new(BTreeMap::new()),
-            next_vh: AtomicU64::new(1),
-            handles: AsyncRwLock::new(BTreeMap::new()),
         }
     }
 
@@ -93,12 +83,6 @@ impl Vfs {
         out
     }
 
-    #[inline]
-    fn alloc_vh(&self) -> u64 {
-        let v = self.next_vh.fetch_add(1, Ordering::AcqRel);
-        if v == 0 { 1 } else { v }
-    }
-
     fn resolve_path(&self, user_path: Path) -> Result<(String, Path), FileErrorKind> {
         if user_path.symlink().is_none() && user_path.components().is_empty() {
             return Err(FileErrorKind::BadPath);
@@ -122,20 +106,25 @@ impl Vfs {
         Err(FileErrorKind::BadPath)
     }
 
-    fn resolve_target(&self, symlink: &str) -> Option<IoTarget> {
+    fn resolve_target(&self, symlink: &str) -> Result<IoTarget, KernelError> {
         if let Some(t) = self.target_cache.read().get(symlink).cloned() {
-            return Some(t);
+            return Ok(t);
         }
-        let tgt = PNP_MANAGER.resolve_targetio_from_symlink_ref(symlink)?;
+        let tgt = PNP_MANAGER.resolve_targetio_from_symlink_ref(symlink).ok_or_else(|| {
+            error_with_message(
+                DriverErrorKind::NoSuchDevice,
+                format_args!("filesystem target {symlink} was not found"),
+            )
+        })?;
         self.target_cache.write()
             .insert(symlink.to_string(), tgt.clone());
-        Some(tgt)
+        Ok(tgt)
     }
 
     async fn call_fs<'data, O>(
         &self,
         volume_symlink: &str,
-        target: Option<IoTarget>,
+        target: &IoTarget,
         params: O::Params<'data>,
     ) -> Result<O::Result, KernelError>
     where
@@ -149,17 +138,6 @@ impl Vfs {
                 _marker: PhantomData,
             },
         };
-        let target = match target {
-            Some(target) => target,
-            None => PNP_MANAGER
-                .resolve_targetio_from_symlink_ref(volume_symlink)
-                .ok_or_else(|| {
-                    error_with_message(
-                        DriverErrorKind::NoSuchDevice,
-                        format_args!("filesystem target `{volume_symlink}` was not found"),
-                    )
-                })?,
-        };
         send_down_stack(target, &mut request_handle)
             .await
             .with_context(|| format!("forwarding filesystem request to `{volume_symlink}`"))?;
@@ -171,24 +149,30 @@ impl Vfs {
             )
         })
     }
-    async fn handle(&self, file_id: u64) -> Result<VfsHandle, KernelError> {
-        self.handles
-            .read()
+
+    pub(crate) async fn call_handle<'data, O>(
+        &self,
+        handle: &VfsHandle,
+        params: impl FnOnce(u64) -> O::Params<'data>,
+    ) -> Result<O::Result, KernelError>
+    where
+        O: FsOperation + 'data,
+        Fs<'data, O>: IoRequest,
+    {
+        self.call_fs::<O>(&handle.volume_symlink, &handle.target, params(handle.inner_id))
             .await
-            .get(&file_id)
-            .cloned()
-            .ok_or_else(|| error(FileErrorKind::PathNotFound))
+            .with_context(|| format!("dispatching request for file handle {}", handle.inner_id))
     }
 
-    pub async fn open(&self, p: FsOpenParams) -> Result<FsOpenResult, KernelError> {
+    pub(crate) async fn open(&self, p: FsOpenParams) -> Result<(VfsHandle, OpenedFile), KernelError> {
         let (symlink, fs_path) = self.resolve_path(p.path).map_err(error)?;
-        let target = self.resolve_target(&symlink);
+        let target = self.resolve_target(&symlink)?;
 
         if p.flags.contains(OpenFlags::CreateNew) {
-            let created = self
+            self
                 .call_fs::<FsCreate>(
                     &symlink,
-                    target.clone(),
+                    &target,
                     FsCreateParams {
                         path: fs_path.clone(),
                         dir: false,
@@ -196,21 +180,13 @@ impl Vfs {
                     },
                 )
                 .await
-                .with_context(|| format!("creating `{fs_path:?}` with create-new semantics"))?;
-            if let Some(error) = created.error {
-                return Ok(FsOpenResult {
-                    fs_file_id: 0,
-                    is_dir: false,
-                    size: 0,
-                    error: Some(error),
-                });
-            }
+                .with_context(|| format!("creating `{fs_path:?}` with create-new semantics"))??;
         }
 
         let mut opened = self
             .call_fs::<FsOpen>(
                 &symlink,
-                target.clone(),
+                &target,
                 FsOpenParams {
                     path: fs_path.clone(),
                     flags: p.flags,
@@ -221,14 +197,14 @@ impl Vfs {
 
         if p.flags.contains(OpenFlags::Create)
             && matches!(
-                opened.error.as_ref().map(KernelError::kind),
+                opened.as_ref().err().map(KernelError::kind),
                 Some(ErrorKind::File(FileErrorKind::PathNotFound))
             )
         {
-            let created = self
+            self
                 .call_fs::<FsCreate>(
                     &symlink,
-                    target.clone(),
+                    &target,
                     FsCreateParams {
                         path: fs_path.clone(),
                         dir: false,
@@ -236,211 +212,81 @@ impl Vfs {
                     },
                 )
                 .await
-                .with_context(|| format!("creating missing file `{fs_path:?}`"))?;
-            if let Some(error) = created.error {
-                opened.error = Some(error);
-                return Ok(opened);
-            }
+                .with_context(|| format!("creating missing file `{fs_path:?}`"))??;
             opened = self
                 .call_fs::<FsOpen>(
                     &symlink,
-                    target.clone(),
+                    &target,
                     FsOpenParams {
                         path: fs_path.clone(),
                         flags: p.flags,
-                        },
+                    },
                 )
                 .await
                 .with_context(|| format!("opening newly created file `{fs_path:?}`"))?;
         }
 
-        if opened.error.is_some() {
-            return Ok(opened);
-        }
-
-        let vfs_id = self.alloc_vh();
-        self.handles.write().await.insert(
-            vfs_id,
-            VfsHandle {
-                volume_symlink: Arc::from(symlink),
-                inner_id: opened.fs_file_id,
-                is_dir: opened.is_dir,
-                target,
-            },
-        );
-        opened.fs_file_id = vfs_id;
-        Ok(opened)
+        let opened = opened?;
+        let handle = VfsHandle {
+            volume_symlink: symlink,
+            inner_id: opened.fs_file_id,
+            target,
+        };
+        Ok((handle, opened))
     }
 
-    pub async fn close(&self, p: FsCloseParams) -> Result<FsCloseResult, KernelError> {
-        let handle = self
-            .handles
-            .write()
-            .await
-            .remove(&p.fs_file_id)
-            .ok_or_else(|| error(FileErrorKind::PathNotFound))?;
-        self.call_fs::<FsClose>(
-            &handle.volume_symlink,
-            handle.target,
-            FsCloseParams {
-                fs_file_id: handle.inner_id,
-            },
-        )
-        .await
-        .with_context(|| format!("closing VFS handle {}", p.fs_file_id))
+    pub(crate) async fn close(&self, handle: VfsHandle) -> Result<(), KernelError> {
+        self.call_handle::<FsClose>(&handle, |fs_file_id| FsCloseParams { fs_file_id }).await?
     }
 
-    pub async fn read<'a>(&self, mut p: FsReadParams<'a>) -> Result<FsReadResult, KernelError> {
-        if !p
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.is_cpu_accessible())
-        {
-            return Ok(FsReadResult {
-                bytes_read: 0,
-                error: Some(error(FileErrorKind::NoBuffer)),
-            });
-        }
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsRead>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("reading VFS handle {}", handle.inner_id))
-    }
-
-    pub async fn write<'a>(&self, mut p: FsWriteParams<'a>) -> Result<FsWriteResult, KernelError> {
-        if !p
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.is_cpu_accessible())
-        {
-            return Ok(FsWriteResult {
-                written: 0,
-                error: Some(error(FileErrorKind::NoBuffer)),
-            });
-        }
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsWrite>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("writing VFS handle {}", handle.inner_id))
-    }
-
-    pub async fn seek(&self, mut p: FsSeekParams) -> Result<FsSeekResult, KernelError> {
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsSeek>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("seeking VFS handle {}", handle.inner_id))
-    }
-
-    pub async fn flush(&self, mut p: FsFlushParams) -> Result<FsFlushResult, KernelError> {
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsFlush>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("flushing VFS handle {}", handle.inner_id))
-    }
-
-    pub async fn get_info(&self, mut p: FsGetInfoParams) -> Result<FsGetInfoResult, KernelError> {
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsGetInfo>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("querying VFS handle {}", handle.inner_id))
-    }
-
-    pub async fn create(&self, mut p: FsCreateParams) -> Result<FsCreateResult, KernelError> {
+    pub async fn create(&self, mut p: FsCreateParams) -> Result<(), KernelError> {
         let (symlink, path) = self.resolve_path(p.path).map_err(error)?;
         p.path = path.clone();
-        self.call_fs::<FsCreate>(&symlink, self.resolve_target(&symlink), p)
+        self.call_fs::<FsCreate>(&symlink, &self.resolve_target(&symlink)?, p)
             .await
-            .with_context(|| format!("creating `{path:?}`"))
+            .with_context(|| format!("creating `{path:?}`"))?
     }
 
     pub async fn remove_dir(
         &self,
         mut p: FsRemoveDirParams,
-    ) -> Result<FsRemoveDirResult, KernelError> {
+    ) -> Result<(), KernelError> {
         let (symlink, path) = self.resolve_path(p.path).map_err(error)?;
         p.path = path.clone();
-        self.call_fs::<FsRemoveDir>(&symlink, self.resolve_target(&symlink), p)
+        self.call_fs::<FsRemoveDir>(&symlink, &self.resolve_target(&symlink)?, p)
             .await
-            .with_context(|| format!("removing directory `{path:?}`"))
+            .with_context(|| format!("removing directory `{path:?}`"))?
     }
 
-    pub async fn delete(&self, mut p: FsDeleteParams) -> Result<FsDeleteResult, KernelError> {
+    pub async fn delete(&self, mut p: FsDeleteParams) -> Result<(), KernelError> {
         let (symlink, path) = self.resolve_path(p.path).map_err(error)?;
         p.path = path.clone();
-        self.call_fs::<FsDelete>(&symlink, self.resolve_target(&symlink), p)
+        self.call_fs::<FsDelete>(&symlink, &self.resolve_target(&symlink)?, p)
             .await
-            .with_context(|| format!("deleting file `{path:?}`"))
+            .with_context(|| format!("deleting file `{path:?}`"))?
     }
 
-    pub async fn rename(&self, mut p: FsRenameParams) -> Result<FsRenameResult, KernelError> {
+    pub async fn rename(&self, mut p: FsRenameParams) -> Result<(), KernelError> {
         let (source_symlink, source) = self.resolve_path(p.src).map_err(error)?;
         let (destination_symlink, destination) = self.resolve_path(p.dst).map_err(error)?;
         if source_symlink != destination_symlink {
-            return Ok(FsRenameResult {
-                error: Some(error_with_message(
-                    FileErrorKind::BadPath,
-                    format_args!("cross-volume rename is not supported"),
-                )),
-            });
+            return Err(error_with_message(
+                FileErrorKind::BadPath,
+                format_args!("cross-volume rename is not supported"),
+            ));
         }
         p.src = source.clone();
         p.dst = destination.clone();
-        self.call_fs::<FsRename>(&source_symlink, self.resolve_target(&source_symlink), p)
+        self.call_fs::<FsRename>(&source_symlink, &self.resolve_target(&source_symlink)?, p)
             .await
-            .with_context(|| format!("renaming `{source:?}` to `{destination:?}`"))
+            .with_context(|| format!("renaming `{source:?}` to `{destination:?}`"))?
     }
 
-    pub async fn list_dir(&self, mut p: FsListDirParams) -> Result<FsListDirResult, KernelError> {
+    pub async fn list_dir(&self, mut p: FsListDirParams) -> Result<Vec<String>, KernelError> {
         let (symlink, path) = self.resolve_path(p.path).map_err(error)?;
         p.path = path.clone();
-        self.call_fs::<FsReadDir>(&symlink, self.resolve_target(&symlink), p)
+        self.call_fs::<FsReadDir>(&symlink, &self.resolve_target(&symlink)?, p)
             .await
-            .with_context(|| format!("listing directory `{path:?}`"))
-    }
-
-    pub async fn set_len(&self, mut p: FsSetLenParams) -> Result<FsSetLenResult, KernelError> {
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsSetLen>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("resizing VFS handle {}", handle.inner_id))
-    }
-
-    pub async fn append<'a>(
-        &self,
-        mut p: FsAppendParams<'a>,
-    ) -> Result<FsAppendResult, KernelError> {
-        if !p
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.is_cpu_accessible())
-        {
-            return Ok(FsAppendResult {
-                written: 0,
-                new_size: 0,
-                error: Some(error(FileErrorKind::NoBuffer)),
-            });
-        }
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsAppend>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("appending to VFS handle {}", handle.inner_id))
-    }
-
-    pub async fn zero_range(
-        &self,
-        mut p: FsZeroRangeParams,
-    ) -> Result<FsZeroRangeResult, KernelError> {
-        let handle = self.handle(p.fs_file_id).await?;
-        p.fs_file_id = handle.inner_id;
-        self.call_fs::<FsZeroRange>(&handle.volume_symlink, handle.target, p)
-            .await
-            .with_context(|| format!("zeroing range in VFS handle {}", handle.inner_id))
+            .with_context(|| format!("listing directory `{path:?}`"))?
     }
 }

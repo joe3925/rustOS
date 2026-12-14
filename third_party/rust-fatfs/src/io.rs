@@ -94,9 +94,9 @@ pub trait WriteIoBuffer: IoBase {
         kind: IoKind,
     ) -> impl core::future::Future<Output = Result<usize, Self::Error>> + Send;
 
-    fn write_iobuffer_chain<'a, 'buffer>(
+    fn write_iobuffer_batch<'a, 'buffer>(
         &'a mut self,
-        requests: &'a mut WriteRequest<'buffer>,
+        requests: &'a mut [WriteRequest<'buffer>],
         kind: IoKind,
     ) -> impl core::future::Future<Output = Result<(), Self::Error>> + Send;
 }

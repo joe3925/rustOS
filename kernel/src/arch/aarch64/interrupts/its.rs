@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
 use kernel_types::irq::{
     MSI_KIND_MSI, MSI_KIND_MSIX, MSI_REQUESTER_PCI, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
-    MsiBindingRequest, MsiMessage,
+    MsiBindError, MsiBindingRequest, MsiMessage,
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
@@ -58,15 +58,6 @@ const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_BASER_CACHE_WB: u64 = 0b111 << 7 | 0b111 << 56;
 const GICR_BASER_SHARE_INNER: u64 = 0b01 << 10;
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum ItsError {
-    Allocation,
-    Unsupported,
-    Capacity,
-    CommandTimeout,
-    ControllerFailed,
-}
-
 struct Memory {
     mapping: KernelMapping,
     virt: u64,
@@ -94,7 +85,7 @@ struct State {
     devices: [Option<Device>; ITS_MAX_DEVICES],
     bindings: [Option<Binding>; ITS_MAX_BINDINGS],
     collections: [bool; 256],
-    collection_targets: [Option<u64>; 256],
+    collection_targets: [Result<u64, MsiBindError>; 256],
     pending: [Option<Memory>; 256],
 }
 
@@ -115,13 +106,13 @@ unsafe impl Send for Its {}
 unsafe impl Sync for Its {}
 
 impl Its {
-    pub(super) fn new(physical_base: u64) -> Result<Self, ItsError> {
+    pub(super) fn new(physical_base: u64) -> Result<Self, MsiBindError> {
         let register_mapping = map_physical_pages(
             PhysAddr::new(physical_base),
             ITS_REGISTER_SIZE,
             PhysicalMappingCache::Uncached,
         )
-        .map_err(|_| ItsError::Allocation)?;
+        .map_err(|_| MsiBindError::ControllerAllocationFailed)?;
         let registers = register_mapping.address().as_u64() as usize;
         let command_queue = allocate_memory_aligned(GITS_CMD_QUEUE_SIZE, GITS_CMD_QUEUE_SIZE)?;
         let property_table = allocate_memory_aligned(LPI_PROPERTY_SIZE, 0x1_0000)?;
@@ -151,7 +142,7 @@ impl Its {
                 devices: [const { None }; ITS_MAX_DEVICES],
                 bindings: [None; ITS_MAX_BINDINGS],
                 collections: [false; 256],
-                collection_targets: [None; 256],
+                collection_targets: [Err(MsiBindError::CollectionUnavailable); 256],
                 pending: [const { None }; 256],
             }),
         };
@@ -162,7 +153,7 @@ impl Its {
         Ok(its)
     }
 
-    fn initialize(&self) -> Result<(), ItsError> {
+    fn initialize(&self) -> Result<(), MsiBindError> {
         self.write32(GITS_CTLR, 0);
         let mut quiescent = false;
         for _ in 0..1_000_000 {
@@ -173,7 +164,7 @@ impl Its {
             spin_loop();
         }
         if !quiescent {
-            return Err(ItsError::CommandTimeout);
+            return Err(MsiBindError::ControllerTimeout);
         }
         self.write64(
             GITS_CBASER,
@@ -202,13 +193,13 @@ impl Its {
             self.base_tables.lock()[index] = Some(memory);
             self.write64(offset, value);
             if self.read64(offset) & GITS_BASER_VALID == 0 {
-                return Err(ItsError::Unsupported);
+                return Err(MsiBindError::ControllerUnsupported);
             }
         }
         self.write32(GITS_CTLR, GITS_CTLR_ENABLE);
         (self.read32(GITS_CTLR) & GITS_CTLR_ENABLE != 0)
             .then_some(())
-            .ok_or(ItsError::Unsupported)
+            .ok_or(MsiBindError::ControllerUnsupported)
     }
 
     pub(super) fn init_cpu(
@@ -225,16 +216,19 @@ impl Its {
         }
         let mut state = self.state.lock();
         let typer = unsafe { ((redistributor + 8) as *const u64).read_volatile() };
-        state.collection_targets[index] = Some(if self.physical_targets {
+        let target = if self.physical_targets {
             redistributor_phys
         } else {
             ((typer >> 8) & 0xffff) << 16
-        });
+        };
         if state.pending[index].is_none() {
-            let Ok(memory) = allocate_memory_aligned(LPI_PENDING_SIZE, LPI_PENDING_SIZE) else {
-                return false;
-            };
-            state.pending[index] = Some(memory);
+            match allocate_memory_aligned(LPI_PENDING_SIZE, LPI_PENDING_SIZE) {
+                Ok(memory) => state.pending[index] = Some(memory),
+                Err(error) => {
+                    state.collection_targets[index] = Err(error);
+                    return false;
+                }
+            }
         }
         let pending = state.pending[index].as_ref().unwrap();
         unsafe {
@@ -252,6 +246,7 @@ impl Its {
                 spin_loop();
             }
         }
+        state.collection_targets[index] = Ok(target);
         true
     }
 
@@ -259,38 +254,34 @@ impl Its {
         &self,
         request: &MsiBindingRequest,
         vector: u8,
-    ) -> Result<MsiMessage, ItsError> {
-        if !matches!(request.kind, MSI_KIND_MSI | MSI_KIND_MSIX)
-            || request.requester.kind != MSI_REQUESTER_PCI
-        {
-            return Err(ItsError::Unsupported);
+    ) -> Result<MsiMessage, MsiBindError> {
+        if !matches!(request.kind, MSI_KIND_MSI | MSI_KIND_MSIX) {
+            return Err(MsiBindError::InvalidKind);
+        }
+        if request.requester.kind != MSI_REQUESTER_PCI {
+            return Err(MsiBindError::UnsupportedRequester);
         }
         let target_cpu = match request.target.mode {
             MSI_TARGET_ANY => Aarch64Platform::current_platform_cpu_id(),
             MSI_TARGET_PLATFORM_CPU => request.target.platform_cpu_id,
-            _ => return Err(ItsError::Unsupported),
+            _ => return Err(MsiBindError::InvalidTargetMode),
         };
-        let collection = u16::try_from(target_cpu).map_err(|_| ItsError::Unsupported)?;
+        let collection = u8::try_from(target_cpu).map_err(|_| MsiBindError::DestinationOutOfRange)?;
         let device_id = request.requester.requester_id as u32;
         let event_id = request.table_index as u32;
         let mut state = self.state.lock();
         if state.failed {
-            return Err(ItsError::ControllerFailed);
+            return Err(MsiBindError::ControllerFailed);
         }
         if event_id >= 256 {
-            return Err(ItsError::Unsupported);
+            return Err(MsiBindError::EventOutOfRange);
         }
-        let target = state
-            .collection_targets
-            .get(collection as usize)
-            .copied()
-            .flatten()
-            .ok_or(ItsError::Unsupported)?;
+        let target = state.collection_targets[collection as usize]?;
         let binding_index = state
             .bindings
             .iter()
             .position(Option::is_none)
-            .ok_or(ItsError::Capacity)?;
+            .ok_or(MsiBindError::ControllerCapacity)?;
         let lpi = LPI_BASE + binding_index as u32;
         let device_index = match state
             .devices
@@ -303,7 +294,7 @@ impl Its {
                     .devices
                     .iter()
                     .position(Option::is_none)
-                    .ok_or(ItsError::Capacity)?;
+                    .ok_or(MsiBindError::ControllerCapacity)?;
                 let entries = 256u64;
                 let itt =
                     allocate_memory_aligned((entries * self.itt_entry_size).max(4096), 0x1_0000)?;
@@ -362,7 +353,7 @@ impl Its {
         ))
     }
 
-    pub(super) fn unbind(&self, vector: u8) -> Result<(), ItsError> {
+    pub(super) fn unbind(&self, vector: u8) -> Result<(), MsiBindError> {
         let mut state = self.state.lock();
         let Some(index) = state
             .bindings
@@ -416,9 +407,9 @@ impl Its {
         }
     }
 
-    fn command(&self, state: &mut State, words: [u64; 4]) -> Result<(), ItsError> {
+    fn command(&self, state: &mut State, words: [u64; 4]) -> Result<(), MsiBindError> {
         if state.failed {
-            return Err(ItsError::ControllerFailed);
+            return Err(MsiBindError::ControllerFailed);
         }
         let address = self.command_queue.virt + state.writer;
         unsafe {
@@ -437,7 +428,7 @@ impl Its {
             spin_loop();
         }
         state.failed = true;
-        Err(ItsError::CommandTimeout)
+        Err(MsiBindError::ControllerTimeout)
     }
 
     fn read32(&self, offset: usize) -> u32 {
@@ -454,22 +445,22 @@ impl Its {
     }
 }
 
-fn allocate_memory_aligned(bytes: u64, alignment: u64) -> Result<Memory, ItsError> {
+fn allocate_memory_aligned(bytes: u64, alignment: u64) -> Result<Memory, MsiBindError> {
     if !alignment.is_power_of_two() {
-        return Err(ItsError::Unsupported);
+        return Err(MsiBindError::ControllerUnsupported);
     }
-    let allocation_bytes = bytes.checked_add(alignment).ok_or(ItsError::Allocation)?;
+    let allocation_bytes = bytes.checked_add(alignment).ok_or(MsiBindError::ControllerAllocationFailed)?;
     let mapping = allocate_auto_contiguous_kernel_mapping(
         allocation_bytes,
         PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE,
     )
-    .map_err(|_| ItsError::Allocation)?;
+    .map_err(|_| MsiBindError::ControllerAllocationFailed)?;
     let virt = mapping.address();
-    let (_, phys) = kernel_virt_to_phys(virt).ok_or(ItsError::Allocation)?;
+    let (_, phys) = kernel_virt_to_phys(virt).ok_or(MsiBindError::ControllerAllocationFailed)?;
     let aligned_phys = phys
         .as_u64()
         .checked_add(alignment - 1)
-        .ok_or(ItsError::Allocation)?
+        .ok_or(MsiBindError::ControllerAllocationFailed)?
         & !(alignment - 1);
     let aligned_virt = virt.as_u64() + aligned_phys - phys.as_u64();
     unsafe { write_bytes(aligned_virt as *mut u8, 0, bytes as usize) };

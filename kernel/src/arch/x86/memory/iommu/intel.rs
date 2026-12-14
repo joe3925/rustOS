@@ -588,12 +588,12 @@ fn pci_paths_match(expected: &[IntelPciPath], actual: &[IntelPciPath]) -> bool {
 }
 
 fn build_scope_path(identity: DmaPciDeviceIdentity, start_bus: u8) -> Option<Vec<IntelPciPath>> {
-    if identity.config_space_phys == 0 || start_bus > identity.bus {
+    if start_bus > identity.bus {
         return None;
     }
 
     let ecam_base = identity
-        .config_space_phys
+        .config_space_phys?
         .checked_sub((identity.bus as u64) << 20)?
         .checked_sub((identity.device as u64) << 15)?
         .checked_sub((identity.function as u64) << 12)?;

@@ -74,6 +74,7 @@ pub enum CacheError<E> {
     Backend(E),
     InvalidConfig,
     OffsetOverflow,
+    IncompleteTransfer,
     Closed,
     NoFreePages,
     InsufficientResources,
@@ -90,7 +91,7 @@ pub trait VolumeCacheBackend: Send + Sync + 'static {
 
     fn read_request<'data>(
         &self,
-        req: &mut Read<'data>,
+        req: &mut [Read<'data>],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     fn read_phys_framed<'a, 'buffer>(
@@ -102,13 +103,13 @@ pub trait VolumeCacheBackend: Send + Sync + 'static {
 
     fn write_request<'data>(
         &self,
-        req: &mut Write<'data>,
+        req: &mut [Write<'data>],
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     fn flush_device<'a>(&'a self) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
 
     fn dma_map_cache(
         &self,
-        backing: &mut IoBufferBacking<'_>,
+        backing: &IoBufferBacking<'_>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }

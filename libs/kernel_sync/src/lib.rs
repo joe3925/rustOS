@@ -13,6 +13,8 @@ mod sync;
 pub mod workers;
 
 pub use platform::contract::{Platform, ThreadEntry};
+#[cfg(any(loom, feature = "loom"))]
+pub use sync::atomic::AtomicTryUpdate;
 
 #[cfg(all(test, feature = "std", not(any(loom, feature = "loom"))))]
 mod test;

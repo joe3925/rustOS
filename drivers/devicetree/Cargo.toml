@@ -15,6 +15,5 @@ test = false
 configuration = "src/devicetree.toml"
 
 [dependencies]
-device_tree = "1.1.0"
 kernel_api = { workspace = true }
 spin = { version = "0.10", default-features = false }

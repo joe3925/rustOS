@@ -338,7 +338,7 @@ impl DeviceRead for IdePdoIo {
     #[request_handler]
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
-        req: &'b mut Read<'data>,
+        req: &'b mut [Read<'data>],
     ) -> Result<DriverStep, KernelError> {
         let cdx = match pdo.try_devext::<ChildExt>() {
             Ok(x) => x,
@@ -426,7 +426,7 @@ impl DeviceWrite for IdePdoIo {
     #[request_handler]
     async fn handler<'req, 'data, 'b>(
         pdo: &Arc<DeviceObject>,
-        req: &'b mut Write<'data>,
+        req: &'b mut [Write<'data>],
     ) -> Result<DriverStep, KernelError> {
         let cdx = match pdo.try_devext::<ChildExt>() {
             Ok(x) => x,
@@ -686,14 +686,14 @@ async fn ide_pnp_query_devrels<'req, 'data, 'b>(
     let relation = req.relation;
 
     if relation == DeviceRelationType::BusRelations {
-        ide_enumerate_bus(dev)?;
+        ide_enumerate_bus(dev).await?;
         return Ok(DriverStep::Complete);
     }
 
     Ok(DriverStep::Continue)
 }
 
-fn ide_enumerate_bus(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
+async fn ide_enumerate_bus(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
     let dx = parent
         .try_devext::<DevExt>()
         .expect("ide: FDO DevExt missing");
@@ -708,18 +708,18 @@ fn ide_enumerate_bus(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
     drop(ctrl);
 
     if let Some(words) = master_words {
-        create_child_pdo(parent, 0, 0, words)?;
+        create_child_pdo(parent, 0, 0, words).await?;
     }
 
     if let Some(words) = slave_words {
-        create_child_pdo(parent, 0, 1, words)?;
+        create_child_pdo(parent, 0, 1, words).await?;
     }
 
     dx.enumerated.store(true, Ordering::Release);
     Ok(())
 }
 
-fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, words: [u16; 256]) -> Result<(), KernelError> {
+async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, words: [u16; 256]) -> Result<(), KernelError> {
     let dh = if drive == 0 { 0xE0 } else { 0xF0 };
 
     let (hardware, compatible) = {
@@ -747,31 +747,33 @@ fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, words: [
         compatible,
     };
 
-    let mut pvt = PnpOps::new();
-    pvt.remove = Some(ide_remove);
-    pvt.force_remove = Some(ide_force_remove);
-    pvt.query_id.set(ide_pdo_query_id);
-    pvt.start_device.set(ide_pdo_start);
-
-    let mut child_init = DeviceInit::with_pnp(Some(pvt));
-
-    child_init.ops.register::<DeviceReadOp, IdePdoIo>();
-    child_init.ops.register::<DeviceWriteOp, IdePdoIo>();
-    child_init.ops.register::<DeviceFlushOp, IdePdoIo>();
-
-    child_init.set_dev_ext_from(ChildExt {
-        parent_device: Arc::downgrade(parent),
-        dh: AtomicU8::new(dh),
-        present: AtomicBool::new(true),
-        disk_info: disk_info_from_identify(&words),
-    });
-
     let short_name = format!("IDE_Disk_{}_{}", channel, drive);
     let instance = format!("{}\\IDE\\DRV_{:02}", parent.devnode().ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?.instance_path, drive);
 
-    let (_dn, pdo) = create_child_with_init(
-        parent, short_name, instance, ids, class, child_init,
-    )?;
+    create_child_with_init(
+        parent, short_name, instance, ids, class,
+        async {
+            let mut pvt = PnpOps::new();
+            pvt.remove = Some(ide_remove);
+            pvt.force_remove = Some(ide_force_remove);
+            pvt.query_id.set(ide_pdo_query_id);
+            pvt.start_device.set(ide_pdo_start);
+
+            let mut child_init = DeviceInit::with_pnp(Some(pvt));
+
+            child_init.ops.register::<DeviceReadOp, IdePdoIo>();
+            child_init.ops.register::<DeviceWriteOp, IdePdoIo>();
+            child_init.ops.register::<DeviceFlushOp, IdePdoIo>();
+
+            child_init.set_dev_ext_from(ChildExt {
+                parent_device: Arc::downgrade(parent),
+                dh: AtomicU8::new(dh),
+                present: AtomicBool::new(true),
+                disk_info: disk_info_from_identify(&words),
+            });
+            Ok(child_init)
+        },
+    ).await?;
     Ok(())
 }
 

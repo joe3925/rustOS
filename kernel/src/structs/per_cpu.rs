@@ -29,7 +29,8 @@ pub struct PerCpu {
     pub soft_irq_active: AtomicBool,
     pub soft_irq_kick_pending: AtomicBool,
     pub soft_irq_stack_top: AtomicUsize,
-    pub reserved0: [u8; 0x18],
+    pub syscall_user_rsp: AtomicU64,
+    pub reserved0: [u8; 0x10],
 
     pub tls_array_pointer: AtomicU64,
     pub exception_stack_top: AtomicU64,
@@ -49,6 +50,7 @@ pub const PERCPU_CPU_ID_OFF: usize = offset_of!(PerCpu, cpu_id);
 pub const PERCPU_SELF_POINTER_OFF: usize = offset_of!(PerCpu, self_pointer);
 pub const PERCPU_MIMALLOC_HEAP_OFF: usize = offset_of!(PerCpu, mimalloc_heap);
 pub const PERCPU_TLS_ARRAY_POINTER_OFF: usize = offset_of!(PerCpu, tls_array_pointer);
+pub const PERCPU_SYSCALL_USER_RSP_OFF: usize = offset_of!(PerCpu, syscall_user_rsp);
 pub const PERCPU_EXCEPTION_STACK_TOP_OFF: usize = offset_of!(PerCpu, exception_stack_top);
 pub const PERCPU_ACTIVE_EXCEPTION_FPU_OFF: usize = offset_of!(PerCpu, active_exception_fpu);
 pub const PERCPU_IRQ_DEPTH_OFF: usize = offset_of!(PerCpu, irq_depth);
@@ -95,7 +97,8 @@ pub fn alloc_or_get_percpu(cpu_id: usize, platform_cpu_id: PlatformCpuId) -> &'s
         soft_irq_active: AtomicBool::new(false),
         soft_irq_kick_pending: AtomicBool::new(false),
         soft_irq_stack_top: AtomicUsize::new(0),
-        reserved0: [0; 0x18],
+        syscall_user_rsp: AtomicU64::new(0),
+        reserved0: [0; 0x10],
 
         tls_array_pointer: AtomicU64::new(0),
         exception_stack_top: AtomicU64::new(0),

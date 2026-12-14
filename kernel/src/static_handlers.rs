@@ -25,16 +25,15 @@ use crate::memory::paging::map::{
 };
 use crate::memory::paging::stack::StackSize;
 use crate::memory::paging::{address_space, map, mmio};
-use crate::platform;
 use crate::platform::{
-    current_cpu_id, current_platform_cpu_id, cycle_counter_frequency_hz, platform_cpu_ids,
-    read_pci_config_u32, write_pci_config_u32,
+    ActivePlatform, CpuPlatform, InterruptPlatform, PciConfigPlatform, TimerPlatform,
+    current_is_in_interrupt,
 };
 use crate::registry::reg::{
     create_key, delete_key, delete_value, get_value, list_keys, list_values, set_value,
 };
 use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
-use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::scheduler::{SCHEDULER, scheduler};
 use crate::scheduling::task::Task;
 use crate::scheduling::tls::current_block_on_thread_state;
 use crate::util::boot_info;
@@ -66,16 +65,16 @@ use kernel_types::dma::{
     DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBufferBacking,
 };
 use kernel_types::error::{DriverErrorKind, KernelError};
-use kernel_types::fdt::FdtHeader;
+use kernel_types::fdt::DeviceTree;
 use kernel_types::fs::{OpenFlagsMask, Path};
 use kernel_types::io::IoTarget;
 use kernel_types::irq::{
-    HardwareInterruptId, IrqHandle, IrqHandlerDescriptor, MsiBinding, MsiBindingRequest,
+    HardwareInterruptId, IrqHandle, IrqHandlerDescriptor, MsiBindError, MsiBinding, MsiBindingRequest,
     PlatformCpuId,
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::object_manager::OmError;
-use kernel_types::pci::PciConfigAddress;
+use kernel_types::pci::{PciConfigAddress, PciConfigWidth};
 use kernel_types::pnp::DriverUnloadResult;
 use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, RemovalCause, RemovalReport};
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
@@ -94,7 +93,7 @@ pub unsafe extern "C" fn park_self_and_yield() {
 }
 #[cfg_attr(irq_check, irq::context)]
 pub extern "C" fn get_current_platform_cpu_id() -> usize {
-    current_platform_cpu_id() as usize
+    ActivePlatform::current_platform_cpu_id() as usize
 }
 
 #[cfg_attr(irq_check, irq::context)]
@@ -134,31 +133,31 @@ pub extern "C" fn kernel_interrupt_bind_msi(
     request: &MsiBindingRequest,
     handler: &IrqHandlerDescriptor,
     ctx: usize,
-    out: &mut MsiBinding,
-) -> bool {
-    match bind_msi_interrupt(request, handler, ctx) {
-        Some(binding) => {
-            *out = binding;
-            true
-        }
-        None => false,
-    }
+) -> Result<MsiBinding, MsiBindError> {
+    bind_msi_interrupt(request, handler, ctx)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_pci_read_config_u32(address: PciConfigAddress, out: &mut u32) -> bool {
-    match read_pci_config_u32(address) {
-        Some(value) => {
-            *out = value;
-            true
-        }
-        None => false,
-    }
+pub extern "C" fn kernel_pci_read_config(address: PciConfigAddress, width: PciConfigWidth, out: &mut u32) -> bool {
+    if address.offset % width as u16 != 0 { return false; }
+    let value = match width {
+        PciConfigWidth::Byte => ActivePlatform::read_pci_config_u8(address).map(u32::from),
+        PciConfigWidth::Word => ActivePlatform::read_pci_config_u16(address).map(u32::from),
+        PciConfigWidth::Dword => ActivePlatform::read_pci_config_u32(address),
+    };
+    let Some(value) = value else { return false; };
+    *out = value;
+    true
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kernel_pci_write_config_u32(address: PciConfigAddress, value: u32) -> bool {
-    write_pci_config_u32(address, value)
+pub extern "C" fn kernel_pci_write_config(address: PciConfigAddress, width: PciConfigWidth, value: u32) -> bool {
+    if address.offset % width as u16 != 0 { return false; }
+    match width {
+        PciConfigWidth::Byte => u8::try_from(value).is_ok_and(|v| ActivePlatform::write_pci_config_u8(address, v)),
+        PciConfigWidth::Word => u16::try_from(value).is_ok_and(|v| ActivePlatform::write_pci_config_u16(address, v)),
+        PciConfigWidth::Dword => ActivePlatform::write_pci_config_u32(address, value),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -212,7 +211,7 @@ pub extern "C" fn kernel_dma_map_persistent_contiguous_backing(
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_platform_cpu_ids() -> Vec<PlatformCpuId> {
-    platform_cpu_ids()
+    ActivePlatform::platform_cpu_ids()
 }
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::forbidden)]
@@ -222,13 +221,13 @@ pub extern "C" fn print(str: &str) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wait_duration(time: Duration) {
-    platform::wait_duration(time);
+    ActivePlatform::wait_duration(time);
 }
 
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::context)]
 pub extern "C" fn kernel_cycle_counter_frequency_hz() -> u64 {
-    cycle_counter_frequency_hz()
+    ActivePlatform::cycle_counter_frequency_hz()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn file_open(
@@ -268,11 +267,8 @@ pub extern "C" fn fs_make_dir(path: &Path) -> AbiFuture<'static, Result<(), Kern
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_get_value(key_path: &str, name: &str) -> AbiFuture<'static, Option<Data>> {
-    let key_path = key_path.to_string();
-    let name = name.to_string();
-
-    async move { get_value(key_path.as_str(), name.as_str()).await }.into_abi()
+pub extern "C" fn reg_get_value(key_path: &str, name: &str) -> Option<Data> {
+    get_value(key_path, name)
 }
 
 #[unsafe(no_mangle)]
@@ -313,25 +309,24 @@ pub extern "C" fn reg_delete_value(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_list_keys(
-    base_path: &str,
-) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
-    let base_path = base_path.to_string();
-
-    async move { list_keys(base_path.as_str()).await }.into_abi()
+pub extern "C" fn reg_list_keys(base_path: &str) -> Result<Vec<String>, KernelError> {
+    list_keys(base_path)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn reg_list_values(
-    base_path: &str,
-) -> AbiFuture<'static, Result<Vec<String>, KernelError>> {
-    let base_path = base_path.to_string();
-
-    async move { list_values(base_path.as_str()).await }.into_abi()
+pub extern "C" fn reg_list_values(base_path: &str) -> Result<Vec<String>, KernelError> {
+    list_values(base_path)
 }
 
-pub extern "C" fn get_device_tree_blob() -> Option<*const FdtHeader> {
-    machine_info().firmware().fdt_header()
+pub extern "C" fn get_current_task_id() -> Option<u64> {
+    if !ActivePlatform::interrupts_enabled() || current_is_in_interrupt() {
+        return None;
+    }
+    Some(SCHEDULER.get()?.get_local_current_task()?.task_id())
+}
+
+pub extern "C" fn get_device_tree() -> Result<Option<&'static DeviceTree>, DriverErrorKind> {
+    machine_info().firmware().device_tree().map_err(|_| DriverErrorKind::InvalidParameter)
 }
 
 pub extern "C" fn pnp_raise_device_error(
@@ -370,16 +365,6 @@ pub extern "C" fn pnp_open_protocol(
     PNP_MANAGER.open_protocol(consumer, node, id, public)
 }
 
-pub extern "C" fn pnp_create_pdo(
-    parent_devnode: &Arc<DeviceObject>,
-    name: String,
-    instance_path: String,
-    ids: DeviceIds,
-    class: Option<String>,
-) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
-    PNP_MANAGER.create_child_devnode_and_pdo(parent_devnode, name, instance_path, ids, class)
-}
-
 pub extern "C" fn pnp_bind_and_start(
     dn: &Arc<DevNode>,
 ) -> AbiFuture<'static, Result<(), KernelError>> {
@@ -414,22 +399,15 @@ pub extern "C" fn get_rsdp() -> u64 {
     boot_info().rsdp_addr.into_option().unwrap_or(0)
 }
 
-pub extern "C" fn pnp_create_child_devnode_and_pdo_with_init(
-    parent: &Arc<DeviceObject>,
+pub extern "C" fn pnp_create_child_devnode_and_pdo_with_init<'init>(
+    parent: &'init Arc<DeviceObject>,
     name: String,
     instance_path: String,
     ids: DeviceIds,
     class: Option<String>,
-    init: DeviceInit,
-) -> Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError> {
-    PNP_MANAGER.create_child_devnode_and_pdo_with_init(
-        parent,
-        name,
-        instance_path,
-        ids,
-        class,
-        init,
-    )
+    init: AbiFuture<'init, Result<DeviceInit, KernelError>>,
+) -> AbiFuture<'init, Result<(Arc<DevNode>, Arc<DeviceObject>), KernelError>> {
+    PNP_MANAGER.create_child_devnode_and_pdo(parent, name, instance_path, ids, class, init).into_abi()
 }
 
 #[unsafe(no_mangle)]
@@ -485,9 +463,8 @@ pub extern "C" fn pnp_create_control_device_with_init(
     driver: &Arc<DriverObject>,
     name: String,
     init: DeviceInit,
-) -> Arc<DeviceObject> {
-    let (dev, _) = PNP_MANAGER.create_control_device_with_init(driver, name, init);
-    dev
+) -> Result<Arc<DeviceObject>, KernelError> {
+    PNP_MANAGER.create_control_device(driver, name, init, None)
 }
 
 #[unsafe(no_mangle)]
@@ -496,8 +473,8 @@ pub extern "C" fn pnp_create_control_device_and_link(
     name: String,
     init: DeviceInit,
     link_path: String,
-) -> Arc<DeviceObject> {
-    PNP_MANAGER.create_control_device_and_link(driver, name, init, link_path)
+) -> Result<Arc<DeviceObject>, KernelError> {
+    PNP_MANAGER.create_control_device(driver, name, init, Some(link_path))
 }
 
 #[unsafe(no_mangle)]
@@ -828,7 +805,7 @@ pub extern "C" fn bench_kernel_span_end(span_id: BenchSpanId, tag: BenchTag) {
 #[unsafe(no_mangle)]
 #[cfg_attr(irq_check, irq::context)]
 pub extern "C" fn get_current_cpu_id() -> usize {
-    current_cpu_id()
+    ActivePlatform::current_cpu_id()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn allocate_auto_kernel_mapping(

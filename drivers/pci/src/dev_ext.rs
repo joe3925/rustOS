@@ -2,9 +2,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfigAddress, PciCapabilities};
+use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfigAddress, PciCapabilities, PciConfigWidth, PciBusResources};
 use kernel_api::memory::{KernelMapping, PhysAddr, VirtAddr, map_mmio_region};
-use kernel_api::pci::{pci_read_config_u32, pci_write_config_u32};
+use kernel_api::pci::PciConfig;
+use kernel_api::error::KernelError;
 use kernel_api::status::PageMapError;
 use spin::Once;
 #[cfg(not(target_arch = "aarch64"))]
@@ -12,23 +13,12 @@ use core::ptr::{read_volatile, write_volatile};
 #[cfg(target_arch = "aarch64")]
 use core::arch::asm;
 
-pub type McfgSegment = EcamSegment;
-
-#[derive(Clone, Copy, Debug)]
-pub struct PrtEntry {
-    pub device: u8,
-    pub pin: u8,
-    pub gsi: u16,
-}
-
 #[repr(C)]
 pub struct DevExt {
-    pub segments: Once<Vec<McfgSegment>>,
-    pub prt: Once<Vec<PrtEntry>>,
+    pub resources: Once<PciBusResources>,
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct PciPdoExt {
     pub seg: u16,
     pub bus: u8,
@@ -51,16 +41,20 @@ pub struct PciPdoExt {
     pub irq_line: u8,
     pub irq_gsi: Option<u16>,
 
-    pub cfg_phys: u64,
+    pub cfg_phys: Option<u64>,
+    config: Once<PciConfig>,
 
     pub bars: [Bar; 6],
 
     pub msix: Option<MsixInfo>,
 }
 
-#[inline]
-fn ecam_phys_addr(seg: &McfgSegment, bus: u8, dev: u8, func: u8, offset: u16) -> u64 {
-    seg.config_space_phys_addr(bus, dev, func, offset)
+impl PciPdoExt {
+    pub fn config(&self) -> Result<&PciConfig, KernelError> {
+        self.config.try_call_once(|| PciConfig::new(
+            PciConfigAddress::new(self.seg, self.bus, self.dev, self.func, 0), self.cfg_phys,
+        ))
+    }
 }
 
 trait ConfigAccess {
@@ -176,13 +170,13 @@ unsafe fn cfg_write32(base: VirtAddr, off: u16, value: u32) {
 }
 
 #[inline]
-pub fn map_ecam_bus(seg: &McfgSegment, bus: u8) -> Result<KernelMapping, PageMapError> {
+pub fn map_ecam_bus(seg: &EcamSegment, bus: u8) -> Result<KernelMapping, PageMapError> {
     let pa = PhysAddr::new(seg.base + ((bus as u64) << 20));
     let sz = 1u64 << 20;
     map_mmio_region(pa, sz)
 }
 
-pub fn map_ecam_segment_range(seg: &McfgSegment) -> Result<KernelMapping, PageMapError> {
+pub fn map_ecam_segment_range(seg: &EcamSegment) -> Result<KernelMapping, PageMapError> {
     let start = seg.start_bus as u64;
     let end = seg.end_bus as u64;
     if end < start {
@@ -211,7 +205,7 @@ fn probe_function_with(
     bus: u8,
     dev: u8,
     func: u8,
-    cfg_phys: u64,
+    cfg_phys: Option<u64>,
 ) -> Option<PciPdoExt> {
     let did_vid = config.read32(0x00)?;
     let vendor = did_vid & 0xFFFF;
@@ -343,13 +337,14 @@ fn probe_function_with(
         irq_line,
         irq_gsi: None,
         cfg_phys,
+        config: Once::new(),
         bars,
         msix,
     })
 }
 
 pub(crate) unsafe fn scan_ecam_bus_mapped(
-    seg: &McfgSegment,
+    seg: &EcamSegment,
     bus: u8,
     bus_base: VirtAddr,
 ) -> Vec<PciPdoExt> {
@@ -357,7 +352,7 @@ pub(crate) unsafe fn scan_ecam_bus_mapped(
         |dev, func| MappedConfig { base: function_base(bus_base, dev, func) },
         seg.seg,
         bus,
-        |dev, func| ecam_phys_addr(seg, bus, dev, func, 0),
+        |dev, func| Some(seg.config_space_phys_addr(bus, dev, func, 0)),
     )
 }
 
@@ -365,7 +360,7 @@ fn scan_bus<C: ConfigAccess>(
     config_for: impl Fn(u8, u8) -> C,
     segment: u16,
     bus: u8,
-    physical_for: impl Fn(u8, u8) -> u64,
+    physical_for: impl Fn(u8, u8) -> Option<u64>,
 ) -> Vec<PciPdoExt> {
     let mut out = Vec::new();
     for dev in 0..32 {
@@ -434,78 +429,20 @@ pub fn name_for(p: &PciPdoExt) -> String {
     format!("PCI_{}_{}_{}", p.bus, p.dev, p.func)
 }
 
-fn resource_block<'a>(blob: &'a [u8], wanted: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut offset = 0usize;
-    while offset < blob.len() {
-        let header = blob.get(offset..offset.checked_add(8)?)?;
-        let count = u32::from_le_bytes(header[4..8].try_into().ok()?) as usize;
-        let item_size = match &header[..4] { b"ECAM" => 12, b"PIRT" => 4, _ => 1 };
-        let start = offset.checked_add(8)?;
-        let end = start.checked_add(count.checked_mul(item_size)?)?;
-        let payload = blob.get(start..end)?;
-        if &header[..4] == wanted { return Some(payload); }
-        offset = end;
-    }
-    None
-}
-
-pub fn parse_ecam_segments_from_blob(blob: &[u8]) -> Vec<McfgSegment> {
-    resource_block(blob, b"ECAM").unwrap_or_default()
-        .chunks_exact(12)
-        .filter_map(|entry| {
-            let base = u64::from_le_bytes(entry[..8].try_into().ok()?);
-            let seg = u16::from_le_bytes(entry[8..10].try_into().ok()?);
-            let (start, end) = (entry[10], entry[11]);
-            (start <= end).then_some(McfgSegment::new(base, seg, start, end))
-        }).collect()
-}
-
-pub fn parse_prt_from_blob(blob: &[u8]) -> Vec<PrtEntry> {
-    resource_block(blob, b"PIRT").unwrap_or_default().chunks_exact(4)
-        .filter_map(|entry| {
-            let (device, pin) = (entry[0], entry[1]);
-            let gsi = u16::from_le_bytes([entry[2], entry[3]]);
-            (device < 32 && pin < 4).then_some(PrtEntry { device, pin, gsi })
-        }).collect()
-}
-
-#[inline]
-fn platform_config_address(bus: u8, dev: u8, func: u8, offset: u16) -> PciConfigAddress {
-    PciConfigAddress::new(0, bus, dev, func, offset)
-}
-
-#[inline]
-fn platform_config_read32(bus: u8, dev: u8, func: u8, offset: u16) -> Option<u32> {
-    pci_read_config_u32(platform_config_address(bus, dev, func, offset))
-}
-
-#[inline]
-fn platform_config_write32(bus: u8, dev: u8, func: u8, offset: u16, val: u32) -> Option<()> {
-    pci_write_config_u32(platform_config_address(bus, dev, func, offset), val).then_some(())
-}
-
-struct PlatformConfig {
-    bus: u8,
-    dev: u8,
-    func: u8,
-}
-
-impl ConfigAccess for PlatformConfig {
-    #[inline]
+impl ConfigAccess for PciConfig {
     fn read32(&self, offset: u16) -> Option<u32> {
-        platform_config_read32(self.bus, self.dev, self.func, offset)
+        self.read(offset, PciConfigWidth::Dword).ok()
     }
 
-    #[inline]
     fn write32(&self, offset: u16, value: u32) -> Option<()> {
-        platform_config_write32(self.bus, self.dev, self.func, offset, value)
+        self.write(offset, PciConfigWidth::Dword, value).ok()
     }
 }
 
-pub fn platform_config_access_available() -> bool {
-    platform_config_read32(0, 0, 0, 0x00).is_some()
-}
-
-pub fn scan_platform_bus(bus: u8) -> Vec<PciPdoExt> {
-    scan_bus(|dev, func| PlatformConfig { bus, dev, func }, 0, bus, |_, _| 0)
+pub fn scan_platform_bus(segment: u16, bus: u8) -> Vec<PciPdoExt> {
+    scan_bus(
+        |dev, func| PciConfig::new(PciConfigAddress::new(segment, bus, dev, func, 0), None)
+            .expect("valid PCI function"),
+        segment, bus, |_, _| None,
+    )
 }

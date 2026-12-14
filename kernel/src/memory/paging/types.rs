@@ -6,6 +6,26 @@ use crate::platform::resolve_mapping_in_root;
 use kernel_types::arch::{PhysAddr, VirtAddr};
 use kernel_types::dma::PhysicalFrameExtent;
 
+pub struct TableReclaims {
+    frames: [PhysAddr; 32],
+    pub(crate) len: usize,
+}
+
+impl TableReclaims {
+    pub(crate) fn new() -> Self {
+        Self { frames: [PhysAddr::new(0); 32], len: 0 }
+    }
+
+    pub(crate) fn push(&mut self, frame: PhysAddr) {
+        self.frames[self.len] = frame;
+        self.len += 1;
+    }
+
+    pub(crate) fn as_slice(&self) -> &[PhysAddr] {
+        &self.frames[..self.len]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappingSize {
     pub bytes: u64,
@@ -42,7 +62,9 @@ pub struct UserVmLayout {
 pub struct ResolvedMapping {
     pub mapping_size: u64,
     pub phys_addr: PhysAddr,
-    pub user_accessible: bool,
+    pub user_readable: bool,
+    pub user_writable: bool,
+    pub user_executable: bool,
     pub writable: bool,
     pub executable: bool,
 }

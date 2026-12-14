@@ -1,10 +1,7 @@
-use alloc::vec::Vec;
 use crate::memory::paging::types::{
-    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, UserVmLayout,
+    KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, TableReclaims, UserVmLayout,
 };
-use crate::platform::{
-    AddressSpacePlatform, PageTableFrameAllocator, PagingPlatform, with_interrupts_disabled,
-};
+use crate::platform::{InterruptPlatform, PageTableFrameAllocator, PagingPlatform};
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::memory::{PhysicalMappingCache, RangeGeometry};
 use kernel_types::status::{PageMapError, PageMapFailure};
@@ -14,7 +11,7 @@ use super::layout::{
     MANAGED_KERNEL_RANGE_END, MANAGED_KERNEL_RANGE_START, MMIO_BASE,
 };
 use super::mapper::{
-    INPUT_ADDRESS_BITS, NoTableFrames, X86TableAccess, X86TableFrames, input_address, mapping_level,
+    INPUT_ADDRESS_BITS, X86TableAccess, X86TableFrames, input_address, mapping_level,
     page_error, root_table,
 };
 use super::super::super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC};
@@ -23,9 +20,10 @@ use super::super::super::platform::X86Platform;
 use super::tables::paging_properties;
 use x86_64::instructions::tlb::{flush, flush_all};
 use x86_64::registers::control::{Cr4, Cr4Flags};
-use x86_64_paging::PageTableFlags;
+use x86_64_paging::{Amd64, Granule4KiB, PageTableFlags};
+use x86_64_paging::paging::table::TableGeometry;
 use x86_64_paging::paging::mapper::{Mapper, MapperError};
-use x86_64_paging::paging::translation::walk::WalkOutputAddr;
+use x86_64_paging::paging::translation::walk::{WalkEntry, WalkOutputAddr, Walker};
 
 const X86_MAPPING_SIZES_WITH_1G: [MappingSize; 3] = [
     MappingSize { bytes: 0x4000_0000 },
@@ -90,8 +88,8 @@ impl PagingPlatform for X86Platform {
         flags: PageFlags,
         cache: Option<PhysicalMappingCache>,
     ) -> Result<(), PageMapError> {
-        with_interrupts_disabled(|| {
-            let mut reclaims = Vec::new();
+        Self::with_interrupts_disabled(|| {
+            let mut reclaims = TableReclaims::new();
             let input = input_address(virt)?;
             let level = mapping_level(size)?;
             let leaf_flags = page_flags_to_x86(flags, cache) | PageTableFlags::PRESENT;
@@ -131,7 +129,7 @@ impl PagingPlatform for X86Platform {
                         _ => PageMapError::TranslationFailed,
                     })
             };
-            for physical_address in reclaims {
+            for &physical_address in reclaims.as_slice() {
                 allocator.free_page_table_frame(physical_address);
             }
             result
@@ -143,9 +141,9 @@ impl PagingPlatform for X86Platform {
         allocator: &mut A,
         virt: VirtAddr,
         size: MappingSize,
-        table_reclaims: &mut Vec<PhysAddr>,
+        table_reclaims: &mut TableReclaims,
     ) -> Result<Option<PhysAddr>, PageMapError> {
-        with_interrupts_disabled(|| {
+        Self::with_interrupts_disabled(|| {
             let access = X86TableAccess;
             let frames = X86TableFrames {
                 allocator,
@@ -171,19 +169,32 @@ impl PagingPlatform for X86Platform {
     }
 
     fn resolve_mapping(root: AddressSpaceRoot, virt: VirtAddr) -> Option<ResolvedMapping> {
-        with_interrupts_disabled(|| {
-            let access = X86TableAccess;
-            let page_mapper =
-                Mapper::new_offline(root_table(root).ok()?, access, NoTableFrames).ok()?;
-            let mapping = page_mapper.translate(input_address(virt).ok()?).ok()??;
-            let flags = PageTableFlags::from_bits_retain(mapping.raw());
-            Some(ResolvedMapping {
-                mapping_size: mapping.covered_size(),
-                phys_addr: PhysAddr::new(mapping.output().raw()),
-                user_accessible: flags.contains(PageTableFlags::USER_ACCESSIBLE),
-                writable: flags.contains(PageTableFlags::WRITABLE),
-                executable: !flags.contains(PageTableFlags::NO_EXECUTE),
-            })
+        Self::with_interrupts_disabled(|| {
+            let walker = Walker::new(root_table(root).ok()?, X86TableAccess).ok()?;
+            let mut walk = walker.start_at(input_address(virt).ok()?).ok()?;
+            let mut user = true;
+            let mut writable = true;
+            let mut executable = true;
+            loop {
+                let entry = walk.step().ok()?;
+                let flags = PageTableFlags::from_bits_retain(entry.info().raw());
+                user &= flags.contains(PageTableFlags::USER_ACCESSIBLE);
+                writable &= flags.contains(PageTableFlags::WRITABLE);
+                executable &= !flags.contains(PageTableFlags::NO_EXECUTE);
+                match entry {
+                    WalkEntry::Invalid(_) => return None,
+                    WalkEntry::Table(table) => walk.step_in(table).ok()?,
+                    WalkEntry::Leaf(leaf) => return Some(ResolvedMapping {
+                        mapping_size: TableGeometry::<Amd64, Granule4KiB>::level_span(leaf.level())?,
+                        phys_addr: PhysAddr::new(walk.output(&leaf).ok()?.raw()),
+                        user_readable: user,
+                        user_writable: user && writable,
+                        user_executable: user && executable,
+                        writable,
+                        executable,
+                    }),
+                }
+            }
         })
     }
 

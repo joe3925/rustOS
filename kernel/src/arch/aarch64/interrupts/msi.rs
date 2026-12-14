@@ -1,4 +1,4 @@
-use kernel_types::irq::{MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::irq::{MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
 
 use super::discovery::MsiControllerDescription;
 use super::gicv2m::GicV2m;
@@ -21,9 +21,9 @@ pub(super) enum MsiInterruptController {
 }
 
 impl MsiInterruptController {
-    pub(super) fn new(description: MsiControllerDescription) -> Option<Self> {
+    pub(super) fn new(description: MsiControllerDescription) -> Result<Self, MsiBindError> {
         match description {
-            MsiControllerDescription::Its(base) => Its::new(base).ok().map(Self::Its),
+            MsiControllerDescription::Its(base) => Its::new(base).map(Self::Its),
             MsiControllerDescription::GicV2m {
                 base,
                 spi_base,
@@ -44,10 +44,10 @@ impl MsiInterruptController {
         }
     }
 
-    pub(super) fn bind(&self, request: &MsiBindingRequest, vector: u8) -> Option<MsiBinding> {
+    pub(super) fn bind(&self, request: &MsiBindingRequest, vector: u8) -> Result<MsiBinding, MsiBindError> {
         match self {
-            Self::Its(its) => Some(MsiBinding {
-                message: its.bind(request, vector).ok()?,
+            Self::Its(its) => Ok(MsiBinding {
+                message: its.bind(request, vector)?,
                 spi: None,
             }),
             Self::GicV2m(gicv2m) => gicv2m.bind(request, vector),
