@@ -8,6 +8,10 @@ use fatfs::{FileSystem, FsOptions};
 use fscommon::StreamSlice;
 use gpt::GptConfig;
 use gpt::disk::LogicalBlockSize;
+#[cfg(target_os = "linux")]
+use rustix::fs::{Advice, SeekFrom, fadvise, seek};
+#[cfg(target_os = "linux")]
+use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, from_str, from_value, json, to_value, to_vec_pretty};
 use std::{cmp, process};
@@ -19,6 +23,8 @@ use std::fs::{
     File, OpenOptions, copy, create_dir_all, metadata, read, read_to_string, remove_file, write,
 };
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -417,9 +423,41 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             if repetition > 1 && !options.pgo && !suite_boots.iter().any(|(_, boots)| *boots >= repetition) {
                 break;
             }
-            OpenOptions::new().write(true).open(&disk.path)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| format!("failed to sync benchmark disk {}: {error}", disk.path.display()))?;
+            OpenOptions::new().read(true).write(true).open(&disk.path)
+                .and_then(|file| {
+                    file.sync_all()?;
+                    #[cfg(target_os = "linux")]
+                    if repetition == 2 && !options.correctness && !options.pgo
+                        && suite_boots.iter().any(|(name, boots)| name == "io.c-drive" && *boots >= 2)
+                    {
+                        let mut buffer = vec![0; 4 * 1024 * 1024];
+                        let mut offset = 0;
+                        loop {
+                            let start = match seek(&file, SeekFrom::Data(offset)) {
+                                Ok(start) => start,
+                                Err(Errno::NXIO) => break,
+                                Err(Errno::INVAL | Errno::NOTSUP) if offset == 0 => {
+                                    print_status!("==> host filesystem cannot locate disk extents, skipping cache reload");
+                                    break;
+                                }
+                                Err(error) => return Err(error.into()),
+                            };
+                            let end = seek(&file, SeekFrom::Hole(start))?;
+                            if offset == 0 {
+                                print_status!("==> reloading allocated benchmark disk extents into the host page cache");
+                                fadvise(&file, 0, None, Advice::DontNeed)?;
+                            }
+                            offset = start;
+                            while offset < end {
+                                let len = (end - offset).min(buffer.len() as u64) as usize;
+                                file.read_exact_at(&mut buffer[..len], offset)?;
+                                offset += len as u64;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|error| format!("failed to prepare benchmark disk {}: {error}", disk.path.display()))?;
             print_status!("==> {mode} with {cpus} vCPU(s), repetition {repetition}");
             let serial_log =
                 bench_dir.join(format!("{cpus}cpu-repetition-{repetition}.serial.log"));

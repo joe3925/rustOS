@@ -863,11 +863,12 @@ where
         if stream_start.is_some()
             && self.writeback.dirty_pages.load(Ordering::Acquire) >= high_watermark
             && self.pages.free_pages.lock().is_empty()
-        {
-            Writeback::maybe_start_background_writeback(
+            && Writeback::maybe_start_background_writeback(
                 self,
                 Some(high_watermark.saturating_sub(self.writeback.writeback_batch_blocks)),
-            );
+            )
+        {
+            yield_once().await;
         }
         Ok(WriteAcquire::Cached(page))
     }
@@ -1017,10 +1018,14 @@ where
 
                         let dirty = page.dirty_mask.load(Ordering::Relaxed);
                         let mut first_dirty = bits & !dirty;
-                        while first_dirty != 0 {
-                            let index = first_dirty.trailing_zeros() as usize;
-                            state.since[index] = generation;
-                            first_dirty &= first_dirty - 1;
+                        if first_dirty == u64::MAX {
+                            state.since.fill(generation);
+                        } else {
+                            while first_dirty != 0 {
+                                let index = first_dirty.trailing_zeros() as usize;
+                                state.since[index] = generation;
+                                first_dirty &= first_dirty - 1;
+                            }
                         }
                         if dirty & bits != bits {
                             page.dirty_mask.store(dirty | bits, Ordering::Release);
@@ -1326,7 +1331,9 @@ where
 
                 Self::write_at_inner(self, offset, buffer, len, owner, &mut req.transferred)
                     .await?;
-                Writeback::maybe_start_background_writeback(self, None);
+                if Writeback::maybe_start_background_writeback(self, None) {
+                    yield_once().await;
+                }
                 Ok(())
             }
             .await;
@@ -2248,11 +2255,6 @@ impl Writeback {
                 *bits &= !prepared.bits;
             }
             state.extra_owners.retain(|&(_, bits)| bits != 0);
-            let mut completed = prepared.bits;
-            while completed != 0 {
-                state.since[completed.trailing_zeros() as usize] = 0;
-                completed &= completed - 1;
-            }
             if old != 0 && new == 0 {
                 self.dirty_pages.fetch_sub(1, Ordering::AcqRel);
                 self.dirty_slots[page.slot / 64]
@@ -2551,7 +2553,9 @@ impl Writeback {
                         if *batches_left == 0 {
                             break;
                         }
-                        if keys.len() - *cursor < cache.writeback.writeback_batch_blocks {
+                        if *cursor != 0
+                            && keys.len() - *cursor < cache.writeback.writeback_batch_blocks
+                        {
                             keys.clear();
                             *cursor = 0;
                             cache.writeback.for_each_dirty_page(&cache, |lba, page| {
@@ -2822,6 +2826,10 @@ impl Writeback {
         loop {
             snapshot.targets.retain_mut(|(page, bits, generation)| {
                 let state = page.dirty_lock.lock();
+                *bits &= page.dirty_mask.load(Ordering::Relaxed);
+                if *bits == 0 || page.generation.load(Ordering::Relaxed) == *generation {
+                    return *bits != 0;
+                }
                 let mut pending = *bits;
                 while pending != 0 {
                     let index = pending.trailing_zeros() as usize;
@@ -2896,17 +2904,17 @@ impl Writeback {
     fn maybe_start_background_writeback<B: VolumeCacheBackend, const BLOCK_SIZE: usize>(
         cache: &Arc<VolumeCache<B, BLOCK_SIZE>>,
         pressure_low_watermark: Option<usize>,
-    ) {
+    ) -> bool {
         if cache.admission.load(Ordering::Acquire) >= CLOSING
             || likely(pressure_low_watermark.is_none()
                 && cache.writeback.dirty_pages.load(Ordering::Acquire) < cache.cfg.dirty_high_watermark_blocks)
         {
-            return;
+            return false;
         }
 
         let state = &cache.writeback.background_writeback;
         if state.swap(WRITEBACK_REQUESTED, Ordering::AcqRel) != WRITEBACK_IDLE {
-            return;
+            return false;
         }
         let low_watermark = pressure_low_watermark.unwrap_or(cache.cfg.dirty_low_watermark_blocks);
         let mut task = cache.child_task(CacheTaskKind::Writeback);
@@ -2929,6 +2937,6 @@ impl Writeback {
                     return;
                 }
             }
-        });
+        })
     }
 }
