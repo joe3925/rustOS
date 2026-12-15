@@ -24,7 +24,7 @@ use kernel_api::pci::{PciConfig, PciConfigAddress, PciConfigWidth};
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::memory::{KernelMapping, PhysAddr, PhysicalMappingCache, map_physical_pages};
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, QueryId, QueryResources, ResourceSet,
+    DriverStep, PnpOps, QueryId, QueryResources, ResourceSet,
     StartDevice, create_child_with_init,
 };
 use kernel_api::kernel_types::runtime::Stopwatch;
@@ -418,9 +418,9 @@ pub async fn create_pnp_bus_from_acpi(
             let mut vt = PnpOps::new();
             vt.remove = Some(remove);
             vt.force_remove = Some(force_remove);
-            vt.query_resources.set(acpi_pdo_query_resources);
-            vt.query_id.set(acpi_pdo_query_id);
-            vt.start_device.set(acpi_pdo_start);
+            vt.query_resources = Some(acpi_pdo_query_resources);
+            vt.query_id = Some(acpi_pdo_query_id);
+            vt.start_device = Some(acpi_pdo_start);
 
             let mut init = DeviceInit::with_pnp(Some(vt));
             let seg = u16::try_from(read_int_method(&mut ctx, &dev_name, "_SEG").unwrap_or(0))
@@ -716,7 +716,6 @@ fn bridge_windows(ctx: &mut AmlContext, dev: &AmlName) -> Option<(Vec<PciWindow>
 #[request_handler]
 pub async fn acpi_pdo_query_resources(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryResources,
 ) -> Result<DriverStep, KernelError> {
     let pext = dev.try_devext::<AcpiPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
@@ -728,7 +727,6 @@ pub async fn acpi_pdo_query_resources(
 #[request_handler]
 pub async fn acpi_pdo_query_id(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     kernel_api::pnp::query_stored_device_id(dev, req)
@@ -737,7 +735,6 @@ pub async fn acpi_pdo_query_id(
 #[request_handler]
 pub async fn acpi_pdo_start(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)

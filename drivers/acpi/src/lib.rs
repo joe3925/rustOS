@@ -28,7 +28,7 @@ use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::pnp::{RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice, get_rsdp,
+    DriverStep, PnpOps, QueryDeviceRelations, StartDevice, get_rsdp,
 };
 #[cfg(target_arch = "x86_64")]
 use kernel_api::pnp::create_child_with_init;
@@ -65,8 +65,8 @@ pub extern "C" fn bus_driver_device_add(
     let mut pnp_ops = PnpOps::new();
     pnp_ops.remove = Some(remove);
     pnp_ops.force_remove = Some(force_remove);
-    pnp_ops.start_device.set(bus_driver_prepare_hardware);
-    pnp_ops.query_device_relations.set(enumerate_bus);
+    pnp_ops.start_device = Some(bus_driver_prepare_hardware);
+    pnp_ops.query_device_relations = Some(enumerate_bus);
 
     dev_init_ptr.set_dev_ext_default::<DevExt>();
     dev_init_ptr.pnp_ops = Some(pnp_ops);
@@ -77,7 +77,6 @@ pub extern "C" fn bus_driver_device_add(
 #[request_handler]
 pub async fn bus_driver_prepare_hardware(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let Some(rsdp) = get_rsdp() else { return Ok(DriverStep::Continue); };
@@ -190,7 +189,6 @@ pub async fn bus_driver_prepare_hardware(
 #[request_handler]
 pub async fn enumerate_bus(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let dev_ext: &DevExt = &device.try_devext().expect("Failed to get dev ext ACPI");

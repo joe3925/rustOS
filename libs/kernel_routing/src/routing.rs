@@ -8,16 +8,13 @@ use kernel_calls::kernel_capture_error_backtrace;
 use kernel_sync::queues::waiter_queue::RawWaiterNode;
 use kernel_types::{
     EvtIoDeviceControl, EvtIoFlush, EvtIoFlushDirty, EvtIoFlushOwner, EvtIoRead, EvtIoWrite,
-    EvtPnpInitComplete, EvtPnpQueryDeviceRelations, EvtPnpQueryId, EvtPnpQueryResources,
-    EvtPnpRegisterDmaBacking, EvtPnpRemoveDevice, EvtPnpStartDevice, EvtPnpStopDevice,
-    EvtPnpSurpriseRemoval,
 };
 use kernel_types::async_ffi::AbiFuture;
 use kernel_types::device::{DevNode, DeviceObject};
 use kernel_types::error::{DriverErrorKind, ErrorBacktrace, ErrorKind, KernelError};
 use kernel_types::io::{DeviceOps, IoHandler, IoTarget, IoTargetSource};
 use kernel_types::pnp::{
-    DriverStep, InitComplete, PnpHandler, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
+    DriverStep, InitComplete, PnpOp, QueryDeviceRelations, QueryId,
     QueryResources, RegisterDmaBacking, RemoveDevice, StartDevice, StopDevice, SurpriseRemoval,
     UnhandledBehavior,
 };
@@ -79,16 +76,6 @@ pub trait IoRequest: RoutedOperation {
 
 pub trait PnpRequest: RoutedOperation {
     const OP: PnpOp;
-    type Handler: Copy;
-
-    fn handler(ops: &PnpOps) -> Option<&PnpHandler<Self::Handler>>;
-
-    fn call<'a>(
-        handler: Self::Handler,
-        dev: &'a Arc<DeviceObject>,
-        op: PnpOp,
-        req: &'a mut Self,
-    ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 
     fn default_result_for_unhandled() -> Result<DriverStep, KernelError> {
         match Self::OP.unhandled_behavior() {
@@ -114,18 +101,6 @@ where
     let result = K::call(handler.handler, dev, req).await;
     drop(guard);
     Some(result)
-}
-
-async fn invoke_pnp_handler<K: PnpRequest>(
-    dev: &Arc<DeviceObject>,
-    req: &mut K,
-) -> Option<Result<DriverStep, KernelError>>
-where
-    K::Handler: Sync,
-{
-    let ops = unsafe { dev.handlers() }.1?;
-    let handler = K::handler(ops)?;
-    Some(K::call(handler.handler, dev, K::OP, req).await)
 }
 
 macro_rules! impl_io_request {
@@ -239,100 +214,38 @@ where
 }
 
 macro_rules! impl_pnp_request {
-    (for<$lt:lifetime> $ty:ty, $op:expr, $handler_ty:ty, $slot:ident) => {
-        impl_pnp_request!(@impl [<$lt>] $ty, $op, $handler_ty, $slot);
-    };
-    ($ty:ty, $op:expr, $handler_ty:ty, $slot:ident) => {
-        impl_pnp_request!(@impl [] $ty, $op, $handler_ty, $slot);
-    };
-    (@impl [$($generics:tt)*] $ty:ty, $op:expr, $handler_ty:ty, $slot:ident) => {
-        impl $($generics)* PnpRequest for $ty {
-            const OP: PnpOp = $op;
-            type Handler = $handler_ty;
-
-            fn handler(ops: &PnpOps) -> Option<&PnpHandler<Self::Handler>> {
-                ops.$slot.as_handler()
-            }
-
-            fn call<'a>(
-                handler: Self::Handler,
-                dev: &'a Arc<DeviceObject>,
-                op: PnpOp,
-                req: &'a mut Self,
-            ) -> AbiFuture<'a, Result<DriverStep, KernelError>> {
-                handler(dev, op, req)
-            }
+    ($ty:ident $(<$lt:lifetime>)?, $slot:ident) => {
+        impl $(<$lt>)? PnpRequest for $ty $(<$lt>)? {
+            const OP: PnpOp = PnpOp::$ty;
         }
 
-        impl $($generics)* RoutedOperation for $ty {
+        impl $(<$lt>)? RoutedOperation for $ty $(<$lt>)? {
             unsafe fn invoke_at<'a>(
                 dev: &'a Arc<DeviceObject>,
                 req: &'a mut Self,
             ) -> impl Future<Output = Option<Result<DriverStep, KernelError>>> + Send + 'a {
-                invoke_pnp_handler::<Self>(dev, req)
+                async move {
+                    let handler = unsafe { dev.handlers() }.1?.$slot?;
+                    Some(handler(dev, req).await)
+                }
             }
 
             fn default_result_for_unhandled(&self) -> Result<DriverStep, KernelError> {
-                <$ty as PnpRequest>::default_result_for_unhandled()
+                <Self as PnpRequest>::default_result_for_unhandled()
             }
         }
     };
 }
 
-impl_pnp_request!(
-    InitComplete,
-    PnpOp::InitComplete,
-    EvtPnpInitComplete,
-    init_complete
-);
-impl_pnp_request!(
-    StartDevice,
-    PnpOp::StartDevice,
-    EvtPnpStartDevice,
-    start_device
-);
-impl_pnp_request!(
-    QueryDeviceRelations,
-    PnpOp::QueryDeviceRelations,
-    EvtPnpQueryDeviceRelations,
-    query_device_relations
-);
-impl_pnp_request!(
-    QueryId,
-    PnpOp::QueryId,
-    EvtPnpQueryId,
-    query_id
-);
-impl_pnp_request!(
-    for<'data> RegisterDmaBacking<'data>,
-    PnpOp::RegisterDmaBacking,
-    EvtPnpRegisterDmaBacking,
-    register_dma_backing
-);
-impl_pnp_request!(
-    QueryResources,
-    PnpOp::QueryResources,
-    EvtPnpQueryResources,
-    query_resources
-);
-impl_pnp_request!(
-    SurpriseRemoval,
-    PnpOp::SurpriseRemoval,
-    EvtPnpSurpriseRemoval,
-    surprise_removal
-);
-impl_pnp_request!(
-    RemoveDevice,
-    PnpOp::RemoveDevice,
-    EvtPnpRemoveDevice,
-    remove_device
-);
-impl_pnp_request!(
-    StopDevice,
-    PnpOp::StopDevice,
-    EvtPnpStopDevice,
-    stop_device
-);
+impl_pnp_request!(InitComplete, init_complete);
+impl_pnp_request!(StartDevice, start_device);
+impl_pnp_request!(QueryDeviceRelations, query_device_relations);
+impl_pnp_request!(QueryId, query_id);
+impl_pnp_request!(RegisterDmaBacking<'data>, register_dma_backing);
+impl_pnp_request!(QueryResources, query_resources);
+impl_pnp_request!(SurpriseRemoval, surprise_removal);
+impl_pnp_request!(RemoveDevice, remove_device);
+impl_pnp_request!(StopDevice, stop_device);
 
 async fn call_one_device<K: RoutedOperation + ?Sized>(
     dev: &Arc<DeviceObject>,

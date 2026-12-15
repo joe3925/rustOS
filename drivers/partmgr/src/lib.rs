@@ -37,11 +37,13 @@ use kernel_api::kernel_types::protocol::disk::{
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::{send_next_lower, send_to_stack_top};
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations,
+    DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations,
     RegisterDmaBacking, StartDevice, pnp,
     create_child_with_init,
 };
-use kernel_api::request::{DeviceControl, Flush, FlushDirty, Read, Write};
+use kernel_api::request::{
+    DeviceControl, DiskRequestMetadata, DiskRequestPolicy, Flush, FlushDirty, Read, Write,
+};
 use kernel_api::request_handler;
 #[cfg(not(test))]
 use kernel_api::util::panic_common;
@@ -75,8 +77,8 @@ pub extern "C" fn partmgr_device_add(
     let mut pnp = PnpOps::new();
     pnp.remove = Some(part_remove);
     pnp.force_remove = Some(part_force_remove);
-    pnp.init_complete.set(partmgr_init_complete);
-    pnp.query_device_relations.set(partmgr_pnp_query_devrels);
+    pnp.init_complete = Some(partmgr_init_complete);
+    pnp.query_device_relations = Some(partmgr_pnp_query_devrels);
     init.pnp_ops = Some(pnp);
 
     Ok(DriverStep::Complete)
@@ -112,26 +114,19 @@ struct PartDevExt {
 struct PartitionPdoIo;
 
 fn validate_partition_batch(
-    requests: impl Iterator<Item = (u64, usize, bool, Option<usize>)>,
+    requests: impl Iterator<Item = DiskRequestMetadata>,
     geometry: PartitionGeometry,
 ) -> Result<(), DriverErrorKind> {
-    for (offset, len, no_buffer, buffer_len) in requests {
-        if len == 0 {
+    for meta in requests {
+        if meta.len == 0 {
             continue;
         }
-        if !no_buffer {
-            let Some(buffer_len) = buffer_len else {
-                return Err(DriverErrorKind::InvalidParameter);
-            };
-            if buffer_len < len {
-                return Err(DriverErrorKind::InvalidParameter);
-            }
-        }
+        meta.validate_buffer(DiskRequestPolicy::AllowNoBuffer)
+            .map_err(|_| DriverErrorKind::InvalidParameter)?;
         geometry
-            .translate(offset, len as u64)
+            .translate(meta.offset, meta.len as u64)
             .ok_or(DriverErrorKind::InvalidParameter)?;
-        let block_size = u64::from(geometry.block_size().get());
-        if offset % block_size != 0 || !(len as u64).is_multiple_of(block_size) {
+        if !meta.is_aligned(geometry.block_size()) {
             return Err(DriverErrorKind::InvalidParameter);
         }
     }
@@ -145,24 +140,8 @@ impl DeviceRead for PartitionPdoIo {
         request: &'b mut [Read<'data>],
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<PartDevExt>(&device);
-
-        {
-            let body = &request;
-            if let Err(kind) = validate_partition_batch(
-                body.iter().map(|read| {
-                    (
-                        read.offset,
-                        read.len,
-                        read.no_buffer,
-                        read.buffer.as_ref().map(|buffer| buffer.len()),
-                    )
-                }),
-                dx.geometry,
-            ) {
-                cold_path();
-                return Err(error(kind));
-            }
-        }
+        validate_partition_batch(request.iter().map(Read::disk_metadata), dx.geometry)
+            .map_err(error)?;
 
         for read in request.iter_mut() {
             read.offset = dx
@@ -184,24 +163,8 @@ impl DeviceWrite for PartitionPdoIo {
         request: &'b mut [Write<'data>],
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<PartDevExt>(&device);
-
-        {
-            let body = &request;
-            if let Err(kind) = validate_partition_batch(
-                body.iter().map(|write| {
-                    (
-                        write.offset,
-                        write.len,
-                        write.no_buffer,
-                        write.buffer.as_ref().map(|buffer| buffer.len()),
-                    )
-                }),
-                dx.geometry,
-            ) {
-                cold_path();
-                return Err(error(kind));
-            }
-        }
+        validate_partition_batch(request.iter().map(Write::disk_metadata), dx.geometry)
+            .map_err(error)?;
 
         for write in request.iter_mut() {
             write.offset = dx
@@ -244,7 +207,6 @@ impl DeviceFlushDirty for PartitionPdoIo {
 #[request_handler]
 async fn partmgr_pdo_start<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let dn = dev
@@ -262,7 +224,6 @@ async fn partmgr_pdo_start<'req, 'data, 'b>(
 #[request_handler]
 pub async fn partition_pdo_register_dma_backing<'req, 'data, 'b>(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     request: &'b mut RegisterDmaBacking<'data>,
 ) -> Result<DriverStep, KernelError> {
     let dx = ext::<PartDevExt>(&device);
@@ -274,7 +235,6 @@ pub async fn partition_pdo_register_dma_backing<'req, 'data, 'b>(
 #[request_handler]
 pub async fn partmgr_init_complete<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &'b mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
     let dx = ext::<PartMgrExt>(&dev);
@@ -338,7 +298,6 @@ async fn read_from_lower_async(
 #[request_handler]
 pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     request: &'b mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let relation = request.relation;
@@ -421,10 +380,8 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
                 let mut pnp_vt = PnpOps::new();
                 pnp_vt.remove = Some(part_remove);
                 pnp_vt.force_remove = Some(part_force_remove);
-                pnp_vt.start_device.set(partmgr_pdo_start);
-                pnp_vt
-                    .register_dma_backing
-                    .set(partition_pdo_register_dma_backing);
+                pnp_vt.start_device = Some(partmgr_pdo_start);
+                pnp_vt.register_dma_backing = Some(partition_pdo_register_dma_backing);
                 child_init.pnp_ops = Some(pnp_vt);
                 let geometry = PartitionGeometry::from_lbas(
                     e.first_lba,

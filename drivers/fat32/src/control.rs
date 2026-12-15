@@ -25,7 +25,7 @@ use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
 use kernel_api::kernel_types::storage::PartitionGeometry;
 use kernel_api::pnp::io::send_down_stack;
 use kernel_api::pnp::{
-    DriverStep, PnpOp, PnpOps, RemoveDevice, StartDevice, };
+    DriverStep, PnpOps, RemoveDevice, StartDevice, };
 use kernel_api::request::Flush;
 use kernel_api::request_handler;
 use kernel_sync::locks::AsyncRwLock;
@@ -146,7 +146,7 @@ pub extern "C" fn fat32_device_add(
     init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     let mut pnp = PnpOps::new();
-    pnp.start_device.set(fat32_start);
+    pnp.start_device = Some(fat32_start);
     pnp.remove = Some(fat32_remove);
     pnp.force_remove = Some(fat32_force_remove);
     init.pnp_ops = Some(pnp);
@@ -158,7 +158,6 @@ pub extern "C" fn fat32_device_add(
 #[request_handler]
 async fn fat32_start(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     _request: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let protocol = match open_protocol_to_next_lower::<VolumeProtocol>(device) {

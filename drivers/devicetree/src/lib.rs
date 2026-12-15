@@ -13,7 +13,7 @@ use kernel_api::kernel_types::fdt::{DeviceTree, Node, ResourceError, interrupts,
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
+    DeviceRelationType, DriverStep, PnpOps, QueryDeviceRelations, QueryId,
     QueryResources, ResourceDescriptor, ResourceSet, StartDevice, get_device_tree, create_child_with_init,
     query_stored_device_id,
 };
@@ -58,8 +58,8 @@ pub extern "C" fn devicetree_device_add(
     let mut pnp = PnpOps::new();
     pnp.remove = Some(remove);
     pnp.force_remove = Some(force_remove);
-    pnp.start_device.set(devicetree_start);
-    pnp.query_device_relations.set(devicetree_query_devrels);
+    pnp.start_device = Some(devicetree_start);
+    pnp.query_device_relations = Some(devicetree_query_devrels);
     dev_init.set_dev_ext_default::<DevTreeExt>();
     dev_init.pnp_ops = Some(pnp);
     Ok(DriverStep::Complete)
@@ -68,7 +68,6 @@ pub extern "C" fn devicetree_device_add(
 #[request_handler]
 pub async fn devicetree_start(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if has_lower_dt_pdo(device) {
@@ -87,7 +86,6 @@ pub async fn devicetree_start(
 #[request_handler]
 pub async fn devicetree_query_devrels(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     if req.relation != DeviceRelationType::BusRelations {
@@ -150,10 +148,10 @@ async fn create_dt_child(
             let mut pnp = PnpOps::new();
             pnp.remove = Some(remove);
             pnp.force_remove = Some(force_remove);
-            pnp.query_id.set(dt_pdo_query_id);
-            pnp.query_resources.set(dt_pdo_query_resources);
-            pnp.query_device_relations.set(dt_pdo_query_devrels);
-            pnp.start_device.set(dt_pdo_start);
+            pnp.query_id = Some(dt_pdo_query_id);
+            pnp.query_resources = Some(dt_pdo_query_resources);
+            pnp.query_device_relations = Some(dt_pdo_query_devrels);
+            pnp.start_device = Some(dt_pdo_start);
 
             let mut init = DeviceInit::with_pnp(Some(pnp));
             init.set_dev_ext_from(DtPdoExt {
@@ -169,7 +167,6 @@ async fn create_dt_child(
 #[request_handler]
 pub async fn dt_pdo_query_id(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     query_stored_device_id(dev, req)
@@ -178,7 +175,6 @@ pub async fn dt_pdo_query_id(
 #[request_handler]
 pub async fn dt_pdo_query_resources(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryResources,
 ) -> Result<DriverStep, KernelError> {
     let Ok(ext) = dev.try_devext::<DtPdoExt>() else {
@@ -210,7 +206,6 @@ pub async fn dt_pdo_query_resources(
 #[request_handler]
 pub async fn dt_pdo_query_devrels(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     if req.relation != DeviceRelationType::BusRelations {
@@ -237,7 +232,6 @@ pub async fn dt_pdo_query_devrels(
 #[request_handler]
 pub async fn dt_pdo_start(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)

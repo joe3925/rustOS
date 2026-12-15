@@ -1176,22 +1176,9 @@ where
         for req in req.iter_mut() {
             req.transferred = 0;
             let result = async {
-                let (offset, len_req, no_buffer, req_data_len) = {
-                    let r = &*req;
-                    (
-                        r.offset,
-                        r.len,
-                        r.no_buffer,
-                        r.buffer.as_ref().map_or(0, |buffer| buffer.len()),
-                    )
-                };
-
-                let len = if no_buffer {
-                    len_req
-                } else {
-                    min(len_req, req_data_len)
-                };
-
+                let meta = req.disk_metadata();
+                let offset = meta.offset;
+                let len = meta.clamped_len();
                 req.len = len;
                 let _ = PageStore::<B, BLOCK_SIZE>::end_offset(offset, len)?;
 
@@ -1200,7 +1187,7 @@ where
                     return Ok(());
                 }
 
-                if no_buffer {
+                if meta.no_buffer {
                     self.pages
                         .backend
                         .read_request(slice::from_mut(req))
@@ -1260,23 +1247,10 @@ where
         for req in req.iter_mut() {
             req.transferred = 0;
             let result = async {
-                let (offset, len_req, no_buffer, owner, req_data_len) = {
-                    let r = &*req;
-                    (
-                        r.offset,
-                        r.len,
-                        r.no_buffer,
-                        r.owner,
-                        r.buffer.as_ref().map_or(0, |buffer| buffer.len()),
-                    )
-                };
-
-                let len = if no_buffer {
-                    len_req
-                } else {
-                    min(len_req, req_data_len)
-                };
-
+                let meta = req.disk_metadata();
+                let offset = meta.offset;
+                let len = meta.clamped_len();
+                let owner = req.owner;
                 req.len = len;
                 let _ = PageStore::<B, BLOCK_SIZE>::end_offset(offset, len)?;
 
@@ -1288,7 +1262,7 @@ where
                 let range = PageStore::<B, BLOCK_SIZE>::block_range_from_bytes(offset, len)?;
                 self.read_ahead.wait(self, range).await;
 
-                if no_buffer {
+                if meta.no_buffer {
                     self.pages
                         .backend
                         .write_request(slice::from_mut(req))

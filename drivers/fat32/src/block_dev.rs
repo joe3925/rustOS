@@ -14,7 +14,7 @@ use kernel_api::kernel_types::dma::{
 use kernel_api::kernel_types::io::IoTarget;
 use kernel_api::kernel_types::storage::PartitionGeometry;
 use kernel_api::pnp::io::send_down_stack;
-use kernel_api::request;
+use kernel_api::request::{self, DiskRequestPolicy};
 
 #[derive(Clone, Debug)]
 pub struct FatIoError(pub KernelError, usize);
@@ -365,22 +365,14 @@ impl WriteIoBuffer for BlockDev {
         };
         let mut end = self.pos;
         for request in requests.iter_mut() {
-            end = request
-                .offset
-                .checked_add(request.len as u64)
-                .ok_or_else(|| {
-                    FatIoError::from(
-                        error(DriverErrorKind::InvalidParameter)
-                            .with_context("calculating the end of a FAT32 write batch entry"),
-                    )
-                })?;
-            if end > capacity
-                || request.no_buffer
-                || request
-                    .buffer
-                    .as_ref()
-                    .is_none_or(|buffer| buffer.len() < request.len)
-            {
+            let meta = request.disk_metadata();
+            end = meta.checked_end().ok_or_else(|| {
+                FatIoError::from(
+                    error(DriverErrorKind::InvalidParameter)
+                        .with_context("calculating the end of a FAT32 write batch entry"),
+                )
+            })?;
+            if end > capacity || meta.validate_buffer(DiskRequestPolicy::RequireBuffer).is_err() {
                 return Err(FatIoError::from(
                     error(DriverErrorKind::InvalidParameter)
                         .with_context("validating a FAT32 write batch entry"),

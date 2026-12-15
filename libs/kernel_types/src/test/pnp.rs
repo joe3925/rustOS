@@ -6,7 +6,6 @@ use crate::pnp::{BootType, DriverStep, InvalidBootType, PnpOp, PnpOps, StartDevi
 
 extern "C" fn start_device_handler(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _request: &mut StartDevice,
 ) -> AbiFuture<'static, Result<DriverStep, KernelError>> {
     async { Ok(DriverStep::Complete) }.into_abi()
@@ -46,8 +45,8 @@ fn pnp_minor_defaults_distinguish_optional_queries_from_lifecycle_ops() {
 fn pnp_ops_installs_handlers_by_minor_function() {
     let mut ops = PnpOps::new();
 
-    assert!(ops.start_device.as_handler().is_none());
-    ops.start_device.set(start_device_handler);
-    assert!(ops.start_device.as_handler().is_some());
-    assert!(ops.stop_device.as_handler().is_none());
+    assert!(ops.start_device.is_none());
+    ops.start_device = Some(start_device_handler);
+    assert!(ops.start_device.is_some());
+    assert!(ops.stop_device.is_none());
 }

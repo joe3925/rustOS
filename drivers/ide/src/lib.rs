@@ -38,7 +38,7 @@ use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtoco
 use kernel_api::kernel_types::protocol::pci::PciProtocol;
 use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
+    DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations, QueryId,
     QueryIdType, QueryResources, ResourceKind, ResourceSet, StartDevice, create_child_with_init,
 };
 use kernel_api::request::{Flush, Read, Write};
@@ -578,8 +578,8 @@ pub extern "C" fn ide_device_add(
     vt.remove = Some(ide_remove);
     vt.force_remove = Some(ide_force_remove);
 
-    vt.init_complete.set(ide_init_complete);
-    vt.query_device_relations.set(ide_pnp_query_devrels);
+    vt.init_complete = Some(ide_init_complete);
+    vt.query_device_relations = Some(ide_pnp_query_devrels);
 
     let init = DeviceInit::with_pnp(Some(vt));
     *dev_init = init;
@@ -592,7 +592,6 @@ pub extern "C" fn ide_device_add(
 #[request_handler]
 async fn ide_init_complete<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &'b mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
     let proto = match open_protocol_to_next_lower::<PciProtocol>(dev) {
@@ -680,7 +679,6 @@ async fn ide_init_complete<'req, 'data, 'b>(
 #[request_handler]
 async fn ide_pnp_query_devrels<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &'b mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
@@ -756,8 +754,8 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, wo
             let mut pvt = PnpOps::new();
             pvt.remove = Some(ide_remove);
             pvt.force_remove = Some(ide_force_remove);
-            pvt.query_id.set(ide_pdo_query_id);
-            pvt.start_device.set(ide_pdo_start);
+            pvt.query_id = Some(ide_pdo_query_id);
+            pvt.start_device = Some(ide_pdo_start);
 
             let mut child_init = DeviceInit::with_pnp(Some(pvt));
 
@@ -1133,7 +1131,6 @@ fn wait_drq_poll_brief(ports: &mut Ports) -> bool {
 #[request_handler]
 pub async fn ide_pdo_query_id<'req, 'data, 'b>(
     pdo: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &'b mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     match req.id_type {
@@ -1160,7 +1157,6 @@ pub async fn ide_pdo_query_id<'req, 'data, 'b>(
 #[request_handler]
 pub async fn ide_pdo_start<'req, 'data, 'b>(
     _pdo: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Some(dn) = _pdo.devnode() {

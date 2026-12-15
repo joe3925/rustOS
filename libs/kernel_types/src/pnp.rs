@@ -14,7 +14,7 @@ use crate::device::{DeviceObject, StackRole};
 use crate::async_ffi::AbiFuture;
 use crate::dma::IoBufferBacking;
 use crate::error::{DriverErrorKind, KernelError};
-use crate::io::{HandlerSlot, IoHandler, IoTarget};
+use crate::io::IoTarget;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -59,19 +59,12 @@ macro_rules! define_pnp_ops {
     (
         $(
             $field:ident {
-                op: $op:ident,
-                slot: $slot:ident,
                 handler: $handler:ty,
                 variant: $variant:ident,
                 default: $default:expr
             }
         ),+ $(,)?
     ) => {
-        $(
-            pub enum $op {}
-            pub type $slot = PnpSlot<$handler>;
-        )+
-
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         #[repr(u32)]
         pub enum PnpOp {
@@ -90,34 +83,21 @@ macro_rules! define_pnp_ops {
         #[repr(C)]
         #[derive(Debug)]
         pub struct PnpOps {
-            $(pub $field: $slot,)+
+            $(pub $field: Option<$handler>,)+
             pub device_error: Option<for<'a> extern "C" fn(&'a Arc<DeviceObject>, &'a DeviceError) -> AbiFuture<'a, Result<DeviceErrorOutcome, KernelError>>>,
             pub remove: Option<for<'a> extern "C" fn(&'a Arc<DeviceObject>) -> AbiFuture<'a, Result<(), RemovalError>>>,
             pub force_remove: Option<for<'a> extern "C" fn(&'a Arc<DeviceObject>, &'a RemovalCause) -> AbiFuture<'a, Result<(), KernelError>>>,
         }
 
-        pub trait PnpOpHandlerRegistration<Op, H> {
-            fn set_pnp_op_handler(&mut self, handler: H, depth: u32);
-        }
-
         impl PnpOps {
             pub const fn new() -> Self {
                 Self {
-                    $($field: PnpSlot::empty(),)+
+                    $($field: None,)+
                     device_error: None,
                     remove: None,
                     force_remove: None,
                 }
             }
-
-            #[inline]
-            pub fn register<Op, H>(&mut self, handler: H)
-            where
-                Self: PnpOpHandlerRegistration<Op, H>,
-            {
-                <Self as PnpOpHandlerRegistration<Op, H>>::set_pnp_op_handler(self, handler, 0);
-            }
-
         }
 
         impl Default for PnpOps {
@@ -125,15 +105,6 @@ macro_rules! define_pnp_ops {
                 Self::new()
             }
         }
-
-        $(
-            impl PnpOpHandlerRegistration<$op, $handler> for PnpOps {
-                #[inline]
-                fn set_pnp_op_handler(&mut self, handler: $handler, depth: u32) {
-                    self.$field.set_with_depth(handler, depth);
-                }
-            }
-        )+
     };
 }
 
@@ -317,69 +288,48 @@ pub struct RemovalReport {
     pub mandatory: bool,
 }
 
-pub type PnpHandler<T> = IoHandler<T>;
-pub type PnpSlot<T> = HandlerSlot<T>;
-
 define_pnp_ops! {
     start_device {
-        op: PnpStartDeviceOp,
-        slot: StartDeviceSlot,
         handler: EvtPnpStartDevice,
         variant: StartDevice,
         default: UnhandledBehavior::Complete
     },
     init_complete {
-        op: PnpInitCompleteOp,
-        slot: InitCompleteSlot,
         handler: EvtPnpInitComplete,
         variant: InitComplete,
         default: UnhandledBehavior::Complete
     },
     query_device_relations {
-        op: PnpQueryDeviceRelationsOp,
-        slot: QueryDeviceRelationsSlot,
         handler: EvtPnpQueryDeviceRelations,
         variant: QueryDeviceRelations,
         default: UnhandledBehavior::Complete
     },
     query_id {
-        op: PnpQueryIdOp,
-        slot: QueryIdSlot,
         handler: EvtPnpQueryId,
         variant: QueryId,
         default: UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     },
     register_dma_backing {
-        op: PnpRegisterDmaBackingOp,
-        slot: RegisterDmaBackingSlot,
         handler: EvtPnpRegisterDmaBacking,
         variant: RegisterDmaBacking,
         default: UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     },
     query_resources {
-        op: PnpQueryResourcesOp,
-        slot: QueryResourcesSlot,
         handler: EvtPnpQueryResources,
         variant: QueryResources,
         default: UnhandledBehavior::Error(DriverErrorKind::NotImplemented)
     },
     surprise_removal {
-        op: PnpSurpriseRemovalOp,
-        slot: SurpriseRemovalSlot,
         handler: EvtPnpSurpriseRemoval,
         variant: SurpriseRemoval,
         default: UnhandledBehavior::Complete
     },
     remove_device {
-        op: PnpRemoveDeviceOp,
-        slot: RemoveDeviceSlot,
         handler: EvtPnpRemoveDevice,
         variant: RemoveDevice,
         default: UnhandledBehavior::Complete
     },
     stop_device {
-        op: PnpStopDeviceOp,
-        slot: StopDeviceSlot,
         handler: EvtPnpStopDevice,
         variant: StopDevice,
         default: UnhandledBehavior::Complete

@@ -27,7 +27,7 @@ use kernel_api::lifecycle_handler;
 use kernel_api::kernel_types::protocol::pci::{PciProtocol, PciProtocolVTable};
 use kernel_api::memory::KernelMapping;
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
+    DeviceRelationType, DriverStep, PnpOps, QueryDeviceRelations, QueryId,
     QueryResources, ResourceSet, StartDevice, create_child_with_init,
 };
 use kernel_api::pnp::pnp::send_next_lower;
@@ -117,8 +117,8 @@ pub extern "C" fn bus_driver_device_add(
     let mut vt = PnpOps::new();
     vt.remove = Some(remove);
     vt.force_remove = Some(force_remove);
-    vt.start_device.set(pci_bus_pnp_start);
-    vt.query_device_relations.set(pci_bus_pnp_query_devrels);
+    vt.start_device = Some(pci_bus_pnp_start);
+    vt.query_device_relations = Some(pci_bus_pnp_query_devrels);
     dev_init.pnp_ops = Some(vt);
 
     dev_init.set_dev_ext_from(DevExt {
@@ -131,7 +131,6 @@ pub extern "C" fn bus_driver_device_add(
 #[request_handler]
 pub async fn pci_bus_pnp_start(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let mut query_handle = QueryResources {
@@ -157,7 +156,6 @@ pub async fn pci_bus_pnp_start(
 #[request_handler]
 pub async fn pci_bus_pnp_query_devrels(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
@@ -292,10 +290,10 @@ async fn make_pdo_for_function(parent: &Arc<DeviceObject>, p: PciPdoExt) -> Resu
             let mut vt = PnpOps::new();
             vt.remove = Some(remove);
             vt.force_remove = Some(force_remove);
-            vt.query_id.set(pci_pdo_query_id);
+            vt.query_id = Some(pci_pdo_query_id);
 
-            vt.start_device.set(pci_pdo_start);
-            vt.query_device_relations.set(pci_pdo_query_devrels);
+            vt.start_device = Some(pci_pdo_start);
+            vt.query_device_relations = Some(pci_pdo_query_devrels);
 
             let mut child_init = DeviceInit::with_pnp(Some(vt));
             child_init.set_dev_ext_from(p);
@@ -309,7 +307,6 @@ async fn make_pdo_for_function(parent: &Arc<DeviceObject>, p: PciPdoExt) -> Resu
 #[request_handler]
 pub async fn pci_pdo_query_id(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     kernel_api::pnp::query_stored_device_id(dev, req)
@@ -318,7 +315,6 @@ pub async fn pci_pdo_query_id(
 #[request_handler]
 pub async fn pci_pdo_start(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     let dn = _dev
@@ -356,7 +352,6 @@ pub async fn pci_pdo_start(
 #[request_handler]
 pub async fn pci_pdo_query_devrels(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)

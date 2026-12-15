@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use crate::async_ffi::AbiFuture;
 use crate::device::{DevNode, DeviceObject};
 use crate::pnp::{
-    DriverStep, InitComplete, PnpOp, QueryDeviceRelations, QueryId, QueryResources,
+    DriverStep, InitComplete, QueryDeviceRelations, QueryId, QueryResources,
     RegisterDmaBacking, RemoveDevice, StartDevice, StopDevice, SurpriseRemoval,
 };
 use crate::request::{
@@ -195,55 +195,46 @@ pub type EvtFsZeroRange =
 pub type EvtPnpInitComplete =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut InitComplete,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpStartDevice =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut StartDevice,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpQueryDeviceRelations =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut QueryDeviceRelations,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpQueryId = for<'a> extern "C" fn(
     &'a Arc<DeviceObject>,
-    PnpOp,
     &'a mut QueryId,
 )
     -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpRegisterDmaBacking =
     for<'a, 'data> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut RegisterDmaBacking<'data>,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpQueryResources =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut QueryResources,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpSurpriseRemoval =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut SurpriseRemoval,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpRemoveDevice =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut RemoveDevice,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 pub type EvtPnpStopDevice =
     for<'a> extern "C" fn(
         &'a Arc<DeviceObject>,
-        PnpOp,
         &'a mut StopDevice,
     ) -> AbiFuture<'a, Result<DriverStep, KernelError>>;
 

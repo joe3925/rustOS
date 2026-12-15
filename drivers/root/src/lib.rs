@@ -10,7 +10,7 @@ use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, StartDevice,
+    DeviceRelationType, DriverStep, PnpOps, QueryDeviceRelations, StartDevice,
     get_device_tree, get_rsdp,
     create_child_with_init,
 };
@@ -41,8 +41,8 @@ pub extern "C" fn root_device_add(
     let mut pnp = PnpOps::new();
     pnp.remove = Some(remove);
     pnp.force_remove = Some(force_remove);
-    pnp.start_device.set(root_start);
-    pnp.query_device_relations.set(root_query_devrels);
+    pnp.start_device = Some(root_start);
+    pnp.query_device_relations = Some(root_query_devrels);
     dev_init.pnp_ops = Some(pnp);
     Ok(DriverStep::Complete)
 }
@@ -50,7 +50,6 @@ pub extern "C" fn root_device_add(
 #[request_handler]
 pub async fn root_start(
     _device: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)
@@ -59,7 +58,6 @@ pub async fn root_start(
 #[request_handler]
 pub async fn root_query_devrels(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     if req.relation != DeviceRelationType::BusRelations {

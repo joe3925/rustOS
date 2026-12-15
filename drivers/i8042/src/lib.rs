@@ -14,7 +14,7 @@ use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, PnpOp, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
+    DeviceRelationType, DriverStep, PnpOps, QueryDeviceRelations, QueryId, QueryIdType,
     StartDevice, create_child_with_init,
 };
 #[cfg(not(test))]
@@ -49,8 +49,8 @@ pub extern "C" fn ps2_device_add(
     let mut pnp = PnpOps::new();
     pnp.remove = Some(remove);
     pnp.force_remove = Some(force_remove);
-    pnp.start_device.set(ps2_start);
-    pnp.query_device_relations.set(ps2_query_devrels);
+    pnp.start_device = Some(ps2_start);
+    pnp.query_device_relations = Some(ps2_query_devrels);
 
     dev_init.pnp_ops = Some(pnp);
     dev_init.set_dev_ext_from(DevExt {
@@ -62,7 +62,6 @@ pub extern "C" fn ps2_device_add(
 #[request_handler]
 pub async fn ps2_start(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Ok(ext) = dev.try_devext::<DevExt>() {
@@ -78,7 +77,6 @@ pub async fn ps2_start(
 #[request_handler]
 pub async fn ps2_query_devrels(
     device: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
@@ -161,8 +159,8 @@ async fn make_child_pdo(
             let mut vt = PnpOps::new();
             vt.remove = Some(remove);
             vt.force_remove = Some(force_remove);
-            vt.query_id.set(ps2_child_query_id);
-            vt.start_device.set(ps2_child_start);
+            vt.query_id = Some(ps2_child_query_id);
+            vt.start_device = Some(ps2_child_start);
 
             let child_init = DeviceInit::with_pnp(Some(vt));
             Ok(child_init)
@@ -174,7 +172,6 @@ async fn make_child_pdo(
 #[request_handler]
 async fn ps2_child_query_id(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     kernel_api::pnp::query_stored_device_id(dev, req)
@@ -183,7 +180,6 @@ async fn ps2_child_query_id(
 #[request_handler]
 async fn ps2_child_start(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Complete)

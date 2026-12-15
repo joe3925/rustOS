@@ -50,7 +50,7 @@ use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtoco
 use kernel_api::kernel_types::protocol::pci::PciProtocol;
 use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, InitComplete, PnpOp, PnpOps, QueryDeviceRelations, QueryId,
+    DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations, QueryId,
     RegisterDmaBacking, StartDevice,
     create_child_with_init,
 };
@@ -362,12 +362,12 @@ pub extern "C" fn virtio_device_add(
     dev_init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     let mut pnp_vt = PnpOps::new();
-    pnp_vt.start_device.set(virtio_pnp_start);
+    pnp_vt.start_device = Some(virtio_pnp_start);
     pnp_vt.device_error = Some(virtio_device_error);
-    pnp_vt.init_complete.set(virtio_init_complete);
+    pnp_vt.init_complete = Some(virtio_init_complete);
     pnp_vt.remove = Some(virtio_pnp_remove);
     pnp_vt.force_remove = Some(virtio_force_remove);
-    pnp_vt.query_device_relations.set(virtio_pnp_query_devrels);
+    pnp_vt.query_device_relations = Some(virtio_pnp_query_devrels);
 
     let init = DeviceInit::with_pnp(Some(pnp_vt));
     *dev_init = init;
@@ -409,7 +409,6 @@ extern "C" fn virtio_signal_interrupt(
 #[request_handler]
 async fn virtio_pnp_start(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     Ok(DriverStep::Continue)
@@ -418,7 +417,6 @@ async fn virtio_pnp_start(
 #[request_handler]
 async fn virtio_init_complete(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
     let dx = dev.try_devext::<DevExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
@@ -681,7 +679,6 @@ async fn virtio_force_remove(dev: &Arc<DeviceObject>, _cause: &RemovalCause) -> 
 #[request_handler]
 async fn virtio_pnp_query_devrels(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryDeviceRelations,
 ) -> Result<DriverStep, KernelError> {
     let relation = req.relation;
@@ -717,14 +714,12 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError>
         Some("disk".into()),
         async {
             let mut pnp_vt = PnpOps::new();
-            pnp_vt.query_id.set(virtio_pdo_query_id);
+            pnp_vt.query_id = Some(virtio_pdo_query_id);
             pnp_vt.remove = Some(virtio_pnp_remove);
             pnp_vt.force_remove = Some(virtio_force_remove);
 
-            pnp_vt.start_device.set(virtio_pdo_start);
-            pnp_vt
-                .register_dma_backing
-                .set(virtio_pdo_register_dma_backing);
+            pnp_vt.start_device = Some(virtio_pdo_start);
+            pnp_vt.register_dma_backing = Some(virtio_pdo_register_dma_backing);
 
             let disk_info = DiskInfo {
                 logical_block_size: 512,
@@ -839,7 +834,6 @@ async fn queue_drain_loop(inner: &DevExtInner, queue_idx: usize, irq_handle: Irq
 #[request_handler]
 pub async fn virtio_pdo_start(
     _dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Some(dn) = _dev.devnode() {
@@ -856,7 +850,6 @@ pub async fn virtio_pdo_start(
 #[request_handler]
 pub async fn virtio_pdo_query_id(
     pdo: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut QueryId,
 ) -> Result<DriverStep, KernelError> {
     kernel_api::pnp::query_stored_device_id(pdo, req)
@@ -865,7 +858,6 @@ pub async fn virtio_pdo_query_id(
 #[request_handler]
 pub async fn virtio_pdo_register_dma_backing<'data>(
     pdo: &Arc<DeviceObject>,
-    _op: PnpOp,
     req: &mut RegisterDmaBacking<'data>,
 ) -> Result<DriverStep, KernelError> {
     let child = pdo.try_devext::<ChildExt>().map_err(|_| error(DriverErrorKind::NoSuchDevice))?;

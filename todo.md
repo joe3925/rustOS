@@ -19,14 +19,14 @@ If there is a * it must be completed before user space is started
 ## Drivers (DRI) - Complete last
 1. [ ] Add a nvme driver.
 2. [ ] Add a usb driver.
-3. [ ] * Create the mouse stack. 
+3. [ ] * Decode PS/2 mouse packets and deliver movement and button events. The i8042 driver already enumerates the mouse.
 4. [x] Change how the filesystem hint works so that preferably the pnp manager has no filesystem specific code.
 5. [x] Expand the pci(e) protocol. 
 
 ## User I/O (UIO)
 1. [x] * Currently the request_io code expects the user to provide a raw unpinned buffer. Change this to expect some type of registered buffer and so that read no longer allocates.
 2. [x] * Expose a way for users to register there buffers. 
-3. [ ] * properly handle invalid user ptrs.
+3. [ ] * Verify that all syscalls reject invalid user pointers and ranges. Fix any gaps in the checks that use `UserMemoryPins`.
 
 ## Proc Management (PRM)
 1. [x] * Audit how the proc manager handles user space mappings I wrote that a while ago and haven't changed it much while the kernel has evolved a lot.
@@ -46,12 +46,12 @@ If there is a * it must be completed before user space is started
 ## Kernel General (KEG)
 1. [x] Clearer stack unwind api, I like what the std lib does with Backtrace 
 2. [x] * Change the registry from inline proto to a .proto file
-3. [ ] Currently all interrupts are hard interrupts, evaulate proper soulutions. I want to try to avoid lower and upper half handlers 
-4. [ ] refactor scheduling to get rid of the vtable cost 
-5. [ ] Driver faults, some should unload the device some should be passed for recovery. Like C_BAD_STE on smmuv3 should cause the device to be faulted then unloaded. 
+3. [x] Defer interrupt work to per-CPU soft IRQ queues when the handler permits it.
+4. [ ] Remove dynamic dispatch through `dyn DomainOps` from the scheduler.
+5. [x] Let drivers recover from eligible faults. Request device removal for IOMMU faults, including SMMUv3 `C_BAD_STE`.
 
 ## Executor (EXE)
-1. [ ] Figure out emergency interrupt queue exhaustion.
+1. [x] Use task slots to link pending interrupt-context wakeups in `domain.incoming` when the executor cannot enqueue them directly.
 2. [ ] Consider adding a build flag that uses `u64` executor slab-local indices.
 
 ## Error handling (ERH) (all around messy and I need to refactor it, not sure in what direction I want to take it yet)
@@ -70,7 +70,7 @@ If there is a * it must be completed before user space is started
 2. [ ] Actions were moved to a host computer but we still need some way for stable io and performance.
 
 ## Known Bugs and Correctness Issues (BUG)
-1. on x86-64 we don't save the fpu stuff in the interrupt assembly it is therefore possible for fpu corruption before we reach the fpu guard. 
+1. [x] Save and restore x86-64 FPU state in interrupt assembly with `fxsave64` before handler dispatch and `fxrstor64` on return.
 
 # User Space 
 ## User Space DLL (USD)

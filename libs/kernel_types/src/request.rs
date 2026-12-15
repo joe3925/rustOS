@@ -8,6 +8,7 @@ use core::any::type_name;
 use core::fmt::{Debug, Formatter};
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, align_of, size_of};
+use core::num::NonZeroU32;
 use core::ptr::{NonNull, drop_in_place, null_mut, read, write};
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::str::{from_utf8_unchecked, from_utf8_unchecked_mut};
@@ -969,6 +970,83 @@ impl<'a, T> RequestBatch<'a, T> {
         unsafe { from_raw_parts_mut(self.data.as_ptr(), self.len) }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskRequestPolicy {
+    RequireBuffer,
+    AllowNoBuffer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskBufferError {
+    NoBufferRequested,
+    Missing,
+    TooShort,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DiskRequestMetadata {
+    pub offset: u64,
+    pub len: usize,
+    pub no_buffer: bool,
+    pub buffer_len: Option<usize>,
+}
+
+impl DiskRequestMetadata {
+    #[inline]
+    pub fn validate_buffer(self, policy: DiskRequestPolicy) -> Result<(), DiskBufferError> {
+        if self.no_buffer {
+            return match policy {
+                DiskRequestPolicy::RequireBuffer => Err(DiskBufferError::NoBufferRequested),
+                DiskRequestPolicy::AllowNoBuffer => Ok(()),
+            };
+        }
+        match self.buffer_len {
+            None => Err(DiskBufferError::Missing),
+            Some(len) if len < self.len => Err(DiskBufferError::TooShort),
+            Some(_) => Ok(()),
+        }
+    }
+
+    #[inline]
+    pub fn checked_end(self) -> Option<u64> {
+        self.offset.checked_add(self.len as u64)
+    }
+
+    #[inline]
+    pub fn is_aligned(self, block_size: NonZeroU32) -> bool {
+        let bytes = u64::from(block_size.get());
+        self.offset.is_multiple_of(bytes) && (self.len as u64).is_multiple_of(bytes)
+    }
+
+    #[inline]
+    pub fn clamped_len(self) -> usize {
+        if self.no_buffer {
+            self.len
+        } else {
+            self.len.min(self.buffer_len.unwrap_or(0))
+        }
+    }
+}
+
+macro_rules! impl_disk_metadata {
+    ($request:ident) => {
+        impl $request<'_> {
+            #[inline]
+            pub fn disk_metadata(&self) -> DiskRequestMetadata {
+                DiskRequestMetadata {
+                    offset: self.offset,
+                    len: self.len,
+                    no_buffer: self.no_buffer,
+                    buffer_len: self.buffer.as_ref().map(IoBuffer::len),
+                }
+            }
+        }
+    };
+}
+
+impl_disk_metadata!(Read);
+impl_disk_metadata!(Write);
 
 #[repr(C)]
 #[derive(Debug)]

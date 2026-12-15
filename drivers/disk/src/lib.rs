@@ -7,14 +7,14 @@ use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{RemovalCause, RemovalError};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::hint::{cold_path, unlikely};
+use core::hint::cold_path;
+use core::num::NonZeroU32;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
 use kernel_api::device::{
     DeviceInit, DeviceObject, DriverObject, open_protocol_to_next_lower, open_public_protocol,
 };
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
-use kernel_api::kernel_types::dma::IoBuffer;
 use kernel_api::kernel_types::io::{
     DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushOp, DeviceRead, DeviceReadOp,
     DeviceWrite, DeviceWriteOp, DiskInfo,
@@ -23,9 +23,11 @@ use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtoco
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::send_next_lower;
 use kernel_api::pnp::{
-    DriverStep, InitComplete, PnpOp, PnpOps, QueryResources, RemoveDevice, StartDevice,
+    DriverStep, InitComplete, PnpOps, QueryResources, RemoveDevice, StartDevice,
     };
-use kernel_api::request::{DeviceControl, Flush, Read, Write};
+use kernel_api::request::{
+    DeviceControl, DiskBufferError, DiskRequestMetadata, DiskRequestPolicy, Flush, Read, Write,
+};
 use kernel_api::request_handler;
 use kernel_api::util::panic_common;
 
@@ -41,32 +43,28 @@ fn panic(info: &PanicInfo) -> ! {
 const IOCTL_DRIVE_IDENTIFY: u32 = 0xB000_0004;
 
 struct DiskIo;
+
 fn validate_disk_batch(
-    requests: impl Iterator<Item = (u64, usize, bool, Option<usize>)>,
-    block_size: u64,
+    requests: impl Iterator<Item = DiskRequestMetadata>,
+    block_size: u32,
 ) -> Result<bool, DriverErrorKind> {
+    let block_size = NonZeroU32::new(block_size).ok_or(DriverErrorKind::InvalidParameter)?;
     let mut any = false;
 
-    for (offset, len, no_buffer, buffer_len) in requests {
-        if len == 0 {
+    for meta in requests {
+        if meta.len == 0 {
             continue;
         }
-        if no_buffer {
+        meta.validate_buffer(DiskRequestPolicy::RequireBuffer)
+            .map_err(|reason| match reason {
+                DiskBufferError::TooShort => DriverErrorKind::InsufficientResources,
+                DiskBufferError::NoBufferRequested | DiskBufferError::Missing => {
+                    DriverErrorKind::InvalidParameter
+                }
+            })?;
+        if !meta.is_aligned(block_size) || meta.checked_end().is_none() {
             return Err(DriverErrorKind::InvalidParameter);
         }
-        let Some(buffer_len) = buffer_len else {
-            return Err(DriverErrorKind::InvalidParameter);
-        };
-        if buffer_len < len {
-            return Err(DriverErrorKind::InsufficientResources);
-        }
-        let len = len as u64;
-        if offset % block_size != 0 || !len.is_multiple_of(block_size) {
-            return Err(DriverErrorKind::InvalidParameter);
-        }
-        offset
-            .checked_add(len)
-            .ok_or(DriverErrorKind::InvalidParameter)?;
         any = true;
     }
     Ok(any)
@@ -78,36 +76,9 @@ impl DeviceRead for DiskIo {
         dev: &Arc<DeviceObject>,
         req: &'b mut [Read<'data>],
     ) -> Result<DriverStep, KernelError> {
-        let dx = disk_ext(&dev);
-
-        let bs = dx.block_size.load(Ordering::Acquire) as u64;
-        if unlikely(bs == 0) {
-            cold_path();
-            return Err(error(DriverErrorKind::InvalidParameter));
-        }
-
-        let any = {
-            let body = &req;
-
-            match validate_disk_batch(
-                body.iter().map(|read| {
-                    (
-                        read.offset,
-                        read.len,
-                        read.no_buffer,
-                        read.buffer.as_ref().map(IoBuffer::len),
-                    )
-                }),
-                bs,
-            ) {
-                Ok(v) => v,
-                Err(kind) => {
-                    cold_path();
-                    return Err(error(kind));
-                }
-            }
-        };
-
+        let block_size = disk_ext(dev).block_size.load(Ordering::Acquire);
+        let any = validate_disk_batch(req.iter().map(Read::disk_metadata), block_size)
+            .map_err(error)?;
         if !any {
             return Ok(DriverStep::Complete);
         }
@@ -124,36 +95,9 @@ impl DeviceWrite for DiskIo {
         dev: &Arc<DeviceObject>,
         req: &'b mut [Write<'data>],
     ) -> Result<DriverStep, KernelError> {
-        let dx = disk_ext(&dev);
-
-        let bs = dx.block_size.load(Ordering::Acquire) as u64;
-        if unlikely(bs == 0) {
-            cold_path();
-            return Err(error(DriverErrorKind::InvalidParameter));
-        }
-
-        let any = {
-            let body = &req;
-
-            match validate_disk_batch(
-                body.iter().map(|write| {
-                    (
-                        write.offset,
-                        write.len,
-                        write.no_buffer,
-                        write.buffer.as_ref().map(IoBuffer::len),
-                    )
-                }),
-                bs,
-            ) {
-                Ok(v) => v,
-                Err(kind) => {
-                    cold_path();
-                    return Err(error(kind));
-                }
-            }
-        };
-
+        let block_size = disk_ext(dev).block_size.load(Ordering::Acquire);
+        let any = validate_disk_batch(req.iter().map(Write::disk_metadata), block_size)
+            .map_err(error)?;
         if !any {
             return Ok(DriverStep::Complete);
         }
@@ -217,7 +161,6 @@ impl Default for DiskExt {
 #[request_handler]
 async fn disk_pnp_start<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     dev.devnode()
@@ -229,7 +172,6 @@ async fn disk_pnp_start<'req, 'data, 'b>(
 #[request_handler]
 async fn disk_init_complete<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
-    _op: PnpOp,
     _req: &'b mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
     if let Err(st) = query_props_sync(dev) {
@@ -255,8 +197,8 @@ pub extern "C" fn disk_device_add(
     dev_init.ops.register::<DeviceFlushOp, DiskIo>();
 
     let mut pnp_vt = PnpOps::new();
-    pnp_vt.start_device.set(disk_pnp_start);
-    pnp_vt.init_complete.set(disk_init_complete);
+    pnp_vt.start_device = Some(disk_pnp_start);
+    pnp_vt.init_complete = Some(disk_init_complete);
     pnp_vt.remove = Some(disk_pnp_remove);
     pnp_vt.force_remove = Some(disk_force_remove);
     dev_init.pnp_ops = Some(pnp_vt);
