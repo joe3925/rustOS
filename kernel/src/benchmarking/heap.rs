@@ -15,13 +15,19 @@ use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteStatus,
 };
 use spin::Mutex;
-use super::{bench_case_end, bench_case_start, bench_measure, bench_measure_with_tolerance};
+use super::{
+    BenchRegion, bench_case_end, bench_case_start, bench_measure, bench_measure_with_tolerance,
+    bench_region, capture_enabled,
+};
 use super::suites::THROUGHPUT_TOLERANCE_PERCENT;
 use workload::{CASES, PAIRS_PER_WORKER, SAMPLES, Sample, run_worker, sample_window};
 
 mod workload;
 
 struct Run {
+    capture: Option<BenchRunHandle>,
+    region: Mutex<Option<BenchRegion>>,
+    finished: AtomicUsize,
     workers: usize,
     sizes: &'static [usize],
     round: AtomicUsize,
@@ -45,6 +51,12 @@ extern "C" fn worker_entry(context: usize) {
             |trial| {
                 let mut waiters = run.waiters.lock();
                 if waiters.len() + 1 == run.workers {
+                    if trial == 1 && let Some(handle) = run.capture {
+                        drop(waiters);
+                        let region = bench_region(handle, "allocate-free", 0);
+                        *run.region.lock() = Some(region);
+                        waiters = run.waiters.lock();
+                    }
                     run.round.store(trial + 1, Ordering::Release);
                     for peer in waiters.drain(..) {
                         scheduler().unpark(&peer);
@@ -63,6 +75,10 @@ extern "C" fn worker_entry(context: usize) {
             || ActivePlatform::current_cpu_id() as u32,
         )
     };
+    if run.capture.is_some() && run.finished.fetch_add(1, Ordering::AcqRel) + 1 == run.workers {
+        let region = run.region.lock().take();
+        drop(region);
+    }
     worker.result.send(samples).unwrap();
 }
 
@@ -91,6 +107,9 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
         for (case, sizes) in CASES {
             bench_case_start(handle, case.into());
             let workload = Arc::new(Run {
+                capture: capture_enabled(handle).then_some(handle),
+                region: Mutex::new(None),
+                finished: 0.into(),
                 workers,
                 sizes,
                 round: 0.into(),

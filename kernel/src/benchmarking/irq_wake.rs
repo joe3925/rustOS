@@ -1,6 +1,6 @@
 use super::boot_state::current_repetition;
 use super::task_batch::yield_once;
-use super::{bench_case_end, bench_case_start, bench_measure};
+use super::{bench_case_end, bench_case_start, bench_measure, bench_region};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
 use crate::platform::{ActivePlatform, CpuPlatform, InterruptPlatform, TimerPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
@@ -140,6 +140,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 while run.ready.load(Ordering::Acquire) != waiters {
                     yield_once().await;
                 }
+                let region = (base >= WARMUP)
+                    .then(|| bench_region(handle, "burst", (base - WARMUP) / waiters));
                 for first in (base..base + waiters).step_by(cpus) {
                     let end = (first + cpus).min(base + waiters);
                     for index in first..end {
@@ -169,6 +171,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 {
                     yield_once().await;
                 }
+                drop(region);
             }
             irq_handle_unregister(&binding.handle);
 

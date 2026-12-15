@@ -1,9 +1,8 @@
-use crate::benchmarking::{
-    BenchWindow, bench_log_span_end, bench_span_begin, bench_submit_rip_sample,
-};
 #[cfg(feature = "kernel-bench")]
 use crate::benchmarking::{
-    bench_case_end, bench_case_fail, bench_case_start, bench_measure_with_tolerance, register_suite,
+    bench_case_end, bench_case_fail, bench_case_start, bench_log_span_end,
+    bench_measure_with_tolerance, bench_region_begin, bench_region_end, bench_span_begin,
+    bench_submit_rip_sample, register_suite,
 };
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::drivers::pnp::request::DpcFn;
@@ -37,14 +36,12 @@ use crate::scheduling::scheduler::{SCHEDULER, scheduler};
 use crate::scheduling::task::Task;
 use crate::scheduling::tls::current_block_on_thread_state;
 use crate::util::boot_info;
-use alloc::collections::btree_map::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::slice::from_raw_parts;
 use core::str::from_utf8;
-use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use kernel_executor::runtime::{
     block_on_waker, spawn, spawn_detached, submit_prepared_blocking, submit_prepared_blocking_many,
@@ -80,7 +77,6 @@ use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, RemovalCause, Re
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
 use kernel_types::runtime::{BlockOnContext, PreparedBlocking, TaskCancellationGuard};
 use kernel_types::status::{Data, PageMapError, TaskError};
-use spin::{Mutex, Once};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: String) -> u64 {
@@ -651,56 +647,31 @@ pub extern "C" fn kernel_spawn_blocking_many_raw(jobs: Vec<PreparedBlocking>) {
     submit_prepared_blocking_many::<KernelExecutorPlatform>(jobs);
 }
 
-static BENCH_WINDOWS: Once<Mutex<BTreeMap<u32, BenchWindow>>> = Once::new();
-static NEXT_BENCH_WINDOW: AtomicU32 = AtomicU32::new(1);
-
-fn bench_windows() -> &'static Mutex<BTreeMap<u32, BenchWindow>> {
-    BENCH_WINDOWS.call_once(|| Mutex::new(BTreeMap::new()))
+#[unsafe(no_mangle)]
+pub extern "C" fn bench_kernel_window_create(_: BenchWindowConfig) -> BenchWindowHandle {
+    BenchWindowHandle(0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_window_create(cfg: BenchWindowConfig) -> BenchWindowHandle {
-    let w = BenchWindow::new(cfg);
-    let id = NEXT_BENCH_WINDOW.fetch_add(1, Ordering::Relaxed);
-    bench_windows().lock().insert(id, w);
-    BenchWindowHandle(id)
+pub extern "C" fn bench_kernel_window_destroy(_: BenchWindowHandle) -> bool {
+    false
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_window_destroy(handle: BenchWindowHandle) -> bool {
-    bench_windows().lock().remove(&handle.0).is_some()
+pub extern "C" fn bench_kernel_window_start(_: BenchWindowHandle) -> bool {
+    false
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_window_start(handle: BenchWindowHandle) -> bool {
-    let w = bench_windows().lock().get(&handle.0).cloned();
-    if let Some(w) = w { w.start() } else { false }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn bench_kernel_window_stop(handle: BenchWindowHandle) -> bool {
-    let w = bench_windows().lock().get(&handle.0).cloned();
-    if let Some(w) = w {
-        w.stop();
-        true
-    } else {
-        false
-    }
+pub extern "C" fn bench_kernel_window_stop(_: BenchWindowHandle) -> bool {
+    false
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bench_kernel_window_persist(
-    handle: BenchWindowHandle,
+    _: BenchWindowHandle,
 ) -> AbiFuture<'static, bool> {
-    let w = bench_windows().lock().get(&handle.0).cloned();
-    async move {
-        if let Some(w) = w {
-            w.persist().await
-        } else {
-            false
-        }
-    }
-    .into_abi()
+    async { false }.into_abi()
 }
 
 #[unsafe(no_mangle)]
@@ -712,6 +683,32 @@ pub extern "C" fn bench_kernel_suite_register(descriptor: BenchSuiteDescriptor) 
     #[cfg(not(feature = "kernel-bench"))]
     {
         let _ = descriptor;
+        false
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bench_kernel_region_begin(handle: BenchRunHandle, label: BenchTag, trial: usize) -> u64 {
+    #[cfg(feature = "kernel-bench")]
+    {
+        bench_region_begin(handle, label, trial)
+    }
+    #[cfg(not(feature = "kernel-bench"))]
+    {
+        let _ = (handle, label, trial);
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bench_kernel_region_end(handle: BenchRunHandle, token: u64) -> bool {
+    #[cfg(feature = "kernel-bench")]
+    {
+        bench_region_end(handle, token)
+    }
+    #[cfg(not(feature = "kernel-bench"))]
+    {
+        let _ = (handle, token);
         false
     }
 }
@@ -783,23 +780,38 @@ pub extern "C" fn bench_kernel_submit_rip_sample(
     stack_ptr: *const u64,
     stack_len: usize,
 ) {
-    let stack = if stack_ptr.is_null() || stack_len == 0 {
-        &[]
-    } else {
-        unsafe { from_raw_parts(stack_ptr, stack_len) }
-    };
-
-    bench_submit_rip_sample(core.0 as usize, rip, stack);
+    #[cfg(feature = "kernel-bench")]
+    {
+        let stack = if stack_ptr.is_null() || stack_len == 0 {
+            &[]
+        } else {
+            unsafe { from_raw_parts(stack_ptr, stack_len) }
+        };
+        bench_submit_rip_sample(core.0 as usize, rip, stack);
+    }
+    #[cfg(not(feature = "kernel-bench"))]
+    let _ = (core, rip, stack_ptr, stack_len);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bench_kernel_span_begin(tag: BenchTag) -> Option<BenchSpanId> {
-    bench_span_begin(tag).map(BenchSpanId)
+    #[cfg(feature = "kernel-bench")]
+    {
+        bench_span_begin(tag).map(BenchSpanId)
+    }
+    #[cfg(not(feature = "kernel-bench"))]
+    {
+        let _ = tag;
+        None
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bench_kernel_span_end(span_id: BenchSpanId, tag: BenchTag) {
+    #[cfg(feature = "kernel-bench")]
     bench_log_span_end(span_id.0, tag);
+    #[cfg(not(feature = "kernel-bench"))]
+    let _ = (span_id, tag);
 }
 
 #[unsafe(no_mangle)]

@@ -16,6 +16,7 @@ use kernel_types::benchmark::{
 };
 use super::{
     bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_measure_with_tolerance,
+    bench_region,
 };
 use super::boot_state::current_repetition;
 use super::task_batch::yield_once;
@@ -79,17 +80,20 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                 match kind {
                     SpawnCase::Latency => {
                         let mut samples = Vec::with_capacity(TASKS);
+                        let region = (trial != 0).then(|| bench_region(handle, "spawn-to-run", trial));
                         for _ in 0..TASKS {
                             let future = async { ActivePlatform::ordered_cycle_counter() };
                             let started = ActivePlatform::ordered_cycle_counter();
                             let outcome =
                                 spawn::<KernelExecutorPlatform, _, _>(future).await;
                             let TaskOutcome::Completed(running) = outcome else {
+                                drop(region);
                                 bench_case_fail(handle, "spawn_owned_to_run: task did not complete".into());
                                 bench_case_end(handle);
                                 return BenchSuiteStatus::Failed;
                             };
                             let Some(cycles) = running.checked_sub(started) else {
+                                drop(region);
                                 bench_case_fail(
                                     handle,
                                     "spawn_owned_to_run: cycle counter moved backwards".into(),
@@ -102,6 +106,7 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                             elapsed += nanos;
                             completed += 1;
                         }
+                        drop(region);
                         if trial != 0 {
                             samples.sort_unstable();
                             for (metric, value) in [
@@ -131,6 +136,7 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                     }
                     SpawnCase::Spawn => {
                         let mut joins = Vec::with_capacity(TASKS);
+                        let region = (trial != 0).then(|| bench_region(handle, "submit", trial));
                         for value in 0..TASKS {
                             let future = async move { black_box(value) };
                             let timer = Stopwatch::start();
@@ -138,10 +144,12 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                             elapsed += timer.elapsed_nanos();
                             joins.push(join);
                         }
+                        drop(region);
                         completed = count_completed(joins).await;
                     }
                     SpawnCase::Detached => {
                         let count = Arc::new(AtomicUsize::new(0));
+                        let region = (trial != 0).then(|| bench_region(handle, "submit", trial));
                         for value in 0..TASKS {
                             let count = count.clone();
                             let future = async move {
@@ -152,6 +160,7 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                             spawn_detached::<KernelExecutorPlatform, _>(future);
                             elapsed += timer.elapsed_nanos();
                         }
+                        drop(region);
                         while count.load(Ordering::Acquire) != TASKS {
                             yield_once().await;
                         }
@@ -159,6 +168,7 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                     }
                     SpawnCase::Blocking => {
                         let mut joins = Vec::with_capacity(TASKS);
+                        let region = (trial != 0).then(|| bench_region(handle, "submit", trial));
                         for value in 0..TASKS {
                             let job = move || black_box(value);
                             let timer = Stopwatch::start();
@@ -166,13 +176,16 @@ pub(super) extern "C" fn suite<const LATENCY: bool>(
                             elapsed += timer.elapsed_nanos();
                             joins.push(join);
                         }
+                        drop(region);
                         completed = count_completed(joins).await;
                     }
                     SpawnCase::BlockingMany => {
                         let jobs = (0..TASKS).map(|value| move || black_box(value)).collect();
+                        let region = (trial != 0).then(|| bench_region(handle, "submit", trial));
                         let timer = Stopwatch::start();
                         let joins = spawn_blocking_many::<KernelExecutorPlatform, _, _>(jobs);
                         elapsed = timer.elapsed_nanos();
+                        drop(region);
                         completed = count_completed(joins).await;
                     }
                 }

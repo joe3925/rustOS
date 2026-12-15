@@ -19,7 +19,7 @@ use std::env::consts::{ARCH, OS};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, copy, create_dir_all, read_to_string, remove_file, write};
 use std::io::{Read, Seek, SeekFrom, Write, stdout};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio, exit};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,17 +33,20 @@ use std::os::windows::process::CommandExt;
 
 mod artifacts;
 mod bench;
+mod benchpack;
 mod cargo_data;
 mod config;
 mod driver;
 mod ide;
 mod pgo;
+mod symbols;
 
 #[derive(Default)]
 struct BuildContext {
     pgo: PgoMode,
     artifact_base: Option<PathBuf>,
     kernel_environment: BTreeMap<String, String>,
+    release_symbols: bool,
 }
 
 const DEFAULT_GDB_PORT: u16 = 1234;
@@ -465,13 +468,18 @@ fn usage() -> String {
         "  cargo run -p xtask -- build --platform NAME|FILE [--release] [--pgo [--pgo-profile DIR]] [--offline] [--kernel-feature NAME]",
         "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME] [--build-output]",
         "  cargo run -p xtask -- qemu --platform NAME|FILE --launch NAME|FILE [--host NAME|FILE] [--debug] [--detach] [--console-serial] [--file-serial PATH] [--dry-run] [--release] [--gdb-port PORT] [--lldb-meta]",
-        "  cargo run -p xtask -- bench [--platform NAME] [--launch NAME] [--release|--debug] [--cpus 1,2,4] [--suite NAME,NAME] [--tag TAG,TAG] [--pgo [--merge] [--pgo-output DIR]] [--boot-image FILE] [--export-boot-image FILE] [--output FILE] [--boot-timeout-secs N] [--timeout-secs N] [--max-repetitions N] [--offline]",
+        "  cargo run -p xtask -- bench [--platform NAME] [--launch NAME] [--release|--debug] [--cpus 1,2,4] [--suite NAME,NAME] [--tag TAG,TAG] [--benchpack [--symbols linked|embedded|none]] [--pgo [--merge] [--pgo-output DIR]] [--boot-image FILE] [--export-boot-image FILE] [--output FILE] [--boot-timeout-secs N] [--timeout-secs N] [--max-repetitions N] [--offline]",
         "  cargo run -p xtask -- train-and-build --platform NAME --launch NAME [BENCH_OPTIONS...]",
         "  cargo run -p xtask -- bench compare --base FILE --head FILE [--output FILE]",
         "  cargo run -p xtask -- correctness [--cpus 1,2,4] [--suite NAME] [--tag TAG] [--output FILE]",
         "  cargo run -p xtask -- cargo --platform NAME|FILE kernel|drivers|stub -- CARGO_ARGS...",
         "  irq-check shows component names and errors by default; --build-output shows full build output",
         "  bench builds the selected platform/profile image before running; --boot-image skips building",
+        "  bench --benchpack requires one explicit --suite and writes one pack per boot in a fresh output directory",
+        "  --symbols linked (default) stores shared symbols next to the packs",
+        "  --symbols embedded includes binaries and debug data in each pack. Use --symbols none for raw addresses.",
+        "  Linked and embedded release builds enable debug information unless CARGO_PROFILE_RELEASE_DEBUG is set.",
+        "  RUSTOS_BENCH_C_DRIVE_CASE=write-through selects the write-through case when building io.c-drive.",
         "  build --kernel-feature kernel-bench creates a benchmark image; RUSTOS_BENCH_TAGS and RUSTOS_BENCH_SUITES select its benchmarks",
         "",
         "  build --pgo applies the latest merged profiles for the selected platform and build profile",
@@ -624,7 +632,7 @@ fn build_platform(
             bootloader: &plan.bootloader.spec,
         })?;
 
-        let boot = BootArtifact { image };
+        let boot = BootArtifact { image, manifest: output.join("artifacts.json") };
 
         println!("==> writing artifact manifest");
         publish_artifact_manifest(
@@ -670,6 +678,9 @@ fn kernel_command(
         TargetKind::Binary { name: plan.kernel.binary.clone(), extension: "exe" }, offline)?;
     let mut kernel = component.command(root, action, release, offline);
     kernel.envs(&context.kernel_environment);
+    if context.release_symbols {
+        kernel.env("CARGO_PROFILE_RELEASE_DEBUG", "2");
+    }
 
     if plan.kernel.no_default_features {
         kernel.arg("--no-default-features");
@@ -703,7 +714,7 @@ fn build_kernel(
 ) -> Result<KernelArtifact, String> {
     let (mut kernel, component) = kernel_command(root, plan, context, release, offline, extra_features, "build")?;
     kernel.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
-    let kernel_pe = cargo_artifact(
+    let (kernel_pe, reported) = cargo_artifact(
         kernel,
         &component,
         "building PE kernel",
@@ -713,7 +724,7 @@ fn build_kernel(
     let published = output.join("kernel.exe");
     copy_artifact(&kernel_pe, &published, "kernel PE")?;
 
-    let published_pdb = if let Some(pdb) = find_pdb(&kernel_pe) {
+    let published_pdb = if let Some(pdb) = find_pdb(&kernel_pe, &reported, Some(&component.package.info.name)) {
         let destination = output.join("kernel.pdb");
         copy_artifact(&pdb, &destination, "kernel PDB")?;
         Some(destination)
@@ -759,7 +770,7 @@ fn build_stub(
 ) -> Result<StubArtifact, String> {
     let (mut stub, component) = stub_command(root, plan, release, offline, "build", &kernel.pe, boot_packages)?;
     stub.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
-    let executable = cargo_artifact(
+    let (executable, _) = cargo_artifact(
         stub,
         &component,
         "building bootloader-visible kernel stub",
@@ -933,8 +944,8 @@ fn publish_artifact_manifest(
     };
     let encoded = serde_json::to_string_pretty(&manifest)
         .map_err(|err| format!("failed to encode artifact manifest: {err}"))?;
-    let path = output.join("artifacts.json");
-    write(&path, encoded).map_err(|err| format!("failed to write {}: {err}", path.display()))
+    let path = &boot.manifest;
+    write(path, encoded).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
 fn stub_rustflags_env(target: &str) -> String {
@@ -1112,6 +1123,7 @@ fn copy_artifact(source: &Path, destination: &Path, what: &str) -> Result<(), St
 struct ResolvedArtifacts {
     kernel: PathBuf,
     kernel_debug: Option<PathBuf>,
+    drivers: Vec<(PathBuf, Option<PathBuf>)>,
     boot_image: PathBuf,
     debug_search_paths: Vec<PathBuf>,
 }
@@ -1171,17 +1183,25 @@ fn load_artifact_manifest(
     release: bool,
 ) -> Result<ResolvedArtifacts, String> {
     let output = artifact_root(root, plan, release, &BuildContext::default());
-    let path = output.join("artifacts.json");
+    resolve_artifact_manifest(&output.join("artifacts.json"), &plan.id, profile(release))
+}
+
+fn resolve_artifact_manifest(
+    path: &Path,
+    platform: &str,
+    profile_name: &str,
+) -> Result<ResolvedArtifacts, String> {
+    let output = path.parent().ok_or("Artifact manifest has no parent")?;
     let build_command = format!(
         "cargo run -p xtask -- build --platform {}{}",
-        plan.id,
-        if release { " --release" } else { "" }
+        platform,
+        if profile_name == "release" { " --release" } else { "" }
     );
-    let source = read_to_string(&path).map_err(|err| {
+    let source = read_to_string(path).map_err(|err| {
         format!(
             "cannot load artifacts for platform `{}` profile `{}` from {}: {err}\nrun: {build_command}",
-            plan.id,
-            profile(release),
+            platform,
+            profile_name,
             path.display()
         )
     })?;
@@ -1198,20 +1218,20 @@ fn load_artifact_manifest(
             manifest.schema
         ));
     }
-    if manifest.platform != plan.id || manifest.profile != profile(release) {
+    if manifest.platform != platform || manifest.profile != profile_name {
         return Err(format!(
             "artifact manifest {} describes platform `{}` profile `{}`, expected `{}` `{}`\nrun: {build_command}",
             path.display(),
             manifest.platform,
             manifest.profile,
-            plan.id,
-            profile(release)
+            platform,
+            profile_name
         ));
     }
 
     let resolve = |artifact: &Path| -> Result<PathBuf, String> {
         if artifact.as_os_str().is_empty() || artifact.components().any(|part| {
-            matches!(part, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))
+            matches!(part, Component::ParentDir | Component::RootDir | Component::Prefix(_))
         }) {
             return Err(format!("artifact path must remain relative to its manifest: {}", artifact.display()));
         }
@@ -1242,12 +1262,16 @@ fn load_artifact_manifest(
     if let Some(debug) = &kernel_debug {
         required.push(("kernel debug information", debug.clone()));
     }
+    let mut drivers = Vec::with_capacity(manifest.boot_packages.len());
     for package in &manifest.boot_packages {
         required.push(("driver configuration", resolve(&package.configuration)?));
-        required.push(("driver binary", resolve(&package.binary)?));
-        if let Some(debug_info) = &package.debug_info {
-            required.push(("driver debug information", resolve(debug_info)?));
+        let binary = resolve(&package.binary)?;
+        let debug = package.debug_info.as_deref().map(resolve).transpose()?;
+        required.push(("driver binary", binary.clone()));
+        if let Some(path) = &debug {
+            required.push(("driver debug information", path.clone()));
         }
+        drivers.push((binary, debug));
     }
     for directory in &debug_search_paths {
         if !directory.is_dir() {
@@ -1264,6 +1288,7 @@ fn load_artifact_manifest(
     Ok(ResolvedArtifacts {
         kernel,
         kernel_debug,
+        drivers,
         boot_image,
         debug_search_paths,
     })

@@ -1,6 +1,6 @@
 use super::boot_state::current_repetition;
 use super::task_batch::yield_once;
-use super::{bench_case_end, bench_case_start, bench_measure};
+use super::{bench_case_end, bench_case_start, bench_measure, bench_region};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{ActivePlatform, CpuPlatform, InterruptPlatform, MAX_CPUS, TimerPlatform};
@@ -229,6 +229,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         yield_once().await;
                     }
                 }
+                let region = (index >= WARMUP)
+                    .then(|| bench_region(handle, "wake", index - WARMUP));
                 let cpu = if mode == 0 {
                     ActivePlatform::current_cpu_id()
                 } else if mode >= 3 {
@@ -279,6 +281,7 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                     }
                     order_checks += usize::from(cpus == 1 && sample.order_context.load(Ordering::Relaxed) == 0x103 && index >= WARMUP);
                 }
+                drop(region);
             }
             assert!(TRIGGER.load(Ordering::Acquire).is_null());
             irq_handle_unregister(&binding.handle);

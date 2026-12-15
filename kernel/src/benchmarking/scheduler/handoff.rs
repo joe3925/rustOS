@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure};
+use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure, bench_region};
 use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::domain::{KERNEL_DOMAIN_ID, USER_DOMAIN_ID};
 use crate::scheduling::fifo_scheduler::{FifoPriority, FifoTaskState};
@@ -99,66 +99,71 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         let mut migration = Vec::with_capacity(SAMPLES);
                         let mut moved = 0;
                         let responder = &initiator_pair.tasks.get().unwrap()[1];
-                        for sample in 0..32 + SAMPLES {
-                            let deadline = ActivePlatform::ordered_cycle_counter() + 10 * hz;
-                            while responder.sched_state() != SchedState::Blocked {
-                                assert!(
-                                    ActivePlatform::ordered_cycle_counter() < deadline,
-                                    "responder did not block"
-                                );
-                                yield_now();
-                            }
-                            if mode == 5 {
-                                let binding = scheduler().fifo_domain_binding(if sample % 2 == 0 {
-                                        USER_DOMAIN_ID
-                                    } else {
-                                        KERNEL_DOMAIN_ID
-                                    }).bind(FifoTaskState::new(FifoPriority::Normal),
-                                );
-                                let cpu = ActivePlatform::current_cpu_id();
-                                let start = ActivePlatform::ordered_cycle_counter();
-                                scheduler()
-                                    .migrate_task_domain(responder.task_id(), binding)
-                                    .unwrap();
-                                let end = ActivePlatform::ordered_cycle_counter();
-                                if sample >= 32
-                                    && cpu == ActivePlatform::current_cpu_id()
-                                    && end >= start
-                                {
-                                    migration.push(end - start);
+                        for exchanges in [0..32, 32..32 + SAMPLES] {
+                            let measured = exchanges.start != 0;
+                            let _region = (measured && trial != 0)
+                                .then(|| bench_region(handle, "round-trip", trial));
+                            for sample in exchanges {
+                                let deadline = ActivePlatform::ordered_cycle_counter() + 10 * hz;
+                                while responder.sched_state() != SchedState::Blocked {
+                                    assert!(
+                                        ActivePlatform::ordered_cycle_counter() < deadline,
+                                        "responder did not block"
+                                    );
+                                    yield_now();
                                 }
-                            }
-                            let cpu = ActivePlatform::current_cpu_id();
-                            let target = responder.target_cpu();
-                            let idle = target != cpu && scheduler().cpu_is_idle(target);
-                            initiator_pair.request.store(sample + 1, Ordering::Release);
-                            let start = ActivePlatform::ordered_cycle_counter();
-                            scheduler().unpark(responder);
-                            let unpark_end = ActivePlatform::ordered_cycle_counter();
-                            let unpark_cpu = ActivePlatform::current_cpu_id();
-                            while initiator_pair.completed.load(Ordering::Acquire) != sample + 1 {
-                                scheduler().park_current();
-                            }
-                            let end = ActivePlatform::ordered_cycle_counter();
-                            if sample < 32 {
-                                continue;
-                            }
-                            if unpark_cpu == cpu && unpark_end >= start {
-                                unpark.push(unpark_end - start);
-                            }
-                            if ActivePlatform::current_cpu_id() != cpu || end < start {
-                                moved += 1;
-                                continue;
-                            }
-                            if initiator_pair.responder_cpu.load(Ordering::Relaxed) == cpu {
-                                local.push(end - start);
-                            } else {
-                                remote.push(end - start);
-                                if idle
-                                    && initiator_pair.responder_cpu.load(Ordering::Relaxed)
-                                        == target
-                                {
-                                    idle_remote.push(end - start);
+                                if mode == 5 {
+                                    let binding = scheduler().fifo_domain_binding(if sample % 2 == 0 {
+                                            USER_DOMAIN_ID
+                                        } else {
+                                            KERNEL_DOMAIN_ID
+                                        }).bind(FifoTaskState::new(FifoPriority::Normal),
+                                    );
+                                    let cpu = ActivePlatform::current_cpu_id();
+                                    let start = ActivePlatform::ordered_cycle_counter();
+                                    scheduler()
+                                        .migrate_task_domain(responder.task_id(), binding)
+                                        .unwrap();
+                                    let end = ActivePlatform::ordered_cycle_counter();
+                                    if measured
+                                        && cpu == ActivePlatform::current_cpu_id()
+                                        && end >= start
+                                    {
+                                        migration.push(end - start);
+                                    }
+                                }
+                                let cpu = ActivePlatform::current_cpu_id();
+                                let target = responder.target_cpu();
+                                let idle = target != cpu && scheduler().cpu_is_idle(target);
+                                initiator_pair.request.store(sample + 1, Ordering::Release);
+                                let start = ActivePlatform::ordered_cycle_counter();
+                                scheduler().unpark(responder);
+                                let unpark_end = ActivePlatform::ordered_cycle_counter();
+                                let unpark_cpu = ActivePlatform::current_cpu_id();
+                                while initiator_pair.completed.load(Ordering::Acquire) != sample + 1 {
+                                    scheduler().park_current();
+                                }
+                                let end = ActivePlatform::ordered_cycle_counter();
+                                if !measured {
+                                    continue;
+                                }
+                                if unpark_cpu == cpu && unpark_end >= start {
+                                    unpark.push(unpark_end - start);
+                                }
+                                if ActivePlatform::current_cpu_id() != cpu || end < start {
+                                    moved += 1;
+                                    continue;
+                                }
+                                if initiator_pair.responder_cpu.load(Ordering::Relaxed) == cpu {
+                                    local.push(end - start);
+                                } else {
+                                    remote.push(end - start);
+                                    if idle
+                                        && initiator_pair.responder_cpu.load(Ordering::Relaxed)
+                                            == target
+                                    {
+                                        idle_remote.push(end - start);
+                                    }
                                 }
                             }
                         }
@@ -243,62 +248,67 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         let mut calls = Vec::with_capacity(SAMPLES);
                         let mut completion = Vec::with_capacity(SAMPLES);
                         let mut redundant = Vec::with_capacity(SAMPLES);
-                        for sample in 0..32 + SAMPLES {
-                            let binding = scheduler().fifo_domain_binding(if sample % 2 == 0 {
-                                    USER_DOMAIN_ID
-                                } else {
-                                    KERNEL_DOMAIN_ID
-                                }).bind(FifoTaskState::new(FifoPriority::Normal),
-                            );
-                            let destination = binding.domain_id();
-                            let cpu = ActivePlatform::current_cpu_id();
-                            let start = ActivePlatform::ordered_cycle_counter();
-                            if mode == 0 {
-                                scheduler().unpark(&current);
-                            } else {
-                                scheduler()
-                                    .migrate_task_domain(current.task_id(), binding)
-                                    .unwrap();
-                            }
-                            let requested = ActivePlatform::ordered_cycle_counter();
-                            let request_cpu = ActivePlatform::current_cpu_id();
-                            if mode == 0 {
-                                for _ in 0..8 {
-                                    scheduler().unpark(&current);
-                                }
-                            }
-                            let duplicated = ActivePlatform::ordered_cycle_counter();
-                            let duplicate_cpu = ActivePlatform::current_cpu_id();
-                            if mode == 0 {
-                                scheduler().park_current();
-                            } else {
-                                let deadline = start + 10 * hz;
-                                while current.domain_id() != destination {
-                                    assert!(
-                                        ActivePlatform::ordered_cycle_counter() < deadline,
-                                        "domain migration did not finish"
-                                    );
-                                    yield_now();
-                                }
-                            }
-                            let end = ActivePlatform::ordered_cycle_counter();
-                            if sample >= 32
-                                && ActivePlatform::current_cpu_id() == cpu
-                                && end >= duplicated
-                                && duplicated >= requested
-                                && requested >= start
-                            {
-                                if request_cpu == cpu {
-                                    calls.push(requested - start);
-                                }
-                                if duplicate_cpu == cpu {
-                                    completion.push(if mode == 0 {
-                                        end - duplicated
+                        for exchanges in [0..32, 32..32 + SAMPLES] {
+                            let measured = exchanges.start != 0;
+                            let _region = (measured && trial != 0)
+                                .then(|| bench_region(handle, "request", trial));
+                            for sample in exchanges {
+                                let binding = scheduler().fifo_domain_binding(if sample % 2 == 0 {
+                                        USER_DOMAIN_ID
                                     } else {
-                                        end - start
-                                    });
-                                    if mode == 0 && request_cpu == cpu {
-                                        redundant.push((duplicated - requested) / 8);
+                                        KERNEL_DOMAIN_ID
+                                    }).bind(FifoTaskState::new(FifoPriority::Normal),
+                                );
+                                let destination = binding.domain_id();
+                                let cpu = ActivePlatform::current_cpu_id();
+                                let start = ActivePlatform::ordered_cycle_counter();
+                                if mode == 0 {
+                                    scheduler().unpark(&current);
+                                } else {
+                                    scheduler()
+                                        .migrate_task_domain(current.task_id(), binding)
+                                        .unwrap();
+                                }
+                                let requested = ActivePlatform::ordered_cycle_counter();
+                                let request_cpu = ActivePlatform::current_cpu_id();
+                                if mode == 0 {
+                                    for _ in 0..8 {
+                                        scheduler().unpark(&current);
+                                    }
+                                }
+                                let duplicated = ActivePlatform::ordered_cycle_counter();
+                                let duplicate_cpu = ActivePlatform::current_cpu_id();
+                                if mode == 0 {
+                                    scheduler().park_current();
+                                } else {
+                                    let deadline = start + 10 * hz;
+                                    while current.domain_id() != destination {
+                                        assert!(
+                                            ActivePlatform::ordered_cycle_counter() < deadline,
+                                            "domain migration did not finish"
+                                        );
+                                        yield_now();
+                                    }
+                                }
+                                let end = ActivePlatform::ordered_cycle_counter();
+                                if measured
+                                    && ActivePlatform::current_cpu_id() == cpu
+                                    && end >= duplicated
+                                    && duplicated >= requested
+                                    && requested >= start
+                                {
+                                    if request_cpu == cpu {
+                                        calls.push(requested - start);
+                                    }
+                                    if duplicate_cpu == cpu {
+                                        completion.push(if mode == 0 {
+                                            end - duplicated
+                                        } else {
+                                            end - start
+                                        });
+                                        if mode == 0 && request_cpu == cpu {
+                                            redundant.push((duplicated - requested) / 8);
+                                        }
                                     }
                                 }
                             }
@@ -389,6 +399,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 for _ in 0..producers {
                     ready_rx.recv().unwrap();
                 }
+                let region = (trial != 0).then(|| bench_region(handle, "contention", trial));
                 let start = ActivePlatform::ordered_cycle_counter();
                 open.store(true, Ordering::Release);
                 for task in &tasks[1..] {
@@ -396,6 +407,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 }
                 let mut costs: Vec<_> = (0..producers).flat_map(|_| rx.recv().unwrap()).collect();
                 let elapsed = ActivePlatform::ordered_cycle_counter().saturating_sub(start);
+                drop(region);
                 stop.store(true, Ordering::Release);
                 scheduler().unpark(&target);
                 let resumes = resumed_rx.recv().unwrap();

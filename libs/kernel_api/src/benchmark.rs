@@ -1,54 +1,23 @@
 use alloc::string::String;
 use kernel_sys::{
     bench_kernel_case_end, bench_kernel_case_fail, bench_kernel_case_start, bench_kernel_measure,
-    bench_kernel_span_begin, bench_kernel_submit_rip_sample, bench_kernel_suite_register,
-    bench_kernel_window_create, bench_kernel_window_destroy, bench_kernel_window_persist,
-    bench_kernel_window_start, bench_kernel_window_stop, BenchSpanGuard,
-};
-use kernel_types::{
-    async_ffi::AbiFuture,
-    benchmark::{BenchCoreId, BenchTag, BenchWindowConfig, BenchWindowHandle},
+    bench_kernel_region_begin, bench_kernel_region_end, bench_kernel_span_begin,
+    bench_kernel_submit_rip_sample, bench_kernel_suite_register, BenchSpanGuard,
 };
 
 use crate::util::get_current_cpu_id;
 pub use kernel_types::benchmark::*;
-pub struct BenchWindow {
-    handle: BenchWindowHandle,
+
+#[must_use]
+pub struct BenchRegion {
+    handle: BenchRunHandle,
+    token: u64,
 }
 
-impl BenchWindow {
-    #[inline]
-    pub fn new(cfg: BenchWindowConfig) -> Self {
-        let handle = unsafe { bench_kernel_window_create(cfg) };
-        BenchWindow { handle }
-    }
-
-    #[inline]
-    pub fn handle(&self) -> BenchWindowHandle {
-        self.handle
-    }
-
-    #[inline]
-    pub fn start(&self) -> bool {
-        unsafe { bench_kernel_window_start(self.handle) }
-    }
-
-    #[inline]
-    pub fn stop(&self) -> bool {
-        unsafe { bench_kernel_window_stop(self.handle) }
-    }
-
-    #[inline]
-    pub fn persist(&self) -> AbiFuture<'static, bool> {
-        unsafe { bench_kernel_window_persist(self.handle) }
-    }
-
-}
-
-impl Drop for BenchWindow {
+impl Drop for BenchRegion {
     fn drop(&mut self) {
-        unsafe {
-            let _ = bench_kernel_window_destroy(self.handle);
+        if self.token != 0 {
+            unsafe { bench_kernel_region_end(self.handle, self.token) };
         }
     }
 }
@@ -92,6 +61,13 @@ impl SuiteContext {
 
     pub fn start_case(&self, name: impl Into<String>) -> bool {
         unsafe { bench_kernel_case_start(self.handle, name.into()) }
+    }
+
+    pub fn region(&self, label: BenchTag, trial: usize) -> BenchRegion {
+        BenchRegion {
+            handle: self.handle,
+            token: unsafe { bench_kernel_region_begin(self.handle, label, trial) },
+        }
     }
 
     pub fn end_case(&self) -> bool {

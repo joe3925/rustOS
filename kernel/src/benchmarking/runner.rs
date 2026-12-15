@@ -1,13 +1,16 @@
 use alloc::format;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::console::_print_atomic;
+use crate::executable::program::PROGRAM_MANAGER;
 use crate::platform::{ActivePlatform, CpuPlatform};
 use kernel_types::benchmark::{
     BenchMetricDirection, BenchMetricUnit, BenchRunHandle, BenchSuiteDescriptor, BenchSuiteStatus,
 };
+use kernel_types::device::ModuleHandle;
 use serde_json::{Value, json};
 use spin::{Mutex, Once};
 #[cfg(feature = "kernel-pgo")]
@@ -25,13 +28,12 @@ use kernel_types::fs::{OpenFlags, Path};
 #[cfg(feature = "kernel-bench")]
 use serde_json::to_vec;
 #[cfg(feature = "kernel-bench")]
-use super::boot_state::persist_next_repetition;
+use super::boot_state::{host_repetition, persist_next_repetition};
+#[cfg(feature = "kernel-bench")]
+use super::capture;
 #[cfg(feature = "kernel-bench")]
 #[cfg(feature = "kernel-pgo")]
 use core::mem::transmute;
-#[cfg(feature = "kernel-bench")]
-#[cfg(feature = "kernel-pgo")]
-use crate::executable::program::PROGRAM_MANAGER;
 #[cfg(feature = "kernel-bench")]
 #[cfg(feature = "kernel-pgo")]
 use minicov::capture_coverage;
@@ -51,19 +53,35 @@ const PROTOCOL_VERSION: u32 = 1;
 #[derive(Default)]
 struct RunState {
     suite: String,
-    case: Option<String>,
+    case: Option<Arc<str>>,
     failed: bool,
     case_failed: bool,
-    sample_index: BTreeMap<(String, String), u64>,
+    sample_index: BTreeMap<(Arc<str>, String), u64>,
+    #[cfg(feature = "kernel-bench")]
+    region: u64,
+    #[cfg(feature = "kernel-bench")]
+    changing_region: bool,
+    #[cfg(feature = "kernel-bench")]
+    has_regions: bool,
+    #[cfg(feature = "kernel-bench")]
+    trace_error: Option<&'static str>,
 }
 
-static SUITES: Once<Mutex<BTreeMap<String, BenchSuiteDescriptor>>> = Once::new();
+struct RegisteredSuite {
+    descriptor: BenchSuiteDescriptor,
+    _modules: Vec<ModuleHandle>,
+}
+
+static SUITES: Once<Mutex<BTreeMap<String, RegisteredSuite>>> = Once::new();
 static RUNS: Once<Mutex<BTreeMap<u32, RunState>>> = Once::new();
 static NEXT_RUN: AtomicU32 = AtomicU32::new(1);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "kernel-bench")]
+static TRACE_HANDLE: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "kernel-bench")]
 static OUTPUT_EVENTS: Mutex<Option<Vec<Value>>> = Mutex::new(None);
 
-fn suites() -> &'static Mutex<BTreeMap<String, BenchSuiteDescriptor>> {
+fn suites() -> &'static Mutex<BTreeMap<String, RegisteredSuite>> {
     SUITES.call_once(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -71,11 +89,136 @@ fn runs() -> &'static Mutex<BTreeMap<u32, RunState>> {
     RUNS.call_once(|| Mutex::new(BTreeMap::new()))
 }
 
+struct RunnerGuard {
+    close_registry: bool,
+}
+
+impl Drop for RunnerGuard {
+    fn drop(&mut self) {
+        runs().lock().clear();
+        #[cfg(feature = "kernel-bench")]
+        {
+            let id = TRACE_HANDLE.swap(0, Ordering::AcqRel);
+            if id != 0 {
+                capture::abort_trace(BenchRunHandle(id));
+            }
+            let _ = OUTPUT_EVENTS.lock().take();
+        }
+        if self.close_registry {
+            suites().lock().clear();
+        }
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "kernel-bench")]
+#[must_use]
+pub struct BenchRegion {
+    handle: BenchRunHandle,
+    token: u64,
+}
+
+#[cfg(feature = "kernel-bench")]
+impl Drop for BenchRegion {
+    fn drop(&mut self) {
+        if self.token != 0 {
+            bench_region_end(self.handle, self.token);
+        }
+    }
+}
+
+#[cfg(feature = "kernel-bench")]
+#[inline]
+pub fn capture_enabled(handle: BenchRunHandle) -> bool {
+    handle.0 != 0 && TRACE_HANDLE.load(Ordering::Acquire) == handle.0
+}
+
+#[cfg(feature = "kernel-bench")]
+#[inline]
+pub fn bench_region(handle: BenchRunHandle, label: &'static str, trial: usize) -> BenchRegion {
+    BenchRegion {
+        handle,
+        token: bench_region_begin(handle, label, trial),
+    }
+}
+
+#[cfg(feature = "kernel-bench")]
+#[inline]
+pub fn bench_region_begin(handle: BenchRunHandle, label: &'static str, trial: usize) -> u64 {
+    if !capture_enabled(handle) {
+        return 0;
+    }
+    let case = {
+        let mut active = runs().lock();
+        let Some(run) = active.get_mut(&handle.0) else {
+            return 0;
+        };
+        if run.trace_error.is_some() {
+            return 0;
+        }
+        let Some(case) = run.case.as_ref() else {
+            run.trace_error = Some("Capture region requires an active case");
+            return 0;
+        };
+        if run.changing_region || run.region != 0 || !valid_identifier(label) {
+            run.trace_error = Some("Nested region or invalid capture label");
+            return 0;
+        }
+        run.changing_region = true;
+        Arc::clone(case)
+    };
+    let token = capture::begin_region(handle, &case, label, trial);
+    let mut active = runs().lock();
+    let Some(run) = active.get_mut(&handle.0) else {
+        return 0;
+    };
+    if !run.changing_region {
+        return 0;
+    }
+    run.changing_region = false;
+    if token == 0 {
+        run.trace_error.get_or_insert("Cannot open capture region");
+    }
+    run.region = token;
+    token
+}
+
+#[cfg(feature = "kernel-bench")]
+pub fn bench_region_end(handle: BenchRunHandle, token: u64) -> bool {
+    if !capture_enabled(handle) {
+        return false;
+    }
+    {
+        let mut active = runs().lock();
+        let Some(run) = active.get_mut(&handle.0) else {
+            return false;
+        };
+        if token == 0 || token != run.region || run.case.is_none() || run.changing_region {
+            run.trace_error.get_or_insert("Invalid or stale capture token");
+            return false;
+        }
+        run.changing_region = true;
+    }
+    let closed = capture::end_region(handle, token);
+    let mut active = runs().lock();
+    let Some(run) = active.get_mut(&handle.0) else {
+        return false;
+    };
+    run.changing_region = false;
+    run.region = 0;
+    if closed {
+        run.has_regions = true;
+    } else {
+        run.trace_error.get_or_insert("Cannot close capture region");
+    }
+    closed
+}
+
 fn emit(kind: &str, payload: Value) {
     #[cfg(feature = "kernel-bench")]
     if let Some(events) = OUTPUT_EVENTS.lock().as_mut() {
         events.push(json!({ "kind": kind, "payload": &payload }));
-        if !matches!(kind, "run_start" | "suite_start" | "suite_end" | "case_failure" | "selection_error" | "pgo_error") {
+        if !matches!(kind, "run_start" | "suite_start" | "suite_end" | "case_failure" | "selection_error" | "pgo_error" | "trace_error") {
             return;
         }
     }
@@ -103,11 +246,17 @@ pub fn register_suite(descriptor: BenchSuiteDescriptor) -> bool {
         return false;
     }
 
+    let Some(program) = PROGRAM_MANAGER.get(0) else {
+        return false;
+    };
+    let Ok(modules) = program.read().retain_code(&[descriptor.callback as usize]) else {
+        return false;
+    };
     let mut registry = suites().lock();
-    if registry.contains_key(&descriptor.name) {
+    if RUNNING.load(Ordering::Acquire) || registry.contains_key(&descriptor.name) {
         return false;
     }
-    registry.insert(descriptor.name.clone(), descriptor);
+    registry.insert(descriptor.name.clone(), RegisteredSuite { descriptor, _modules: modules });
     true
 }
 
@@ -139,9 +288,13 @@ pub fn bench_case_start(handle: BenchRunHandle, case: String) -> bool {
             return false;
         };
         if run.case.is_some() {
+            #[cfg(feature = "kernel-bench")]
+            if run.region != 0 || run.changing_region {
+                run.trace_error.get_or_insert("Cannot change the case with an open region");
+            }
             return false;
         }
-        run.case = Some(case.clone());
+        run.case = Some(Arc::from(case.as_str()));
         run.case_failed = false;
         run.suite.clone()
     };
@@ -161,7 +314,7 @@ pub fn bench_case_fail(handle: BenchRunHandle, reason: String) -> bool {
     };
     emit(
         "case_failure",
-        json!({ "suite": suite, "case": case, "reason": reason }),
+        json!({ "suite": suite, "case": case.as_ref(), "reason": reason }),
     );
     true
 }
@@ -201,7 +354,7 @@ pub fn bench_measure_with_tolerance(
         };
         let sample = run
             .sample_index
-            .entry((case.clone(), metric.clone()))
+            .entry((Arc::clone(&case), metric.clone()))
             .or_insert(0);
         let current = *sample;
         *sample = sample.saturating_add(1);
@@ -212,7 +365,7 @@ pub fn bench_measure_with_tolerance(
         "measurement",
         json!({
             "suite": suite,
-            "case": case,
+            "case": case.as_ref(),
             "metric": metric,
             "sample": sample,
             "value": value,
@@ -225,18 +378,33 @@ pub fn bench_measure_with_tolerance(
 }
 
 pub fn bench_case_end(handle: BenchRunHandle) -> bool {
+    #[cfg(feature = "kernel-bench")]
+    let mut abort = false;
     let finished = {
         let mut active = runs().lock();
         active.get_mut(&handle.0).and_then(|run| {
+            #[cfg(feature = "kernel-bench")]
+            if run.region != 0 || run.changing_region {
+                run.trace_error.get_or_insert("Case ended with an open region");
+                run.region = 0;
+                run.changing_region = false;
+                run.case_failed = true;
+                run.failed = true;
+                abort = true;
+            }
             run.case
                 .take()
                 .map(|case| (run.suite.clone(), case, run.case_failed))
         })
     };
+    #[cfg(feature = "kernel-bench")]
+    if abort && TRACE_HANDLE.compare_exchange(handle.0, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        capture::abort_trace(handle);
+    }
     if let Some((suite, case, failed)) = finished {
         emit(
             "case_end",
-            json!({ "suite": suite, "case": case, "status": if failed { "failed" } else { "passed" } }),
+            json!({ "suite": suite, "case": case.as_ref(), "status": if failed { "failed" } else { "passed" } }),
         );
         true
     } else {
@@ -250,6 +418,30 @@ fn matches_selection(descriptor: &BenchSuiteDescriptor, names: &[String], tags: 
         || tags
             .iter()
             .any(|tag| descriptor.tags.iter().any(|candidate| candidate == tag))
+}
+
+#[cfg(feature = "kernel-bench")]
+pub(super) async fn write_output_file(directory: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = Path::from_string(&format!("{directory}\\{name}"))
+        .map_err(|error| format!("file path: {error:?}"))?;
+    let mut file = File::open(&path, &[OpenFlags::CreateNew, OpenFlags::ReadWrite]).await
+        .map_err(|error| format!("Cannot create {name}: {error:?}"))?;
+    let written: Result<(), String> = async {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = bytes.len().min(offset + 1024 * 1024);
+            let count = file.write_at(offset as u64, &bytes[offset..end]).await
+                .map_err(|error| format!("Cannot write {name}: {error:?}"))?;
+            if count == 0 || count > end - offset {
+                return Err(format!("Incomplete write to {name}"));
+            }
+            offset += count;
+        }
+        file.flush().await.map_err(|error| format!("Cannot flush {name}: {error:?}"))
+    }.await;
+    let closed = file.close().await;
+    written?;
+    closed.map_err(|error| format!("Cannot close {name}: {error:?}"))
 }
 
 #[cfg(feature = "kernel-bench")]
@@ -288,25 +480,7 @@ async fn persist_output(output_id: &str, profiles: Vec<(String, Vec<u8>)>, passe
         files.push((String::from("results.json"), report));
 
         for (name, bytes) in files {
-            let path = Path::from_string(&format!("{directory}\\{name}")).map_err(|error| format!("file path: {error:?}"))?;
-            let mut file = File::open(&path, &[OpenFlags::CreateNew, OpenFlags::ReadWrite]).await
-                .map_err(|error| format!("Cannot create {name}: {error:?}"))?;
-            let written: Result<(), String> = async {
-                let mut offset = 0;
-                while offset < bytes.len() {
-                    let end = bytes.len().min(offset + 1024 * 1024);
-                    let count = file.write_at(offset as u64, &bytes[offset..end]).await
-                        .map_err(|error| format!("Cannot write {name}: {error:?}"))?;
-                    if count == 0 || count > end - offset {
-                        return Err(format!("Incomplete write to {name}"));
-                    }
-                    offset += count;
-                }
-                Ok(())
-            }.await;
-            let closed = file.close().await;
-            written?;
-            closed.map_err(|error| format!("Cannot close {name}: {error:?}"))?;
+            write_output_file(&directory, &name, &bytes).await?;
         }
         Ok(())
     }.await;
@@ -327,11 +501,21 @@ async fn run_selected_suites_for_repetition(
     repetition: usize,
     persist_repetition: bool,
     capture_profiles: bool,
+    benchpack: bool,
 ) -> bool {
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let _guard = RunnerGuard { close_registry: persist_repetition };
     #[cfg(feature = "kernel-bench")]
     let output_id = {
-        let id = match host_file(b"opt/rustos/bench-output", 128) {
+        let id = match host_file(b"opt/rustos/bench-output", 129) {
             Some(bytes) => String::from_utf8(bytes).unwrap_or_default().trim_end_matches('\0').to_string(),
+            None if benchpack => {
+                emit("trace_error", json!({ "reason": "Capture requires a host output ID" }));
+                emit("run_end", json!({ "status": "failed" }));
+                return false;
+            }
             None => format!("run-{:x}", ActivePlatform::ordered_cycle_counter()),
         };
         if id.is_empty() || id.len() > 128
@@ -350,6 +534,7 @@ async fn run_selected_suites_for_repetition(
     let selected: Vec<BenchSuiteDescriptor> = suites()
         .lock()
         .values()
+        .map(|entry| &entry.descriptor)
         .filter(|suite| matches_selection(suite, names, tags))
         .filter(|suite| capture_profiles || usize::from(suite.independent_boots) >= repetition)
         .cloned()
@@ -360,6 +545,10 @@ async fn run_selected_suites_for_repetition(
     #[cfg(not(feature = "kernel-pgo"))]
     let pgo_available = false;
 
+    #[cfg(feature = "kernel-bench")]
+    let trace_selected = benchpack && persist_repetition && !capture_profiles
+        && !cfg!(feature = "kernel-pgo") && tags.is_empty() && names.len() == 1
+        && selected.len() == 1 && selected[0].name == names[0];
     let metadata = json!({
         "suite_count": selected.len(),
         "requested_suites": names,
@@ -380,6 +569,12 @@ async fn run_selected_suites_for_repetition(
         let mut metadata = metadata;
         metadata["output_transport"] = json!("disk");
         metadata["output_id"] = json!(&output_id);
+        if trace_selected {
+            metadata["benchpack_version"] = json!(1);
+            metadata["benchpack_suite"] = json!(&names[0]);
+            metadata["instrumented"] = json!(true);
+            metadata["capture_status"] = json!("armed");
+        }
         metadata
     };
     emit("run_start", metadata);
@@ -401,7 +596,7 @@ async fn run_selected_suites_for_repetition(
     };
     let unknown_tags: Vec<_> = {
         let registry = suites().lock();
-        tags.iter().filter(|tag| !registry.values().any(|suite| suite.tags.contains(tag))).collect()
+        tags.iter().filter(|tag| !registry.values().any(|entry| entry.descriptor.tags.contains(tag))).collect()
     };
     if !unknown.is_empty() || !unknown_tags.is_empty() {
         emit("selection_error", json!({ "unknown_suites": unknown, "unknown_tags": unknown_tags }));
@@ -414,9 +609,30 @@ async fn run_selected_suites_for_repetition(
         }
     }
 
+    #[cfg(feature = "kernel-bench")]
+    if benchpack && !trace_selected {
+        emit("trace_error", json!({ "reason": "Capture requires one explicit active suite without PGO or tags" }));
+        return persist_output(&output_id, Vec::new(), false).await;
+    }
+
     let mut passed = !selected.is_empty();
     for suite in selected {
-        let handle = BenchRunHandle(NEXT_RUN.fetch_add(1, Ordering::Relaxed));
+        let Ok(id) = NEXT_RUN.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) else {
+            emit("selection_error", json!({ "reason": "Suite handle space exhausted" }));
+            passed = false;
+            break;
+        };
+        let handle = BenchRunHandle(id);
+        #[cfg(feature = "kernel-bench")]
+        if trace_selected {
+            if let Err(reason) = capture::prepare_trace(handle, &suite.name) {
+                capture::abort_trace(handle);
+                emit("trace_error", json!({ "reason": reason }));
+                passed = false;
+                break;
+            }
+            TRACE_HANDLE.store(handle.0, Ordering::Release);
+        }
         runs().lock().insert(
             handle.0,
             RunState {
@@ -429,10 +645,25 @@ async fn run_selected_suites_for_repetition(
             json!({ "suite": suite.name, "tags": suite.tags }),
         );
 
-        let status = (suite.callback)(handle).await;
+        let future = (suite.callback)(handle);
+        let modules = PROGRAM_MANAGER.get(0)
+            .and_then(|program| program.read().retain_code(&future.code_addresses()).ok());
+        let status = if modules.is_some() {
+            future.await
+        } else {
+            drop(future);
+            bench_case_fail(handle, "Cannot retain suite future".into());
+            BenchSuiteStatus::Failed
+        };
         bench_case_end(handle);
         let run = runs().lock().remove(&handle.0).unwrap_or_default();
-        let suite_passed = status == BenchSuiteStatus::Passed && !run.failed;
+        #[cfg(feature = "kernel-bench")]
+        let trace_error = run.trace_error.or_else(|| {
+            (trace_selected && !run.has_regions).then_some("Suite provided no completed capture regions")
+        });
+        #[cfg(not(feature = "kernel-bench"))]
+        let trace_error: Option<&str> = None;
+        let suite_passed = status == BenchSuiteStatus::Passed && !run.failed && trace_error.is_none();
         passed &= suite_passed;
         emit(
             "suite_end",
@@ -441,6 +672,26 @@ async fn run_selected_suites_for_repetition(
                 "status": if suite_passed { "passed" } else if status == BenchSuiteStatus::Skipped { "skipped" } else { "failed" },
             }),
         );
+        #[cfg(feature = "kernel-bench")]
+        if trace_selected {
+            if let Some(reason) = trace_error {
+                if TRACE_HANDLE.swap(0, Ordering::AcqRel) != 0 {
+                    capture::abort_trace(handle);
+                }
+                emit("trace_error", json!({ "reason": reason }));
+            } else {
+                let result = capture::stage_trace(handle, &output_id, &suite.name, repetition).await;
+                TRACE_HANDLE.store(0, Ordering::Release);
+                match result {
+                    Ok(payload) => emit("trace_ready", payload),
+                    Err(reason) => {
+                        emit("trace_error", json!({ "reason": reason }));
+                        passed = false;
+                    }
+                }
+            }
+        }
+        drop(modules);
     }
 
     #[cfg(feature = "kernel-bench")]
@@ -448,7 +699,7 @@ async fn run_selected_suites_for_repetition(
         passed &= persist_next_repetition(repetition).await;
     }
     #[cfg(not(feature = "kernel-bench"))]
-    let _ = persist_repetition;
+    let _ = benchpack;
 
     #[cfg(feature = "kernel-bench")]
     let profiles = {
@@ -497,10 +748,6 @@ async fn run_selected_suites_for_repetition(
     }
 }
 
-pub async fn run_selected_suites(names: &[String], tags: &[String]) -> bool {
-    run_selected_suites_for_repetition(names, tags, 1, false, false).await
-}
-
 pub async fn run_configured_suites() -> bool {
     let mut names = if cfg!(feature = "kernel-correctness") {
         option_env!("RUSTOS_CORRECTNESS_SUITES")
@@ -524,10 +771,12 @@ pub async fn run_configured_suites() -> bool {
     .collect::<Vec<_>>();
     #[cfg(feature = "kernel-correctness")]
     {
-        run_selected_suites_for_repetition(&names, &tags, 1, false, false).await
+        run_selected_suites_for_repetition(&names, &tags, 1, false, false, false).await
     }
     #[cfg(not(feature = "kernel-correctness"))]
     {
+        let benchpack = host_file(b"opt/rustos/bench-pack", 2)
+            .is_some_and(|value| value == b"1\0" || value == b"1");
         if let Some(bytes) = host_file(b"opt/rustos/bench-suites", 4096) {
             let Ok(selection) = str::from_utf8(&bytes) else {
                 emit("run_end", json!({ "status": "failed" }));
@@ -544,10 +793,23 @@ pub async fn run_configured_suites() -> bool {
                 tags = selection.trim_end_matches('\0').split(';')
                     .filter(|tag| !tag.is_empty()).map(ToString::to_string).collect();
             }
+        } else if benchpack {
+            emit("trace_error", json!({ "reason": "Missing host suite selection" }));
+            emit("run_end", json!({ "status": "failed" }));
+            return false;
         }
-        let repetition = current_repetition().await;
+        let repetition = if benchpack {
+            let Some(value) = host_repetition() else {
+                emit("trace_error", json!({ "reason": "Missing or invalid host repetition" }));
+                emit("run_end", json!({ "status": "failed" }));
+                return false;
+            };
+            value
+        } else {
+            current_repetition().await
+        };
         let capture_profiles = host_file(b"opt/rustos/bench-pgo", 2)
             .is_some_and(|value| value == b"1\0" || value == b"1");
-        run_selected_suites_for_repetition(&names, &tags, repetition, true, capture_profiles).await
+        run_selected_suites_for_repetition(&names, &tags, repetition, true, capture_profiles, benchpack).await
     }
 }

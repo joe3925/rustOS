@@ -17,7 +17,7 @@ use kernel_types::benchmark::{
 };
 use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
 use kernel_types::fs::{OpenFlags, Path};
-use super::{bench_case_end, bench_case_fail, bench_case_start, bench_measure};
+use super::{bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_region};
 use super::task_batch::yield_once;
 
 const WORKERS: usize = 4;
@@ -302,11 +302,13 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<'
         shared.barrier.wait().await;
         println!("[multi-file-ready] workers={} files={} file_bytes={} duration_ns={}",
             WORKERS, WORKERS * FILES_PER_WORKER, FILE_BYTES, DURATION_NS);
+        let region = bench_region(handle, "mixed-load", 0);
         let timer = Stopwatch::start();
         shared.start_cycles.store(ActivePlatform::cycle_counter(), Ordering::Release);
         shared.barrier.wait().await;
         shared.barrier.wait().await;
         let elapsed_ns = timer.elapsed_nanos();
+        drop(region);
         println!("[multi-file-timed-end] elapsed_ns={elapsed_ns}");
         shared.barrier.wait().await;
         let mut results = Vec::with_capacity(WORKERS);

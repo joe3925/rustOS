@@ -82,7 +82,7 @@ extern "C" fn idle_task(_context: usize) {
     }
 }
 
-extern "C" fn task_return_trampoline() -> ! {
+pub(in crate::arch::aarch64) extern "C" fn task_return_trampoline() -> ! {
     kernel_task_end()
 }
 

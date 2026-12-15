@@ -1,4 +1,7 @@
+use crate::symbols::{SymbolModule, sha256};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::read_dir;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -45,6 +48,7 @@ pub struct StubArtifact {
 #[derive(Debug)]
 pub struct BootArtifact {
     pub image: PathBuf,
+    pub manifest: PathBuf,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -66,10 +70,58 @@ pub struct PublishedKernel {
     pub debug: Option<PathBuf>,
 }
 
-pub(crate) fn find_pdb(binary: &Path) -> Option<PathBuf> {
-    let filename = binary.with_extension("pdb").file_name()?.to_owned();
+pub(crate) fn find_pdb(binary: &Path, reported: &[PathBuf], package: Option<&str>) -> Option<PathBuf> {
+    let module = match SymbolModule::inspect(binary) {
+        Ok(module) => module,
+        Err(error) => {
+            eprintln!("warning: cannot inspect {} for debug information: {error}", binary.display());
+            return None;
+        }
+    };
+    if module.debug_format == "nb10" {
+        eprintln!("warning: {} has unsupported NB10 debug information", binary.display());
+    }
+    let filename = module.pdb_name.as_ref()?;
     let parent = binary.parent()?;
-    [parent.join(&filename), parent.join("deps").join(filename)]
-        .into_iter()
-        .find(|path| path.is_file())
+    let mut candidates = BTreeSet::from([parent.join(filename), parent.join("deps").join(filename)]);
+    candidates.extend(
+        reported
+            .iter()
+            .filter(|file| file.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdb")))
+            .cloned(),
+    );
+    if let Some(package) = package {
+        let mut directories = reported.iter().filter(|path| path.is_dir()).cloned().collect::<Vec<_>>();
+        if let Ok(entries) = read_dir(parent.join("build").join(package)) {
+            directories.extend(entries.flatten().map(|entry| entry.path().join("out")));
+        }
+        for directory in directories {
+            let path = directory.join(filename);
+            if !path.is_file() {
+                continue;
+            }
+            let sibling = directory.join(binary.file_name()?);
+            if sha256(&sibling).is_ok_and(|hash| hash == module.image_sha256) {
+                candidates.insert(path);
+            }
+        }
+    }
+    let mut matched: Option<PathBuf> = None;
+    for candidate in candidates {
+        if !candidate.is_file() || !module.matches_pdb(&candidate) {
+            continue;
+        }
+        if let Some(ref existing) = matched {
+            if !matches!((sha256(existing), sha256(&candidate)), (Ok(a), Ok(b)) if a == b) {
+                eprintln!("warning: conflicting PDBs for {}", binary.display());
+                return None;
+            }
+        } else {
+            matched = Some(candidate);
+        }
+    }
+    if matched.is_none() {
+        eprintln!("warning: no {filename} with matching GUID and age for {}", binary.display());
+    }
+    matched
 }

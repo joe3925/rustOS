@@ -21,14 +21,15 @@ use x86_64::instructions::port::Port;
 const STATE_DIRECTORY: &str = "C:\\bench";
 const STATE_PATH: &str = "C:\\bench\\runner-state";
 
+pub(super) fn host_repetition() -> Option<usize> {
+    let bytes = host_file(b"opt/rustos/bench-repetition", 32)?;
+    str::from_utf8(&bytes).ok()?.trim_end_matches('\0').parse::<usize>().ok()
+        .filter(|&value| value > 0)
+}
+
 pub async fn current_repetition() -> usize {
-    if let Some(bytes) = host_file(b"opt/rustos/bench-repetition", 32) {
-        if let Some(repetition) = str::from_utf8(&bytes).ok()
-            .and_then(|value| value.trim_end_matches('\0').parse::<usize>().ok())
-            .filter(|&value| value > 0)
-        {
-            return repetition;
-        }
+    if let Some(repetition) = host_repetition() {
+        return repetition;
     }
     let Ok(file) = File::open(
         &Path::from_string(STATE_PATH).expect("valid built-in path"),

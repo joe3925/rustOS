@@ -1,4 +1,5 @@
 use super::platform::Aarch64Platform;
+use super::scheduling::platform_impl::task_return_trampoline;
 use super::scheduling::state::TaskContext;
 use crate::arch::unwind::{PeUnwindModule, read_image_bytes, read_image_u32, read_stack_u64};
 use crate::platform::UnwindPlatform;
@@ -114,6 +115,12 @@ impl UnwindPlatform for Aarch64Platform {
         module: Option<PeUnwindModule>,
         stack_bounds: StackBounds,
     ) -> UnwindStep {
+        if context.pc_is_return_address && context.pc == task_return_trampoline as *const () as u64 {
+            return UnwindStep {
+                pc: None,
+                status: BacktraceStatus::empty(),
+            };
+        }
         let original = *context;
         let control_pc = context.control_pc();
 

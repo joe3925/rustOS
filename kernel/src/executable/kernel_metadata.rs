@@ -43,7 +43,12 @@ pub(crate) fn kernel_pe_info() -> PeInfo {
         dll_characteristics: 0,
         preferred_image_base: boot.kernel_image_base,
         loaded_image_base: VirtAddr::new(boot.kernel_image_base),
-        entry_rva: 0,
+        entry_rva: boot
+            .kernel_entry
+            .checked_sub(boot.kernel_image_base)
+            .filter(|rva| *rva < boot.kernel_image_size)
+            .and_then(|rva| u32::try_from(rva).ok())
+            .unwrap_or_default(),
         size_of_image: boot.kernel_image_size.min(u32::MAX as u64) as u32,
         size_of_headers: 0,
         section_alignment: 0,

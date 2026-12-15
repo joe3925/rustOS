@@ -13,10 +13,10 @@ use kernel_types::dma::{
 };
 use super::{
     bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_measure_with_tolerance,
-    heap, spawn,
+    bench_region, heap, spawn,
 };
 use super::boot_state::current_repetition;
-use super::capture::bench_c_drive_io_inner;
+use super::c_drive::bench_c_drive_io;
 use super::multi_file::multi_file_suite;
 use super::scheduler::{handoff, lifecycle};
 use super::scheduler::dispatch::suite;
@@ -25,17 +25,17 @@ use super::task_batch::run_task_batch;
 use super::{irq_wake, scheduler_wake};
 
 /// Independent boots dominate confidence. More boots narrow uncertainty but increase CI time.
-/// Ten is the practical minimum for xtask's 99% model; 8–12 is the recommended range.
+/// Ten is the practical minimum for xtask's 99% model; 8â€“12 is the recommended range.
 const INDEPENDENT_BOOTS: u16 = 10;
 const QUEUE_TASKS_PER_CPU: usize = 4_096;
 const QUEUE_TRIALS: usize = 15;
-/// Queue duration is the most direct executor timing and is relatively stable. 2–5% is
+/// Queue duration is the most direct executor timing and is relatively stable. 2â€“5% is
 /// recommended; lowering it detects smaller slowdowns but demands a quieter host.
 const QUEUE_DURATION_TOLERANCE_PERCENT: f64 = 3.0;
-/// Throughput is derived from duration and tends to amplify jitter. 5–10% is recommended.
+/// Throughput is derived from duration and tends to amplify jitter. 5â€“10% is recommended.
 pub(super) const THROUGHPUT_TOLERANCE_PERCENT: f64 = 8.0;
 /// Largest disk slowdown treated as practically unchanged. Lower values catch smaller changes but
-/// warn more often; 5–10% is recommended for end-to-end virtual-disk benchmarks.
+/// warn more often; 5â€“10% is recommended for end-to-end virtual-disk benchmarks.
 const DISK_TOLERANCE_PERCENT: f64 = 8.0;
 const IOBUFFER_TOLERANCE_PERCENT: f64 = 2.0;
 const IOBUFFER_TRIALS: usize = 15;
@@ -168,7 +168,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
             drop(black_box(backing.create_to_device(0, 16 * 1024).unwrap()));
         }
 
-        for _ in 0..IOBUFFER_TRIALS {
+        for trial in 0..IOBUFFER_TRIALS {
             for (offset, len, metric) in [
                 (0, 1024, "create_drop.1k"),
                 (0, 16 * 1024, "create_drop.16k"),
@@ -177,6 +177,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
                 (0, 2 * 1024 * 1024, "create_drop.2m"),
                 (128, 64 * 1024, "create_drop.unaligned_64k"),
             ] {
+                let region = bench_region(handle, metric, trial);
                 let timer = Stopwatch::start();
                 for _ in 0..IOBUFFER_LEASE_OPS {
                     drop(black_box(
@@ -185,10 +186,12 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
                             .unwrap(),
                     ));
                 }
+                let elapsed = timer.elapsed_nanos();
+                drop(region);
                 bench_measure_with_tolerance(
                     handle,
                     metric.to_string(),
-                    timer.elapsed_nanos() as f64 / IOBUFFER_LEASE_OPS as f64,
+                    elapsed as f64 / IOBUFFER_LEASE_OPS as f64,
                     BenchMetricUnit::Nanoseconds,
                     BenchMetricDirection::LowerIsBetter,
                     Some(IOBUFFER_TOLERANCE_PERCENT),
@@ -209,7 +212,8 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
             }
             drop(tail);
         }
-        for _ in 0..IOBUFFER_TRIALS {
+        for trial in 0..IOBUFFER_TRIALS {
+            let region = bench_region(handle, "split", trial);
             let timer = Stopwatch::start();
             for _ in 0..IOBUFFER_SPLIT_OPS {
                 let mut tail = backing.create_to_device(0, 2 * 1024 * 1024).unwrap();
@@ -220,10 +224,12 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
                 }
                 drop(black_box(tail));
             }
+            let elapsed = timer.elapsed_nanos();
+            drop(region);
             bench_measure_with_tolerance(
                 handle,
                 "split_drop.2m_by_64k".to_string(),
-                timer.elapsed_nanos() as f64 / IOBUFFER_SPLIT_OPS as f64,
+                elapsed as f64 / IOBUFFER_SPLIT_OPS as f64,
                 BenchMetricUnit::Nanoseconds,
                 BenchMetricDirection::LowerIsBetter,
                 Some(IOBUFFER_TOLERANCE_PERCENT),
@@ -254,7 +260,8 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
             drop(backing.create_from_device(0, 4).unwrap());
             scratch = backing.into_scratch().unwrap_or_else(|_| panic!("active I/O backing cannot become scratch"));
         }
-        for _ in 0..IOBUFFER_TRIALS {
+        for trial in 0..IOBUFFER_TRIALS {
+            let region = bench_region(handle, "scratch", trial);
             let timer = Stopwatch::start();
             for _ in 0..IOBUFFER_LEASE_OPS {
                 let backing = IoBufferBacking::from_scratch(
@@ -266,10 +273,12 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
                 drop(black_box(backing.create_from_device(0, 4).unwrap()));
                 scratch = backing.into_scratch().unwrap_or_else(|_| panic!("active I/O backing cannot become scratch"));
             }
+            let elapsed = timer.elapsed_nanos();
+            drop(region);
             bench_measure_with_tolerance(
                 handle,
                 "high_water_64k_then_4b".to_string(),
-                timer.elapsed_nanos() as f64 / IOBUFFER_LEASE_OPS as f64,
+                elapsed as f64 / IOBUFFER_LEASE_OPS as f64,
                 BenchMetricUnit::Nanoseconds,
                 BenchMetricDirection::LowerIsBetter,
                 Some(IOBUFFER_TOLERANCE_PERCENT),
@@ -280,7 +289,8 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
         if !bench_case_start(handle, "virtual-create-drop".to_string()) {
             return BenchSuiteStatus::Failed;
         }
-        for _ in 0..IOBUFFER_TRIALS {
+        for trial in 0..IOBUFFER_TRIALS {
+            let region = bench_region(handle, "virtual", trial);
             let timer = Stopwatch::start();
             for _ in 0..IOBUFFER_LEASE_OPS {
                 let mut buffer = unsafe {
@@ -292,10 +302,12 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
                 black_box(buffer.try_as_mut_slice().unwrap());
                 drop(black_box(buffer));
             }
+            let elapsed = timer.elapsed_nanos();
+            drop(region);
             bench_measure_with_tolerance(
                 handle,
                 "create_drop.4b".to_string(),
-                timer.elapsed_nanos() as f64 / IOBUFFER_LEASE_OPS as f64,
+                elapsed as f64 / IOBUFFER_LEASE_OPS as f64,
                 BenchMetricUnit::Nanoseconds,
                 BenchMetricDirection::LowerIsBetter,
                 Some(IOBUFFER_TOLERANCE_PERCENT),
@@ -334,10 +346,12 @@ async fn executor_queue_stress(handle: BenchRunHandle) -> bool {
         );
     }
 
-    for _ in 0..QUEUE_TRIALS {
+    for trial in 0..QUEUE_TRIALS {
+        let region = bench_region(handle, "batch", trial);
         let timer = Stopwatch::start();
         let checksum = run_task_batch(task_count, queue_value).await.checksum;
         let elapsed = timer.elapsed_nanos();
+        drop(region);
         black_box(checksum);
 
         if elapsed == 0 {
@@ -391,20 +405,29 @@ extern "C" fn c_drive_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchS
         ];
         let mode_count = modes.len();
         modes.rotate_left(repetition.saturating_sub(1) as usize % mode_count);
+        let selected = match option_env!("RUSTOS_BENCH_C_DRIVE_CASE") {
+            Some("write-through") => Some("read-write"),
+            allowed @ (None | Some("buffered" | "cached" | "read-write")) => allowed,
+            Some(unknown) => {
+                crate::println!("[disk-bench] unknown C drive case {unknown}");
+                return BenchSuiteStatus::Failed;
+            }
+        };
         for (case_name, bytes_per_pass, total_bytes) in modes {
-            if option_env!("RUSTOS_BENCH_C_DRIVE_CASE").is_some_and(|selected| selected != case_name) {
+            if selected.is_some_and(|selected| selected != case_name) {
                 continue;
             }
             if !bench_case_start(handle, case_name.to_string()) {
                 return BenchSuiteStatus::Failed;
             }
 
-            let Some(results) = bench_c_drive_io_inner(
+            let Some(results) = bench_c_drive_io(
                 case_name == "read-write",
                 case_name == "cached",
-                Some(seed),
+                seed,
                 bytes_per_pass,
                 total_bytes,
+                handle,
             )
             .await else {
                 bench_case_fail(handle, "C drive workload failed".to_string());

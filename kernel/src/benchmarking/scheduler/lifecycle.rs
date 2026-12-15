@@ -3,7 +3,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure};
+use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure, bench_region};
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::runtime::yield_now;
@@ -46,6 +46,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 let mut completion = Vec::with_capacity(64);
                 let mut retirement = Vec::with_capacity(64);
                 let mut cpu_starts = vec![0usize; cpus];
+                let lifecycle = (!fanout && trial != 0)
+                    .then(|| bench_region(handle, "lifecycle", trial));
                 for _ in 0..if count == 1 { 64 } else { 1 } {
                     let open = Arc::new(AtomicBool::new(false));
                     let (ready, ready_rx) = bounded_mpmc_channel(count, 1);
@@ -103,6 +105,8 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         }
                     }
                     let mut submitted = vec![(0, 0); count];
+                    let release = (fanout && trial != 0)
+                        .then(|| bench_region(handle, "fanout", trial));
                     let cpu = ActivePlatform::current_cpu_id();
                     let start = ActivePlatform::ordered_cycle_counter();
                     open.store(true, Ordering::Release);
@@ -132,6 +136,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                     if ActivePlatform::current_cpu_id() == cpu && end >= start {
                         completion.push(end - start);
                     }
+                    drop(release);
                     let cpu = ActivePlatform::current_cpu_id();
                     let start = ActivePlatform::ordered_cycle_counter();
                     retire(tasks);
@@ -140,6 +145,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                         retirement.push(end - start);
                     }
                 }
+                drop(lifecycle);
                 if trial == 0 {
                     continue;
                 }

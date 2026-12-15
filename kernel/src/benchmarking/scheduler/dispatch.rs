@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure};
+use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure, bench_region};
 use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
 use crate::scheduling::domain::{KERNEL_DOMAIN_ID, USER_DOMAIN_ID};
 use crate::scheduling::fifo_scheduler::{FifoPriority, FifoTaskState};
@@ -215,6 +215,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                 for task in &tasks {
                     targets[task.target_cpu()] += 1;
                 }
+                let region = (trial != 0).then(|| bench_region(handle, "dispatch", trial));
                 let start = ActivePlatform::ordered_cycle_counter();
                 let ticks = ActivePlatform::timer_tick_count();
                 gate.end.store(start + hz / 4, Ordering::Relaxed);
@@ -226,6 +227,7 @@ pub(crate) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                     (0..workers).map(|_| finished_rx.recv().unwrap()).collect();
                 let wall = ActivePlatform::ordered_cycle_counter().saturating_sub(start);
                 let ticks = ActivePlatform::timer_tick_count().wrapping_sub(ticks);
+                drop(region);
                 retire(tasks);
                 if trial == 0 {
                     continue;

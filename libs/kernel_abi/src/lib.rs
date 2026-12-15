@@ -8,6 +8,7 @@ use core::slice::from_raw_parts_mut;
 use core::str::from_utf8_unchecked;
 
 pub mod arch;
+pub mod bench_archive;
 mod exports;
 pub mod layout;
 

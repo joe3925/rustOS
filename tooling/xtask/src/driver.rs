@@ -155,7 +155,7 @@ pub fn resolve_all(
                         BootPackageSource::LocalFiles {
                             configuration,
                             binary,
-                        } => resolve_files(configuration, binary, DriverProvenance::LocalFiles)?,
+                        } => resolve_files(configuration, binary, &[], None, DriverProvenance::LocalFiles)?,
                         BootPackageSource::GitCargo {
                             repository,
                             revision,
@@ -255,17 +255,20 @@ fn build_cargo_driver(
     )
     .map_err(|err| format!("failed to resolve driver configuration: {err}"))?;
     let mut command = component.command(root, "build", release, offline);
+    if context.release_symbols {
+        command.env("CARGO_PROFILE_RELEASE_DEBUG", "2");
+    }
     command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
     command.arg("--jobs").arg(jobs.to_string())
         .args(["--message-format", "json-render-diagnostics", "--color", "always"]);
     configure(&mut command, &context.pgo, &component.target_name, &plan.drivers.target)?;
-    let binary = cargo_artifact(
+    let (binary, reported) = cargo_artifact(
         command,
         &component,
         &format!("building driver `{}`", package.info.name),
         ide_output,
     )?;
-    resolve_files(&configuration, &binary, provenance)
+    resolve_files(&configuration, &binary, &reported, Some(&package.info.name), provenance)
 }
 
 pub fn cargo_target_dir(root: &Path, platform: &str, manifest: &Path) -> PathBuf {
@@ -328,6 +331,8 @@ fn package_metadata(manifest: &Path, offline: bool) -> Result<CargoPackage, Stri
 fn resolve_files(
     configuration: &Path,
     binary: &Path,
+    reported: &[PathBuf],
+    package: Option<&str>,
     provenance: DriverProvenance,
 ) -> Result<DriverPackageArtifact, String> {
     if !configuration.is_file() || !binary.is_file() {
@@ -374,7 +379,7 @@ fn resolve_files(
         name,
         configuration: configuration.to_path_buf(),
         binary: binary.to_path_buf(),
-        debug_info: find_pdb(binary),
+        debug_info: find_pdb(binary, reported, package),
         source: provenance,
     })
 }
@@ -385,7 +390,7 @@ pub fn cargo_artifact(
     component: &ResolvedComponent,
     step: &str,
     ide_output: &Mutex<Vec<CargoOutput>>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let package_id = component.package.id.as_str();
     let target_name = component.target_name.as_str();
     let extension = match component.kind {
@@ -444,6 +449,7 @@ pub fn cargo_artifact(
     });
 
     let mut artifact = None;
+    let mut reported = Vec::new();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
 
@@ -478,6 +484,7 @@ pub fn cargo_artifact(
                             }
                         }) {
                             artifact = Some(path.clone());
+                            reported.extend(message.filenames.iter().cloned());
                         }
                     }
                     if message.target.is_proc_macro() {
@@ -485,6 +492,9 @@ pub fn cargo_artifact(
                     }
                 }
                 Ok(CargoMessage::BuildScriptExecuted(script)) => {
+                    if script.package_id == package_id {
+                        reported.push(script.out_dir.clone());
+                    }
                     observation.outputs.scripts.push(script);
                 }
                 Ok(CargoMessage::CompilerMessage { message }) => {
@@ -530,7 +540,7 @@ pub fn cargo_artifact(
         ));
     }
 
-    artifact.ok_or_else(|| {
+    artifact.map(|path| (path, reported)).ok_or_else(|| {
         format!("{step} succeeded but did not report `{target_name}` as an artifact")
     })
 }

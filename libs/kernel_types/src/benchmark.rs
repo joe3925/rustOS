@@ -48,6 +48,7 @@ impl Default for BenchOverflowPolicy {
 
 pub const BENCH_FRAME_KIND_UNKNOWN: u32 = 0;
 pub const BENCH_FRAME_KIND_PE_X64: u32 = 2;
+pub const BENCH_FRAME_KIND_PE_ARM64: u32 = 3;
 
 pub const BENCH_UNWIND_STATUS_OK: u32 = 0;
 pub const BENCH_UNWIND_STATUS_TRUNCATED: u32 = 1 << 0;
@@ -59,6 +60,7 @@ pub const BENCH_UNWIND_STATUS_LEAF_FALLBACK: u32 = 1 << 5;
 pub const BENCH_UNWIND_STATUS_PE_UNWIND: u32 = 1 << 6;
 pub const BENCH_UNWIND_STATUS_UNKNOWN_FRAME: u32 = 1 << 8;
 pub const BENCH_UNWIND_STATUS_STACK_BOUNDS_MISSING: u32 = 1 << 9;
+pub const BENCH_UNWIND_STATUS_MODULE_LOOKUP_UNAVAILABLE: u32 = 1 << 10;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct BenchSampleChunkProto {

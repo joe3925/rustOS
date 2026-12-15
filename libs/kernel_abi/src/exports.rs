@@ -185,6 +185,12 @@ macro_rules! kernel_exports {
     fn bench_kernel_window_stop(handle: ::kernel_types::benchmark::BenchWindowHandle) -> bool;
     fn bench_kernel_window_persist(handle: ::kernel_types::benchmark::BenchWindowHandle) -> ::kernel_types::async_ffi::AbiFuture<'static, bool>;
     fn bench_kernel_suite_register(descriptor: ::kernel_types::benchmark::BenchSuiteDescriptor) -> bool;
+    fn bench_kernel_region_begin(
+        handle: ::kernel_types::benchmark::BenchRunHandle,
+        label: ::kernel_types::benchmark::BenchTag,
+        trial: usize,
+    ) -> u64;
+    fn bench_kernel_region_end(handle: ::kernel_types::benchmark::BenchRunHandle, token: u64) -> bool;
     fn bench_kernel_case_start(handle: ::kernel_types::benchmark::BenchRunHandle, case: ::alloc::string::String) -> bool;
     fn bench_kernel_case_end(handle: ::kernel_types::benchmark::BenchRunHandle) -> bool;
     fn bench_kernel_case_fail(handle: ::kernel_types::benchmark::BenchRunHandle, reason: ::alloc::string::String) -> bool;

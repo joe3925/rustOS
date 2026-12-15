@@ -63,6 +63,14 @@ def validate_report(directory):
             or not report.get("runs") or any(run.get("complete") is not True
             or run.get("status") != "passed" for run in report["runs"])):
         raise ValueError("Benchmark report is incomplete or failed")
+    for run in report["runs"]:
+        events = run.get("events")
+        if not events or events[0]["kind"] != "run_start" or sum(e["kind"] == "run_start" for e in events) != 1:
+            raise ValueError("Benchmark report requires one run_start")
+        start = events[0]["payload"]
+        if ("benchpack" in run or "benchpack_version" in start or start.get("instrumented")
+                or any(event["kind"] == "trace_ready" for event in events)):
+            raise ValueError("Captured runs cannot be promoted to a benchmark baseline")
     return report
 
 

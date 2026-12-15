@@ -1,4 +1,3 @@
-pub mod bench_archive;
 pub mod completion_queue;
 pub mod executor_domain;
 pub mod io_request;

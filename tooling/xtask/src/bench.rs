@@ -1,26 +1,30 @@
 use crate::{
     BuildContext, DEFAULT_GDB_PORT, QemuOptions, SystemDisk, assert_exists, build_platform, find_firmware,
-    find_qemu, find_tool_in_augmented_path, qemu_args, system_disk,
+    benchpack, find_qemu, find_tool_in_augmented_path, profile, qemu_args, symbols, system_disk,
 };
 use crate::config::{LaunchPlan, load_host, load_launch, load_platform};
 use crate::pgo::{self, check_merge_tool, collect, default_output, PgoMode};
+use crate::symbols::SymbolSet;
 use fatfs::{FileSystem, FsOptions};
+use fs2::available_space;
 use fscommon::StreamSlice;
 use gpt::GptConfig;
 use gpt::disk::LogicalBlockSize;
+use kernel_abi::bench_archive::{MAX_TRACE_INDEX, MAX_TRACE_PAYLOAD};
 #[cfg(target_os = "linux")]
 use rustix::fs::{Advice, SeekFrom, fadvise, seek};
 #[cfg(target_os = "linux")]
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_slice, from_str, from_value, json, to_value, to_vec_pretty};
-use std::{cmp, process};
+use serde_json::{Value, from_slice, from_str, json, to_value, to_vec_pretty};
+use std::{cmp, io, process};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env::{var, var_os};
 use std::env::consts::{EXE_SUFFIX, OS};
 use std::fmt::Arguments;
 use std::fs::{
-    File, OpenOptions, copy, create_dir_all, metadata, read, read_to_string, remove_file, write,
+    File, OpenOptions, copy, create_dir, create_dir_all, metadata, read, read_dir, read_to_string,
+    remove_file, write,
 };
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 #[cfg(target_os = "linux")]
@@ -31,6 +35,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
 
 // Console output is optional: a closed pipe or non-blocking terminal must not
 // abort a benchmark or discard the profiles being collected.
@@ -56,6 +61,7 @@ pub enum BenchCommand {
 
 pub struct BenchOptions {
     correctness: bool,
+    benchpack: Option<String>,
     pgo: bool,
     merge: bool,
     pgo_output: Option<PathBuf>,
@@ -128,6 +134,8 @@ impl BenchOptions {
         let mut platform = "x86_64-uefi".to_string();
         let mut release = true;
         let mut all = false;
+        let mut benchpack = false;
+        let mut symbols = None;
         let mut pgo = false;
         let mut merge = false;
         let mut pgo_output = None;
@@ -137,11 +145,7 @@ impl BenchOptions {
         let mut cpus_explicit = false;
         let mut suites = Vec::new();
         let mut tags = Vec::new();
-        let mut output = PathBuf::from(if correctness {
-            "target/correctness/results.json"
-        } else {
-            "target/bench/results.json"
-        });
+        let mut output = None;
         let mut boot_image = None;
         let mut export_boot_image = None;
         let mut boot_timeout = Duration::from_secs(2 * 60);
@@ -153,6 +157,14 @@ impl BenchOptions {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--all" => all = true,
+                "--benchpack" if !correctness => benchpack = true,
+                "--symbols" if !correctness => {
+                    let mode = next_value(&mut args, "--symbols")?;
+                    if !matches!(mode.as_str(), "linked" | "embedded" | "none") || symbols.is_some() {
+                        return Err("Select one --symbols mode from linked, embedded or none".into());
+                    }
+                    symbols = Some(mode);
+                }
                 "--pgo" if !correctness => pgo = true,
                 "--merge" if !correctness => merge = true,
                 "--pgo-output" if !correctness => pgo_output = Some(PathBuf::from(next_value(&mut args, "--pgo-output")?)),
@@ -194,7 +206,7 @@ impl BenchOptions {
                         return Err(format!("{arg} selection is too long (maximum 4095 bytes)"));
                     }
                 }
-                "--output" => output = PathBuf::from(next_value(&mut args, "--output")?),
+                "--output" => output = Some(PathBuf::from(next_value(&mut args, "--output")?)),
                 "--boot-image" => {
                     boot_image = Some(PathBuf::from(next_value(&mut args, "--boot-image")?))
                 }
@@ -232,6 +244,29 @@ impl BenchOptions {
             }
         }
 
+        if benchpack {
+            if suites.len() != 1 || !tags.is_empty() || all {
+                return Err("--benchpack requires one explicit --suite without --all or --tag".into());
+            }
+            if pgo || merge || pgo_output.is_some() {
+                return Err("--benchpack cannot be combined with PGO training or merge".into());
+            }
+            if cpus.iter().collect::<BTreeSet<_>>().len() != cpus.len() {
+                return Err("--benchpack requires distinct CPU counts".into());
+            }
+            if output.is_none() {
+                let id = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+                output = Some(PathBuf::from(format!("target/bench/capture-{id:x}-{}/results.json", process::id())));
+            }
+            symbols.get_or_insert_with(|| "linked".to_string());
+        } else if symbols.is_some() {
+            return Err("--symbols requires --benchpack".into());
+        }
+        let output = output.unwrap_or_else(|| PathBuf::from(if correctness {
+            "target/correctness/results.json"
+        } else {
+            "target/bench/results.json"
+        }));
         if (merge || pgo_output.is_some()) && !pgo {
             return Err("--merge and --pgo-output require --pgo".to_string());
         }
@@ -250,6 +285,7 @@ impl BenchOptions {
 
         Ok(Self {
             correctness,
+            benchpack: symbols,
             pgo,
             merge,
             pgo_output,
@@ -286,6 +322,13 @@ struct BenchReport {
     runs: Vec<TopologyRun>,
 }
 
+#[derive(Deserialize)]
+struct DiskReport {
+    schema: String,
+    output_id: String,
+    events: Vec<ProtocolEvent>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct TopologyRun {
     cpus: usize,
@@ -294,6 +337,8 @@ struct TopologyRun {
     events: Vec<ProtocolEvent>,
     serial_log: PathBuf,
     panic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    benchpack: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -342,12 +387,57 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         host: options.host.clone(),
     })?;
 
-    let boot_image = if let Some(path) = &options.boot_image {
-        resolve(root, path)
+    let output = resolve(root, &options.output);
+    let bench_dir = output
+        .parent()
+        .ok_or_else(|| format!("benchmark output has no parent: {}", output.display()))?;
+    create_dir_all(bench_dir)
+        .map_err(|err| format!("failed to create {}: {err}", bench_dir.display()))?;
+    let export = options.export_boot_image.as_deref().map(|path| resolve(root, path));
+    if options.benchpack.is_some() {
+        if read_dir(bench_dir).map_err(|e| e.to_string())?.next().is_some() {
+            return Err(format!("Use a fresh benchpack output directory: {}", bench_dir.display()));
+        }
+        for path in [Some(&output), export.as_ref()].into_iter().flatten() {
+            if let Ok(relative) = path.strip_prefix(bench_dir)
+                && let Some(name) = relative.iter().next().and_then(|s| s.to_str())
+            {
+                let name = name.to_ascii_lowercase();
+                if matches!(name.as_str(), "build" | "packs" | "symbols")
+                    || (options.boot_image.is_some() && name == "pinned-boot.img")
+                    || (name.starts_with("system-") && name.ends_with("cpu.img"))
+                    || (name.contains("cpu-repetition-") && (name.ends_with(".files") || name.ends_with(".serial.log")))
+                {
+                    return Err(format!("Reserved capture path: {}", path.display()));
+                }
+            }
+        }
+        if let Some(path) = &export {
+            if path == &output || path.try_exists().map_err(|e| e.to_string())? {
+                return Err(format!("Use a new path for the exported boot image: {}", path.display()));
+            }
+            if options.benchpack.as_deref() != Some("none") {
+                let mut name = path.as_os_str().to_owned();
+                name.push(".symbols.json");
+                let companion = PathBuf::from(name);
+                if companion == output || companion.try_exists().map_err(|e| e.to_string())? {
+                    return Err(format!("Cannot replace the symbol index at {}", companion.display()));
+                }
+            }
+        }
+        create_dir(bench_dir.join("packs"))
+            .map_err(|e| format!("Cannot reserve the benchpack output directory: {e}"))?;
+    }
+    let (boot_image, manifest) = if let Some(path) = &options.boot_image {
+        (resolve(root, path), None)
     } else {
         let prefix = if options.correctness { "RUSTOS_CORRECTNESS" } else { "RUSTOS_BENCH" };
         let mut context = BuildContext {
             pgo: if options.pgo { PgoMode::Generate } else { PgoMode::Disabled },
+            artifact_base: options.benchpack.as_ref().map(|_| bench_dir.join("build")),
+            release_symbols: options.release
+                && matches!(options.benchpack.as_deref(), Some("linked" | "embedded"))
+                && var_os("CARGO_PROFILE_RELEASE_DEBUG").is_none(),
             ..BuildContext::default()
         };
         context.kernel_environment.insert(format!("{prefix}_SUITES"), options.suites.join(","));
@@ -356,7 +446,8 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             context.kernel_environment.insert("RUSTOS_BENCH_AUTORUN".into(), "1".into());
         }
         let feature = if options.correctness { "kernel-correctness" } else { "kernel-bench" };
-        build_platform(root, &platform, &context, options.release, options.offline, &[feature.to_string()])?.image
+        let built = build_platform(root, &platform, &context, options.release, options.offline, &[feature.to_string()])?;
+        (built.image, Some(built.manifest))
     };
     let qemu = find_qemu(&launch, &host)?;
     let firmware = find_firmware(&launch, &host, &qemu)?;
@@ -364,57 +455,45 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     assert_exists(&boot_image, "boot image")?;
     assert_exists(&seed_disk.path, "system disk")?;
 
-    if let Some(export) = &options.export_boot_image {
-        let export = resolve(root, export);
+    if let Some(export) = &export {
         if let Some(parent) = export.parent() {
             create_dir_all(parent)
                 .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
         }
-        copy(&boot_image, &export)
-            .map_err(|err| format!("failed to export boot image to {}: {err}", export.display()))?;
+        if options.benchpack.is_some() {
+            let mut image = File::open(&boot_image).map_err(|err| err.to_string())?;
+            let mut destination = NamedTempFile::new_in(export.parent().ok_or("Missing export directory")?)
+                .map_err(|err| format!("Cannot stage {}: {err}", export.display()))?;
+            io::copy(&mut image, &mut destination).map_err(|err| err.to_string())?;
+            destination.as_file().sync_all().map_err(|err| err.to_string())?;
+            destination.persist_noclobber(export)
+                .map_err(|err| format!("Cannot export {}: {err}", export.display()))?;
+        } else {
+            copy(&boot_image, export)
+                .map_err(|err| format!("failed to export boot image to {}: {err}", export.display()))?;
+        }
     }
-
-    let output = if options.output.is_absolute() {
-        options.output.clone()
+    let symbols = options.benchpack.as_deref().map(|mode| symbols::prepare(
+        bench_dir, &boot_image, manifest.as_deref(), export.as_deref(), mode,
+        &platform.id, profile(options.release),
+    )).transpose()?;
+    let boot_image = symbols.as_ref().map_or(&boot_image, |set| &set.image);
+    let image_tool = if options.correctness {
+        None
     } else {
-        root.join(&options.output)
+        let sibling = qemu.with_file_name(format!("qemu-img{}", EXE_SUFFIX));
+        Some(if sibling.is_file() {
+            sibling
+        } else {
+            find_tool_in_augmented_path("qemu-img")
+                .ok_or_else(|| "Install qemu-img to convert the benchmark disk to raw format".to_string())?
+        })
     };
-    let bench_dir = output
-        .parent()
-        .ok_or_else(|| format!("benchmark output has no parent: {}", output.display()))?;
-    create_dir_all(bench_dir)
-        .map_err(|err| format!("failed to create {}: {err}", bench_dir.display()))?;
 
     let mut runs = Vec::new();
     for cpus in options.cpus {
-        let disk_path = bench_dir.join(format!("system-{cpus}cpu.img"));
-        if !options.correctness {
-            let sibling = qemu.with_file_name(format!("qemu-img{}", EXE_SUFFIX));
-            let image_tool = if sibling.is_file() {
-                sibling
-            } else {
-                find_tool_in_augmented_path("qemu-img")
-                    .ok_or_else(|| "Install qemu-img to convert the benchmark disk to raw format".to_string())?
-            };
-            let status = Command::new(image_tool)
-                .args(["convert", "-f", &seed_disk.format, "-O", "raw", "-S", "4k"])
-                .arg(&seed_disk.path).arg(&disk_path)
-                .status().map_err(|error| format!("Cannot convert the benchmark disk: {error}"))?;
-            if !status.success() {
-                let _ = remove_file(&disk_path);
-                return Err(format!("Benchmark disk conversion failed: {status}"));
-            }
-        } else {
-            copy(&seed_disk.path, &disk_path).map_err(|err| {
-                format!(
-                    "failed to clone benchmark disk {} to {}: {err}",
-                    seed_disk.path.display(),
-                    disk_path.display()
-                )
-            })?;
-        }
         let disk = SystemDisk {
-            path: disk_path,
+            path: bench_dir.join(format!("system-{cpus}cpu.img")),
             format: if options.correctness { seed_disk.format.clone() } else { "raw".to_string() },
         };
         let mut repetition = 1;
@@ -423,11 +502,51 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             if repetition > 1 && !options.pgo && !suite_boots.iter().any(|(_, boots)| *boots >= repetition) {
                 break;
             }
+            if repetition == 1 || symbols.is_some() {
+                if let Some(tool) = &image_tool {
+                    if symbols.is_some() && disk.path.try_exists().map_err(|e| e.to_string())? {
+                        return Err(format!("Cannot replace a capture disk at {}", disk.path.display()));
+                    }
+                    let status = Command::new(tool)
+                        .args(["convert", "-f", &seed_disk.format, "-O", "raw", "-S", "4k"])
+                        .arg(&seed_disk.path).arg(&disk.path)
+                        .status().map_err(|error| format!("Cannot convert the benchmark disk: {error}"))?;
+                    if !status.success() {
+                        let _ = remove_file(&disk.path);
+                        return Err(format!("Benchmark disk conversion failed: {status}"));
+                    }
+                } else {
+                    copy(&seed_disk.path, &disk.path).map_err(|err| format!(
+                        "failed to clone benchmark disk {} to {}: {err}", seed_disk.path.display(), disk.path.display()
+                    ))?;
+                }
+            }
+            if let Some(set) = &symbols {
+                if symbols::sha256(boot_image)? != set.boot_sha256 {
+                    return Err("The captured boot image changed before launch".into());
+                }
+                let mut free = 0;
+                for partition in disk_partitions(&disk.path)? {
+                    if let Ok(fs) = FileSystem::new(partition, FsOptions::new().update_accessed_date(false)) {
+                        let stats = fs.stats().map_err(|e| format!("Cannot read guest free space: {e}"))?;
+                        free = free.max(u64::from(stats.free_clusters()) * u64::from(stats.cluster_size()));
+                    }
+                }
+                let reserve = MAX_TRACE_PAYLOAD + MAX_TRACE_INDEX + 16 * 1024 * 1024;
+                if free < reserve {
+                    return Err(format!("Capture needs {reserve} bytes on a guest FAT volume, found {free}"));
+                }
+                let required = set.blobs.iter().try_fold(reserve * 2, |total, blob| total.checked_add(blob.size))
+                    .ok_or("Embedded symbol size overflow")?;
+                if available_space(bench_dir).map_err(|e| e.to_string())? < required {
+                    return Err(format!("Insufficient disk space for capture, need {required} bytes"));
+                }
+            }
             OpenOptions::new().read(true).write(true).open(&disk.path)
                 .and_then(|file| {
                     file.sync_all()?;
                     #[cfg(target_os = "linux")]
-                    if repetition == 2 && !options.correctness && !options.pgo
+                    if repetition == 2 && !options.correctness && !options.pgo && symbols.is_none()
                         && suite_boots.iter().any(|(name, boots)| name == "io.c-drive" && *boots >= 2)
                     {
                         let mut buffer = vec![0; 4 * 1024 * 1024];
@@ -464,9 +583,9 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             let topology = run_topology(
                 root,
                 RunInputs { launch: &launch, qemu: &qemu,
-                    firmware: &firmware, boot_image: &boot_image, disk: &disk },
+                    firmware: &firmware, boot_image, disk: &disk },
                 RunSelection { cpus, repetition, suite_names: &options.suites,
-                    tags: &options.tags, pgo: options.pgo },
+                    tags: &options.tags, pgo: options.pgo, symbols: symbols.as_ref() },
                 RunLimits { boot_timeout: options.boot_timeout, timeout: options.timeout },
                 serial_log,
                 protocol_prefix,
@@ -477,6 +596,9 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
                     return Err(format!("{error}\nBenchmark disk kept at {}", disk.path.display()));
                 }
             };
+            if symbols.is_some() {
+                remove_file(&disk.path).map_err(|e| format!("Cannot remove capture disk {}: {e}", disk.path.display()))?;
+            }
             if repetition == 1 && !options.correctness {
                 suite_boots = match suite_boot_plan(&topology) {
                     Ok(plan) => plan,
@@ -492,7 +614,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             }
             repetition += 1;
         }
-        if let Err(err) = remove_file(&disk.path) {
+        if symbols.is_none() && let Err(err) = remove_file(&disk.path) {
             eprintln!(
                 "warning: failed to remove temporary benchmark disk {}: {err}",
                 disk.path.display()
@@ -512,8 +634,14 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     };
     let encoded = to_vec_pretty(&report)
         .map_err(|err| format!("failed to encode benchmark report: {err}"))?;
-    write(&output, encoded)
-        .map_err(|err| format!("failed to write {}: {err}", output.display()))?;
+    if symbols.is_some() {
+        let mut staged = NamedTempFile::new_in(bench_dir).map_err(|e| e.to_string())?;
+        staged.write_all(&encoded).map_err(|e| e.to_string())?;
+        staged.as_file().sync_all().map_err(|e| e.to_string())?;
+        staged.persist_noclobber(&output).map_err(|e| format!("Cannot publish {}: {e}", output.display()))?;
+    } else {
+        write(&output, encoded).map_err(|err| format!("failed to write {}: {err}", output.display()))?;
+    }
 
     if report
         .runs
@@ -559,6 +687,7 @@ struct RunSelection<'a> {
     suite_names: &'a [String],
     tags: &'a [String],
     pgo: bool,
+    symbols: Option<&'a SymbolSet>,
 }
 
 struct RunLimits {
@@ -575,7 +704,7 @@ fn run_topology(
     protocol_prefix: &str,
 ) -> Result<TopologyRun, String> {
     let RunInputs { launch, qemu, firmware, boot_image, disk } = inputs;
-    let RunSelection { cpus, repetition, suite_names, tags, pgo } = selection;
+    let RunSelection { cpus, repetition, suite_names, tags, pgo, symbols } = selection;
     let RunLimits { boot_timeout, timeout } = limits;
     let qemu_options = QemuOptions {
         release: true,
@@ -592,11 +721,18 @@ fn run_topology(
     let output_id = format!("run-{:x}-{}-{cpus}-{repetition}",
         SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos(),
         process::id());
+    let request = symbols.map(|symbols| benchpack::Capture {
+        output_id: &output_id, suite: &suite_names[0], cpus, repetition, symbols,
+    });
     if protocol_prefix == "RUSTOS_BENCH\t" {
         args.push("-fw_cfg".into());
         args.push(format!("name=opt/rustos/bench-output,string={output_id}").into());
         args.push("-fw_cfg".into());
         args.push(format!("name=opt/rustos/bench-repetition,string={repetition}").into());
+        if request.is_some() {
+            args.push("-fw_cfg".into());
+            args.push("name=opt/rustos/bench-pack,string=1".into());
+        }
         if pgo {
             args.push("-fw_cfg".into());
             args.push("name=opt/rustos/bench-pgo,string=1".into());
@@ -658,7 +794,7 @@ fn run_topology(
                 if !profile_chunk {
                     print_status!("{line}");
                 }
-                capture.benchmark_started |= capture.record(&line, protocol_prefix)?;
+                capture.record(&line, protocol_prefix, request.as_ref())?;
             }
 
             if protocol_prefix == "RUSTOS_BENCH\t" && (!suite_names.is_empty() || !tags.is_empty()) && capture.benchmark_started {
@@ -722,28 +858,39 @@ fn run_topology(
     }
     let joined = reader_thread.join()
         .map_err(|_| "QEMU serial reader thread panicked".to_string());
-    outcome?;
+    outcome.map_err(|e| format!("{e}\nBoot {output_id}, serial log {}", serial_log.display()))?;
     waited?;
     joined?;
     while let Ok(line) = receiver.try_recv() {
         let line = line.map_err(|err| format!("failed reading QEMU serial output: {err}"))?;
-        let _ = capture.record(&line, protocol_prefix)?;
+        capture.record(&line, protocol_prefix, request.as_ref())
+            .map_err(|e| format!("{e}\nBoot {output_id}, serial log {}", serial_log.display()))?;
     }
 
     if let Some(error) = selection_error { return Err(error); }
 
     let disk_output = capture.events.iter().any(|event| event.kind == "run_start"
         && event.payload["output_transport"] == "disk");
+    let mut benchpack = None;
+    if request.is_some() {
+        if !capture.panic_lines.is_empty() || matches!(capture.status.as_str(), "timeout" | "boot_timeout") {
+            return Err(format!("Capture {output_id} was interrupted ({}). See {}",
+                if capture.panic_lines.is_empty() { &capture.status } else { "panic" }, serial_log.display()));
+        }
+        if !disk_output {
+            return Err(format!("Capture {output_id} requires one run_start. See {}", serial_log.display()));
+        }
+    }
     if disk_output && capture.panic_lines.is_empty() && !matches!(capture.status.as_str(), "timeout" | "boot_timeout") {
         if let Some(error) = capture.events.iter().find(|event| event.kind == "output_error") {
             return Err(format!("The kernel could not save benchmark output: {}", error.payload["reason"]));
         }
-        let imported = read_disk_output(&disk.path, &serial_log, &output_id, cpus, repetition)?;
+        let (imported, link) = read_disk_output(&disk.path, &serial_log, &output_id, cpus, repetition,
+            request.as_ref(), capture.complete.then_some(capture.status.as_str()))
+            .map_err(|e| format!("{e}\nBoot {output_id}, serial log {}", serial_log.display()))?;
+        benchpack = link;
         let end = imported.last().ok_or_else(|| "The disk report has no events".to_string())?;
         let disk_status = end.payload["status"].as_str().unwrap_or("failed").to_string();
-        if capture.complete && capture.status != disk_status {
-            return Err("The serial status does not match the disk report".to_string());
-        }
         capture.events = imported;
         capture.complete = true;
         capture.status = disk_status;
@@ -789,16 +936,11 @@ fn run_topology(
         events: capture.events,
         serial_log,
         panic,
+        benchpack,
     })
 }
 
-fn read_disk_output(
-    disk_path: &Path,
-    serial_log: &Path,
-    output_id: &str,
-    cpus: usize,
-    repetition: usize,
-) -> Result<Vec<ProtocolEvent>, String> {
+fn disk_partitions(disk_path: &Path) -> Result<Vec<StreamSlice<File>>, String> {
     let disk_size = metadata(disk_path)
         .map_err(|error| format!("Cannot read {}: {error}", disk_path.display()))?.len();
     let mut partitions = Vec::new();
@@ -838,13 +980,26 @@ fn read_disk_output(
         }
     }
 
+    partitions.into_iter().map(|(start, end)| {
+        let disk = File::open(disk_path).map_err(|error| error.to_string())?;
+        StreamSlice::new(disk, start, end).map_err(|error| error.to_string())
+    }).collect()
+}
+
+fn read_disk_output(
+    disk_path: &Path,
+    serial_log: &Path,
+    output_id: &str,
+    cpus: usize,
+    repetition: usize,
+    request: Option<&benchpack::Capture<'_>>,
+    serial_status: Option<&str>,
+) -> Result<(Vec<ProtocolEvent>, Option<String>), String> {
     let report_path = format!("bench/{output_id}/results.json");
     let output_directory = serial_log.parent().ok_or_else(|| "The serial log has no parent directory".to_string())?;
     let files_directory = format!("{cpus}cpu-repetition-{repetition}.files");
     let destination = output_directory.join(&files_directory);
-    for (start, end) in partitions {
-        let disk = File::open(disk_path).map_err(|error| error.to_string())?;
-        let partition = StreamSlice::new(disk, start, end).map_err(|error| error.to_string())?;
+    for partition in disk_partitions(disk_path)? {
         let filesystem = match FileSystem::new(partition, FsOptions::new().update_accessed_date(false)) {
             Ok(filesystem) => filesystem,
             Err(_) => continue,
@@ -861,13 +1016,12 @@ fn read_disk_output(
         if encoded.len() > 16 * 1024 * 1024 {
             return Err("The disk report exceeds 16 MiB".to_string());
         }
-        let report: Value = from_slice(&encoded)
+        let report: DiskReport = from_slice(&encoded)
             .map_err(|error| format!("Invalid disk report: {error}"))?;
-        if report["schema"] != "rustos.bench-disk.v1" || report["output_id"] != output_id {
+        if report.schema != "rustos.bench-disk.v1" || report.output_id != output_id {
             return Err("The disk report does not match this boot".to_string());
         }
-        let mut events: Vec<ProtocolEvent> = from_value(report["events"].clone())
-            .map_err(|error| format!("Invalid disk report events: {error}"))?;
+        let mut events = report.events;
         let first = events.first().ok_or_else(|| "The disk report has no events".to_string())?;
         if first.kind != "run_start" || first.payload["output_id"] != output_id
             || first.payload["output_transport"] != "disk"
@@ -883,8 +1037,48 @@ fn read_disk_output(
         {
             return Err("The disk report is incomplete".to_string());
         }
+        if serial_status.is_some_and(|status| last.payload["status"] != status) {
+            return Err("The serial status does not match the disk report".into());
+        }
         create_dir_all(&destination).map_err(|error| error.to_string())?;
         write(destination.join("results.json"), &encoded).map_err(|error| error.to_string())?;
+        if let Some(request) = request {
+            request.check_start(&first.payload)?;
+            if let Some(error) = events.iter().find(|e| matches!(e.kind.as_str(), "trace_error" | "selection_error")) {
+                return Err(format!("The kernel could not capture the suite: {}", error.payload));
+            }
+            let mut markers = events.iter().filter(|e| matches!(e.kind.as_str(), "suite_start" | "suite_end" | "trace_ready"));
+            let start = markers.next().ok_or("Missing capture suite_start")?;
+            let end = markers.next().ok_or("Missing capture suite_end")?;
+            let trace = markers.next().ok_or("The selected suite did not stage a capture")?;
+            let status = end.payload["status"].as_str().ok_or("Missing suite status")?;
+            if start.kind != "suite_start" || end.kind != "suite_end" || trace.kind != "trace_ready"
+                || start.payload["suite"] != request.suite || end.payload["suite"] != request.suite
+                || markers.next().is_some()
+                || !matches!(status, "passed" | "failed" | "skipped")
+                || (status != "passed" && last.payload["status"] == "passed")
+                || events.iter().any(|e| e.kind == "pgo_file"
+                    || e.payload.get("suite").is_some_and(|suite| suite != request.suite))
+            {
+                return Err("Invalid capture report events".into());
+            }
+            let index = root.open_file(&format!("bench/{output_id}/trace.json"))
+                .map_err(|e| format!("Cannot read trace.json: {e}"))?;
+            let payload = root.open_file(&format!("bench/{output_id}/trace.bin"))
+                .map_err(|e| format!("Cannot read trace.bin: {e}"))?;
+            let cases = events.iter().filter(|e| e.kind == "case_start")
+                .filter_map(|e| e.payload["case"].as_str()).collect();
+            let status = if last.payload["status"] == "failed" && status == "passed" { "failed" } else { status };
+            let link = request.publish(output_directory, index, payload, &trace.payload, status, &cases)
+                .map_err(|e| format!("Cannot publish the benchpack: {e}"))?;
+            print_status!("Benchpack: {}", output_directory.join(&link).display());
+            return Ok((events, Some(link)));
+        }
+        if first.payload.get("benchpack_version").is_some() || first.payload["instrumented"] == true
+            || events.iter().any(|e| e.kind == "trace_ready")
+        {
+            return Err("A metrics run produced an unexpected capture".into());
+        }
         let mut components = BTreeSet::new();
         let mut total_bytes = 0u64;
         for event in &mut events {
@@ -924,7 +1118,7 @@ fn read_disk_output(
             event.payload["file"] = json!(format!("{files_directory}/{file_name}"));
         }
         print_status!("Disk output: {}", destination.display());
-        return Ok(events);
+        return Ok((events, None));
     }
     Err(format!("Cannot find {report_path} in {}", disk_path.display()))
 }
@@ -968,8 +1162,8 @@ struct RunCapture {
 }
 
 impl RunCapture {
-    fn record(&mut self, line: &str, protocol_prefix: &str) -> Result<bool, String> {
-        let Self { events, complete, status, panic_lines, panic_seen_at, .. } = self;
+    fn record(&mut self, line: &str, protocol_prefix: &str, request: Option<&benchpack::Capture<'_>>) -> Result<(), String> {
+        let Self { events, complete, status, panic_lines, panic_seen_at, benchmark_started } = self;
         if is_panic_start(line) {
             panic_seen_at.get_or_insert_with(Instant::now);
         }
@@ -977,10 +1171,17 @@ impl RunCapture {
             panic_lines.push(line.to_string());
         }
 
-        let mut run_started = false;
         if let Some(event) = parse_event(line, protocol_prefix)? {
-            run_started = event.kind == "run_start";
-            if event.kind == "run_end" {
+            if event.kind == "run_start" {
+                if let Some(request) = request {
+                    if *benchmark_started {
+                        return Err("Duplicate capture run_start".into());
+                    }
+                    request.check_start(&event.payload)?;
+                }
+                *benchmark_started = true;
+            }
+            if event.kind == "run_end" && !matches!(status.as_str(), "timeout" | "boot_timeout") {
                 *complete = true;
                 *status = event
                     .payload
@@ -991,7 +1192,7 @@ impl RunCapture {
             }
             events.push(event);
         }
-        Ok(run_started)
+        Ok(())
     }
 }
 
@@ -1184,6 +1385,12 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
             return Err("benchmark report has an unsupported protocol or no runs".to_string());
         }
         for run in &report.runs {
+            if run.benchpack.is_some() || run.events.iter().any(|event| {
+                event.kind == "trace_ready" || (event.kind == "run_start"
+                    && (event.payload.get("benchpack_version").is_some() || event.payload["instrumented"] == true))
+            }) {
+                return Err("Captured runs cannot be used for baseline comparison".into());
+            }
             if !run.complete || run.status != "passed" || run.panic.is_some()
                 || run.events.first().is_none_or(|event| event.kind != "run_start")
                 || run.events.last().is_none_or(|event| event.kind != "run_end" || event.payload["status"] != "passed")

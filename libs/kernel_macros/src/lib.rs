@@ -794,10 +794,20 @@ fn transform_handler(
         lifetime
     });
     let mut batches = Vec::new();
+    let mut request_type = None;
     for arg in &mut sig.inputs {
         if let FnArg::Typed(input) = arg {
             if let Type::Reference(reference) = &mut *input.ty {
                 reference.lifetime = Some(lifetime.clone());
+                if reference.mutability.is_some() {
+                    let request = match &*reference.elem {
+                        Type::Slice(slice) => &*slice.elem,
+                        other => other,
+                    };
+                    if let Type::Path(path) = request {
+                        request_type = path.path.segments.last().map(|segment| segment.ident.clone());
+                    }
+                }
                 if reference.mutability.is_some() && let Type::Slice(slice) = &*reference.elem {
                     let Pat::Ident(name) = &*input.pat else {
                         return Error::new_spanned(&input.pat, "expected a batch identifier").to_compile_error();
@@ -818,7 +828,9 @@ fn transform_handler(
         #vis #sig {
             #(let #batches = #batches.into_slice();)*
             ::kernel_api::async_ffi::FutureExt::into_abi(async move {
-                let _bench_span = ::kernel_api::benchmark::span(stringify!(#fn_ident));
+                let _bench_span = ::kernel_api::benchmark::span(concat!(
+                    module_path!(), "::", stringify!(#fn_ident), "(", stringify!(#request_type), "):", line!()
+                ));
                 #(#statements)*
             })
         }
