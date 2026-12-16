@@ -262,26 +262,25 @@ async fn call_one_device<K: RoutedOperation + ?Sized>(
 }
 
 async fn call_down_stack<K: RoutedOperation + ?Sized>(
-    target: IoTarget<Arc<DeviceObject>, Arc<DevNode>>,
+    route: IoRoute,
     req: &mut K,
 ) -> Result<DriverStep, KernelError> {
-    let (snapshot, index) = match target.resolve_stack().map_err(routing_error)? {
-        IoRoute::Single(device) => return call_one_device(&device, req).await,
-        IoRoute::Stack { layers, index } => (layers, index),
+    let (dev, lower) = match &route {
+        IoRoute::Single(device) => (device, &[][..]),
+        IoRoute::Stack { layers, index } => (&layers[*index].device, &layers[..*index]),
     };
-    let dev = &snapshot[index].device;
     let first = dev.acquire_dispatch().map_err(routing_error)?;
     match unsafe { K::invoke_at(dev, req) }.await {
         Some(Err(error)) => return Err(error),
         Some(Ok(DriverStep::Complete)) => return Ok(DriverStep::Complete),
         Some(Ok(DriverStep::Continue)) | None => {}
     }
-    if index == 0 {
+    if lower.is_empty() {
         return req.default_result_for_unhandled();
     }
-    let mut dispatches = Vec::with_capacity(index + 1);
+    let mut dispatches = Vec::with_capacity(lower.len() + 1);
     dispatches.push(first);
-    for layer in snapshot[..index].iter().rev() {
+    for layer in lower.iter().rev() {
         let dev = &layer.device;
         dispatches.push(dev.acquire_dispatch().map_err(routing_error)?);
         match unsafe { K::invoke_at(dev, req) }.await {
@@ -310,7 +309,7 @@ macro_rules! routing_api {
                 target: impl IoTargetSource + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                call_down_stack(target.into_target().map_err(routing_error)?, req).await
+                call_down_stack(target.resolve_route().map_err(routing_error)?, req).await
             }
 
             pub async fn send_next_lower<K: $bound + ?Sized>(
@@ -318,7 +317,8 @@ macro_rules! routing_api {
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
                 let generation = from.generation();
-                call_down_stack(IoTarget::Below(from, generation), req).await
+                let route = IoTarget::Below(from, generation).resolve_stack().map_err(routing_error)?;
+                call_down_stack(route, req).await
             }
 
             pub async fn send_to_stack_top<K: $bound + ?Sized>(
@@ -326,7 +326,8 @@ macro_rules! routing_api {
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
                 let node = dev_node_weak.upgrade().ok_or_else(|| routing_error(DriverErrorKind::NoSuchDevice))?;
-                call_down_stack(IoTarget::Top(node), req).await
+                let route = IoTarget::Top(node).resolve_stack().map_err(routing_error)?;
+                call_down_stack(route, req).await
             }
 
             pub fn resolve_target(link_path: &str) -> Option<IoTarget> {

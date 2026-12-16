@@ -286,7 +286,6 @@ pub(super) struct LeaseSnapshot {
 pub(super) struct LeaseHandle {
     pub(super) index: usize,
     pub(super) generation: usize,
-    pub(super) range: LeaseChunkRange,
 }
 
 pub struct IoBufferStorage<T: ?Sized> {
@@ -751,7 +750,6 @@ impl<'data> IoBufferBacking<'data> {
         Ok(LeaseHandle {
             index,
             generation: generation as usize,
-            range,
         })
     }
     fn try_retain_persistent_dma_record_for_range(
@@ -824,10 +822,7 @@ impl<'data> IoBufferBacking<'data> {
             .get(handle.index)
             .ok_or(IoBufferError::InvalidLease)?;
         let snapshot = parent.snapshot().ok_or(IoBufferError::InvalidLease)?;
-        if snapshot.generation as usize != handle.generation
-            || snapshot.range.first != handle.range.first
-            || snapshot.range.count != handle.range.count
-        {
+        if snapshot.generation as usize != handle.generation {
             return Err(IoBufferError::InvalidLease);
         }
         if mid & (self.overlap_granularity - 1) != 0 {
@@ -836,26 +831,26 @@ impl<'data> IoBufferBacking<'data> {
 
         let shift = self.overlap_granularity.trailing_zeros();
         let left_count = mid >> shift;
-        if left_count > handle.range.count || mid > self.byte_len
-            || handle.range.first > (self.byte_len - mid) >> shift
+        let range = snapshot.range;
+        if left_count > range.count || mid > self.byte_len
+            || range.first > (self.byte_len - mid) >> shift
         {
             return Err(IoBufferError::InvalidRange);
         }
         let right_range = LeaseChunkRange {
-            first: handle
-                .range
+            first: range
                 .first
                 .checked_add(left_count)
                 .ok_or(IoBufferError::LengthOverflow)?,
-            count: handle.range.count - left_count,
+            count: range.count - left_count,
         };
         let (index, generation, slot) = self.reserve_lease_slot()?;
         if let Err(error) = unsafe {
             self.overlap
-                .split_claim(handle.range.first, handle.range.count, left_count)
+                .split_claim(range.first, range.count, left_count)
         } {
             slot.cancel_reservation();
-            return Err(self.map_radix_error(error, handle.range));
+            return Err(self.map_radix_error(error, range));
         }
 
         if snapshot.dma_record != NO_DMA_RECORD {
@@ -875,7 +870,6 @@ impl<'data> IoBufferBacking<'data> {
         Ok(LeaseHandle {
             index,
             generation: generation as usize,
-            range: right_range,
         })
     }
 
@@ -890,8 +884,10 @@ impl<'data> IoBufferBacking<'data> {
             let _ = self.release_dma_record(dma_record);
         }
         unsafe {
-            self.overlap
-                .release_chunks(handle.range.first, handle.range.count)
+            self.overlap.release_chunks(
+                slot.first_chunk.load(Ordering::Acquire),
+                slot.chunk_count.load(Ordering::Acquire),
+            )
         };
         slot.finish_release();
         self.lease_alloc_hint.store(handle.index, Ordering::Relaxed);

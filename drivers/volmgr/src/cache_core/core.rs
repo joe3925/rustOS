@@ -914,27 +914,15 @@ where
 
     async fn write_at_inner<'buffer>(
         cache: &Arc<Self>,
-        offset: u64,
-        buffer: IoBuffer<'buffer, 'buffer, ToDevice>,
-        len: usize,
-        owner: u64,
-        transferred: &mut usize,
+        req: &mut Write<'buffer>,
     ) -> Result<(), CacheError<B::Error>> {
-        let _ = PageStore::<B, BLOCK_SIZE>::end_offset(offset, len)?;
-
-        if unlikely(len == 0) {
-            cold_path();
-            return Ok(());
-        }
-        if unlikely(buffer.len() < len) {
-            cold_path();
-            return Err(CacheError::InvalidConfig);
-        }
-
-        let mut remaining = Some(buffer);
+        let len = req.len;
+        let owner = req.owner;
+        let remaining = &mut req.buffer;
+        let transferred = &mut req.transferred;
         let mut buffer_offset = 0usize;
         let mut written = 0usize;
-        let mut cur_off = offset;
+        let mut cur_off = req.offset;
         let bs_u64 = PageStore::<B, BLOCK_SIZE>::block_size_u64();
         let mut no_free_flush_started = false;
 
@@ -1052,7 +1040,7 @@ where
                         .pages
                         .direct_write_at(
                             cur_off,
-                            &mut remaining,
+                            remaining,
                             &mut buffer_offset,
                             direct_len,
                             owner,
@@ -1250,7 +1238,6 @@ where
                 let meta = req.disk_metadata();
                 let offset = meta.offset;
                 let len = meta.clamped_len();
-                let owner = req.owner;
                 req.len = len;
                 let _ = PageStore::<B, BLOCK_SIZE>::end_offset(offset, len)?;
 
@@ -1301,10 +1288,9 @@ where
                     }
                 }
 
-                let buffer = req.buffer.take().ok_or(CacheError::InvalidConfig)?;
-
-                Self::write_at_inner(self, offset, buffer, len, owner, &mut req.transferred)
-                    .await?;
+                let result = Self::write_at_inner(self, req).await;
+                req.buffer = None;
+                result?;
                 if Writeback::maybe_start_background_writeback(self, None) {
                     yield_once().await;
                 }

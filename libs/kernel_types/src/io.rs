@@ -1,7 +1,7 @@
 use alloc::sync::{Arc, Weak};
 use core::fmt;
 use core::fmt::{Debug, Formatter};
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::{
     EvtFsAppend, EvtFsClose, EvtFsCreate, EvtFsDelete, EvtFsFlush, EvtFsGetInfo, EvtFsOpen,
     EvtFsRead, EvtFsReadDir, EvtFsRemoveDir, EvtFsRename, EvtFsSeek, EvtFsSetLen, EvtFsWrite,
@@ -9,7 +9,7 @@ use crate::{
     EvtIoWrite, for_each_fs_operation,
 };
 use crate::async_ffi::AbiFuture;
-use crate::device::{AttachedLayer, DevNode, DeviceObject};
+use crate::device::{DevNode, DeviceObject, StackSnapshot};
 use crate::error::{DriverErrorKind, KernelError};
 use crate::pnp::DriverStep;
 use crate::request::{
@@ -49,11 +49,26 @@ impl IoTarget {
     pub fn resolve(&self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
         self.into_target()?.resolve_device()
     }
+
+    pub fn cached(self) -> CachedIoTarget {
+        let (layers, index) = match (&self).resolve_route() {
+            Ok(IoRoute::Stack { layers, index }) => (Arc::downgrade(&layers), index),
+            _ => (Weak::new(), 0),
+        };
+        CachedIoTarget { target: self, layers, index }
+    }
+}
+
+#[derive(Debug)]
+pub struct CachedIoTarget {
+    target: IoTarget,
+    layers: Weak<StackSnapshot>,
+    index: usize,
 }
 
 pub enum IoRoute {
     Single(Arc<DeviceObject>),
-    Stack { layers: Arc<[AttachedLayer]>, index: usize },
+    Stack { layers: Arc<StackSnapshot>, index: usize },
 }
 
 impl IoTarget<Arc<DeviceObject>, Arc<DevNode>> {
@@ -126,11 +141,45 @@ impl From<&Arc<DeviceObject>> for IoTarget<Arc<DeviceObject>, Arc<DevNode>> {
 pub trait IoTargetSource {
     fn into_target(self) -> Result<IoTarget<Arc<DeviceObject>, Arc<DevNode>>, DriverErrorKind>;
 
+    fn resolve_route(self) -> Result<IoRoute, DriverErrorKind>
+    where
+        Self: Sized,
+    {
+        self.into_target()?.resolve_stack()
+    }
+
     fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind>
     where
         Self: Sized,
     {
         self.into_target()?.resolve_device()
+    }
+}
+
+impl IoTargetSource for &CachedIoTarget {
+    fn into_target(self) -> Result<IoTarget<Arc<DeviceObject>, Arc<DevNode>>, DriverErrorKind> {
+        (&self.target).into_target()
+    }
+
+    #[inline]
+    fn resolve_route(self) -> Result<IoRoute, DriverErrorKind> {
+        let index = self.index;
+        if let Some(layers) = self.layers.upgrade()
+            && layers.current.load(Ordering::Acquire)
+        {
+            let anchor = match &self.target {
+                IoTarget::Top(_) => None,
+                IoTarget::Below(_, generation) => Some((&layers[index + 1].device, *generation)),
+                IoTarget::Exact(_, generation) => Some((&layers[index].device, *generation)),
+            };
+            if let Some((device, generation)) = anchor
+                && (device.is_removed() || device.generation() != generation)
+            {
+                return Err(DriverErrorKind::NoSuchDevice);
+            }
+            return Ok(IoRoute::Stack { layers, index });
+        }
+        (&self.target).resolve_route()
     }
 }
 

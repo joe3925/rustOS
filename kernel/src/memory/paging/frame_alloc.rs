@@ -127,6 +127,7 @@ impl KernelFrameAllocator {
         let claim = runtime.claim_frame(true)?;
         let frame = claim.frame;
         if claim.was_zeroed {
+            wake_zero_page_worker();
             return finish_runtime_frame_allocation(runtime, frame);
         }
 
@@ -173,10 +174,10 @@ impl KernelFrameAllocator {
         true
     }
 
-    pub fn has_dirty_free_frames() -> bool {
+    pub(super) fn frames_to_zero(target: usize) -> usize {
         RUNTIME_MEMORY_BITMAP
             .get()
-            .is_some_and(|state| state.memory.has_dirty_frames())
+            .map_or(0, |state| state.memory.frames_to_zero(target))
     }
 
     /// Allocates a frame range suitable for a mapping of `size`.
@@ -458,6 +459,7 @@ fn allocate_contiguous_frames_aligned_runtime(
     align_frames: usize,
 ) -> Option<PhysAddr> {
     let start = runtime.alloc_contiguous_frames_aligned(frame_count, align_frames)?;
+    wake_zero_page_worker();
     let frame_size = cached_frame_size();
 
     let Some(phys) = checked_frame_phys(start, frame_size) else {

@@ -13,6 +13,8 @@ use spin::Once;
 use super::layout::base_page_size;
 
 static ZERO_PAGE_WORKER: Once<TaskHandle> = Once::new();
+const ZEROED_FRAME_TARGET: usize = 512;
+const ZERO_BATCH_FRAMES: usize = 32;
 
 pub(super) unsafe fn zero_physical_range(physical_address: PhysAddr, size: u64) -> Result<(), PageMapError> {
     let page_size = base_page_size();
@@ -49,19 +51,25 @@ pub fn start_zero_page_worker() {
 }
 
 pub fn wake_zero_page_worker() {
-    if let Some(task) = ZERO_PAGE_WORKER.get() {
+    if let Some(task) = ZERO_PAGE_WORKER.get()
+        && KernelFrameAllocator::frames_to_zero(ZEROED_FRAME_TARGET / 2) != 0
+    {
         scheduler().unpark(task);
     }
 }
 
 extern "C" fn zero_page_worker(_: usize) {
     loop {
-        if KernelFrameAllocator::zero_one_free_frame()
-            || KernelFrameAllocator::has_dirty_free_frames()
-        {
-            yield_now();
+        let remaining = KernelFrameAllocator::frames_to_zero(ZEROED_FRAME_TARGET);
+        if remaining == 0 {
+            scheduler().park_current();
             continue;
         }
-        scheduler().park_current();
+        for _ in 0..remaining.min(ZERO_BATCH_FRAMES) {
+            if !KernelFrameAllocator::zero_one_free_frame() {
+                break;
+            }
+        }
+        yield_now();
     }
 }

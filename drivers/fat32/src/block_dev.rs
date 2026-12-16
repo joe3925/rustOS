@@ -11,7 +11,7 @@ use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error}
 use kernel_api::kernel_types::dma::{
     FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, ToDevice,
 };
-use kernel_api::kernel_types::io::IoTarget;
+use kernel_api::kernel_types::io::{CachedIoTarget, IoTarget};
 use kernel_api::kernel_types::storage::PartitionGeometry;
 use kernel_api::pnp::io::send_down_stack;
 use kernel_api::request::{self, DiskRequestPolicy};
@@ -50,7 +50,7 @@ impl IoError for FatIoError {
 }
 
 pub struct BlockDev {
-    volume: IoTarget,
+    volume: CachedIoTarget,
     capacity_bytes: u64,
     pos: u64,
     scratch_backing: Arc<IoBufferBacking<'static>>,
@@ -90,7 +90,7 @@ impl BlockDev {
             }
         };
         Ok(Self {
-            volume,
+            volume: volume.cached(),
             capacity_bytes,
             pos: 0,
             scratch_backing,

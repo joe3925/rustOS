@@ -420,7 +420,10 @@ async fn write_cached_file<'buffer>(
     buffer: Option<IoBuffer<'buffer, 'buffer, ToDevice>>,
     write_through: bool,
 ) -> AppendOutcome {
-    let mut state = node.state.write().await;
+    let mut state = match node.state.try_write() {
+        Some(state) => state,
+        None => node.state.write().await,
+    };
     let old_size = state.cached.size();
     let mut new_size = old_size;
     let mut bytes_transferred = 0;
@@ -570,7 +573,10 @@ impl FileSystem for Fat32Fs {
                 (slot.ctx.as_ref().unwrap().clone(), slot.cursor.clone())
             };
             let node = ctx.file()?;
-            let state = node.state.read().await;
+            let state = match node.state.try_read() {
+                Some(state) => state,
+                None => node.state.read().await,
+            };
             state.check()?;
             ctx.check()?;
             let buffer = params

@@ -561,8 +561,12 @@ impl RuntimeFrameBitmap {
         debug_assert!(old & mask != 0);
     }
 
-    pub fn has_dirty_frames(&self) -> bool {
-        self.dirty_free.indexed_count.load(Ordering::Acquire) != 0
+    pub(super) fn frames_to_zero(&self, target: usize) -> usize {
+        let zeroed = self.zeroed_free.indexed_count.load(Ordering::Acquire);
+        if zeroed >= target {
+            return 0;
+        }
+        (target - zeroed).min(self.dirty_free.indexed_count.load(Ordering::Acquire))
     }
 
     /// Frees one physical frame using only atomic bitmap operations.

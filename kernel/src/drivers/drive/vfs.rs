@@ -13,7 +13,7 @@ use kernel_types::error::{
     DriverErrorKind, ErrorKind, FileErrorKind, KernelError, ResultErrorContext,
 };
 use kernel_types::fs::{*, Path};
-use kernel_types::io::IoTarget;
+use kernel_types::io::{CachedIoTarget, IoTarget, IoTargetSource};
 use kernel_types::request::{
     Fs, FsClose, FsCreate, FsDelete, FsOpen, FsOperation, FsPayload, FsReadDir, FsRemoveDir, FsRename,
 };
@@ -29,7 +29,7 @@ pub struct MountedVolume {
 pub(crate) struct VfsHandle {
     volume_symlink: String,
     inner_id: u64,
-    target: IoTarget,
+    target: CachedIoTarget,
 }
 
 /// Resolves labels to mount symlinks and forwards FsOps to FS drivers.
@@ -124,7 +124,7 @@ impl Vfs {
     async fn call_fs<'data, O>(
         &self,
         volume_symlink: &str,
-        target: &IoTarget,
+        target: impl IoTargetSource + Send,
         params: O::Params<'data>,
     ) -> Result<O::Result, KernelError>
     where
@@ -166,7 +166,7 @@ impl Vfs {
 
     pub(crate) async fn open(&self, p: FsOpenParams) -> Result<(VfsHandle, OpenedFile), KernelError> {
         let (symlink, fs_path) = self.resolve_path(p.path).map_err(error)?;
-        let target = self.resolve_target(&symlink)?;
+        let target = self.resolve_target(&symlink)?.cached();
 
         if p.flags.contains(OpenFlags::CreateNew) {
             self

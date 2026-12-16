@@ -355,7 +355,7 @@ impl DevNode {
                 list.extend(layers.iter().filter(|l| l.role == role)
                     .filter_map(|l| l.driver.clone()).map(|driver| StackLayer { driver }));
             }
-            stack.attached = layers;
+            stack.publish(layers);
         }
         for (guard, (_, target)) in guards.iter_mut().zip(&changes) {
             **guard = target.clone();

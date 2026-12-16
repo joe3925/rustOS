@@ -1,4 +1,4 @@
-use super::backing::{BackingMemory, LeaseChunkRange, LeaseHandle};
+use super::backing::{BackingMemory, LeaseHandle};
 use super::construction::{
     checked_slice, checked_slice_mut, describe_virtual_buffer_to_frames,
     validate_dma_mapping_layout,
@@ -324,30 +324,20 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         let this = ManuallyDrop::new(self);
         match &this.source {
             IoBufferSource::Backing { backing, lease } => match backing.split_lease(*lease, mid) {
-                Ok(right) => {
-                    let left = LeaseHandle {
-                        index: lease.index,
-                        generation: lease.generation,
-                        range: LeaseChunkRange {
-                            first: lease.range.first,
-                            count: right.range.first - lease.range.first,
-                        },
-                    };
-                    Ok((
-                        Self {
-                            source: IoBufferSource::Backing { backing: backing.clone(), lease: left },
-                            offset: this.offset,
-                            len: mid,
-                            _access: PhantomData,
-                        },
-                        Self {
-                            source: IoBufferSource::Backing { backing: unsafe { read(backing) }, lease: right },
-                            offset: this.offset + mid,
-                            len: this.len - mid,
-                            _access: PhantomData,
-                        },
-                    ))
-                }
+                Ok(right) => Ok((
+                    Self {
+                        source: IoBufferSource::Backing { backing: backing.clone(), lease: *lease },
+                        offset: this.offset,
+                        len: mid,
+                        _access: PhantomData,
+                    },
+                    Self {
+                        source: IoBufferSource::Backing { backing: unsafe { read(backing) }, lease: right },
+                        offset: this.offset + mid,
+                        len: this.len - mid,
+                        _access: PhantomData,
+                    },
+                )),
                 Err(err) => Err((ManuallyDrop::into_inner(this), err)),
             },
             IoBufferSource::Factory { anchor, mapping } => {

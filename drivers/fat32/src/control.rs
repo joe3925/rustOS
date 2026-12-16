@@ -1,7 +1,7 @@
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{RemovalCause, RemovalError};
 use crate::block_dev::BlockDev;
-use crate::reader_pool::{ReaderPool, ReaderSlot};
+use crate::reader_pool::ReaderPool;
 use crate::volume::{
     FILE_HANDLE_CAPACITY, FIRST_FILE_OWNER_ID, Fat32Fs, FileHandleTable, METADATA_OWNER_ID,
     MountedFat32, VolCtrlDevExt,
@@ -26,7 +26,6 @@ use kernel_api::pnp::{
 use kernel_api::request::Flush;
 use kernel_api::request_handler;
 use kernel_sync::locks::AsyncRwLock;
-use portable_atomic::AtomicU128;
 use spin::Mutex;
 
 #[inline]
@@ -189,22 +188,13 @@ async fn fat32_start(
 
     filesystem.set_dirty_flag(true).await.map_err(|err| err.0)?;
 
-    if !AtomicU128::is_lock_free() {
-        return Err(error(DriverErrorKind::NotImplemented))
-            .with_context(|| "FAT32 reader pool requires native 128-bit atomics");
-    }
-    let readers = ReaderPool {
-        state: AtomicU128::new(0),
-    };
-    readers.put(Box::new(ReaderSlot {
-        reader: BlockDev::new(
-            volume_target.clone(),
-            sector_size,
-            sectors,
-            METADATA_OWNER_ID,
-        )?,
-        next: 0,
-    }));
+    let readers = ReaderPool::default();
+    readers.put(Box::new(BlockDev::new(
+        volume_target.clone(),
+        sector_size,
+        sectors,
+        METADATA_OWNER_ID,
+    )?));
     let mounted = MountedFat32 {
         fs: Arc::new(filesystem),
         metadata: AsyncRwLock::new(()),

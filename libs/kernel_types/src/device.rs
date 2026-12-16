@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::any::{Any, type_name};
 use core::future::poll_fn;
 use core::mem::take;
+use core::ops::Deref;
 use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
@@ -182,6 +183,26 @@ pub struct AttachedLayer {
     pub driver: Option<Arc<DriverObject>>,
 }
 
+#[derive(Debug)]
+pub struct StackSnapshot {
+    layers: Box<[AttachedLayer]>,
+    pub(crate) current: AtomicBool,
+}
+
+impl StackSnapshot {
+    fn new(layers: Vec<AttachedLayer>) -> Arc<Self> {
+        Arc::new(Self { layers: layers.into_boxed_slice(), current: AtomicBool::new(true) })
+    }
+}
+
+impl Deref for StackSnapshot {
+    type Target = [AttachedLayer];
+
+    fn deref(&self) -> &[AttachedLayer] {
+        &self.layers
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicProtocol {
@@ -196,8 +217,17 @@ pub struct DeviceStack {
     pub function: Option<StackLayer>,
     pub upper: Vec<StackLayer>,
     pub public_protocols: Vec<PublicProtocol>,
-    attached: Arc<[AttachedLayer]>,
-    pending: Option<(usize, Arc<[AttachedLayer]>)>,
+    attached: Arc<StackSnapshot>,
+    pending: Option<(usize, Arc<StackSnapshot>)>,
+}
+
+impl Drop for DeviceStack {
+    fn drop(&mut self) {
+        self.attached.current.store(false, Ordering::Release);
+        if let Some((_, layers)) = &self.pending {
+            layers.current.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl Default for DeviceStack {
@@ -214,7 +244,7 @@ impl DeviceStack {
             function: None,
             upper: Vec::new(),
             public_protocols: Vec::new(),
-            attached: Arc::from([]),
+            attached: StackSnapshot::new(Vec::new()),
             pending: None,
         }
     }
@@ -239,17 +269,22 @@ impl DeviceStack {
         self.attached.last().map(|layer| layer.device.clone())
     }
 
-    pub fn snapshot(&self) -> Arc<[AttachedLayer]> {
+    pub fn snapshot(&self) -> Arc<StackSnapshot> {
         self.attached.clone()
     }
 
-    pub fn snapshot_for(&self, device: &DeviceObject) -> Arc<[AttachedLayer]> {
+    pub fn snapshot_for(&self, device: &DeviceObject) -> Arc<StackSnapshot> {
         if let Some((index, layers)) = &self.pending
             && core::ptr::eq(layers[*index].device.as_ref(), device)
         {
             return layers.clone();
         }
         self.snapshot()
+    }
+
+    fn publish(&mut self, layers: Arc<StackSnapshot>) {
+        self.attached.current.store(false, Ordering::Release);
+        self.attached = layers;
     }
 
     pub unsafe fn stage_filter(&mut self, index: usize, layer: AttachedLayer) -> Result<(), DriverErrorKind> {
@@ -262,7 +297,7 @@ impl DeviceStack {
         }
         let mut layers = self.attached.to_vec();
         layers.insert(index, layer);
-        self.pending = Some((index, layers.into()));
+        self.pending = Some((index, StackSnapshot::new(layers)));
         Ok(())
     }
 
@@ -278,7 +313,7 @@ impl DeviceStack {
         }
         let mut attached = self.attached.to_vec();
         attached.push(layer);
-        self.attached = attached.into();
+        self.publish(StackSnapshot::new(attached));
         Ok(())
     }
 
@@ -286,13 +321,14 @@ impl DeviceStack {
         if let Some((index, layers)) = &self.pending
             && Arc::ptr_eq(&layers[*index].device, device)
         {
+            layers.current.store(false, Ordering::Release);
             self.pending = None;
             return Ok(());
         }
         if !self.attached.last().is_some_and(|layer| Arc::ptr_eq(&layer.device, device)) {
             return Err(DriverErrorKind::InvalidParameter);
         }
-        self.attached = Arc::from(&self.attached[..self.attached.len() - 1]);
+        self.publish(StackSnapshot::new(self.attached[..self.attached.len() - 1].to_vec()));
         Ok(())
     }
 }
