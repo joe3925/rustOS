@@ -156,7 +156,7 @@ impl PagingPlatform for X86Platform {
                 .translate(input)
                 .map_err(|_| PageMapError::TranslationFailed)?
             else {
-                return Err(PageMapError::TranslationFailed);
+                return Ok(None);
             };
             if mapping.covered_input_base() != input.raw() || mapping.covered_size() != size.bytes {
                 return Err(PageMapError::TranslationFailed);

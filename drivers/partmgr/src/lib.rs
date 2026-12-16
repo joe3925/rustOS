@@ -55,8 +55,6 @@ fn panic(info: &PanicInfo) -> ! {
     panic_common(MOD_NAME, info)
 }
 
-const IOCTL_DRIVE_IDENTIFY: u32 = 0xB000_0004;
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelError> {
     driver.set_device_add(partmgr_device_add);

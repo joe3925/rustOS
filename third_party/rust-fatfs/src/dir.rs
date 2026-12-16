@@ -273,6 +273,14 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
     /// * `Error::NotEnoughSpace` will be returned if there is not enough free space to create a new file.
     /// * `Error::Io` will be returned if the underlying storage object returned an I/O error.
     pub async fn create_file(&self, path: &str) -> Result<File<'a, IO, TP, OCC>, Error<IO::Error>> {
+        self.create_file_with_options(path, false).await
+    }
+
+    pub async fn create_file_with_options(
+        &self,
+        path: &str,
+        create_new: bool,
+    ) -> Result<File<'a, IO, TP, OCC>, Error<IO::Error>> {
         trace!("Dir::create_file {}", path);
         let mut current_dir = self.clone();
         let mut current_path = path;
@@ -291,6 +299,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> Dir<'a, IO, T
                             current_dir.create_sfn_entry(short_name, FileAttributes::from_bits_truncate(0), None);
                         Ok(current_dir.write_entry(name, sfn_entry).await?.to_file())
                     }
+                    DirEntryOrShortName::DirEntry(_) if create_new => Err(Error::AlreadyExists),
                     DirEntryOrShortName::DirEntry(e) => Ok(e.to_file()),
                 };
             }

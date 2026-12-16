@@ -14,8 +14,10 @@ use crate::platform::current_is_in_interrupt;
 use crate::platform::{ActivePlatform, InterruptPlatform};
 use crate::scheduling::scheduler::irq_return_tail;
 use crate::structs::per_cpu::{
-    PERCPU_ACTIVE_EXCEPTION_FPU_OFF, PERCPU_IRQ_DEPTH_OFF, PERCPU_IS_IN_INTERRUPT_OFF,
+    PERCPU_ACTIVE_EXCEPTION_FPU_OFF, PERCPU_EXCEPTION_STACK_TOP_OFF, PERCPU_IRQ_DEPTH_OFF,
+    PERCPU_IS_IN_INTERRUPT_OFF,
 };
+use crate::syscalls::dispatch;
 use core::arch::global_asm;
 use core::mem::size_of;
 
@@ -44,6 +46,7 @@ const PREVIOUS_FPU_FRAME_OFFSET: usize = FPU_STATE_OFFSET + FPU_STATE_SIZE;
  * Total: 0x330 = 816 bytes.
  */
 const EXCEPTION_FRAME_SIZE: usize = PREVIOUS_FPU_FRAME_OFFSET + 16;
+const ESR_EL1_SVC64_ZERO: u32 = (0b010101 << 26) | (1 << 25);
 
 const EXCEPTION_ORIGIN_CURRENT_EL_SP0: u64 = Aarch64ExceptionOrigin::CurrentElSp0 as u64;
 const EXCEPTION_ORIGIN_CURRENT_EL_SPX: u64 = Aarch64ExceptionOrigin::CurrentElSpx as u64;
@@ -71,8 +74,10 @@ pub(super) struct InterruptToken {
 
 global_asm!(
     r#"
-    .macro SAVE_EXCEPTION_FRAME use_sp_el0
+    .macro SAVE_EXCEPTION_FRAME use_sp_el0, syscall=0
+    .if \syscall == 0
     sub sp, sp, #{frame_size}
+    .endif
 
     /*
      * Save every general-purpose register before using any of them as
@@ -95,12 +100,14 @@ global_asm!(
     stp x28, x29, [sp, #224]
     str x30, [sp, #240]
 
+    .if \syscall == 0
     .if \use_sp_el0
     mrs x1, sp_el0
     .else
     add x1, sp, #{frame_size}
     .endif
     str x1, [sp, #248]
+    .endif
 
     mrs x1, elr_el1
     str x1, [sp, #256]
@@ -131,10 +138,10 @@ global_asm!(
     mrs x16, fpsr
     str x16, [sp, #{fpsr_offset}]
 
-
-    str xzr, [sp, #{previous_fpu_frame_offset}]
-
     mrs x16, tpidr_el1
+    mov x18, x16
+    .if \syscall == 0
+    str xzr, [sp, #{previous_fpu_frame_offset}]
     cbz x16, .Lno_percpu_fpu_frame\@
 
     ldr x17, [x16, #{active_fpu_off}]
@@ -144,6 +151,7 @@ global_asm!(
     str x17, [x16, #{active_fpu_off}]
 
 .Lno_percpu_fpu_frame\@:
+    .endif
     .endm
 
     .macro VECTOR_ENTRY label, handler, origin, use_sp_el0, irq=0
@@ -225,7 +233,34 @@ aarch64_exception_vectors:
     VECTOR_ENTRY aarch64_current_spx_fiq, aarch64_fiq_handler, {origin_current_spx}, 0
     VECTOR_ENTRY aarch64_current_spx_serror, aarch64_serror_handler, {origin_current_spx}, 0
 
-    VECTOR_ENTRY aarch64_lower_aarch64_sync, aarch64_sync_handler, {origin_lower_aarch64}, 1
+    .balign 128
+aarch64_lower_aarch64_sync:
+    stp x16, x17, [sp, #-16]!
+    mrs x16, esr_el1
+    mov w17, #{svc64_zero}
+    cmp w16, w17
+    b.ne .Llower_aarch64_fault
+
+    mrs x16, tpidr_el1
+    ldr x16, [x16, #{syscall_stack_top_off}]
+    sub x16, x16, #{frame_size}
+    mrs x17, sp_el0
+    str x17, [x16, #248]
+    msr sp_el0, x16
+    ldp x16, x17, [sp], #16
+    msr spsel, #0
+    SAVE_EXCEPTION_FRAME 1, 1
+    mov x0, x8
+    mov x1, sp
+    bl {syscall_dispatch}
+    str x0, [sp]
+    b aarch64_syscall_restore
+
+.Llower_aarch64_fault:
+    ldp x16, x17, [sp], #16
+    b aarch64_lower_aarch64_fault
+
+    VECTOR_ENTRY aarch64_lower_aarch64_fault, aarch64_sync_handler, {origin_lower_aarch64}, 1
     VECTOR_ENTRY aarch64_lower_aarch64_irq, aarch64_irq_handler, {origin_lower_aarch64}, 1, 1
     VECTOR_ENTRY aarch64_lower_aarch64_fiq, aarch64_fiq_handler, {origin_lower_aarch64}, 1
     VECTOR_ENTRY aarch64_lower_aarch64_serror, aarch64_serror_handler, {origin_lower_aarch64}, 1
@@ -235,16 +270,7 @@ aarch64_exception_vectors:
     VECTOR_ENTRY aarch64_lower_aarch32_fiq, aarch64_fiq_handler, {origin_lower_aarch32}, 1
     VECTOR_ENTRY aarch64_lower_aarch32_serror, aarch64_serror_handler, {origin_lower_aarch32}, 1
 
-aarch64_exception_restore:
-
-    mrs x16, tpidr_el1
-    cbz x16, .Lno_restore_fpu_frame_pointer
-
-    ldr x17, [sp, #{previous_fpu_frame_offset}]
-    str x17, [x16, #{active_fpu_off}]
-
-.Lno_restore_fpu_frame_pointer:
-
+    .macro RESTORE_EXCEPTION_FRAME syscall
     ldr x16, [sp, #{fpcr_offset}]
     msr fpcr, x16
 
@@ -274,6 +300,7 @@ aarch64_exception_restore:
     ldr x16, [sp, #264]
     msr spsr_el1, x16
 
+    .if \syscall == 0
     tbnz x16, #4, .Lrestore_sp_el0
     tbz x16, #0, .Lrestore_sp_el0
     b .Lsp_restored
@@ -283,6 +310,7 @@ aarch64_exception_restore:
     msr sp_el0, x17
 
 .Lsp_restored:
+    .endif
     ldp x0, x1, [sp, #0]
     ldp x2, x3, [sp, #16]
     ldp x4, x5, [sp, #32]
@@ -303,12 +331,34 @@ aarch64_exception_restore:
     ldp x28, x29, [sp, #224]
     ldr x30, [sp, #240]
 
-    ldr x16, [sp, #128]
-    ldr x17, [sp, #136]
-
+    .if \syscall
+    mov x16, sp
+    msr spsel, #1
+    ldr x17, [x16, #248]
+    msr sp_el0, x17
+    ldp x16, x17, [x16, #128]
+    .else
+    ldp x16, x17, [sp, #128]
     add sp, sp, #{frame_size}
+    .endif
     eret
+    .endm
+
+aarch64_exception_restore:
+    mrs x16, tpidr_el1
+    cbz x16, .Lno_restore_fpu_frame_pointer
+    ldr x17, [sp, #{previous_fpu_frame_offset}]
+    str x17, [x16, #{active_fpu_off}]
+
+.Lno_restore_fpu_frame_pointer:
+    RESTORE_EXCEPTION_FRAME 0
+
+aarch64_syscall_restore:
+    RESTORE_EXCEPTION_FRAME 1
 "#,
+    svc64_zero = const ESR_EL1_SVC64_ZERO,
+    syscall_stack_top_off = const PERCPU_EXCEPTION_STACK_TOP_OFF,
+    syscall_dispatch = sym dispatch,
     frame_size = const EXCEPTION_FRAME_SIZE,
     fpu_state_offset = const FPU_STATE_OFFSET,
     fpcr_offset = const FPCR_OFFSET,

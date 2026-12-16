@@ -156,7 +156,7 @@ pub const DESTROY_BIT: u64 = 1 << 6;
 
 pub const fn standard_interfaces(class: ObjectTag) -> InterfaceMask {
     let bits = match class {
-        ObjectTag::Program => OBSERVE_BIT | MESSAGE_BIT | DESTROY_BIT,
+        ObjectTag::Program => OBSERVE_BIT | WAIT_BIT | MESSAGE_BIT | DESTROY_BIT,
         ObjectTag::Thread => OBSERVE_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT,
         ObjectTag::Queue => OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | CONFIGURE_BIT | DESTROY_BIT,
         ObjectTag::CompletionQueue => {

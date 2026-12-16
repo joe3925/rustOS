@@ -221,6 +221,7 @@ pub trait TaskPlatform: CpuPlatform {
         entry_point: usize,
         context: usize,
         stack_top: VirtAddr,
+        thread_pointer: u64,
     ) -> Self::TaskContext;
     fn new_kernel_task_context(
         entry_point: Self::TaskEntry,

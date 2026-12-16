@@ -9,7 +9,7 @@ use core::slice;
 use fatfs::{IoBase, IoError, IoKind, Read, ReadIoBuffer, Seek, SeekFrom, Write, WriteIoBuffer};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::dma::{
-    FromDevice, IoBuffer, IoBufferAccess, IoBufferBacking, IoBufferBackingConfig, ToDevice,
+    FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, ToDevice,
 };
 use kernel_api::kernel_types::io::IoTarget;
 use kernel_api::kernel_types::storage::PartitionGeometry;
@@ -59,20 +59,6 @@ pub struct BlockDev {
 
 impl IoBase for BlockDev {
     type Error = FatIoError;
-}
-
-fn clip_iobuffer<'buffer, Access: IoBufferAccess>(
-    buffer: IoBuffer<'buffer, 'buffer, Access>,
-    len: usize,
-    context: &'static str,
-) -> Result<IoBuffer<'buffer, 'buffer, Access>, FatIoError> {
-    if len == buffer.len() {
-        Ok(buffer)
-    } else {
-        buffer.split_at(len).map(|parts| parts.0).map_err(|_| {
-            FatIoError::from(error(DriverErrorKind::InvalidParameter).with_context(context))
-        })
-    }
 }
 
 impl BlockDev {
@@ -303,23 +289,17 @@ impl Write for BlockDev {
 impl ReadIoBuffer for BlockDev {
     async fn read_iobuffer<'a, 'buffer>(
         &'a mut self,
-        buffer: IoBuffer<'buffer, 'buffer, FromDevice>,
-        kind: IoKind,
+        mut buffer: IoBuffer<'buffer, 'buffer, FromDevice>,
+        _kind: IoKind,
     ) -> Result<usize, Self::Error> {
+        buffer.truncate(self.capacity_bytes().saturating_sub(self.pos) as usize);
         if buffer.is_empty() {
             return Ok(0);
         }
-        let cap_bytes = self.capacity_bytes();
-        if self.pos >= cap_bytes {
-            return Ok(0);
-        }
-        let len = min(buffer.len(), (cap_bytes - self.pos) as usize);
-        let buffer = clip_iobuffer(buffer, len, "splitting a FAT32 read I/O buffer")?;
         let result = self.send_read_iobuffer(self.pos, buffer).await;
         self.pos += result
             .as_ref()
             .map_or_else(|error| error.transferred(), |&bytes| bytes) as u64;
-        let _ = kind;
         result
     }
 }
@@ -327,7 +307,7 @@ impl ReadIoBuffer for BlockDev {
 impl WriteIoBuffer for BlockDev {
     async fn write_iobuffer<'a, 'buffer>(
         &'a mut self,
-        buffer: IoBuffer<'buffer, 'buffer, ToDevice>,
+        mut buffer: IoBuffer<'buffer, 'buffer, ToDevice>,
         kind: IoKind,
     ) -> Result<usize, Self::Error> {
         if buffer.is_empty() {
@@ -343,8 +323,7 @@ impl WriteIoBuffer for BlockDev {
                 )),
             ));
         }
-        let len = min(buffer.len(), (cap_bytes - self.pos) as usize);
-        let buffer = clip_iobuffer(buffer, len, "splitting a FAT32 write I/O buffer")?;
+        buffer.truncate((cap_bytes - self.pos) as usize);
         let result = self.send_write_iobuffer(self.pos, buffer, kind).await;
         self.pos += result
             .as_ref()

@@ -1,7 +1,6 @@
 use aarch64_cpu::asm::barrier::{ISH, ISHST, SY, dsb, isb};
 use aarch64_cpu::registers::{Readable, TCR_EL1, TTBR0_EL1, TTBR1_EL1, Writeable};
 use core::arch::asm;
-use core::mem::size_of;
 use crate::memory::paging::mmio::map_physical_pages;
 use crate::platform::{AddressSpacePlatform, PageTableFrameAllocator};
 use crate::util::boot_info;
@@ -52,10 +51,8 @@ impl AddressSpacePlatform for Aarch64Platform {
         #[cfg_attr(irq_check, irq::allow_incomplete(unsafe))]
         unsafe {
             let ttbr0_controls = TTBR0_EL1.get() & !mask;
-            let ttbr1_controls = TTBR1_EL1.get() & !mask;
             dsb(ISHST);
             TTBR0_EL1.set(root.as_u64() | ttbr0_controls);
-            TTBR1_EL1.set(root.as_u64() | ttbr1_controls);
             isb(SY);
         }
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
@@ -72,12 +69,6 @@ impl AddressSpacePlatform for Aarch64Platform {
     fn create_user_root<A: PageTableFrameAllocator>(
         allocator: &mut A,
     ) -> Result<AddressSpaceRoot, PageMapError> {
-        let kernel_table_address = boot_info()
-            .arch_info
-            .physical_memory_offset
-            .checked_add(Self::kernel_root().as_u64())
-            .ok_or(PageMapError::TranslationFailed)?;
-
         let root_phys = allocator
             .allocate_page_table_frame()
             .ok_or(PageMapError::NoMemory)?;
@@ -104,13 +95,6 @@ impl AddressSpacePlatform for Aarch64Platform {
             root_virt.address()
                 .as_mut_ptr::<u8>()
                 .write_bytes(0, table_size as usize);
-        }
-
-        let entries = table_size as usize / size_of::<u64>();
-        let kernel_table = kernel_table_address as *const u64;
-        let new_table = root_virt.address().as_mut_ptr::<u64>();
-        for index in entries / 2..entries {
-            unsafe { new_table.add(index).write(kernel_table.add(index).read()) };
         }
 
         Ok(unsafe { AddressSpaceRoot::from_raw(root_phys.as_u64()) })

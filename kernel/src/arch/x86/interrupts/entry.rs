@@ -63,12 +63,29 @@ macro_rules! x86_entry_fpu_save {
             ".if ", stringify!($publish), "\n",
             ".if ", stringify!($early), "\n",
             r#"
+            xor r14d, r14d
             mov ecx, 0xc0000101
             rdmsr
+            test edx, edx
+            js 4f
+            mov ecx, 0xc0000102
+            rdmsr
+            test edx, edx
+            jns 2f
+            swapgs
+            test byte ptr [rbx + {cs_offset}], 3
+            setz r14b
+            4:
+            lfence
             shl rdx, 32
             or rax, rdx
             mov r12, rax
             .else
+            test byte ptr [rbx + {cs_offset}], 3
+            jz 4f
+            swapgs
+            4:
+            lfence
             mov r12, qword ptr gs:[{percpu_self_offset}]
             .endif
             .endif
@@ -312,11 +329,18 @@ macro_rules! x86_interrupt_entry {
                 ),
                 $complete,
                 $crate::x86_entry_fpu_restore!(),
+                concat!(".if ", stringify!($early), "\ntest r14d, r14d\njnz 9f\n.endif"),
+                "test byte ptr [rsp + {cs_offset}], 3",
+                "jz 5f",
+                "9:",
+                "swapgs",
+                "5:",
                 "pop rax", "pop rcx", "pop rdx", "pop rbx",
                 "pop rbp", "pop rsi", "pop rdi", "pop r8",
                 "pop r9", "pop r10", "pop r11", "pop r12",
                 "pop r13", "pop r14", "pop r15",
                 "iretq",
+                cs_offset = const core::mem::offset_of!($crate::arch::x86::scheduling::state::State, cs),
                 entry_frame_size = const $crate::arch::x86::interrupts::entry::ENTRY_FRAME_SIZE,
                 fpu_state_offset = const $crate::arch::x86::interrupts::entry::FPU_STATE_OFFSET,
                 previous_fpu_frame_offset = const $crate::arch::x86::interrupts::entry::PREVIOUS_FPU_FRAME_OFFSET,

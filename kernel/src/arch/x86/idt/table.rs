@@ -12,7 +12,9 @@ use super::super::exception_handlers::exception_handlers::{
     segment_not_present_exception, simd_floating_point_exception, stack_segment_fault,
     virtualization_exception, x87_floating_point_exception,
 };
-use super::super::gdt::{DOUBLE_FAULT_IST_INDEX, PAGE_FAULT_IST_INDEX};
+use super::super::gdt::{
+    DOUBLE_FAULT_IST_INDEX, MACHINE_CHECK_IST_INDEX, NMI_IST_INDEX, PAGE_FAULT_IST_INDEX,
+};
 use super::super::interrupts::vectors::DYNAMIC_VECTOR_END;
 use x86_64::{PrivilegeLevel, VirtAddr};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
@@ -322,9 +324,8 @@ fn init_idt() -> InterruptDescriptorTable {
         idt.debug
             .set_handler_addr(exception_handler_addr(debug_exception));
         idt.non_maskable_interrupt
-            .set_handler_addr(exception_handler_addr(
-                non_maskable_interrupt,
-            ));
+            .set_handler_addr(exception_handler_addr(non_maskable_interrupt))
+            .set_stack_index(NMI_IST_INDEX);
         idt.breakpoint
             .set_handler_addr(exception_handler_addr(
                 breakpoint_exception,
@@ -372,9 +373,9 @@ fn init_idt() -> InterruptDescriptorTable {
         idt.alignment_check.set_handler_addr(exception_handler_addr(
             alignment_check_exception,
         ));
-        idt.machine_check.set_handler_addr(exception_handler_addr(
-            machine_check_exception,
-        ));
+        idt.machine_check
+            .set_handler_addr(exception_handler_addr(machine_check_exception))
+            .set_stack_index(MACHINE_CHECK_IST_INDEX);
         idt.simd_floating_point
             .set_handler_addr(exception_handler_addr(
                 simd_floating_point_exception,

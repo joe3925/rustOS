@@ -14,24 +14,24 @@ use super::layout::base_page_size;
 
 static ZERO_PAGE_WORKER: Once<TaskHandle> = Once::new();
 
-pub fn zero_physical_frame(physical_address: PhysAddr) -> Result<(), PageMapError> {
+pub(super) unsafe fn zero_physical_range(physical_address: PhysAddr, size: u64) -> Result<(), PageMapError> {
     let page_size = base_page_size();
-    if physical_address.as_u64() % page_size != 0 {
+    if size == 0 || !size.is_multiple_of(page_size) || !physical_address.as_u64().is_multiple_of(page_size) {
         return Err(PageMapError::TranslationFailed);
     }
     let info = &boot_info().arch_info;
     let end = physical_address
         .as_u64()
-        .checked_add(page_size)
+        .checked_add(size)
         .ok_or(PageMapError::TranslationFailed)?;
-    if end > info.physical_memory_len {
+    if end > info.physical_memory_len || info.physical_memory_offset.checked_add(end).is_none() {
         return Err(PageMapError::NoMemoryMap);
     }
     let address = info
         .physical_memory_offset
         .checked_add(physical_address.as_u64())
         .ok_or(PageMapError::TranslationFailed)?;
-    unsafe { write_bytes(address as *mut u8, 0, page_size as usize) };
+    unsafe { write_bytes(address as *mut u8, 0, size as usize) };
     Ok(())
 }
 
@@ -56,7 +56,9 @@ pub fn wake_zero_page_worker() {
 
 extern "C" fn zero_page_worker(_: usize) {
     loop {
-        if KernelFrameAllocator::zero_one_free_frame() {
+        if KernelFrameAllocator::zero_one_free_frame()
+            || KernelFrameAllocator::has_dirty_free_frames()
+        {
             yield_now();
             continue;
         }

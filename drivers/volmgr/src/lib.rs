@@ -23,9 +23,9 @@ use kernel_api::error::{
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, IoBufferBacking};
 use kernel_api::kernel_types::guid_to_string;
 use kernel_api::kernel_types::io::{
-    DeviceFlush, DeviceFlushDirty, DeviceFlushDirtyOp, DeviceFlushOp, DeviceFlushOwner,
-    DeviceFlushOwnerOp, DeviceRead, DeviceReadOp, DeviceWrite, DeviceWriteOp, IoTarget,
-    PartitionInfo,
+    DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushDirty, DeviceFlushDirtyOp,
+    DeviceFlushOp, DeviceFlushOwner, DeviceFlushOwnerOp, DeviceRead, DeviceReadOp, DeviceWrite,
+    DeviceWriteOp, IOCTL_DRIVE_IDENTIFY, IoTarget, PartitionInfo,
 };
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::protocol::disk::{PartitionInfoClient, PartitionInfoProtocol};
@@ -36,7 +36,7 @@ use kernel_api::pnp::{
     StartDevice, pnp,
     create_child_with_init, get_device_target,
 };
-use kernel_api::request::{DiskRequestMetadata, Flush, FlushDirty, FlushOwner, Read, Write};
+use kernel_api::request::{DeviceControl, DiskRequestMetadata, Flush, FlushDirty, FlushOwner, Read, Write};
 #[cfg(not(test))]
 use kernel_api::util::panic_common;
 use kernel_api::{println, request_handler};
@@ -55,6 +55,20 @@ const BLOCK_SIZE: usize = 1024 * 64;
 const CACHE_CAPACITY_BYTES: usize = 1024 * 1024 * 50;
 
 struct VolPdoIo;
+
+impl DeviceControlHandler for VolPdoIo {
+    #[request_handler]
+    async fn handler(
+        device: &Arc<DeviceObject>,
+        request: &mut DeviceControl<'_>,
+    ) -> Result<DriverStep, KernelError> {
+        if request.code != IOCTL_DRIVE_IDENTIFY {
+            return Err(error(DriverErrorKind::NotImplemented));
+        }
+        request.set_data_t(ext::<VolPdoExt>(device).part.disk);
+        Ok(DriverStep::Complete)
+    }
+}
 
 impl DeviceRead for VolPdoIo {
     #[request_handler]
@@ -564,6 +578,7 @@ pub async fn vol_enumerate_devices<'a, 'b>(
             pnp_ops.register_dma_backing = Some(vol_pdo_register_dma_backing);
 
             let mut init = DeviceInit::with_pnp(Some(pnp_ops));
+            init.ops.register::<DeviceControlOp, VolPdoIo>();
             init.ops.register::<DeviceReadOp, VolPdoIo>();
             init.ops.register::<DeviceWriteOp, VolPdoIo>();
             init.ops.register::<DeviceFlushOp, VolPdoIo>();

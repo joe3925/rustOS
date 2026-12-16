@@ -7,7 +7,7 @@ use lazy_static::lazy_static;
 use spin::Mutex;
 use super::cpu::get_cpu_info;
 use x86_64::PrivilegeLevel;
-use x86_64::instructions::segmentation::{CS, SS, Segment};
+use x86_64::instructions::segmentation::{CS, GS, SS, Segment};
 use x86_64::instructions::tables::load_tss;
 use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
 use x86_64::structures::tss::TaskStateSegment;
@@ -17,6 +17,8 @@ pub const TIMER_IST_INDEX: u16 = 1;
 pub const PAGE_FAULT_IST_INDEX: u16 = 2;
 pub const YIELD_IST_INDEX: u16 = 3;
 pub const SCHED_IPI_IST_INDEX: u16 = 4;
+pub const NMI_IST_INDEX: u16 = 5;
+pub const MACHINE_CHECK_IST_INDEX: u16 = 6;
 lazy_static! {
     pub static ref PER_CPU_GDT: Mutex<(GDTTracker)> = Mutex::new(GDTTracker::new());
 }
@@ -69,6 +71,14 @@ impl GDTTracker {
         tss_static.interrupt_stack_table[PAGE_FAULT_IST_INDEX as usize] = page_stack.into();
         tss_static.interrupt_stack_table[YIELD_IST_INDEX as usize] = yield_stack.into();
         tss_static.interrupt_stack_table[SCHED_IPI_IST_INDEX as usize] = sched_ipi_stack.into();
+        tss_static.interrupt_stack_table[NMI_IST_INDEX as usize] = allocate_kernel_stack(StackSize::Medium)
+            .expect("Failed to alloc NMI stack")
+            .into_permanent()
+            .into();
+        tss_static.interrupt_stack_table[MACHINE_CHECK_IST_INDEX as usize] = allocate_kernel_stack(StackSize::Medium)
+            .expect("Failed to alloc machine check stack")
+            .into_permanent()
+            .into();
         tss_static.privilege_stack_table[0] = privilege_stack.into();
 
         let gdt: &'static mut GlobalDescriptorTable =
@@ -84,6 +94,7 @@ impl GDTTracker {
 
         CS::set_reg(kernel_code_selector);
         SS::set_reg(kernel_data_selector);
+        GS::set_reg(SegmentSelector(0));
         load_tss(tss_selector);
         let selectors = Selectors {
             kernel_code_selector,

@@ -41,6 +41,7 @@ impl TaskPlatform for X86Platform {
         entry_point: usize,
         context: usize,
         stack_top: VirtAddr,
+        _thread_pointer: u64,
     ) -> Self::TaskContext {
         let gdt = PER_CPU_GDT.lock();
         let platform_cpu_id = Self::current_platform_cpu_id() as usize;

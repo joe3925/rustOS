@@ -1,7 +1,10 @@
 use core::arch::asm;
 use crate::panic_exception;
 use crate::scheduling::state::State;
-use crate::scheduling::task::{KernelStackFaultResolution, resolve_current_kernel_stack_fault};
+use crate::scheduling::task::{
+    KernelStackFaultResolution, UserFault, raise_user_fatal, resolve_current_kernel_stack_fault,
+    resolve_current_user_stack_fault,
+};
 use super::{Aarch64ExceptionInfo, Aarch64ExceptionOrigin};
 use super::syndrome::*;
 
@@ -28,7 +31,32 @@ pub(crate) fn dispatch_sync(state: &mut State, origin: Aarch64ExceptionOrigin) {
         fault_address,
     };
 
-    match exception_class(syndrome) {
+    let class = exception_class(syndrome);
+    if matches!(origin, Aarch64ExceptionOrigin::LowerElAarch64 | Aarch64ExceptionOrigin::LowerElAarch32) {
+        let (reason, address) = match class {
+            ESR_EL1_EC_DATA_ABORT_LOWER_EL if is_translation_fault(syndrome) => {
+                match resolve_current_user_stack_fault(fault_address) {
+                    Ok(()) => return,
+                    Err(reason) => (reason, Some(fault_address)),
+                }
+            }
+            ESR_EL1_EC_DATA_ABORT_LOWER_EL => ("data abort", Some(fault_address)),
+            ESR_EL1_EC_INSTRUCTION_ABORT_LOWER_EL => ("instruction abort", Some(fault_address)),
+            ESR_EL1_EC_BREAKPOINT_LOWER_EL | ESR_EL1_EC_BRK => ("breakpoint", None),
+            ESR_EL1_EC_SOFTWARE_STEP_LOWER_EL => ("single step", None),
+            ESR_EL1_EC_WATCHPOINT_LOWER_EL => ("watchpoint", Some(fault_address)),
+            _ => ("synchronous exception", None),
+        };
+        let fault_info = UserFault {
+            reason,
+            instruction: state.elr,
+            address,
+            code: syndrome,
+        };
+        return raise_user_fatal(state, fault_info);
+    }
+
+    match class {
         ESR_EL1_EC_DATA_ABORT_CURRENT_EL | ESR_EL1_EC_DATA_ABORT_LOWER_EL => {
             data_abort(state, info)
         }

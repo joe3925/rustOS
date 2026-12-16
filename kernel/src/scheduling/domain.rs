@@ -4,6 +4,7 @@ use core::marker::PhantomData;
 use core::ptr::{NonNull, addr_of_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::platform::MAX_CPUS;
+use crate::scheduling::fifo_scheduler::FifoClass;
 use crate::scheduling::reclaim;
 use crate::scheduling::reclaim::ReclaimNode;
 use crate::scheduling::scheduler::RunQueueAccess;
@@ -96,27 +97,6 @@ impl CpuSet {
     }
 }
 
-pub trait DomainOps: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn contains_cpu(&self, cpu_id: usize) -> bool;
-
-    fn enqueue(&self, task: &mut TaskUpdate, reason: EnqueueReason, hint_cpu: usize) -> usize;
-
-    fn on_switch_out(
-        &self,
-        task: &mut TaskUpdate,
-        cpu_id: usize,
-        now_cycles: u64,
-        outcome: SwitchOutOutcome,
-    );
-
-    fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>>;
-
-    fn should_preempt(&self, task: &TaskUpdate) -> bool;
-
-    fn maybe_balance(&self, now_tick: usize);
-}
-
 pub trait SchedulerClass: Send + Sync + 'static {
     type CpuState: Send + Sync + 'static;
     type TaskState: Send + Sync + 'static;
@@ -203,18 +183,6 @@ impl<C: SchedulerClass> Domain<C> {
             .and_then(Option::as_ref)
             .unwrap_or_else(|| panic!("domain {} has no cpu state for cpu {}", self.name, cpu_id))
     }
-}
-
-impl<C: SchedulerClass> DomainOps for Domain<C> {
-    #[inline(always)]
-    fn name(&self) -> &'static str {
-        self.name
-    }
-
-    #[inline(always)]
-    fn contains_cpu(&self, cpu_id: usize) -> bool {
-        self.cpus.contains(cpu_id)
-    }
 
     fn enqueue(&self, task: &mut TaskUpdate, reason: EnqueueReason, hint_cpu: usize) -> usize {
         let cpu_id = task.with_class_state(|task_state: &C::TaskState| {
@@ -253,6 +221,9 @@ impl<C: SchedulerClass> DomainOps for Domain<C> {
 
     fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>> {
         let cpu_id = access.cpu_id();
+        if !self.cpus.contains(cpu_id) {
+            return None;
+        }
         self.class
             .pick_next(access, self.cpu_state(cpu_id), now_cycles)
     }
@@ -306,17 +277,18 @@ impl DomainAlgorithm for RoundRobinDomainAlgorithm {
         }
 
         for _ in 0..domains.len() {
-            let domain = &domains[idx].ops;
+            let domain = &domains[idx].kind;
             idx += 1;
             if idx == domains.len() {
                 idx = 0;
             }
 
-            if domain.contains_cpu(cpu_id) {
-                if let Some(task) = domain.pick_next(access, now_cycles) {
-                    cursor.0.store(idx, Ordering::Relaxed);
-                    return Some(task);
-                }
+            let next = match domain {
+                DomainKind::Fifo(domain) => domain.pick_next(access, now_cycles),
+            };
+            if let Some(task) = next {
+                cursor.0.store(idx, Ordering::Relaxed);
+                return Some(task);
             }
         }
 
@@ -324,14 +296,27 @@ impl DomainAlgorithm for RoundRobinDomainAlgorithm {
     }
 }
 
+pub enum DomainKind {
+    Fifo(Domain<FifoClass>),
+}
+
+impl From<Domain<FifoClass>> for DomainKind {
+    fn from(domain: Domain<FifoClass>) -> Self {
+        Self::Fifo(domain)
+    }
+}
+
 pub struct DomainEntry {
     id: DomainId,
-    ops: Box<dyn DomainOps>,
+    kind: DomainKind,
 }
 
 impl DomainEntry {
-    pub fn with_binding<C: SchedulerClass>(id: DomainId, domain: Domain<C>) -> (Self, DomainBinding<C>) {
-        (Self { id, ops: Box::new(domain) }, DomainBinding { id, class: PhantomData })
+    pub fn with_binding<C: SchedulerClass>(id: DomainId, domain: Domain<C>) -> (Self, DomainBinding<C>)
+    where
+        Domain<C>: Into<DomainKind>,
+    {
+        (Self { id, kind: domain.into() }, DomainBinding { id, class: PhantomData })
     }
 }
 
@@ -375,11 +360,11 @@ where
         }
     }
 
-    fn get(&self, id: DomainId) -> &dyn DomainOps {
+    fn get(&self, id: DomainId) -> &DomainKind {
         self.domains
             .iter()
             .find(|domain| domain.id == id)
-            .map(|domain| domain.ops.as_ref())
+            .map(|domain| &domain.kind)
             .unwrap_or_else(|| panic!("unknown scheduler domain {:?}", id))
     }
 
@@ -390,7 +375,9 @@ where
         reason: EnqueueReason,
         hint_cpu: usize,
     ) -> usize {
-        self.get(id).enqueue(task, reason, hint_cpu)
+        match self.get(id) {
+            DomainKind::Fifo(domain) => domain.enqueue(task, reason, hint_cpu),
+        }
     }
 
     pub fn on_switch_out(
@@ -401,8 +388,9 @@ where
         now_cycles: u64,
         outcome: SwitchOutOutcome,
     ) {
-        self.get(id)
-            .on_switch_out(task, cpu_id, now_cycles, outcome);
+        match self.get(id) {
+            DomainKind::Fifo(domain) => domain.on_switch_out(task, cpu_id, now_cycles, outcome),
+        }
     }
 
     pub fn pick_next(&self, access: &mut RunQueueAccess<'_>, now_cycles: u64) -> Option<TaskUpdate<'static>> {
@@ -411,12 +399,16 @@ where
     }
 
     pub fn should_preempt(&self, id: DomainId, task: &TaskUpdate) -> bool {
-        self.get(id).should_preempt(task)
+        match self.get(id) {
+            DomainKind::Fifo(domain) => domain.should_preempt(task),
+        }
     }
 
     pub fn maybe_balance(&self, current_tick: usize) {
         for domain in self.domains.iter() {
-            domain.ops.maybe_balance(current_tick);
+            match &domain.kind {
+                DomainKind::Fifo(domain) => domain.maybe_balance(current_tick),
+            }
         }
     }
 }

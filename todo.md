@@ -26,11 +26,11 @@ If there is a * it must be completed before user space is started
 ## User I/O (UIO)
 1. [x] * Currently the request_io code expects the user to provide a raw unpinned buffer. Change this to expect some type of registered buffer and so that read no longer allocates.
 2. [x] * Expose a way for users to register there buffers. 
-3. [ ] * Verify that all syscalls reject invalid user pointers and ranges. Fix any gaps in the checks that use `UserMemoryPins`.
+3. [x] * Verify that all syscalls reject invalid user pointers and ranges. Fix any gaps in the checks that use `UserMemoryPins`.
 
 ## Proc Management (PRM)
 1. [x] * Audit how the proc manager handles user space mappings I wrote that a while ago and haven't changed it much while the kernel has evolved a lot.
-2. [ ] * Make sure that the way queues work is still in line with the direction I am taking the OS.  
+2. [x] * Make sure that the way queues work is still in line with the direction I am taking the OS.
 
 ## FrameBuffer/Window Management (FBM)
 1. [ ] * Figure out how I will share the frame buffer with User Space.  
@@ -42,17 +42,17 @@ If there is a * it must be completed before user space is started
 4. [x] stop using the x86_64 crate for paging 
 5. [x] when we move away from the x86_64 crate program.rs should be refactored to not care if the table is offline or online just passes a table to map leaf 
 6. [x] low prio but the vtable cost in the devicemmu -> arch-specific backend can probably be removed considering mmus arent swapped at runtime 
-7. [ ] allow for stacks to also grow for user mode task from the page fault 
+7. [x] allow for stacks to also grow for user mode task from the page fault
 ## Kernel General (KEG)
 1. [x] Clearer stack unwind api, I like what the std lib does with Backtrace 
 2. [x] * Change the registry from inline proto to a .proto file
 3. [x] Defer interrupt work to per-CPU soft IRQ queues when the handler permits it.
-4. [ ] Remove dynamic dispatch through `dyn DomainOps` from the scheduler.
+4. [x] Remove dynamic dispatch through `dyn DomainOps` from the scheduler.
 5. [x] Let drivers recover from eligible faults. Request device removal for IOMMU faults, including SMMUv3 `C_BAD_STE`.
 
 ## Executor (EXE)
 1. [x] Use task slots to link pending interrupt-context wakeups in `domain.incoming` when the executor cannot enqueue them directly.
-2. [ ] Consider adding a build flag that uses `u64` executor slab-local indices.
+2. [x] Consider adding a build flag that uses `u64` executor slab-local indices.
 
 ## Error handling (ERH) (all around messy and I need to refactor it, not sure in what direction I want to take it yet)
 1. [x] * Figure out how error handling should be refactored

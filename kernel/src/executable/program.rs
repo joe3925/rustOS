@@ -2,9 +2,10 @@ use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded
 use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
 use crate::println;
 use crate::executable::pe_loadable::PELoader;
+use crate::executable::tls::TlsTemplate;
 use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
-use crate::memory::paging::layout::align_up_to_base_page;
-use crate::memory::user_pins::UserMemoryPins;
+use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
+use crate::memory::user_pins::{MappedImage, UserMemoryPins};
 use crate::object_manager::manager::{
     InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload,
 };
@@ -19,6 +20,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::{format, vec};
+use async_lock::OnceCell;
 use core::fmt;
 use core::fmt::{Debug, Formatter};
 use core::future::{Future, poll_fn};
@@ -217,10 +219,6 @@ impl HandleTable {
         Ok(Self::encode(slot_index, slot.generation))
     }
 
-    pub fn resolve(&self, handle: UserHandle) -> Option<ObjectRef> {
-        self.resolve_entry(handle).map(|entry| entry.object.clone())
-    }
-
     pub fn resolve_entry(&self, handle: UserHandle) -> Option<&HandleEntry> {
         let (slot_index, generation) = Self::decode(handle)?;
         let slot = self.slots.get(slot_index)?;
@@ -415,7 +413,10 @@ pub struct Program {
     pub pe_info: Option<PeInfo>,
     pub main_thread: Option<TaskHandle>,
     pub managed_threads: Mutex<Vec<TaskHandle>>,
+    pub(super) tls_templates: Vec<Option<TlsTemplate>>,
+    pub(crate) tls_entry: Option<usize>,
     pub terminating: bool,
+    pub(crate) exited: Arc<OnceCell<()>>,
     pub modules: RwLock<Vec<ModuleHandle>>,
     pub address_space_root: AddressSpaceRoot,
     pub tracker: Arc<RangeManager>,
@@ -476,7 +477,10 @@ impl Program {
             pe_info: None,
             main_thread: None,
             managed_threads: Mutex::new(Vec::new()),
+            tls_templates: Vec::new(),
+            tls_entry: None,
             terminating: false,
+            exited: Arc::new(OnceCell::new()),
             modules: RwLock::new(Vec::new()),
             exports: Vec::new(),
             // TODO: consider getting rid of this and having usermemory provide it
@@ -498,6 +502,16 @@ impl Program {
                 .into_iter()
                 .map(|module| Box::new(module) as Box<dyn Exportable>),
         )
+    }
+
+    pub(crate) fn allocate_user_data(&self, size: u64, alignment: u64) -> Result<(u64, MappedImage), PageMapError> {
+        let alignment = alignment.max(base_page_size());
+        let padded = size.max(1).checked_add(alignment - base_page_size()).ok_or(PageMapError::NoMemory)?;
+        let range = self.tracker.reserve_auto(padded).map_err(|_| PageMapError::NoMemory)?;
+        let base = range.start().as_u64();
+        let aligned = base.checked_next_multiple_of(alignment).ok_or(PageMapError::NoMemory)?;
+        unsafe { self.user_memory.map_user_data(base, range.size(), false)? };
+        Ok((aligned, MappedImage { range: Some(range), memory: self.user_memory.clone() }))
     }
 
     pub fn virtual_map_alloc(&self, virt_addr: VirtAddr, size: usize) -> Result<(), PageMapError> {
@@ -627,7 +641,7 @@ impl Program {
         ]);
         let existing = self
             .exportables()
-            .map(|unit| strip_ext(&unit.name()).to_ascii_lowercase())
+            .map(|unit| module_name(&unit.name()).to_ascii_lowercase())
             .collect();
 
         (search_dirs, existing)
@@ -639,37 +653,39 @@ impl Program {
         mut seen: BTreeSet<String>,
     ) -> Result<Vec<PELoader>, LoadError> {
         let root_name =
-            strip_ext(root_path.file_name().ok_or(LoadError::NoFile)?).to_ascii_lowercase();
+            module_name(root_path.file_name().ok_or(LoadError::NoFile)?).to_ascii_lowercase();
         if seen.contains(&root_name) {
             return Ok(Vec::new());
         }
-        let mut pending = vec![PELoader::new(&root_path).await?];
+        let root = PELoader::new(&root_path).await?;
+        let mut pending = vec![(root.list_import_dlls(), root)];
         seen.insert(root_name);
         let mut loaders = Vec::new();
-        while let Some(loader) = pending.pop() {
-            for dll in loader.list_import_dlls() {
-                if !seen.insert(strip_ext(&dll).to_ascii_lowercase()) {
-                    continue;
-                }
-                let mut dependency = None;
-                for directory in &search_dirs {
-                    let candidate = directory
-                        .clone()
-                        .join(&dll)
-                        .map_err(|_| LoadError::NoFile)?;
-                    match PELoader::new(&candidate).await {
-                        Ok(loader) => {
-                            dependency = Some(loader);
-                            break;
-                        }
-                        Err(LoadError::NoFile) => continue,
-                        Err(error) => return Err(error),
-                    }
-                }
-                pending.push(dependency.ok_or(LoadError::NoFile)?);
+        while let Some((mut imports, loader)) = pending.pop() {
+            let Some(dll) = imports.pop() else {
+                loaders.push(loader);
+                continue;
+            };
+            pending.push((imports, loader));
+            if !seen.insert(module_name(&dll).to_ascii_lowercase()) {
+                continue;
             }
-            loaders.push(loader);
+            let mut dependency = None;
+            for directory in &search_dirs {
+                let candidate = directory.clone().join(&dll).map_err(|_| LoadError::NoFile)?;
+                match PELoader::new(&candidate).await {
+                    Ok(loader) => {
+                        dependency = Some(loader);
+                        break;
+                    }
+                    Err(LoadError::NoFile) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            let dependency = dependency.ok_or(LoadError::NoFile)?;
+            pending.push((dependency.list_import_dlls(), dependency));
         }
+        loaders.reverse();
         Ok(loaders)
     }
 
@@ -693,11 +709,16 @@ impl Program {
             for (loader, _, _) in &mut mapped {
                 loader.patch_imports(self)?;
             }
+            if self.address_space_root != kernel_address_space_root() {
+                for (loader, _, _) in mapped.iter().rev() {
+                    self.install_tls(loader)?;
+                }
+            }
             self.modules
                 .read()
                 .iter()
                 .find(|module| {
-                    strip_ext(&module.read().title).eq_ignore_ascii_case(strip_ext(root_name))
+                    module_name(&module.read().title).eq_ignore_ascii_case(module_name(root_name))
                 })
                 .cloned()
                 .ok_or(LoadError::NotDLL)
@@ -731,6 +752,9 @@ impl Program {
                 handle.write().pe_info = Some(info);
             }
         } else {
+            for (loader, _, _) in &mapped {
+                self.remove_tls(loader.pe.loaded_image_base);
+            }
             self.modules.write().truncate(original_len);
         }
         result
@@ -739,6 +763,18 @@ impl Program {
     pub fn unload_module(&mut self, target: &ModuleHandle) -> Result<(), LoadError> {
         if self.address_space_root == kernel_address_space_root() {
             return Err(LoadError::UnloadPinned);
+        }
+        {
+            let module = target.read();
+            let imports_target = |pe: &PeInfo| imports_module(pe, &module.title);
+            if self.pe_info.as_ref().is_some_and(imports_target)
+                || self.modules.get_mut().iter().any(|other| {
+                    !Arc::ptr_eq(other, target)
+                        && other.read().pe_info.as_ref().is_some_and(imports_target)
+                })
+            {
+                return Err(LoadError::UnloadBusy);
+            }
         }
         self.release_module(target)
     }
@@ -772,15 +808,17 @@ impl Program {
                 .map_err(LoadError::from)?;
         }
         unsafe { self.tracker.dealloc(base.as_u64(), size) };
+        drop(guard);
+        self.remove_tls(base);
         self.modules.write().remove(index);
         Ok(())
     }
 
     pub fn find_import(&self, dll_name: &str, symbol_name: &str) -> Result<VirtAddr, LoadError> {
-        let want = strip_ext(dll_name);
+        let want = module_name(dll_name);
 
         for export_unit in self.exportables() {
-            if !strip_ext(&export_unit.name()).eq_ignore_ascii_case(want) {
+            if !module_name(&export_unit.name()).eq_ignore_ascii_case(want) {
                 continue;
             }
             // TODO: add a method to exportable so we can check if the unit is being unloaded
@@ -793,13 +831,13 @@ impl Program {
     }
 
     pub fn has_module(&self, name_lc: &str) -> bool {
-        let want = strip_ext(name_lc);
-        strip_ext(&self.title).eq_ignore_ascii_case(want)
+        let want = module_name(name_lc);
+        module_name(&self.title).eq_ignore_ascii_case(want)
             || self
                 .modules
                 .read()
                 .iter()
-                .any(|m| strip_ext(&m.read().title).eq_ignore_ascii_case(want))
+                .any(|m| module_name(&m.read().title).eq_ignore_ascii_case(want))
     }
 
     pub(crate) fn retain_code(&self, addresses: &[usize]) -> Result<Vec<ModuleHandle>, LoadError> {
@@ -852,10 +890,6 @@ impl Program {
             let end = start.checked_add(image.image_size)?;
             (address.as_u64() >= start && address.as_u64() < end).then(|| Arc::clone(module))
         })
-    }
-
-    pub fn resolve_handle(&self, handle: UserHandle) -> Option<ObjectRef> {
-        self.handle_table.read().resolve(handle)
     }
 
     pub fn resolve_handle_for(
@@ -1010,6 +1044,7 @@ impl ProgramManager {
             ),
         ];
         for module in handle.read().modules.read().iter() {
+            module.write().parent_pid = pid;
             let name = guid_to_string(&generate_guid());
             entries.push((
                 format!("\\Process\\{}\\Resources\\Modules\\{}", pid, name),
@@ -1061,6 +1096,7 @@ impl ProgramManager {
         Ok(f(Some(&program)))
     }
 
+    #[inline(never)]
     pub fn kill_program(&'static self, pid: u64) -> impl Future<Output = Result<(), LoadError>> {
         let supervisor = spawn::<KernelExecutorPlatform, _, _>(async move {
             if pid == 0 {
@@ -1102,6 +1138,8 @@ impl ProgramManager {
             memory.teardown_or_defer(root, tracker);
             let retired = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{pid}"));
             self.programs.write().remove(&pid);
+            let exited = handle.read().exited.clone();
+            let _ = exited.set(()).await;
             match retired {
                 Ok(()) | Err(OmError::NotFound) => Ok(()),
                 Err(error) => Err(LoadError::Publish(error)),
@@ -1119,15 +1157,17 @@ impl ProgramManager {
         self.programs.read().values().cloned().collect()
     }
 }
-fn basename(s: &str) -> &str {
-    s.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(s)
-}
-fn strip_ext(s: &str) -> &str {
-    let s = basename(s);
 
-    match s.rfind('.') {
-        Some(0) | None => s,
-        Some(dot) => &s[..dot],
+pub(crate) fn imports_module(pe: &PeInfo, title: &str) -> bool {
+    let name = module_name(title);
+    pe.imports.iter().any(|import| module_name(&import.dll).eq_ignore_ascii_case(name))
+}
+
+fn module_name(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("dll") => stem,
+        _ => name,
     }
 }
 

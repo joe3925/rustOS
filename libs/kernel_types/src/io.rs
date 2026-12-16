@@ -19,6 +19,12 @@ use crate::request::{
 };
 use kernel_sync::queues::waiter_queue::RawWaiterQueue;
 
+pub const IOCTL_DRIVE_IDENTIFY: u32 = 0xB000_0004;
+pub const IOCTL_MOUNTMGR_UNMOUNT: u32 = 0x4D4D_0002;
+pub const IOCTL_MOUNTMGR_QUERY: u32 = 0x4D4D_0003;
+pub const IOCTL_MOUNTMGR_RESYNC: u32 = 0x4D4D_0004;
+pub const IOCTL_MOUNTMGR_LIST_FS: u32 = 0x4D4D_0005;
+
 #[repr(C)]
 #[derive(Clone, Debug)]
 pub enum IoTarget<D = Weak<DeviceObject>, N = Weak<DevNode>> {

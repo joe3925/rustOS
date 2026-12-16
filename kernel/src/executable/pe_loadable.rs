@@ -1,4 +1,5 @@
 use super::program::{PROGRAM_MANAGER, Program};
+use super::tls_entry;
 use crate::file_system::file::File;
 use crate::memory::paging::address_space::create_user_address_space;
 use crate::memory::paging::layout::base_page_size;
@@ -18,6 +19,8 @@ use core::ptr::copy_nonoverlapping;
 use core::str::from_utf8;
 use goblin::pe::PE;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+use goblin::pe::header::{COFF_MACHINE_ARM64, COFF_MACHINE_X86_64};
+use goblin::pe::tls::ImageTlsDirectory;
 use kernel_types::arch::VirtAddr;
 use kernel_types::device::ModuleHandle;
 use kernel_types::error::{ErrorKind, FileErrorKind};
@@ -32,6 +35,8 @@ use spin::rwlock::RwLock;
 pub struct PELoader {
     buffer: Box<[u8]>,
     pub(super) pe: PeInfo,
+    pub(super) tls: Option<ImageTlsDirectory>,
+    pub(super) tls_callbacks: Vec<u64>,
     relocations: Option<Range<usize>>,
     path: Path,
 }
@@ -65,10 +70,6 @@ impl PeProcessLayout {
     fn stack_top(&self, image_base: VirtAddr) -> VirtAddr {
         self.stack_base(image_base) + self.stack_size
     }
-
-    fn stack_heap_size(&self) -> Option<u64> {
-        self.stack_size.checked_add(self.heap_size)
-    }
 }
 
 impl PELoader {
@@ -85,8 +86,24 @@ impl PELoader {
         close.map_err(LoadError::Io)?;
 
         let pe = PE::parse(&buffer).map_err(|error| LoadError::Parse(error.to_string()))?;
+        if !pe.is_64 {
+            return Err(LoadError::Not64Bit);
+        }
+        let machine = if cfg!(target_arch = "aarch64") {
+            COFF_MACHINE_ARM64
+        } else {
+            COFF_MACHINE_X86_64
+        };
+        if pe.header.coff_header.machine != machine {
+            return Err(LoadError::IsNotExecutable);
+        }
         let opt_hdr = pe.header.optional_header.as_ref().ok_or(LoadError::MissingSections)?;
         let image_size = opt_hdr.windows_fields.size_of_image;
+        if opt_hdr.data_directories.get_tls_table().is_some_and(|dir| {
+            dir.size < 40 || dir.virtual_address.checked_add(dir.size).is_none_or(|end| end > image_size)
+        }) {
+            return Err(LoadError::MissingSections);
+        }
         if pe.sections.is_empty() || image_size == 0 {
             return Err(LoadError::MissingSections);
         }
@@ -211,6 +228,8 @@ impl PELoader {
 
         Ok(Self {
             pe: info,
+            tls: pe.tls_data.as_ref().map(|tls| tls.image_tls_directory),
+            tls_callbacks: pe.tls_data.map_or_else(Vec::new, |tls| tls.callbacks),
             buffer,
             relocations,
             path: path.clone(),
@@ -284,10 +303,6 @@ impl PELoader {
         if !self.pe.is_dll {
             return Err(LoadError::NotDLL);
         }
-        if !self.pe.is_64 {
-            return Err(LoadError::Not64Bit);
-        }
-
         let image_size = self.image_allocation_size()?;
         let range = self.reserve_image(&program.tracker, image_size)?;
         unsafe { program.virtual_map(range.start(), image_size as usize)? };
@@ -321,12 +336,10 @@ impl PELoader {
             return Err(LoadError::IsNotExecutable);
         }
 
-        if !self.pe.is_64 {
-            return Err(LoadError::Not64Bit);
-        }
-
         let entry = self.pe.entry_rva;
-        if entry == 0 || entry >= self.pe.size_of_image {
+        if entry == 0 || entry >= self.pe.size_of_image
+            || (cfg!(target_arch = "aarch64") && !entry.is_multiple_of(4))
+        {
             return Err(LoadError::NoEntryPoint);
         }
 
@@ -340,7 +353,6 @@ impl PELoader {
         let range = self.reserve_image(&range_tracker, layout.total_size)?;
         let stack_base = layout.stack_base(self.pe.loaded_image_base);
         let stack_top = layout.stack_top(self.pe.loaded_image_base);
-        let stack_heap_size = layout.stack_heap_size().ok_or(LoadError::NoMemory)?;
 
         let title = self.path.file_name().unwrap_or("unknown").to_string();
 
@@ -362,8 +374,8 @@ impl PELoader {
 
         unsafe {
             program.virtual_map(program.image_base, layout.image_size as usize)?;
-            if stack_heap_size != 0 {
-                program.virtual_map(stack_base, stack_heap_size as usize)?;
+            if layout.heap_size != 0 {
+                program.virtual_map(stack_top, layout.heap_size as usize)?;
             }
         }
         self.load_sections(&program)?;
@@ -377,23 +389,26 @@ impl PELoader {
             .checked_add(entry as u64)
             .ok_or(LoadError::NoEntryPoint)?;
 
+        program.exports = self.collect_exports();
+        self.resolve_imports(&mut program).await?;
+        self.patch_imports(&mut program)?;
+        program.install_tls(self)?;
+        program.tls_entry = tls_entry::map(&program)?;
+
         let thread = Task::new_user_mode(
             entry_addr as usize,
             0,
-            layout.stack_size,
+            stack_base.as_u64()..stack_top.as_u64(),
+            self.pe.stack_commit,
+            &program,
             self.path
                 .parent()
                 .map(|p| p.to_string())
                 .unwrap_or_default(),
-            stack_top,
             0,
         )?;
 
         program.main_thread = Some(thread);
-        program.exports = self.collect_exports();
-        self.resolve_imports(&mut program).await?;
-
-        self.patch_imports(&mut program)?;
 
         let pid = PROGRAM_MANAGER.add_program(program).map_err(LoadError::Publish)?;
         pending.tracker = None;

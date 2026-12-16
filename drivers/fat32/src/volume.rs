@@ -14,7 +14,9 @@ use fatfs::{
 };
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, FileErrorKind, KernelError, error};
-use kernel_api::fs::{AppendOutcome, FileAttribute, FileInfo, FsSeekWhence, OpenedFile, TransferOutcome};
+use kernel_api::fs::{
+    AppendOutcome, FileAttribute, FileInfo, FsSeekWhence, OpenFlags, OpenedFile, TransferOutcome,
+};
 use kernel_api::kernel_types::dma::{
     IoBuffer, IoBufferBacking, IoBufferBackingConfig, ToDevice,
 };
@@ -722,7 +724,7 @@ impl FileSystem for Fat32Fs {
                     let mut file = vdx
                         .fs
                         .root_dir()
-                        .create_file(params.path.as_str())
+                        .create_file_with_options(params.path.as_str(), params.flags == OpenFlags::CreateNew)
                         .await
                         .map_err(map_fatfs_err)?;
                     file.flush().await.map_err(map_fatfs_err)?;

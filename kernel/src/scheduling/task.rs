@@ -6,20 +6,26 @@ use core::mem;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, forget, replace};
-use core::ops::Deref;
+use core::ops::{Deref, Range};
 use core::ptr::{NonNull, null_mut, read};
 use core::task::Waker;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
 };
-use crate::memory::paging::layout::base_page_size;
+use crate::executable::program::{PROGRAM_MANAGER, Program};
+use crate::executable::tls::UserTls;
+use crate::memory::paging::address_space::current_address_space_root;
+use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
 use crate::memory::paging::map::map_kernel_range;
 use crate::memory::paging::stack::{
     KernelStack, StackSize, allocate_kernel_stack, kernel_stack_max_bytes,
 };
+use crate::memory::user_pins::UserMemoryPins;
 use crate::platform::{ActivePlatform, CpuPlatform, TaskPlatform, current_is_in_interrupt};
+use crate::println;
 use crate::scheduling::domain::{DomainId, TaskSchedBinding};
 use crate::scheduling::reclaim::{ReclaimNode, enqueue};
+use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler, user_task_sched_binding};
 use crate::scheduling::state::{FpuState, SchedState, State};
 use crate::scheduling::tls::KernelTls;
@@ -27,7 +33,7 @@ use crate::vec::Vec;
 use kernel_sync::queues::WaitState;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::status::PageMapError;
-use spin::{Mutex, RwLock};
+use spin::{Mutex, Once, RwLock};
 
 pub type TaskEntry = <ActivePlatform as TaskPlatform>::TaskEntry;
 
@@ -41,6 +47,33 @@ const SCHED_STATE_MASK: u8 = 7;
 const SCHED_UPDATING: u8 = 8;
 const SCHED_PERMIT: u8 = 16;
 const SCHED_RETIRE_BLOCKED: u8 = 32;
+
+static EXIT_FPU_STATE: Once<FpuState> = Once::new();
+
+#[derive(Debug)]
+pub(super) enum TaskStack {
+    Kernel(Mutex<Option<KernelStack>>),
+    User(Box<UserStack>),
+}
+
+#[derive(Debug)]
+pub(super) struct UserStack {
+    pub(super) memory: Arc<UserMemoryPins>,
+    bottom: u64,
+    pub(super) syscall_stack: KernelStack,
+    pub(super) tls: UserTls,
+    exit_context: State,
+    fault: Once<UserFault>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UserFault {
+    pub reason: &'static str,
+    pub instruction: u64,
+    pub address: Option<u64>,
+    pub code: u64,
+}
+
 #[derive(Debug)]
 /// TaskRef is the primary handle to a task, containing:
 /// - Atomic scheduling state accessible without locks (for scheduler hot path)
@@ -72,8 +105,7 @@ pub struct TaskRef {
     /// The inner task data (context, stack, etc.) - requires lock for access
     pub inner: RwLock<Task>,
 
-    /// Fast path for kernel mode check
-    is_kernel_mode: AtomicBool,
+    pub(super) stack: TaskStack,
 
     /// Top of the allocated stack region (write-once, read lock-free)
     pub stack_start: AtomicU64,
@@ -83,12 +115,8 @@ pub struct TaskRef {
     /// this CPU — no lock needed.
     pub guard_page: AtomicU64,
 
-    /// Total reserved stack bytes (write-once, read lock-free)
     pub stack_size: AtomicU64,
 
-    kernel_stack: Mutex<Option<KernelStack>>,
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) syscall_stack: Option<KernelStack>,
     pub(crate) syscall_state: AtomicU8,
 
     /// Scheduler-restored kernel TLS pointer for this task.
@@ -398,6 +426,62 @@ pub(crate) enum KernelStackFaultResolution {
     GrowthFailed(PageMapError),
 }
 
+pub(crate) extern "C" fn yield_terminated_task(_: usize) {
+    loop {
+        yield_now();
+    }
+}
+
+#[cold]
+pub(crate) fn raise_user_fatal(state: &mut State, fault: UserFault) {
+    let task = scheduler()
+        .get_current_task(ActivePlatform::current_cpu_id())
+        .expect("user exception without a running task");
+    let TaskStack::User(stack) = &task.stack else {
+        panic!("user exception in a kernel task: {fault:?}");
+    };
+    assert_eq!(current_address_space_root(), stack.memory.address_space_root());
+    stack.fault.call_once(|| fault);
+    task.terminate();
+    ActivePlatform::restore_fpu_state(EXIT_FPU_STATE.get().expect("missing user exit FPU state"));
+    unsafe { ActivePlatform::restore_task_context(&stack.exit_context, state) };
+}
+
+pub(crate) fn resolve_current_user_stack_fault(fault_address: u64) -> Result<(), &'static str> {
+    const MAX_PAGES_PER_FAULT: usize = 16;
+    let task = scheduler()
+        .get_current_task(ActivePlatform::current_cpu_id())
+        .expect("user stack fault without a running task");
+    let TaskStack::User(stack) = &task.stack else {
+        panic!("user stack fault in a kernel task");
+    };
+    assert_eq!(current_address_space_root(), stack.memory.address_space_root());
+    let page_size = base_page_size();
+    let mut guard = task.guard_page.load(Ordering::Acquire);
+    if (stack.bottom - page_size..stack.bottom).contains(&fault_address) {
+        return Err("stack overflow");
+    }
+    if fault_address < stack.bottom || fault_address >= guard + page_size {
+        return Err("unmapped address");
+    }
+    let top = task.stack_start.load(Ordering::Relaxed);
+    for _ in 0..MAX_PAGES_PER_FAULT {
+        match unsafe { stack.memory.map_user_data(guard, page_size, true) } {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(PageMapError::NoMemory) => return Err("out of stack memory"),
+            Err(_) => return Err("stack mapping failed"),
+        }
+        task.stack_size.store(top - guard, Ordering::Release);
+        task.guard_page.store(guard - page_size, Ordering::Release);
+        if fault_address >= guard {
+            break;
+        }
+        guard -= page_size;
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelStackFaultResolution {
     let Some(task) =
         scheduler().get_current_task(ActivePlatform::current_cpu_id())
@@ -436,6 +520,13 @@ pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelSt
 }
 
 impl TaskRef {
+    pub(crate) fn user_tls(&self) -> Option<&UserTls> {
+        match &self.stack {
+            TaskStack::User(stack) => Some(&stack.tls),
+            TaskStack::Kernel(_) => None,
+        }
+    }
+
     /// Get the current scheduling state
     #[inline(always)]
     pub fn sched_state(&self) -> SchedState {
@@ -486,7 +577,7 @@ impl TaskRef {
 
     #[inline(always)]
     pub fn is_kernel_mode(&self) -> bool {
-        self.is_kernel_mode.load(Ordering::Acquire)
+        matches!(self.stack, TaskStack::Kernel(_))
     }
 
     #[inline(always)]
@@ -500,9 +591,9 @@ impl TaskRef {
     /// because a task can only fault on the CPU it is currently running on,
     /// so there is no concurrent writer for `guard_page`.
     pub fn grow_stack(&self, flags: PageFlags) -> Result<bool, PageMapError> {
-        if !self.is_kernel_mode.load(Ordering::Relaxed) {
+        let TaskStack::Kernel(kernel_stack) = &self.stack else {
             return Ok(false);
-        }
+        };
 
         let gp = self.guard_page.load(Ordering::Acquire);
         if gp == 0 {
@@ -518,7 +609,7 @@ impl TaskRef {
         unsafe {
             map_kernel_range(VirtAddr::new(gp), page_size, flags, false)?;
         }
-        if let Some(stack) = self.kernel_stack.lock().as_ref() {
+        if let Some(stack) = kernel_stack.lock().as_ref() {
             stack.mapped_start.store(gp, Ordering::Release);
         }
 
@@ -536,9 +627,9 @@ impl TaskRef {
 
     /// Unmap the kernel stack backing this task.
     pub fn destroy(&self) {
-        if !self.is_kernel_mode.load(Ordering::Relaxed) {
+        let TaskStack::Kernel(kernel_stack) = &self.stack else {
             return;
-        }
+        };
         let stack_top = self.stack_start.swap(0, Ordering::AcqRel);
         if stack_top == 0 {
             return;
@@ -546,7 +637,7 @@ impl TaskRef {
 
         self.guard_page.store(0, Ordering::Release);
         self.stack_size.store(0, Ordering::Release);
-        let stack = self.kernel_stack.lock().take();
+        let stack = kernel_stack.lock().take();
         drop(stack);
     }
 }
@@ -573,21 +664,48 @@ impl Task {
     pub fn new_user_mode(
         entry_point: usize,
         context: usize,
-        stack_size: u64,
+        stack: Range<u64>,
+        stack_commit: u64,
+        program: &Program,
         name: String,
-        stack_pointer: VirtAddr,
         parent_pid: u64,
     ) -> Result<TaskHandle, PageMapError> {
-        let state = ActivePlatform::new_user_task_context(entry_point, context, stack_pointer);
+        let page_size = base_page_size();
+        let stack_size = align_up_to_base_page(stack_commit.max(page_size)).ok_or(PageMapError::NoMemory)?;
+        if stack.start < page_size || !stack.start.is_multiple_of(page_size)
+            || stack_size > stack.end.saturating_sub(stack.start)
+        {
+            return Err(PageMapError::TranslationFailed);
+        }
+        let memory = &program.user_memory;
+        let kernel_stack = allocate_kernel_stack(StackSize::Large)?;
+        EXIT_FPU_STATE.call_once(FpuState::default);
+        let exit_context =
+            ActivePlatform::new_kernel_task_context(yield_terminated_task, 0, kernel_stack.top());
+        let user_stack = Box::try_new(UserStack {
+            memory: memory.clone(),
+            bottom: stack.start,
+            syscall_stack: kernel_stack,
+            tls: UserTls::new(program, stack.start, stack.end, entry_point, context)?,
+            exit_context,
+            fault: Once::new(),
+        })
+        .map_err(|_| PageMapError::NoMemory)?;
+        unsafe { memory.map_user_data(stack.end - stack_size, stack_size, false)? };
+        let (entry_point, context) = match program.tls_entry {
+            Some(start) => (start, user_stack.tls.thread_pointer as usize + 0x60),
+            None => (entry_point, context),
+        };
+        let state = ActivePlatform::new_user_task_context(
+            entry_point, context, VirtAddr::new(stack.end), user_stack.tls.thread_pointer,
+        );
         Ok(Self::from_start(
             state,
             name,
             parent_pid,
-            stack_pointer.as_u64(),
+            stack.end,
             stack_size,
-            None,
-            #[cfg(target_arch = "x86_64")]
-            Some(allocate_kernel_stack(StackSize::Large)?),
+            TaskStack::User(user_stack),
             user_task_sched_binding(),
         ))
     }
@@ -634,9 +752,7 @@ impl Task {
             parent_pid,
             stack_top.as_u64(),
             stack_size.as_bytes(),
-            Some(kernel_stack),
-            #[cfg(target_arch = "x86_64")]
-            None,
+            TaskStack::Kernel(Mutex::new(Some(kernel_stack))),
             sched_binding,
         )
     }
@@ -647,8 +763,7 @@ impl Task {
         parent_pid: u64,
         stack_top: u64,
         stack_size: u64,
-        kernel_stack: Option<KernelStack>,
-        #[cfg(target_arch = "x86_64")] syscall_stack: Option<KernelStack>,
+        stack: TaskStack,
         sched_binding: TaskSchedBinding,
     ) -> TaskHandle {
         let kernel_tls = ActivePlatform::new_kernel_tls();
@@ -672,13 +787,10 @@ impl Task {
             wait_next: WaitState::new(WAIT_QUEUE_NONE),
             block_on_state: Arc::new(BlockOnThreadState::new()),
             inner: RwLock::new(inner_task),
-            is_kernel_mode: AtomicBool::new(kernel_stack.is_some()),
+            stack,
             stack_start: AtomicU64::new(stack_top),
             guard_page: AtomicU64::new(initial_guard_page(stack_top, stack_size)),
             stack_size: AtomicU64::new(stack_size),
-            kernel_stack: Mutex::new(kernel_stack),
-            #[cfg(target_arch = "x86_64")]
-            syscall_stack,
             syscall_state: AtomicU8::new(0),
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
@@ -1053,6 +1165,9 @@ impl TaskTable {
 
             if let Some(p) = self.reap_one_retired_idx(idx) {
                 let task = TaskHandle { ptr: unsafe { NonNull::new_unchecked(p) } };
+                if let Some(tls) = task.user_tls() {
+                    tls.storage.lock().take();
+                }
                 let waiter = {
                     let mut exit = task.exit.lock();
                     exit.0 = true;
@@ -1060,6 +1175,16 @@ impl TaskTable {
                 };
                 if let Some(waiter) = waiter {
                     waiter.wake();
+                }
+                if let TaskStack::User(stack) = &task.stack
+                    && let Some(fault) = stack.fault.get()
+                {
+                    let pid = task.inner.read().parent_pid;
+                    println!(
+                        "Fatal user fault: pid={} tid={} {} ip={:#x} address={:x?} code={:#x}",
+                        pid, task.task_id(), fault.reason, fault.instruction, fault.address, fault.code,
+                    );
+                    drop(PROGRAM_MANAGER.kill_program(pid));
                 }
             }
 

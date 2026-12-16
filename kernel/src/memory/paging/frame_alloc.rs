@@ -18,7 +18,7 @@ use super::frame_bitmap::{
 };
 use super::layout::base_page_size;
 use super::types::MappingSize;
-use super::zero::{wake_zero_page_worker, zero_physical_frame};
+use super::zero::{wake_zero_page_worker, zero_physical_range};
 
 const WORD_BITS: usize = u64::BITS as usize;
 const RUNTIME_BITMAP_EMPTY: usize = 0;
@@ -111,7 +111,7 @@ impl KernelFrameAllocator {
     pub fn allocate_zeroed_base_frame() -> Option<PhysAddr> {
         let Some(state) = RUNTIME_MEMORY_BITMAP.get() else {
             let phys = allocate_base_frame_boot()?;
-            if zero_physical_frame(phys).is_err() {
+            if unsafe { zero_physical_range(phys, cached_frame_size()) }.is_err() {
                 free_mapping_frame_boot(
                     phys,
                     MappingSize {
@@ -139,7 +139,7 @@ impl KernelFrameAllocator {
             }
         };
 
-        if zero_physical_frame(phys).is_err() {
+        if unsafe { zero_physical_range(phys, cached_frame_size()) }.is_err() {
             unsafe { runtime.free_frame(frame) };
             wake_zero_page_worker();
             return None;
@@ -163,7 +163,7 @@ impl KernelFrameAllocator {
             return false;
         };
 
-        if zero_physical_frame(PhysAddr::new(phys)).is_err() {
+        if unsafe { zero_physical_range(PhysAddr::new(phys), cached_frame_size()) }.is_err() {
             unsafe { runtime.free_frame(frame) };
             wake_zero_page_worker();
             return false;
@@ -180,9 +180,17 @@ impl KernelFrameAllocator {
     }
 
     /// Allocates a frame range suitable for a mapping of `size`.
-    pub fn allocate_mapping_frame(size: MappingSize) -> Option<PhysAddr> {
+    pub fn allocate_mapping_frame(size: MappingSize, zeroed: bool) -> Option<PhysAddr> {
         let frame_count = base_frame_count_for_mapping(size)?;
-        Self::allocate_contiguous_frames_aligned(frame_count, frame_count)
+        if zeroed && frame_count == 1 {
+            return Self::allocate_zeroed_base_frame();
+        }
+        let phys = Self::allocate_contiguous_frames_aligned(frame_count, frame_count)?;
+        if zeroed && unsafe { zero_physical_range(phys, size.bytes) }.is_err() {
+            unsafe { Self::free_mapping_frame(phys, size) };
+            return None;
+        }
+        Some(phys)
     }
 
     /// Allocates `frame_count` contiguous frames aligned to `align_frames`.

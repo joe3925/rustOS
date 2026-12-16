@@ -77,10 +77,16 @@ fn wrmsr(msr: u32, val: u64) {
 /// `percpu` must be a stable, initialized per-CPU allocation that remains live
 /// while either GS base can reference it.
 pub(crate) unsafe fn set_gs_bases(percpu: *const PerCpu) {
-    let p = percpu as u64;
+    unsafe { Cr4::update(|flags| flags.remove(Cr4Flags::FSGSBASE)) };
+    wrmsr(IA32_GS_BASE, percpu as u64);
+    unsafe { X86Platform::activate_user_tls(0) };
+}
 
-    wrmsr(IA32_GS_BASE, p);
-    wrmsr(IA32_KERNEL_GS_BASE, p);
+impl X86Platform {
+    #[inline(always)]
+    pub(crate) unsafe fn activate_user_tls(thread_pointer: u64) {
+        wrmsr(IA32_KERNEL_GS_BASE, thread_pointer);
+    }
 }
 
 #[inline(always)]

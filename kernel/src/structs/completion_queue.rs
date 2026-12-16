@@ -7,9 +7,10 @@ use core::hint::spin_loop;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::platform::current_is_in_interrupt;
-use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
+use crate::scheduling::runtime::KernelExecutorPlatform;
+use crate::scheduling::scheduler::{Timer, TimerWake};
+use crate::scheduling::task::TaskHandle;
 use crate::structs::executor_domain::UserExecutorDomain;
-use crate::structs::stopwatch::Stopwatch;
 use crate::sync_platform::{CompletionPort, CompletionPortPermit};
 use kernel_executor::global_async::ExecutorDomainId;
 use kernel_executor::runtime::{SpawnToPortError, try_spawn_to_port_in_executor_domain};
@@ -379,10 +380,10 @@ impl CompletionQueue<u64> {
         &self,
         out: &mut [UserIoCompletion],
         timeout_ns: u64,
+        task: &TaskHandle,
         stop: impl Fn() -> bool,
     ) -> usize {
         let mut count = 0;
-        let mut timer = None;
         while count < out.len() {
             let completion = if count == 0 && timeout_ns == u64::MAX {
                 let Ok(completion) = self.completion_port.recv_until(&stop) else { break };
@@ -391,15 +392,19 @@ impl CompletionQueue<u64> {
                 match self.completion_port.try_recv() {
                     Ok(completion) => completion,
                     Err(TryRecvError::Disconnected) => break,
-                    Err(TryRecvError::Empty) => {
-                        if count != 0 || timeout_ns == 0 || stop()
-                            || timer.get_or_insert_with(Stopwatch::start).elapsed_nanos() >= timeout_ns
-                        {
-                            break;
+                    Err(TryRecvError::Empty) if count == 0 && timeout_ns != 0 => {
+                        let mut timer = Timer::new(timeout_ns);
+                        timer.register(TimerWake::Task(task.clone()));
+                        match self.completion_port.recv_until(|| stop() || timer.expired()) {
+                            Ok(completion) => completion,
+                            Err(_) if !stop() => match self.completion_port.try_recv() {
+                                Ok(completion) => completion,
+                                Err(_) => break,
+                            },
+                            Err(_) => break,
                         }
-                        yield_now();
-                        continue;
                     }
+                    Err(TryRecvError::Empty) => break,
                 }
             };
             let request_id = completion.key;

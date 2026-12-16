@@ -21,6 +21,7 @@ use crate::memory::paging::frame_alloc::{
 use crate::memory::paging::map::unmap_kernel_reserved_range_unchecked;
 use crate::memory::paging::stack::StackSize;
 use crate::memory::paging::virt_tracker::KERNEL_RANGE_MANAGER;
+use crate::memory::paging::zero::start_zero_page_worker;
 use crate::platform::{
     ActivePlatform, ConsolePlatform, CpuPlatform, InterruptPlatform, Platform, TimerPlatform,
     current_is_in_interrupt,
@@ -125,6 +126,7 @@ pub extern "C" fn kernel_main(ctx: usize) {
         "Failed to resize phys frame bitmap to capacity {}",
         boot_usable_bytes()
     ));
+    start_zero_page_worker();
     GlobalAsyncExecutor::<KernelExecutorPlatform>::global()
         .init(ActivePlatform::processor_count(), 1024);
     install_file_provider(ProviderKind::Bootstrap);

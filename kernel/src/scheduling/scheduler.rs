@@ -27,15 +27,19 @@ use crate::scheduling::fifo_scheduler::{
 use crate::scheduling::reclaim::{drain, has_pending};
 use crate::scheduling::runtime::yield_now;
 use crate::scheduling::state::{SchedState, State};
-use crate::scheduling::task::{Task, TaskError, TaskHandle, TaskTable, TaskUpdate};
+use crate::scheduling::task::{Task, TaskError, TaskHandle, TaskStack, TaskTable, TaskUpdate};
 use crate::scheduling::tls::CURRENT_PROCESS_ID;
 use crate::structs::per_cpu::PerCpu;
 use crate::structs::stopwatch::Stopwatch;
 use crate::util::KERNEL_INITIALIZED;
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
+use core::future::Future;
+use core::pin::Pin;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
 use kernel_types::irq::{IrqFrame, IrqHandleRef, PlatformCpuId};
 use spin::{Mutex, MutexGuard, Once};
 
@@ -105,6 +109,83 @@ pub struct Scheduler {
 
 pub static SCHEDULER: Once<Scheduler> = Once::new();
 static REAPER: Once<TaskHandle> = Once::new();
+static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static TIMERS: Mutex<BTreeMap<(u64, u64), TimerWake>> = Mutex::new(BTreeMap::new());
+
+pub(crate) enum TimerWake {
+    Task(TaskHandle),
+    Async(Waker),
+}
+
+pub(crate) struct Timer {
+    deadline: u64,
+    id: u64,
+}
+
+impl Timer {
+    pub(crate) fn new(timeout_ns: u64) -> Self {
+        let cycles = (timeout_ns as u128 * ActivePlatform::cycle_counter_frequency_hz() as u128)
+            .div_ceil(1_000_000_000);
+        let deadline = ActivePlatform::cycle_counter()
+            .saturating_add(cycles.min(u64::MAX as u128) as u64);
+        Self { deadline, id: 0 }
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        ActivePlatform::cycle_counter() >= self.deadline
+    }
+
+    pub(crate) fn register(&mut self, wake: TimerWake) {
+        if self.id == 0 {
+            self.id = NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut timers = TIMERS.lock();
+        let previous = timers.insert((self.deadline, self.id), wake);
+        if self.deadline < NEXT_DEADLINE.load(Ordering::Relaxed) {
+            NEXT_DEADLINE.store(self.deadline, Ordering::Release);
+        }
+        drop(timers);
+        drop(previous);
+    }
+}
+
+impl Future for Timer {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.expired() {
+            return Poll::Ready(());
+        }
+        self.register(TimerWake::Async(cx.waker().clone()));
+        Poll::Pending
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        let mut timers = TIMERS.lock();
+        let removed = timers.remove(&(self.deadline, self.id));
+        if self.deadline == NEXT_DEADLINE.load(Ordering::Relaxed) {
+            publish_deadline(&timers);
+        }
+        drop(timers);
+        drop(removed);
+    }
+}
+
+fn publish_deadline(timers: &BTreeMap<(u64, u64), TimerWake>) {
+    let next = timers.first_key_value().map_or(u64::MAX, |(key, _)| key.0);
+    NEXT_DEADLINE.store(next, Ordering::Release);
+}
+
+fn timer_due() -> bool {
+    let deadline = NEXT_DEADLINE.load(Ordering::Acquire);
+    deadline != u64::MAX && ActivePlatform::cycle_counter() >= deadline
+}
 
 pub(crate) fn start_reaper() {
     REAPER.call_once(|| {
@@ -117,6 +198,20 @@ pub(crate) fn start_reaper() {
 extern "C" fn reaper_entry(_: usize) {
     loop {
         scheduler().reap_retired_tasks();
+        while timer_due() {
+            let mut timers = TIMERS.lock();
+            let Some(entry) = timers.first_entry() else { break };
+            if entry.key().0 > ActivePlatform::cycle_counter() {
+                break;
+            }
+            let wake = entry.remove();
+            publish_deadline(&timers);
+            drop(timers);
+            match wake {
+                TimerWake::Task(task) => scheduler().unpark(&task),
+                TimerWake::Async(waker) => waker.wake(),
+            }
+        }
         if has_pending() || scheduler().all_tasks.has_retired() {
             yield_now();
         } else {
@@ -244,7 +339,9 @@ impl Scheduler {
             return;
         }
 
-        self.all_tasks.reap_retired();
+        if self.all_tasks.has_retired() {
+            self.all_tasks.reap_retired();
+        }
         drain();
     }
 
@@ -511,32 +608,13 @@ impl Scheduler {
                 );
                 continue;
             }
-            let prepared = if let Some(inner) = candidate.inner.try_read() {
-                let root = if candidate.is_kernel_mode() {
-                    Some(kernel_address_space_root())
-                } else {
-                    match PROGRAM_MANAGER.try_with(inner.parent_pid, |program| {
-                        program.map(|program| program.address_space_root)
-                    }) {
-                        Ok(Some(root)) => Some(root),
-                        Ok(None) => {
-                            candidate.terminate();
-                            None
-                        }
-                        Err(()) => None,
-                    }
+            let prepared = candidate.inner.try_read().map(|inner| {
+                let root = match &candidate.stack {
+                    TaskStack::Kernel(_) => kernel_address_space_root(),
+                    TaskStack::User(stack) => stack.memory.address_space_root(),
                 };
-                root.map(|root| {
-                    (
-                        inner.context,
-                        inner.fpu_state.clone(),
-                        root,
-                        inner.parent_pid,
-                    )
-                })
-            } else {
-                None
-            };
+                (inner.context, inner.fpu_state.clone(), root, inner.parent_pid)
+            });
             let Some((context, fpu, root, pid)) = prepared else {
                 let hint = candidate.target_cpu();
                 self.domains.enqueue(
@@ -635,9 +713,12 @@ impl Scheduler {
         if current_address_space_root() != root {
             unsafe { switch_address_space_root(root) };
         }
-        #[cfg(target_arch = "x86_64")]
-        if let Some(stack) = &next.syscall_stack {
-            ActivePlatform::current_percpu().exception_stack_top.store(stack.top().as_u64(), Ordering::Release);
+        if let TaskStack::User(stack) = &next.stack {
+            #[cfg(target_arch = "x86_64")]
+            unsafe { ActivePlatform::activate_user_tls(stack.tls.thread_pointer) };
+            ActivePlatform::current_percpu()
+                .exception_stack_top
+                .store(stack.syscall_stack.top().as_u64(), Ordering::Release);
         }
         self.restore_thread_local_storage(&next);
         if next.tls_thread_pointer.load(Ordering::Relaxed) != 0 {
@@ -858,6 +939,9 @@ pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'st
     let _ = previous;
     drop(local);
     if timer_pending {
+        if current.cpu_id == 0 && timer_due() {
+            wake_reaper();
+        }
         scheduler.maybe_balance();
     }
 }

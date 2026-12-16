@@ -15,6 +15,10 @@ pub unsafe extern "C" fn RustosPgoCapture(profile: &mut Vec<u8>) -> bool {
 }
 
 pub use kernel_executor::async_ffi;
+pub use kernel_types::io::{
+    IOCTL_DRIVE_IDENTIFY, IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY,
+    IOCTL_MOUNTMGR_RESYNC, IOCTL_MOUNTMGR_UNMOUNT,
+};
 pub use kernel_types::{protocol, request, status};
 
 pub use kernel_routing;
@@ -36,10 +40,6 @@ pub mod runtime;
 pub mod task;
 pub mod util;
 pub use spin;
-pub const IOCTL_MOUNTMGR_UNMOUNT: u32 = 0x4D4D_0002;
-pub const IOCTL_MOUNTMGR_QUERY: u32 = 0x4D4D_0003;
-pub const IOCTL_MOUNTMGR_RESYNC: u32 = 0x4D4D_0004;
-pub const IOCTL_MOUNTMGR_LIST_FS: u32 = 0x4D4D_0005;
 
 pub const GLOBAL_NS: &str = "\\GLOBAL";
 pub const GLOBAL_CTRL_LINK: &str = "\\GLOBAL\\MountMgr";

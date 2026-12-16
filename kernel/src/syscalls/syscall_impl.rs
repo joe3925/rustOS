@@ -12,7 +12,7 @@ use crate::executable::program::{
     RoutingRule, UserHandle,
 };
 use crate::memory::io_buffer::{MappedIoBufferBacking, UserBufferAccess};
-use crate::memory::user_pins::UserMemoryPins;
+use crate::memory::user_pins::{UserMemoryLock, UserMemoryPins, UserRangePin};
 use crate::memory::paging::stack::StackSize;
 use crate::object_manager::behavior::DESTROY_BIT;
 use crate::object_manager::manager::{
@@ -39,6 +39,7 @@ use kernel_types::executor::{
     USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
 };
 use kernel_types::fs::{OpenFlagsMask, Path};
+use kernel_types::io::{IOCTL_DRIVE_IDENTIFY, IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY};
 use kernel_types::object_manager::{ObjectInformationClass, ObjectTag, OmError, UserObjectBasicInfo};
 use kernel_types::status::PageMapError;
 
@@ -209,13 +210,31 @@ unsafe impl UserWire for UserIoOp {}
 unsafe impl UserWire for UserPathDescriptor {}
 unsafe impl UserWire for usize {}
 
-fn read_wire<T: UserWire>(memory: &Arc<UserMemoryPins>, ptr: *const T) -> Result<T, SyscallError> {
+fn user_array_size<T>(ptr: *const T, count: usize) -> Result<usize, SyscallError> {
     if !ptr.is_aligned() {
         return Err(INVALID_POINTER);
     }
+    count.checked_mul(size_of::<T>()).ok_or(INVALID_POINTER)
+}
+
+fn pin_user_buffer<T>(
+    memory: &mut UserMemoryLock<'_>,
+    ptr: *const T,
+    count: usize,
+    writable: bool,
+) -> Result<UserRangePin, SyscallError> {
+    let size = user_array_size(ptr, count)?;
+    memory.pin(ptr as u64, size, writable).map_err(|error| match error {
+        PageMapError::TranslationFailed => INVALID_POINTER,
+        other => other.into(),
+    })
+}
+
+fn read_wire<T: UserWire>(memory: &Arc<UserMemoryPins>, ptr: *const T) -> Result<T, SyscallError> {
+    let size = user_array_size(ptr, 1)?;
     let mut value = MaybeUninit::<T>::uninit();
     unsafe {
-        memory.lock().access_bytes(VirtAddr::from_ptr(ptr), size_of::<T>(), false, true, |src, offset, count| {
+        memory.lock().access_bytes(VirtAddr::from_ptr(ptr), size, false, true, |src, offset, count| {
             copy_nonoverlapping(src, value.as_mut_ptr().cast::<u8>().add(offset), count);
         }).map_err(|_| INVALID_POINTER)?;
         Ok(value.assume_init())
@@ -223,10 +242,12 @@ fn read_wire<T: UserWire>(memory: &Arc<UserMemoryPins>, ptr: *const T) -> Result
 }
 
 fn read_bytes(memory: &Arc<UserMemoryPins>, addr: u64, len: usize) -> Result<Vec<u8>, SyscallError> {
+    let mut memory = memory.lock();
+    memory.validate_user_range(addr, len, false).map_err(|_| INVALID_POINTER)?;
     let mut bytes = Vec::<u8>::new();
     bytes.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
     unsafe {
-        memory.lock().access_bytes(VirtAddr::new(addr), len, false, true, |src, offset, count| {
+        memory.access_bytes(VirtAddr::new(addr), len, false, true, |src, offset, count| {
             copy_nonoverlapping(src, bytes.as_mut_ptr().add(offset), count);
         }).map_err(|_| INVALID_POINTER)?;
         bytes.set_len(len);
@@ -246,13 +267,17 @@ fn copy_user_string(caller: &ProgramHandle, addr: u64, len: usize) -> Result<Str
 }
 
 fn copy_user_path_descriptors(caller: &ProgramHandle, addr: u64, count: usize) -> Result<Vec<Path>, SyscallError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
     let memory = caller.read().user_memory.clone();
+    let descriptors = addr as *const UserPathDescriptor;
+    let size = user_array_size(descriptors, count)?;
+    memory.lock().validate_user_range(addr, size, false).map_err(|_| INVALID_POINTER)?;
     let mut paths = Vec::new();
     paths.try_reserve(count).map_err(|_| NO_MEMORY)?;
     for index in 0..count {
-        let offset = index.checked_mul(size_of::<UserPathDescriptor>()).ok_or(INVALID_POINTER)?;
-        let address = addr.checked_add(offset as u64).ok_or(INVALID_POINTER)?;
-        let descriptor = read_wire(&memory, address as *const UserPathDescriptor)?;
+        let descriptor = read_wire(&memory, descriptors.wrapping_add(index))?;
         let path = copy_user_string(caller, descriptor.address, descriptor.length as usize)?;
         paths.push(resolve_with_working_dir(caller, &path)?);
     }
@@ -385,7 +410,12 @@ pub(crate) fn sys_io_buffer_register(user_address: u64, length: usize, access: u
     let access = UserBufferAccess::from_raw(access)
         .ok_or(SyscallError::Common(CommonErr::InvalidPtr, access))?;
     let program = caller.read();
-    let pin = program.user_memory.lock().pin(user_address, length, access == UserBufferAccess::ReadWrite)?;
+    let pin = pin_user_buffer(
+        &mut program.user_memory.lock(),
+        user_address as *const u8,
+        length,
+        access == UserBufferAccess::ReadWrite,
+    )?;
     let backing = unsafe { MappedIoBufferBacking::new(pin, length, access) }.map_err(map_io_buffer_error)?;
     Ok(program.publish_resource(
         "IoBufferBackings",
@@ -590,11 +620,30 @@ fn build_kernel_io_op(
                 sender_pid: caller_pid,
             })
         }
-        IoOpcode::SocketRecv
-        | IoOpcode::SocketSend
-        | IoOpcode::TimerWait
-        | IoOpcode::ProcessWait
-        | IoOpcode::Ioctl => Err(SyscallError::Common(CommonErr::NotImplemented, op.opcode)),
+        IoOpcode::TimerWait => Ok(KernelIoOp::TimerWait { timeout_ns: op.offset }),
+        IoOpcode::ProcessWait => {
+            let entry = caller.read().resolve_handle_for(op.target_handle, ObjectOperation::Wait)
+                .map_err(|error| handle_lookup_error(error, op.target_handle))?;
+            let ObjectPayload::Program(program) = &entry.object.payload else {
+                return Err(invalid_handle(op.target_handle));
+            };
+            Ok(KernelIoOp::ProcessWait { exited: program.read().exited.clone() })
+        }
+        IoOpcode::Ioctl => {
+            let code = op.flags;
+            if !matches!(code, IOCTL_MOUNTMGR_QUERY | IOCTL_MOUNTMGR_LIST_FS | IOCTL_DRIVE_IDENTIFY) {
+                return Err(SyscallError::Common(CommonErr::NotImplemented, code));
+            }
+            let entry = caller.read().resolve_handle_for(op.target_handle, ObjectOperation::Submit)
+                .map_err(|error| handle_lookup_error(error, op.target_handle))?;
+            let ObjectPayload::Device(target) = &entry.object.payload else {
+                return Err(invalid_handle(op.target_handle));
+            };
+            let backing = resolve_io_buffer_backing(caller, op.buffer)?;
+            let buffer = backing.create_from_device(op.extra0 as usize, op.length as usize)
+                .map_err(map_io_buffer_error)?;
+            Ok(KernelIoOp::Ioctl { target: target.downgrade(), code, buffer })
+        }
     }
 }
 
@@ -651,6 +700,10 @@ pub(crate) fn sys_create_task(entry: usize) -> Result<u64, SyscallError> {
         return Err(SyscallError::Common(CommonErr::Closed, 0));
     }
     let entry = read_wire(&program.user_memory, entry as *const usize)?;
+    #[cfg(target_arch = "aarch64")]
+    if !entry.is_multiple_of(4) {
+        return Err(INVALID_POINTER);
+    }
     let layout = ActivePlatform::user_virtual_layout();
     if !(layout.start..layout.end).contains(&(entry as u64)) {
         return Err(INVALID_POINTER);
@@ -665,29 +718,27 @@ pub(crate) fn sys_create_task(entry: usize) -> Result<u64, SyscallError> {
     }
     let mut managed = program.managed_threads.lock();
     managed.try_reserve(1).map_err(|_| NO_MEMORY)?;
-    let stack_size = StackSize::Medium.as_bytes();
-    let base = program.virtual_map_auto_alloc(stack_size as usize)?;
-    let task = match Task::new_user_mode(
+    let commit = StackSize::Medium.as_bytes();
+    let reserve = program.pe_info.as_ref().map_or(commit, |pe| pe.stack_reserve.max(commit));
+    let size = reserve.checked_add(layout.base_page_size).ok_or(NO_MEMORY)?;
+    let range = program.tracker.reserve_auto(size).map_err(|_| NO_MEMORY)?;
+    let task = Task::new_user_mode(
         entry,
         0,
-        stack_size,
+        range.start().as_u64() + layout.base_page_size..range.end().as_u64(),
+        commit,
+        &program,
         format!("{} Worker {}", program.title, managed.len()),
-        base + stack_size,
         caller_pid,
-    ) {
-        Ok(task) => task,
-        Err(error) => {
-            program.unmap_user_vm(base, stack_size as usize)?;
-            return Err(error.into());
-        }
-    };
+    )?;
+    let base = range.into_allocated_range();
     let result = scheduler().try_add_task_on(task.clone(), None, || NO_MEMORY, |id| {
         let handle = program.publish_resource("Threads", id.to_string(), ObjectPayload::Thread(task.clone()))?;
         managed.push(task);
         Ok(handle)
     });
     if result.is_err() {
-        program.unmap_user_vm(base, stack_size as usize)?;
+        program.unmap_user_vm(base, size as usize)?;
     }
     result
 }
@@ -762,7 +813,12 @@ pub(crate) fn sys_object_query(
     if output.is_null() || output_len < value.len() {
         return Err(SyscallError::Common(CommonErr::BufferTooSmall, value.len() as u32));
     }
-    caller.read().user_memory.lock().write_user(output as u64, value).map_err(|_| INVALID_POINTER)?;
+    let program = caller.read();
+    let mut memory = program.user_memory.lock();
+    if output_len > value.len() {
+        memory.validate_user_range(output as u64, output_len, true).map_err(|_| INVALID_POINTER)?;
+    }
+    memory.write_user(output as u64, value).map_err(|_| INVALID_POINTER)?;
     Ok(0)
 }
 
@@ -809,10 +865,12 @@ pub(crate) fn sys_io_enqueue_many(
     let (pid, caller) = current_process()?;
     let memory = caller.read().user_memory.clone();
     let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectOperation::Submit)?;
-    let size = count.checked_mul(size_of::<RequestId>()).ok_or(INVALID_POINTER)?;
-    let input_size = count.checked_mul(size_of::<UserIoOp>()).ok_or(INVALID_POINTER)?;
-    (ops_ptr as usize).checked_add(input_size).ok_or(INVALID_POINTER)?;
-    let output = memory.lock().pin(out_cancellations as u64, size, true)?;
+    let input_size = user_array_size(ops_ptr, count)?;
+    let output = {
+        let mut guard = memory.lock();
+        guard.validate_user_range(ops_ptr as u64, input_size, false).map_err(|_| INVALID_POINTER)?;
+        pin_user_buffer(&mut guard, out_cancellations, count, true)?
+    };
     for index in 0..count {
         let result = read_wire(&memory, ops_ptr.wrapping_add(index)).and_then(|input| {
             let op = build_kernel_io_op(pid, &caller, input)?;
@@ -857,15 +915,14 @@ pub(crate) fn sys_completion_wait(
         queue
     };
     let stride = size_of::<UserIoCompletion>();
-    let size = max.checked_mul(stride).ok_or(INVALID_POINTER)?;
-    let output = caller.read().user_memory.lock().pin(out_completions as u64, size, true)?;
+    let output = pin_user_buffer(&mut caller.read().user_memory.lock(), out_completions, max, true)?;
     let task = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
     let mut batch = [UserIoCompletion::default(); 16];
     let mut total = 0;
     while total < max {
         let limit = (max - total).min(batch.len());
         let timeout = if total == 0 { timeout_ns } else { 0 };
-        let count = queue.wait_completions(&mut batch[..limit], timeout, || {
+        let count = queue.wait_completions(&mut batch[..limit], timeout, &task, || {
             task.syscall_state.load(Ordering::Acquire) & SYSCALL_EXIT_PENDING != 0
         });
         if count != 0 {
@@ -1004,30 +1061,32 @@ pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> Result<u64, Syscal
     let target_arc = if target_prog == 0 {
         caller.clone()
     } else {
-        match caller
-            .read()
-            .resolve_handle(target_prog)
-            .and_then(|o| match &o.payload {
-                ObjectPayload::Program(ph) => Some(ph.clone()),
-                _ => None,
-            }) {
-            Some(p) => p,
-            None => {
-                return Err(SyscallError::Common(CommonErr::InvalidHandle, target_prog as u32));
-            }
-        }
+        let entry = caller.read().resolve_handle_for(target_prog, ObjectOperation::Observe)
+            .map_err(|error| handle_lookup_error(error, target_prog))?;
+        let ObjectPayload::Program(program) = &entry.object.payload else {
+            return Err(invalid_handle(target_prog));
+        };
+        program.clone()
     };
 
     let mut bytes = target_arc.read().working_dir.to_string().into_bytes();
     bytes.push(0);
     let program = caller.read();
-    let address = program.virtual_map_auto_alloc(bytes.len())?;
-    let result = program.user_memory.lock().write_user(address.as_u64(), &bytes);
-    if result.is_err() {
-        program.unmap_user_vm(address, bytes.len())?;
-        return Err(INVALID_POINTER);
-    }
-    Ok(address.as_u64())
+    let task = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
+    let tls = task.user_tls().ok_or(INVALID_POINTER)?;
+    let mut storage = tls.storage.lock();
+    let storage = storage.as_mut().ok_or(INVALID_POINTER)?;
+    let len = bytes.len() as u64;
+    let address = match storage.working_dir.as_ref().and_then(|image| image.range.as_ref()) {
+        Some(range) if range.size() >= len => range.start().as_u64(),
+        _ => {
+            let (base, mapping) = program.allocate_user_data(len, 1)?;
+            storage.working_dir = Some(mapping);
+            base
+        }
+    };
+    program.user_memory.lock().write_user(address, &bytes).map_err(|_| INVALID_POINTER)?;
+    Ok(address)
 }
 
 pub(crate) fn sys_object_acquire(

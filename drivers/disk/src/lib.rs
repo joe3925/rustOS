@@ -15,7 +15,7 @@ use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::io::{
     DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushOp, DeviceRead, DeviceReadOp,
-    DeviceWrite, DeviceWriteOp, DiskInfo,
+    DeviceWrite, DeviceWriteOp, DiskInfo, IOCTL_DRIVE_IDENTIFY,
 };
 use kernel_api::protocol::disk::{DiskInfoClient, DiskInfoProtocol};
 use kernel_api::kernel_types::request::IoctlData;
@@ -37,8 +37,6 @@ static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
 fn panic(info: &PanicInfo) -> ! {
     panic_common(MOD_NAME, info)
 }
-
-const IOCTL_DRIVE_IDENTIFY: u32 = 0xB000_0004;
 
 struct DiskIo;
 

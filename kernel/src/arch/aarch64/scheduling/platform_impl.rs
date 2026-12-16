@@ -91,9 +91,10 @@ fn new_task_context(entry_point: usize, context: usize, stack_top: VirtAddr, mod
 
     state.x[0] = context as u64;
 
-    state.x[18] = Aarch64Platform::current_percpu() as *const _ as u64;
-
-    state.x[30] = task_return_trampoline as *const () as u64;
+    if mode == SPSR_M_EL1T {
+        state.x[18] = Aarch64Platform::current_percpu() as *const _ as u64;
+        state.x[30] = task_return_trampoline as *const () as u64;
+    }
 
     state.sp = stack_top.as_u64() & !(STACK_ALIGNMENT - 1);
     state.elr = entry_point as u64;
@@ -116,8 +117,11 @@ impl TaskPlatform for Aarch64Platform {
         entry_point: usize,
         context: usize,
         stack_top: VirtAddr,
+        thread_pointer: u64,
     ) -> Self::TaskContext {
-        new_task_context(entry_point, context, stack_top, SPSR_M_EL0T)
+        let mut state = new_task_context(entry_point, context, stack_top, SPSR_M_EL0T);
+        state.x[18] = thread_pointer;
+        state
     }
 
     fn new_kernel_task_context(
@@ -136,7 +140,9 @@ impl TaskPlatform for Aarch64Platform {
     unsafe fn restore_task_context(context: &Self::TaskContext, target: *mut Self::TaskContext) {
         let mut context = *context;
 
-        context.x[18] = Aarch64Platform::current_percpu() as *const _ as u64;
+        if context.spsr & 0xf != SPSR_M_EL0T {
+            context.x[18] = Aarch64Platform::current_percpu() as *const _ as u64;
+        }
 
         let page_size = base_page_size();
         let stack_page = VirtAddr::new(context.sp.saturating_sub(1) & !(page_size - 1));

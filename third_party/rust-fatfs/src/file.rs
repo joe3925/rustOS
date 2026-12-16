@@ -8,11 +8,34 @@ use crate::fs::{FileSystem, OemCpConverter, ReadWriteSeek};
 use crate::io::{IoBase, Read, ReadIoBuffer, SeekFrom, Write, WriteIoBuffer};
 use crate::time::{Date, DateTime, TimeProvider};
 
-use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
+use kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, IoBufferError, ToDevice};
 use kernel_types::request::Write as WriteRequest;
 
 pub const MAX_FILE_SIZE: u32 = u32::MAX;
 const WRITE_BATCH_LIMIT: usize = 32;
+
+fn take_io_run<'a, 'buffer, Access: IoBufferAccess>(
+    buffer: &'a mut Option<IoBuffer<'buffer, 'buffer, Access>>,
+    remaining: usize,
+    size: usize,
+) -> Result<IoBuffer<'a, 'a, Access>, IoBufferError> {
+    let current = buffer.take().ok_or(IoBufferError::InvalidRange)?;
+    let offset = current.len().checked_sub(remaining).ok_or(IoBufferError::InvalidRange)?;
+    if offset != 0 {
+        return buffer.insert(current).view_mut(offset, size);
+    }
+    if size == remaining {
+        return Ok(current);
+    }
+    match current.split_at(size) {
+        Ok((piece, tail)) => {
+            *buffer = Some(tail);
+            Ok(piece)
+        }
+        Err((original, IoBufferError::InvalidRange)) => buffer.insert(original).view_mut(0, size),
+        Err((_, error)) => Err(error),
+    }
+}
 
 /// A FAT filesystem file object used for reading and writing data.
 ///
@@ -592,12 +615,15 @@ where
     pub async fn read_iobuffer_with<'buffer, R>(
         &mut self,
         disk: &mut R,
-        buffer: IoBuffer<'buffer, 'buffer, FromDevice>,
+        mut buffer: IoBuffer<'buffer, 'buffer, FromDevice>,
         kind: IoKind,
     ) -> Result<usize, Error<IO::Error>>
     where
         R: ReadWriteSeek<Error = IO::Error> + ReadIoBuffer,
     {
+        if let Some(remaining) = self.bytes_left_in_file() {
+            buffer.truncate(remaining);
+        }
         if buffer.is_empty() {
             return Ok(0);
         }
@@ -605,7 +631,7 @@ where
         let cluster_size = self.fs.cluster_size();
         let mut total_read = 0usize;
         let total_len = buffer.len();
-        let mut remaining_buffer = Some(buffer);
+        let mut buffer = Some(buffer);
 
         while total_read < total_len {
             let offset_in_cluster = self.offset % cluster_size;
@@ -626,13 +652,7 @@ where
                 return Ok(total_read);
             };
 
-            let remaining_len = total_len - total_read;
-            let bytes_left_in_file = self.bytes_left_in_file().unwrap_or(remaining_len);
-            if bytes_left_in_file == 0 {
-                return Ok(total_read);
-            }
-
-            let max_read_size = remaining_len.min(bytes_left_in_file);
+            let max_read_size = total_len - total_read;
             let mut read_size = max_read_size.min((cluster_size - offset_in_cluster) as usize);
             let mut last_cluster = current_cluster;
             while read_size < max_read_size {
@@ -648,13 +668,8 @@ where
                 read_size += (max_read_size - read_size).min(cluster_size as usize);
             }
 
-            let current = remaining_buffer.take().ok_or(Error::InvalidInput)?;
-            let (piece, tail) = if read_size == current.len() {
-                (current, None)
-            } else {
-                let (piece, tail) = current.split_at(read_size).map_err(|(_, _)| Error::InvalidInput)?;
-                (piece, Some(tail))
-            };
+            let piece = take_io_run(&mut buffer, total_len - total_read, read_size)
+                .map_err(|_| Error::InvalidInput)?;
 
             let offset_in_fs = self.fs.offset_from_cluster(current_cluster) + u64::from(offset_in_cluster);
             let result = {
@@ -683,7 +698,6 @@ where
             if read_bytes != read_size {
                 return Ok(total_read);
             }
-            remaining_buffer = tail;
         }
 
         if total_read != 0 {
@@ -791,7 +805,7 @@ where
         let cluster_size = self.fs.cluster_size();
         let total_len = buffer.len();
         let mut total_written = 0usize;
-        let mut remaining_buffer = Some(buffer);
+        let mut buffer = Some(buffer);
         while total_written < total_len {
             let offset_in_cluster = self.offset % cluster_size;
             let current_cluster = if offset_in_cluster == 0 {
@@ -826,15 +840,8 @@ where
                 last_cluster = next;
                 write_size += (remaining - write_size).min(cluster_size as usize);
             }
-            let current = remaining_buffer.take().ok_or(Error::InvalidInput)?;
-            let (piece, tail) = if write_size == current.len() {
-                (current, None)
-            } else {
-                let (piece, tail) = current
-                    .split_at(write_size)
-                    .map_err(|_| Error::InvalidInput)?;
-                (piece, Some(tail))
-            };
+            let piece = take_io_run(&mut buffer, total_len - total_written, write_size)
+                .map_err(|_| Error::InvalidInput)?;
             let physical =
                 self.fs.offset_from_cluster(current_cluster) + u64::from(offset_in_cluster);
             disk.seek(SeekFrom::Start(physical))?;
@@ -860,7 +867,6 @@ where
             if written != write_size {
                 break;
             }
-            remaining_buffer = tail;
         }
         Ok(total_written)
     }
@@ -882,7 +888,7 @@ where
         let cluster_size = self.fs.cluster_size();
         let total_len = buffer.len();
         let mut total_written = 0usize;
-        let mut remaining_buffer = Some(buffer);
+        let mut buffer = Some(buffer);
 
         while total_written < total_len {
             let offset_in_cluster = self.offset % cluster_size;
@@ -890,13 +896,8 @@ where
                 .prepare_write_run(self.offset, self.current_cluster, total_len - total_written)
                 .await?;
 
-            let current = remaining_buffer.take().ok_or(Error::InvalidInput)?;
-            let (piece, tail) = if write_size == current.len() {
-                (current, None)
-            } else {
-                let (piece, tail) = current.split_at(write_size).map_err(|(_, _)| Error::InvalidInput)?;
-                (piece, Some(tail))
-            };
+            let piece = take_io_run(&mut buffer, total_len - total_written, write_size)
+                .map_err(|_| Error::InvalidInput)?;
 
             let offset_in_fs = self.fs.offset_from_cluster(current_cluster) + u64::from(offset_in_cluster);
             let result = {
@@ -927,7 +928,6 @@ where
             if written_bytes != write_size {
                 return Ok(total_written);
             }
-            remaining_buffer = tail;
         }
 
         Ok(total_written)

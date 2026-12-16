@@ -72,6 +72,7 @@ pub struct ResolvedMapping {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmapFrameDisposition {
     FreeMappedFrame,
+    FreeUserReservation,
     ReleaseReservedFrame,
     KeepFrame,
 }

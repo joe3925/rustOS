@@ -10,7 +10,7 @@ use fmt::{Debug, Formatter};
 use ptr::{copy_nonoverlapping, read};
 
 pub struct IoBuffer<'backing, 'data, Access: IoBufferAccess> {
-    source: IoBufferSource<'backing, 'data>,
+    source: IoBufferSource<'backing, 'data, Access>,
     offset: usize,
     len: usize,
     _access: PhantomData<fn() -> Access>,
@@ -20,13 +20,13 @@ pub struct IoBuffer<'backing, 'data, Access: IoBufferAccess> {
 // variants, repr(Rust) reordered these fields and generated overlapping stack
 // copies on the create/drop hot path (nightly-2026-11-01).
 #[repr(C)]
-enum IoBufferSource<'backing, 'data> {
+enum IoBufferSource<'backing, 'data, Access: IoBufferAccess> {
     Backing {
         backing: LeaseBacking<'backing, 'data>,
         lease: LeaseHandle,
     },
     Factory {
-        anchor: &'backing IoBuffer<'backing, 'data, ToDevice>,
+        anchor: &'backing IoBuffer<'backing, 'data, Access>,
         mapping: FactoryDmaMapping<'backing, 'data>,
     },
     Virt(VirtIoBuffer),
@@ -274,6 +274,34 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
+    pub fn view_mut(&mut self, offset: usize, len: usize) -> Result<IoBuffer<'_, '_, Access>, IoBufferError> {
+        let end = offset.checked_add(len).ok_or(IoBufferError::LengthOverflow)?;
+        if end > self.len {
+            return Err(IoBufferError::InvalidRange);
+        }
+        if let IoBufferSource::Virt(virt) = &self.source {
+            if virt.details.as_ref().is_some_and(|details| details.dma.is_some()) {
+                return Err(IoBufferError::InvalidBackingKind);
+            }
+            let base = virt.virt_base.checked_add(offset).ok_or(IoBufferError::LengthOverflow)?;
+            let phys = virt.details.as_ref().map(|details| crop_virt_phys(&details.phys, offset, len));
+            return Ok(IoBuffer::from_virt_parts(base, len, phys));
+        }
+        Ok(IoBuffer {
+            source: IoBufferSource::Factory {
+                anchor: self,
+                mapping: FactoryDmaMapping::Inherited,
+            },
+            offset: self.offset.checked_add(offset).ok_or(IoBufferError::LengthOverflow)?,
+            len,
+            _access: PhantomData,
+        })
     }
 
     #[inline(always)]
@@ -585,20 +613,20 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
 
 impl<'backing, 'data, Access: WritableIoBufferAccess> IoBuffer<'backing, 'data, Access> {
     pub fn try_as_mut_slice(&mut self) -> Option<&mut [u8]> {
+        if let Some(backing) = self.backing() {
+            backing.ensure_available().ok()?;
+            return match backing.memory {
+                BackingMemory::SingleWrite { ptr, len, .. } => unsafe {
+                    checked_slice_mut(ptr as *mut u8, len, self.offset, self.len)
+                },
+                _ => None,
+            };
+        }
         match &self.source {
-            IoBufferSource::Factory { .. } => None,
             IoBufferSource::Virt(virt) => unsafe {
                 checked_slice_mut(virt.virt_base as *mut u8, self.len, 0, self.len)
             },
-            IoBufferSource::Backing { backing, .. } => {
-                backing.ensure_available().ok()?;
-                match backing.memory {
-                    BackingMemory::SingleWrite { ptr, len, .. } => unsafe {
-                        checked_slice_mut(ptr as *mut u8, len, self.offset, self.len)
-                    },
-                    _ => None,
-                }
-            }
+            IoBufferSource::Backing { .. } | IoBufferSource::Factory { .. } => unreachable!(),
         }
     }
 

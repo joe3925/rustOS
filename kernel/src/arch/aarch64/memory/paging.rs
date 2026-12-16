@@ -229,7 +229,7 @@ fn leaf_attributes(flags: PageFlags, cache: Option<PhysicalMappingCache>) -> Lea
     };
     let user = flags.contains(PageFlags::USER_ACCESSIBLE);
     let executable = !flags.contains(PageFlags::NO_EXECUTE);
-    let privileged_executable = executable && !(user && writable);
+    let privileged_executable = executable && !user;
 
     LeafAttrs {
         memory,
@@ -438,10 +438,12 @@ impl PagingPlatform for Aarch64Platform {
             };
             let mut mapper = Mapper::new_offline(root, access, frames)
                 .map_err(|_| PageMapError::TranslationFailed)?;
-            let mapping = mapper
+            let Some(mapping) = mapper
                 .translate(input)
                 .map_err(|_| PageMapError::TranslationFailed)?
-                .ok_or(PageMapError::TranslationFailed)?;
+            else {
+                return Ok(None);
+            };
             if mapping.level() != level
                 || mapping.covered_input_base() != input.raw()
                 || mapping.covered_size() != size.bytes

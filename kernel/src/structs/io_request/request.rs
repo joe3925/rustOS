@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use async_lock::OnceCell;
 use core::{fmt, mem};
 use core::fmt::{Debug, Formatter};
 use core::future::Future;
@@ -12,14 +13,18 @@ use crate::file_system::file::{File, FileTransferError};
 use crate::object_manager::behavior::{CONFIGURE_BIT, MESSAGE_BIT, OBSERVE_BIT};
 use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload};
 use crate::scheduling::runtime::KernelExecutorPlatform;
+use crate::scheduling::scheduler::Timer;
 use crate::util::generate_guid;
 use kernel_executor::runtime::abort_task_if;
+use kernel_routing::io::send_down_stack;
 use kernel_sync::completion::TaskToken;
 use kernel_types::guid_to_string;
 use kernel_types::object_manager::{ObjectTag, OmError};
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{DriverErrorKind, ErrorKind, FileErrorKind, KernelError};
 use kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
+use kernel_types::io::{DiskInfo, IOCTL_DRIVE_IDENTIFY, IoTarget};
+use kernel_types::request::{DeviceControl, IoctlData};
 use spin::{Mutex, RwLock};
 use super::message::{MessageSendFuture};
 
@@ -31,6 +36,8 @@ pub const IO_STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
 pub const IO_STATUS_INVALID_HANDLE: u64 = 0xC000_0008;
 pub const IO_STATUS_BUFFER_TOO_SMALL: u64 = 0xC000_0023;
 pub const IO_STATUS_NO_MEMORY: u64 = 0xC000_0017;
+pub const IO_STATUS_NOT_SUPPORTED: u64 = 0xC000_00BB;
+pub const IO_STATUS_DEVICE_ERROR: u64 = 0xC000_0185;
 pub const IO_STATUS_FILE_ERROR_BASE: u64 = 0x0003_0000;
 pub const IO_STATUS_MESSAGE_ERROR_BASE: u64 = 0x0004_0000;
 
@@ -48,8 +55,6 @@ pub enum IoOpcode {
     MessageSendAwait = 9,
     ModuleLoad = 10,
 
-    SocketRecv = 64,
-    SocketSend = 65,
     TimerWait = 66,
     ProcessWait = 67,
     Ioctl = 68,
@@ -68,8 +73,6 @@ impl IoOpcode {
             8 => Some(Self::ObjectDestroy),
             9 => Some(Self::MessageSendAwait),
             10 => Some(Self::ModuleLoad),
-            64 => Some(Self::SocketRecv),
-            65 => Some(Self::SocketSend),
             66 => Some(Self::TimerWait),
             67 => Some(Self::ProcessWait),
             68 => Some(Self::Ioctl),
@@ -383,6 +386,17 @@ pub enum KernelIoOp {
         path: Path,
         search_dirs: Vec<Path>,
     },
+    TimerWait {
+        timeout_ns: u64,
+    },
+    ProcessWait {
+        exited: Arc<OnceCell<()>>,
+    },
+    Ioctl {
+        target: IoTarget,
+        code: u32,
+        buffer: IoBuffer<'static, 'static, FromDevice>,
+    },
 }
 
 impl KernelIoOp {
@@ -399,6 +413,9 @@ impl KernelIoOp {
             Self::ObjectDestroy { .. } => IoOpcode::ObjectDestroy,
             Self::MessageSendAwait { .. } => IoOpcode::MessageSendAwait,
             Self::ModuleLoad { .. } => IoOpcode::ModuleLoad,
+            Self::TimerWait { .. } => IoOpcode::TimerWait,
+            Self::ProcessWait { .. } => IoOpcode::ProcessWait,
+            Self::Ioctl { .. } => IoOpcode::Ioctl,
         }
     }
 
@@ -496,6 +513,54 @@ impl KernelIoOp {
                 path,
                 search_dirs,
             } => run_module_load(owner, path, search_dirs).await.into(),
+            Self::TimerWait { timeout_ns } => {
+                Timer::new(timeout_ns).await;
+                IoRequestOutput::success(0, 0)
+            }
+            Self::ProcessWait { exited } => {
+                exited.wait().await;
+                IoRequestOutput::success(0, 0)
+            }
+            Self::Ioctl { target, code, mut buffer } => {
+                let mut request = DeviceControl::new(code, IoctlData::empty());
+                if let Err(error) = send_down_stack(target, &mut request).await {
+                    return IoRequestOutput::error(match error.kind() {
+                        ErrorKind::Driver(DriverErrorKind::NotImplemented) => IO_STATUS_NOT_SUPPORTED,
+                        ErrorKind::Driver(DriverErrorKind::InvalidParameter) => IO_STATUS_INVALID_PARAMETER,
+                        ErrorKind::Driver(DriverErrorKind::InsufficientResources) => IO_STATUS_NO_MEMORY,
+                        ErrorKind::Driver(DriverErrorKind::NoSuchDevice | DriverErrorKind::DeviceRemoving) => IO_STATUS_INVALID_HANDLE,
+                        _ => IO_STATUS_DEVICE_ERROR,
+                    });
+                }
+                let mut disk = [0u8; 32];
+                let bytes = if code == IOCTL_DRIVE_IDENTIFY {
+                    let Some(info) = request.data.view::<DiskInfo>() else {
+                        return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
+                    };
+                    disk[..4].copy_from_slice(&info.logical_block_size.to_le_bytes());
+                    disk[4..8].copy_from_slice(&info.physical_block_size.to_le_bytes());
+                    disk[8..16].copy_from_slice(&info.total_logical_blocks.to_le_bytes());
+                    disk[16..24].copy_from_slice(&info.total_bytes_low.to_le_bytes());
+                    disk[24..].copy_from_slice(&info.total_bytes_high.to_le_bytes());
+                    disk.as_slice()
+                } else {
+                    let Some(blob) = request.data.view::<Vec<u8>>() else {
+                        return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
+                    };
+                    blob.as_slice()
+                };
+                if buffer.len() < bytes.len() {
+                    return IoRequestOutput {
+                        status: IO_STATUS_BUFFER_TOO_SMALL,
+                        result: bytes.len() as u64,
+                        extra: 0,
+                    };
+                }
+                if buffer.copy_from_slice(0, bytes).is_err() {
+                    return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
+                }
+                IoRequestOutput::success(bytes.len() as u64, 0)
+            }
         }
     }
 }

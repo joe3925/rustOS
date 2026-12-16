@@ -225,6 +225,35 @@ impl UserMemoryPins {
     pub fn address_space_root(&self) -> AddressSpaceRoot {
         self.address_space_root
     }
+
+    pub(crate) unsafe fn map_user_data(
+        self: &Arc<Self>,
+        start: u64,
+        size: u64,
+        on_fault: bool,
+    ) -> Result<bool, PageMapError> {
+        let layout = ActivePlatform::user_virtual_layout();
+        let end = start.checked_add(size).ok_or(PageMapError::TranslationFailed)?;
+        if start < layout.start || end > layout.end || size == 0
+            || !start.is_multiple_of(layout.base_page_size)
+            || !size.is_multiple_of(layout.base_page_size)
+        {
+            return Err(PageMapError::TranslationFailed);
+        }
+        let memory = if on_fault {
+            let Some(tree) = self.tree.try_lock() else {
+                return Ok(false);
+            };
+            UserMemoryLock { owner: self, tree, executable_writes: false }
+        } else {
+            self.lock()
+        };
+        let flags = PageFlags::PRESENT | PageFlags::WRITABLE
+            | PageFlags::USER_ACCESSIBLE | PageFlags::NO_EXECUTE;
+        unsafe { memory.map_range(VirtAddr::new(start), size, flags)? };
+        Ok(true)
+    }
+
     pub fn lock(self: &Arc<Self>) -> UserMemoryLock<'_> {
         let mut tree = self.tree.lock();
         tree.retry_images(self.address_space_root);
@@ -257,6 +286,7 @@ impl UserMemoryPins {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct MappedImage {
     pub(crate) range: Option<RangeReservation>,
     pub(crate) memory: Arc<UserMemoryPins>,
@@ -298,8 +328,17 @@ impl UserMemoryLock<'_> {
         if self.tree.closed {
             return Err(());
         }
-        self.visit_bytes(start.as_u64(), len, writable, require_user, None)?;
+        if writable {
+            self.visit_bytes(start.as_u64(), len, writable, require_user, None)?;
+        }
         self.visit_bytes(start.as_u64(), len, writable, require_user, Some(&mut access))
+    }
+
+    pub(crate) fn validate_user_range(&mut self, start: u64, len: usize, writable: bool) -> Result<(), ()> {
+        if self.tree.closed {
+            return Err(());
+        }
+        self.visit_bytes(start, len, writable, true, None)
     }
 
     fn visit_bytes(
@@ -313,7 +352,7 @@ impl UserMemoryLock<'_> {
         let end = start.checked_add(len as u64).ok_or(())?;
         if require_user {
             let layout = ActivePlatform::user_virtual_layout();
-            if start < layout.start || end > layout.end {
+            if !(layout.start..layout.end).contains(&start) || end > layout.end {
                 return Err(());
             }
         }
@@ -353,10 +392,7 @@ impl UserMemoryLock<'_> {
     }
 
     pub fn write_user(&mut self, start: u64, bytes: &[u8]) -> Result<(), ()> {
-        if self.tree.closed {
-            return Err(());
-        }
-        self.visit_bytes(start, bytes.len(), true, true, None)?;
+        self.validate_user_range(start, bytes.len(), true)?;
         self.visit_bytes(start, bytes.len(), true, true, Some(&mut |target, offset, count| unsafe {
             copy_nonoverlapping(bytes.as_ptr().add(offset), target, count);
         }))
@@ -367,10 +403,10 @@ impl UserMemoryLock<'_> {
     }
 
     pub fn pin(&mut self, start: u64, length: usize, writable: bool) -> Result<UserRangePin, PageMapError> {
-        if length == 0 || self.tree.closed {
+        if length == 0 {
             return Err(PageMapError::TranslationFailed);
         }
-        self.visit_bytes(start, length, writable, true, None)
+        self.validate_user_range(start, length, writable)
             .map_err(|_| PageMapError::TranslationFailed)?;
         let end = start + length as u64;
         let id = self.owner.next_id.fetch_add(1, Ordering::Relaxed);

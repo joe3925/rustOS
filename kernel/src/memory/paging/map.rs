@@ -207,7 +207,10 @@ unsafe fn map_range_inner(
                 if !legal_mapping_size_for_virtual(mapping_size, virt, remaining) {
                     continue;
                 }
-                let Some(phys) = KernelFrameAllocator::allocate_mapping_frame(mapping_size) else {
+                let Some(phys) = KernelFrameAllocator::allocate_mapping_frame(
+                    mapping_size,
+                    flags.contains(PageFlags::USER_ACCESSIBLE),
+                ) else {
                     continue;
                 };
                 match unsafe {
@@ -391,7 +394,7 @@ pub(in crate::memory) unsafe fn unmap_user_range_locked(
     size: u64,
 ) -> Result<(), PageMapError> {
     unsafe {
-        unmap_range_with_disposition(root, addr, size, UnmapFrameDisposition::FreeMappedFrame)
+        unmap_range_with_disposition(root, addr, size, UnmapFrameDisposition::FreeUserReservation)
     }
 }
 
@@ -484,8 +487,11 @@ unsafe fn unmap_range_with_disposition(
                     }
 
                     Ok(None) => {
-                        virt += mapping_size.bytes;
-                        remaining -= mapping_size.bytes;
+                        if disposition != UnmapFrameDisposition::FreeUserReservation {
+                            return Err(PageMapError::TranslationFailed);
+                        }
+                        virt += base_page_size();
+                        remaining -= base_page_size();
                         unmapped = true;
                         break;
                     }
@@ -557,7 +563,7 @@ fn finish_unmap(
 
     for (physical_address, mapping_size) in leaf_reclaims {
         match disposition {
-            UnmapFrameDisposition::FreeMappedFrame => unsafe {
+            UnmapFrameDisposition::FreeMappedFrame | UnmapFrameDisposition::FreeUserReservation => unsafe {
                 KernelFrameAllocator::free_mapping_frame(*physical_address, *mapping_size)
             },
             UnmapFrameDisposition::ReleaseReservedFrame => unsafe {

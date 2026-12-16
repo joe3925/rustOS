@@ -14,7 +14,7 @@ use kernel_types::object_manager::OmError;
 use kernel_types::pnp::{DriverUnloadBlocker, DriverUnloadPolicy, DriverUnloadResult};
 use spin::Mutex;
 use crate::error::error_with_message;
-use crate::executable::program::PROGRAM_MANAGER;
+use crate::executable::program::{PROGRAM_MANAGER, imports_module};
 use crate::object_manager::manager::OBJECT_MANAGER;
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use super::{IN_DRIVER_ENTRY, PnpManager, PNP_MANAGER, namespace_error};
@@ -94,9 +94,7 @@ impl PnpManager {
             for candidate in program.modules.read().iter() {
                 if Arc::ptr_eq(candidate, &module) { continue; }
                 let candidate = candidate.read();
-                if candidate.pe_info.as_ref().is_some_and(|info| info.imports.iter().any(|import| {
-                    import.dll.rsplit_once('.').map_or(import.dll.as_str(), |(name, _)| name).eq_ignore_ascii_case(title.rsplit_once('.').map_or(title.as_str(), |(name, _)| name))
-                })) {
+                if candidate.pe_info.as_ref().is_some_and(|info| imports_module(info, &title)) {
                     blockers.push(DriverUnloadBlocker::ImportedBy(candidate.title.clone()));
                 }
             }
