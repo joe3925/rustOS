@@ -34,7 +34,7 @@ use kernel_types::ClassEventCallback;
 use kernel_types::async_ffi::AbiFuture;
 use kernel_types::device::{
     AttachedLayer, DevNode, DevNodeState, DeviceInit, DeviceObject, DriverObject, DriverPackage,
-    DriverRuntime, DriverState, ProtocolBinding, ProtocolDependency, ProtocolId, StackLayer,
+    DriverRuntime, DriverState, ProtocolDependency, StackLayer,
     StackRole,
 };
 use kernel_types::error::{DriverErrorKind, KernelError, ResultErrorContext};
@@ -255,14 +255,11 @@ impl PnpManager {
         }
     }
 
-    pub fn open_protocol(
+    pub fn bind_dependency(
         &self,
         consumer: &Arc<DeviceObject>,
-        node: Option<&Arc<DevNode>>,
-        id: ProtocolId,
-        public: bool,
-    ) -> Result<ProtocolBinding, DriverErrorKind> {
-        let next_lower = node.is_none();
+        provider: &Arc<DeviceObject>,
+    ) -> Result<Option<Arc<ProtocolDependency>>, DriverErrorKind> {
         let mut topology = self.topology.lock();
         let _consumer_dispatch = consumer.acquire_dispatch()?;
         if consumer
@@ -278,41 +275,11 @@ impl PnpManager {
         {
             return Err(DriverErrorKind::DeviceRemoving);
         }
-        let node = node
-            .cloned()
-            .or_else(|| consumer_node.clone())
-            .ok_or(DriverErrorKind::NoSuchDevice)?;
+        let node = provider.devnode().ok_or(DriverErrorKind::NoSuchDevice)?;
         if topology.frozen.contains(&(Arc::as_ptr(&node) as usize)) {
             return Err(DriverErrorKind::DeviceRemoving);
         }
-        let snapshot = {
-            let stack = node.stack.read();
-            let stack = stack.as_ref().ok_or(DriverErrorKind::NoSuchDevice)?;
-            if public
-                && !stack
-                    .public_protocols
-                    .iter()
-                    .any(|protocol| protocol.id == id)
-            {
-                return Err(DriverErrorKind::NotImplemented);
-            }
-            stack.snapshot()
-        };
-        let consumer_index = snapshot
-            .iter()
-            .position(|layer| Arc::ptr_eq(&layer.device, consumer));
-        let limit = if !next_lower {
-            snapshot.len()
-        } else {
-            consumer_index.unwrap_or(snapshot.len())
-        };
-        let (provider_index, provider) = snapshot[..limit]
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, layer)| layer.device.has_protocol(id))
-            .map(|(index, layer)| (index, layer.device.clone()))
-            .ok_or(DriverErrorKind::NotImplemented)?;
+        let _provider_dispatch = provider.acquire_dispatch()?;
         if provider
             .owner()
             .is_some_and(|owner| !owner.runtime.bindings_open())
@@ -322,8 +289,20 @@ impl PnpManager {
         let same_node = consumer_node
             .as_ref()
             .is_some_and(|own| Arc::ptr_eq(own, &node));
-        if same_node && consumer_index.is_some_and(|index| provider_index > index) {
-            return Err(DriverErrorKind::InvalidParameter);
+        if same_node {
+            let stack = node.stack.read();
+            let stack = stack.as_ref().ok_or(DriverErrorKind::NoSuchDevice)?;
+            let layers = stack.snapshot_for(provider);
+            let layers = if layers.iter().any(|l| Arc::ptr_eq(&l.device, consumer)) {
+                layers
+            } else {
+                stack.snapshot_for(consumer)
+            };
+            let provider_index = layers.iter().position(|l| Arc::ptr_eq(&l.device, provider))
+                .ok_or(DriverErrorKind::NoSuchDevice)?;
+            if layers[..provider_index].iter().any(|l| Arc::ptr_eq(&l.device, consumer)) {
+                return Err(DriverErrorKind::InvalidParameter);
+            }
         }
         let mut structural = same_node;
         let mut ancestor = consumer_node
@@ -349,16 +328,16 @@ impl PnpManager {
             }
         }
         if structural {
-            return unsafe { provider.bind_protocol(consumer, id, None) };
+            return Ok(None);
         }
         let consumer_key = Arc::as_ptr(consumer) as usize;
-        let provider_key = Arc::as_ptr(&provider) as usize;
+        let provider_key = Arc::as_ptr(provider) as usize;
         let existing = topology.providers.get_mut(&consumer_key).and_then(|edges| {
             edges.retain(|edge| edge.strong_count() != 0);
             edges.iter().filter_map(Weak::upgrade).find(|edge| {
                 edge.provider
                     .upgrade()
-                    .is_some_and(|endpoint| Arc::ptr_eq(&endpoint, &provider))
+                    .is_some_and(|endpoint| Arc::ptr_eq(&endpoint, provider))
                     && edge.provider_generation == provider.generation()
                     && edge.consumer_generation == consumer.generation()
             })
@@ -400,7 +379,7 @@ impl PnpManager {
             }
             let edge = Arc::new(ProtocolDependency {
                 consumer: Arc::downgrade(consumer),
-                provider: Arc::downgrade(&provider),
+                provider: Arc::downgrade(provider),
                 consumer_generation: consumer.generation(),
                 provider_generation: provider.generation(),
             });
@@ -416,7 +395,7 @@ impl PnpManager {
                 .push(Arc::downgrade(&edge));
             edge
         };
-        unsafe { provider.bind_protocol(consumer, id, Some(dependency)) }
+        Ok(Some(dependency))
     }
 
     pub fn root(&self) -> Arc<DevNode> {
@@ -435,7 +414,7 @@ impl PnpManager {
         if root.get_pdo().is_none() {
             let pdo = DeviceObject::new(DeviceInit::new());
             pdo.attach_devnode(&root);
-            let object = Object::new(ObjectPayload::Device(pdo.clone()));
+            let object = Object::new(ObjectPayload::Device((&pdo).into()));
             OBJECT_MANAGER.link(format!("\\Device\\{}\\PDO", root.instance_path), &object)
                 .map_err(namespace_error)?;
             root.set_pdo(pdo);
@@ -525,7 +504,9 @@ impl PnpManager {
 
         while let Some(node) = stack.pop() {
             let state = node.get_state();
-            if Self::node_needs_function_driver(&node) && Self::can_rebind_state(state) {
+            if state == DevNodeState::Started
+                || (Self::node_needs_function_driver(&node) && Self::can_rebind_state(state))
+            {
                 if let Err(error) = self.bind_and_start(&node).await {
                     println!(
                         "[MANAGER] Failed to bind/start `{}`: {}",
@@ -658,7 +639,7 @@ impl PnpManager {
             pdo.attach_devnode(&dev_node);
             unsafe { pdo.attach_owner(owner) };
             dev_node.set_pdo(pdo.clone());
-            let object = Object::new(ObjectPayload::Device(pdo.clone()));
+            let object = Object::new(ObjectPayload::Device((&pdo).into()));
             let topology = self.topology.lock();
             check_parent(&topology)?;
             let mut children = parent.children.write();
@@ -714,6 +695,72 @@ impl PnpManager {
         }
         let state = dn.state();
         if state == DevNodeState::Started {
+            let Some(function) = dn.stack.read().as_ref()
+                .and_then(|stack| stack.function.as_ref().map(|layer| layer.driver.clone()))
+            else {
+                return Ok(());
+            };
+            let (lower, upper) = self.resolve_filters(
+                &Self::hardware_ids(dn), dn.class.as_deref(), &function.driver_name,
+            );
+            for (role, packages) in [(StackRole::LowerFilter, lower), (StackRole::UpperFilter, upper)] {
+                for (rank, package) in packages.iter().enumerate() {
+                    let (layers, published) = {
+                        let stack = dn.stack.read();
+                        let stack = stack.as_ref().ok_or_else(|| {
+                            error_with_message(DriverErrorKind::NoSuchDevice, format_args!("missing stack"))
+                        })?;
+                        (stack.snapshot(), stack.public_protocols.len())
+                    };
+                    if package.role != DriverRole::Filter || layers.iter().any(|layer| {
+                        layer.role == role && layer.driver.as_ref().is_some_and(|driver| {
+                            driver.driver_name.eq_ignore_ascii_case(&package.name)
+                        })
+                    }) {
+                        continue;
+                    }
+                    let index = layers.iter().position(|layer| {
+                        layer.role > role || (layer.role == role && layer.driver.as_ref().is_some_and(|driver| {
+                            packages[rank + 1..].iter().any(|next| next.name.eq_ignore_ascii_case(&driver.driver_name))
+                        }))
+                    }).unwrap_or(layers.len());
+                    let driver = self.ensure_loaded(package).await?;
+                    match self.probe_driver(&driver, dn, &layers[index - 1].device).await {
+                        ProbeOutcome::NoMatch => continue,
+                        ProbeOutcome::Error(error) => return Err(error),
+                        ProbeOutcome::Match => {}
+                    }
+                    let Some(device) = self.attach_layer(dn, role, &driver, Some(index))? else {
+                        continue;
+                    };
+                    let result = async {
+                        Self::start_device_object(&device).await?;
+                        let path = format!("\\Device\\{}\\Stack\\{}-{:x}",
+                            dn.instance_path, driver.driver_name, Arc::as_ptr(&device) as usize);
+                        let object = Object::new(ObjectPayload::Device((&device).into()));
+                        unsafe {
+                            dn.update_routes(&device, None, || {
+                                let topology = self.topology.lock();
+                                if topology.frozen.contains(&(Arc::as_ptr(dn) as usize)) {
+                                    return Err(DriverErrorKind::DeviceRemoving);
+                                }
+                                OBJECT_MANAGER.link(path, &object).map_err(|error| match error {
+                                    OmError::OutOfMemory => DriverErrorKind::InsufficientResources,
+                                    _ => DriverErrorKind::InvalidParameter,
+                                })?;
+                                Ok(topology)
+                            })
+                        }.map_err(|kind| error_with_message(kind, format_args!("publishing filter {}", driver.driver_name)))
+                    }.await;
+                    if let Err(error) = result {
+                        Self::rollback_attached(dn, &[(driver, device)]).await?;
+                        if let Some(stack) = dn.stack.write().as_mut() {
+                            stack.public_protocols.truncate(published);
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             return Ok(());
         }
         if !Self::can_rebind_state(state) {
@@ -802,7 +849,7 @@ impl PnpManager {
                         ProbeOutcome::Match => {}
                     }
                 }
-                let Some(device) = self.attach_one_above(dn, role, &driver)? else {
+                let Some(device) = self.attach_layer(dn, role, &driver, None)? else {
                     if role == StackRole::Function {
                         return Err(error_with_message(
                             DriverErrorKind::DeviceNotReady,
@@ -814,7 +861,7 @@ impl PnpManager {
                 let path = format!("{base}\\Stack\\{}-{:x}", driver.driver_name, Arc::as_ptr(&device) as usize);
                 attached.push((driver, device.clone()));
                 Self::start_device_object(&device).await?;
-                publication.push((path, Object::new(ObjectPayload::Device(device.clone()))));
+                publication.push((path, Object::new(ObjectPayload::Device((&device).into()))));
                 top = device;
             }
             let topology = self.topology.lock();
@@ -824,7 +871,7 @@ impl PnpManager {
                     format_args!("stack closed before publication"),
                 ));
             }
-            publication.push((format!("{base}\\Top"), Object::new(ObjectPayload::Device(top))));
+            publication.push((format!("{base}\\Top"), Object::new(ObjectPayload::Device(IoTarget::Top(dn.clone())))));
             OBJECT_MANAGER.link_many(publication).map_err(namespace_error)
         }.await;
         if let Err(error) = result {
@@ -1053,11 +1100,12 @@ impl PnpManager {
         read_driver_package(svc)
     }
     #[inline]
-    fn attach_one_above(
+    fn attach_layer(
         &self,
         dn: &Arc<DevNode>,
         role: StackRole,
         drv: &Arc<DriverObject>,
+        index: Option<usize>,
     ) -> Result<Option<Arc<DeviceObject>>, KernelError> {
         let Some(cb) = *drv.evt_device_add.read() else {
             return Ok(None);
@@ -1097,17 +1145,17 @@ impl PnpManager {
                     format_args!("device stack unavailable"),
                 )
             })?;
+            let layer = AttachedLayer {
+                role,
+                device: devobj.clone(),
+                driver: Some(drv.clone()),
+            };
             unsafe {
-                stack
-                    .attach(AttachedLayer {
-                        role,
-                        device: devobj.clone(),
-                        driver: Some(drv.clone()),
-                    })
-                    .map_err(|kind| {
-                        error_with_message(kind, format_args!("invalid stack attachment"))
-                    })?;
-            }
+                match index {
+                    Some(index) => stack.stage_filter(index, layer),
+                    None => stack.attach(layer),
+                }
+            }.map_err(|kind| error_with_message(kind, format_args!("invalid stack attachment")))?;
         }
 
         drop(topology);
@@ -1133,7 +1181,7 @@ impl PnpManager {
         let context = ProbeContext {
             owner: Arc::clone(&probe),
             devnode: dn.clone(),
-            lower_target: lower_target.into(),
+            lower_target: IoTarget::exact(lower_target),
             generation: lower_target.generation(),
         };
         callback(driver, &context).await
@@ -1202,15 +1250,12 @@ impl PnpManager {
                 .expect("invalid device state transition");
             PNP_MANAGER.notify_class_listeners(&dev_node, DeviceEvent::Started);
 
-            let top = dev_node.stack.read().as_ref().and_then(|s| s.get_top_device_object());
-            if let Some(top_device) = top {
-                let mut bus_enum_request = QueryDeviceRelations {
-                    relation: DeviceRelationType::BusRelations,
-                    devices: Vec::new(),
-                };
-                let result = send_down_stack(top_device, &mut bus_enum_request).await;
-                Self::process_enumerated_children(&dev_node, result);
-            }
+            let mut bus_enum_request = QueryDeviceRelations {
+                relation: DeviceRelationType::BusRelations,
+                devices: Vec::new(),
+            };
+            let result = send_down_stack(IoTarget::top(&dev_node), &mut bus_enum_request).await;
+            Self::process_enumerated_children(&dev_node, result);
         } else {
             if let Err(error) = result {
                 println!(
@@ -1379,27 +1424,11 @@ impl PnpManager {
         dev_node: &Arc<DevNode>,
         relation: DeviceRelationType,
     ) -> Result<(), KernelError> {
-        let Some(top) = dev_node
-            .stack
-            .read()
-            .as_ref()
-            .and_then(|s| s.get_top_device_object())
-            .or_else(|| dev_node.get_pdo())
-        else {
-            return Err(error_with_message(
-                DriverErrorKind::NoSuchDevice,
-                format_args!(
-                    "device node `{}` has no routable device",
-                    dev_node.instance_path
-                ),
-            ));
-        };
-
         let mut req = QueryDeviceRelations {
             relation,
             devices: Vec::new(),
         };
-        let result = send_down_stack(top, &mut req).await;
+        let result = send_down_stack(IoTarget::top(dev_node), &mut req).await;
         match result {
             Ok(step) => {
                 Self::process_enumerated_children(dev_node, Ok(step));
@@ -1447,7 +1476,7 @@ impl PnpManager {
         for _ in 0..32 {
             let o = OBJECT_MANAGER.open(p.as_ref()).ok()?;
             match &o.payload {
-                ObjectPayload::Device(d) => return Some(d.into()),
+                ObjectPayload::Device(target) => return Some(target.downgrade()),
                 ObjectPayload::Directory(_) => {
                     p = Cow::Owned(format!("{}\\Top", p.as_ref()));
                 }
@@ -1584,21 +1613,15 @@ impl PnpManager {
 
     pub fn get_device_target(&self, instance_path: &str) -> Option<IoTarget> {
         let om_path = format!("\\Device\\{}\\Top", instance_path);
-        if let Ok(o) = OBJECT_MANAGER.open(om_path) {
-            if let ObjectPayload::Device(d) = &o.payload {
-                return Some(d.into());
-            }
+        if let Ok(object) = OBJECT_MANAGER.open(om_path)
+            && let ObjectPayload::Device(target) = &object.payload
+        {
+            return Some(target.downgrade());
         }
         self.dev_root
             .find_child_by_path(instance_path)
             .filter(|dn| dn.state() == DevNodeState::Started)
-            .and_then(|dn| {
-                dn.stack
-                    .read()
-                    .as_ref()
-                    .and_then(|s| s.get_top_device_object())
-                    .map(IoTarget::from)
-            })
+            .map(|dn| IoTarget::top(&dn))
     }
 
     pub fn create_control_device(
@@ -1637,7 +1660,7 @@ impl PnpManager {
                 format_args!("control device creation closed"),
             ));
         }
-        let object = Object::new(ObjectPayload::Device(dev.clone()));
+        let object = Object::new(ObjectPayload::Device((&dev).into()));
         let mut entries = vec![(format!("\\Device\\Control\\{name}\\Device"), object.clone())];
         if let Some(link) = link {
             entries.push((device_link_path(&link), Object::symlink_to(object)));

@@ -11,15 +11,13 @@ use core::hint::cold_path;
 use core::num::NonZeroU32;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
-use kernel_api::device::{
-    DeviceInit, DeviceObject, DriverObject, open_protocol_to_next_lower, open_public_protocol,
-};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::io::{
     DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushOp, DeviceRead, DeviceReadOp,
     DeviceWrite, DeviceWriteOp, DiskInfo,
 };
-use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtocolVTable};
+use kernel_api::protocol::disk::{DiskInfoClient, DiskInfoProtocol};
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::send_next_lower;
 use kernel_api::pnp::{
@@ -130,7 +128,7 @@ impl DeviceControlHandler for DiskIo {
         match code {
             IOCTL_DRIVE_IDENTIFY => {
                 let devnode = dev.devnode().unwrap();
-                let proto = open_public_protocol::<DiskInfoProtocol>(dev, &devnode)
+                let proto = DiskInfoClient::open_public(dev, &devnode)
                     .map_err(error)
                     .with_context(|| "opening the disk information protocol")?;
                 let info = proto.query()
@@ -223,7 +221,7 @@ fn disk_ext<'a>(dev: &'a Arc<DeviceObject>) -> &'a DiskExt {
 }
 
 fn query_props_sync(dev: &Arc<DeviceObject>) -> Result<(), KernelError> {
-    let proto = match open_protocol_to_next_lower::<DiskInfoProtocol>(dev) {
+    let proto = match DiskInfoClient::open_lower(dev) {
         Ok(p) => p,
         Err(kind) => {
             cold_path();

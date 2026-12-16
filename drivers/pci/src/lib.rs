@@ -11,10 +11,9 @@ use dev_ext::{
     scan_platform_bus, scan_ecam_bus_mapped,
 };
 use kernel_api::{println, request_handler};
-use kernel_api::device::{
-    DeviceInit, DeviceObject, DriverObject, publish_stack_protocol, register_protocol,
-};
-use kernel_api::dma::register_pci_pdo;
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
+use kernel_api::dma::{open_device_handle, register_pci_pdo};
+use kernel_api::kernel_types::irq::{IrqHandle, IrqHandlerDescriptor, MsiRequest};
 use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::dma::{
     DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE, DMA_PCI_IDENTITY_FLAG_BUS_MASTER_ENABLED,
@@ -24,7 +23,7 @@ use kernel_api::kernel_types::pci::{Bar, EcamSegment, MsixInfo, PciConfiguration
 use kernel_api::pci::PciConfig;
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
-use kernel_api::kernel_types::protocol::pci::{PciProtocol, PciProtocolVTable};
+use kernel_api::protocol::pci::{PciClient, PciProtocol};
 use kernel_api::memory::KernelMapping;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOps, QueryDeviceRelations, QueryId,
@@ -46,55 +45,44 @@ mod msix;
 
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
 
-extern "C" fn pci_proto_get_bar(dev: &Arc<DeviceObject>, index: u8) -> Result<Option<Bar>, KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    Ok(ext.bars.get(index as usize).copied())
-}
+impl PciProtocol for PciPdoExt {
+    fn get_bar(&self, index: u8) -> Result<Option<Bar>, KernelError> {
+        Ok(self.bars.get(index as usize).copied())
+    }
 
-extern "C" fn pci_proto_get_config_space_phys(dev: &Arc<DeviceObject>) -> Result<Option<(u64, u64)>, KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    Ok(ext.cfg_phys.map(|physical| (physical, 4096)))
-}
+    fn get_config_space_phys(&self) -> Result<Option<(u64, u64)>, KernelError> {
+        Ok(self.cfg_phys.map(|physical| (physical, 4096)))
+    }
 
-extern "C" fn pci_proto_read_config(dev: &Arc<DeviceObject>, offset: u16, width: PciConfigWidth) -> Result<u32, KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    ext.config()?.read(offset, width)
-}
+    fn read_config(&self, offset: u16, width: PciConfigWidth) -> Result<u32, KernelError> {
+        self.config()?.read(offset, width)
+    }
 
-extern "C" fn pci_proto_write_config(dev: &Arc<DeviceObject>, offset: u16, width: PciConfigWidth, value: u32) -> Result<(), KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    ext.config()?.write(offset, width, value)
-}
+    fn write_config(&self, offset: u16, width: PciConfigWidth, value: u32) -> Result<(), KernelError> {
+        self.config()?.write(offset, width, value)
+    }
 
-extern "C" fn pci_proto_get_gsi(dev: &Arc<DeviceObject>) -> Result<Option<u16>, KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    Ok(ext.irq_gsi)
-}
+    fn get_gsi(&self) -> Result<Option<u16>, KernelError> {
+        Ok(self.irq_gsi)
+    }
 
-extern "C" fn pci_proto_get_interrupt_line(dev: &Arc<DeviceObject>) -> Result<Option<u8>, KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    Ok(if ext.irq_line == 0 || ext.irq_line == 0xFF {
-        None
-    } else {
-        Some(ext.irq_line)
-    })
-}
+    fn get_interrupt_line(&self) -> Result<Option<u8>, KernelError> {
+        Ok((self.irq_line != 0 && self.irq_line != 0xff).then_some(self.irq_line))
+    }
 
-extern "C" fn pci_proto_get_msix(dev: &Arc<DeviceObject>) -> Result<Option<MsixInfo>, KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    Ok(ext.msix)
-}
+    fn get_msix(&self) -> Result<Option<MsixInfo>, KernelError> {
+        Ok(self.msix)
+    }
 
-static PCI_PROTO_VTABLE: PciProtocolVTable = PciProtocolVTable::new(
-    pci_proto_get_bar,
-    pci_proto_get_config_space_phys,
-    pci_proto_read_config,
-    pci_proto_write_config,
-    pci_proto_get_gsi,
-    pci_proto_get_interrupt_line,
-    pci_proto_get_msix,
-    pci_setup_msix,
-);
+    fn setup_msix_raw(
+        &self,
+        request: MsiRequest,
+        handler: &IrqHandlerDescriptor,
+        ctx: usize,
+    ) -> Result<IrqHandle, KernelError> {
+        pci_setup_msix(self, request, handler, ctx)
+    }
+}
 
 #[cfg(not(test))]
 #[panic_handler]
@@ -340,10 +328,16 @@ pub async fn pci_pdo_start(
             config_space_phys: p.cfg_phys,
         },
     ).map_err(error).with_context(|| "registering PCI DMA identity")?;
-    register_protocol::<PciProtocol>(_dev, &PCI_PROTO_VTABLE)
+    if p.msix.is_some() {
+        p.dma.try_call_once(|| open_device_handle(_dev))
+            .map_err(error)
+            .with_context(|| "opening the PCI DMA handle for MSI-X")?;
+    }
+    PciClient::register_ext::<PciPdoExt>(_dev)
+        .and_then(|()| PciClient::activate(_dev))
         .map_err(error)
         .with_context(|| "registering the PCI protocol on the PDO")?;
-    publish_stack_protocol::<PciProtocol>(&dn)
+    publish_stack_protocol::<PciClient>(&dn)
         .map_err(error)
         .with_context(|| "publishing the PCI protocol on the device stack")?;
     Ok(DriverStep::Complete)

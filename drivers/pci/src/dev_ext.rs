@@ -2,6 +2,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use kernel_api::kernel_types::dma::DmaDeviceHandle;
 use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfigAddress, PciCapabilities, PciConfigWidth, PciBusResources};
 use kernel_api::memory::{KernelMapping, PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pci::PciConfig;
@@ -43,6 +44,7 @@ pub struct PciPdoExt {
 
     pub cfg_phys: Option<u64>,
     config: Once<PciConfig>,
+    pub dma: Once<DmaDeviceHandle>,
 
     pub bars: [Bar; 6],
 
@@ -338,6 +340,7 @@ fn probe_function_with(
         irq_gsi: None,
         cfg_phys,
         config: Once::new(),
+        dma: Once::new(),
         bars,
         msix,
     })

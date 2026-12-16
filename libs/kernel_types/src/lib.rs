@@ -27,6 +27,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 extern crate self as kernel_types;
+extern crate self as kernel_api;
 
 pub use prost::Message;
 pub mod aml;

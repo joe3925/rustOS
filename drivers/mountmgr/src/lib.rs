@@ -8,9 +8,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::marker::PhantomData;
+use core::ops::Index;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
-use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, open_public_protocol};
+use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{
     DriverErrorKind, ErrorKind, FileErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
     error_with_message,
@@ -22,7 +23,7 @@ use kernel_api::kernel_types::device::DevNodeState;
 use kernel_api::kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
 use kernel_api::kernel_types::pnp::{DeviceEvent, PnpOps, RemovalCause, RemovalError};
-use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
+use kernel_api::protocol::volmgr::{VolumeClient, VolumeProtocol};
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::io::{resolve_target, send_down_stack};
@@ -211,7 +212,7 @@ extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &A
                     .assign_label(&node.instance_path, ticket.generation, false)
                     .await;
             }
-            let link = manager.volumes[&node.instance_path].stable_link.clone();
+            let link = manager.volumes.index(&node.instance_path).stable_link.clone();
             drop(manager);
             if fs_check_open(&link, "system/mod").await?
                 && fs_check_open(&link, "system/toml").await?
@@ -260,7 +261,7 @@ async fn prepare_volume(
     event: &VolumeEvent,
 ) -> Result<Option<MountedVolume>, KernelError> {
     let node = &event.node;
-    let protocol = open_public_protocol::<VolumeProtocol>(context, node).map_err(|kind| {
+    let protocol = VolumeClient::open_public(context, node).map_err(|kind| {
         error_with_message(
             kind,
             format_args!("opening volume protocol for `{}`", node.instance_path),
@@ -457,7 +458,7 @@ impl MountManager {
         let instances: Vec<_> = self.volumes.keys().cloned().collect();
         let mut failure = None;
         for instance in instances {
-            let volume = &self.volumes[&instance];
+            let volume = self.volumes.index(&instance);
             let result = if volume.removing {
                 self.remove(&instance).await
             } else if matches!(self.vfs, VfsState::Active(_)) {

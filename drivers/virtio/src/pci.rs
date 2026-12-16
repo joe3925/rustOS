@@ -2,8 +2,7 @@ use core::ptr::{read_volatile, write_volatile};
 use kernel_api::memory::VirtAddr;
 use kernel_api::kernel_types::mmio::MmioRegion;
 use kernel_api::kernel_types::pci::{PciCapabilities, PciConfigWidth};
-use kernel_api::device::ProtocolHandle;
-use kernel_api::kernel_types::protocol::pci::PciProtocol;
+use kernel_api::protocol::pci::{PciClient, PciProtocol};
 
 /// Volatile reads/writes that remain defined on unaligned PCI/virtio registers.
 #[repr(C, packed)]
@@ -28,7 +27,7 @@ pub struct VirtioPciCaps {
 }
 
 pub(crate) fn parse_virtio_caps(
-    config: &ProtocolHandle<PciProtocol>,
+    config: &PciClient,
     mapped_bars: &[(u32, MmioRegion)],
 ) -> Option<VirtioPciCaps> {
     let read32 = |offset| config.read_config(offset, PciConfigWidth::Dword).ok();

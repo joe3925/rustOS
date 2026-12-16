@@ -1,12 +1,19 @@
-use alloc::sync::Arc;
-use crate::device::{DeviceObject, Protocol, ProtocolHandle, ProtocolId};
 use crate::error::KernelError;
+use kernel_macros::protocol;
 use crate::io::{DiskInfo, PartitionInfo};
 
-checked_protocol!(DiskInfoProtocol, DiskInfoProtocolVTable, 0x10000000000000000000000000000001, {
-    query() -> DiskInfo,
-});
+#[protocol]
+pub trait DiskInfoProtocol {
+    fn query(&self) -> Result<DiskInfo, KernelError>;
+}
 
-checked_protocol!(PartitionInfoProtocol, PartitionInfoProtocolVTable, 0x10000000000000000000000000000002, {
-    query() -> PartitionInfo,
-});
+impl DiskInfoProtocol for DiskInfo {
+    fn query(&self) -> Result<DiskInfo, KernelError> {
+        Ok(*self)
+    }
+}
+
+#[protocol]
+pub trait PartitionInfoProtocol {
+    fn query(&self) -> Result<PartitionInfo, KernelError>;
+}

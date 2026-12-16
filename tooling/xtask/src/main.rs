@@ -65,6 +65,7 @@ fn try_main() -> Result<(), String> {
     let command = CliCommand::parse(env::args_os().skip(1))?;
 
     match command {
+        CliCommand::Ide { offline } => ide::refresh(&root, offline, &[]),
         CliCommand::Build(options) => {
             let platform = &options.platform;
             let plan = load_platform(&root, platform)?;
@@ -248,6 +249,7 @@ fn try_main() -> Result<(), String> {
 }
 
 enum CliCommand {
+    Ide { offline: bool },
     Build(BuildOptions),
     IrqCheck {
         options: BuildOptions,
@@ -328,6 +330,14 @@ impl CliCommand {
         let mut args = values.into_iter().peekable();
 
         match args.peek().map(String::as_str) {
+            Some("ide") => {
+                args.next();
+                let offline = args.next_if(|arg| arg == "--offline").is_some();
+                if args.next().is_some() {
+                    return Err(usage());
+                }
+                Ok(Self::Ide { offline })
+            }
             Some("build" | "irq-check") => {
                 let command = args.next().unwrap();
                 let mut release = false;
@@ -465,6 +475,7 @@ impl CliCommand {
 fn usage() -> String {
     [
         "usage:",
+        "  cargo run -p xtask -- ide [--offline]",
         "  cargo run -p xtask -- build --platform NAME|FILE [--release] [--pgo [--pgo-profile DIR]] [--offline] [--kernel-feature NAME]",
         "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME] [--build-output]",
         "  cargo run -p xtask -- qemu --platform NAME|FILE --launch NAME|FILE [--host NAME|FILE] [--debug] [--detach] [--console-serial] [--file-serial PATH] [--dry-run] [--release] [--gdb-port PORT] [--lldb-meta]",

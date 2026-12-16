@@ -56,7 +56,7 @@ use kernel_types::benchmark::{
     BenchSuiteDescriptor, BenchTag, BenchWindowConfig, BenchWindowHandle,
 };
 use kernel_types::device::{DevNode, DeviceInit, DeviceObject};
-use kernel_types::device::{DriverObject, ProtocolBinding, ProtocolId};
+use kernel_types::device::{DriverObject, ProtocolDependency};
 use kernel_types::dma::{
     DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
     DmaMappedBuffer, DmaMappingStrategy, DmaPciDeviceIdentity, IoBufferBacking,
@@ -352,13 +352,12 @@ pub extern "C" fn pnp_request_removal(
     PNP_MANAGER.request_removal(node, None)
 }
 
-pub extern "C" fn pnp_open_protocol(
+#[unsafe(no_mangle)]
+pub extern "C" fn pnp_bind_dependency(
     consumer: &Arc<DeviceObject>,
-    node: Option<&Arc<DevNode>>,
-    id: ProtocolId,
-    public: bool,
-) -> Result<ProtocolBinding, DriverErrorKind> {
-    PNP_MANAGER.open_protocol(consumer, node, id, public)
+    provider: &Arc<DeviceObject>,
+) -> Result<Option<Arc<ProtocolDependency>>, DriverErrorKind> {
+    PNP_MANAGER.bind_dependency(consumer, provider)
 }
 
 pub extern "C" fn pnp_bind_and_start(

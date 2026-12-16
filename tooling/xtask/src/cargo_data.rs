@@ -110,6 +110,7 @@ pub struct BuildScript {
 pub struct BuildOutputs {
     pub target_dir: PathBuf,
     pub scripts: Vec<BuildScript>,
+    #[serde(skip)]
     pub proc_macros: Vec<CompilerArtifact>,
 }
 

@@ -1,11 +1,8 @@
-use alloc::sync::Arc;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use core::ptr::write_volatile;
 use crate::{DriverErrorKind, KernelError};
 use crate::dev_ext::PciPdoExt;
-use kernel_api::device::DeviceObject;
-use kernel_api::dma::open_device_handle;
-use kernel_api::error::error_with_message;
+use kernel_api::error::{error, error_with_message};
 use kernel_api::irq::{IrqHandleExt, MsiRequest, bind_msi_interrupt_raw};
 use kernel_api::kernel_types::irq::{
     IrqHandle, IrqHandlerDescriptor, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
@@ -61,19 +58,12 @@ unsafe fn write_mmio_u32(address: u64, value: u32) {
 }
 
 /// Program MSI-X table and enable MSI-X capability.
-pub extern "C" fn pci_setup_msix(
-    dev: &Arc<DeviceObject>,
+pub fn pci_setup_msix(
+    ext: &PciPdoExt,
     request: MsiRequest,
     handler: &IrqHandlerDescriptor,
     context: usize,
 ) -> Result<IrqHandle, KernelError> {
-    let ext = dev.try_devext::<PciPdoExt>().map_err(|err| {
-        error_with_message(
-            DriverErrorKind::NoSuchDevice,
-            format_args!("failed to access PCI device extension while configuring MSI-X: {err:?}"),
-        )
-    })?;
-
     let msix = ext.msix.as_ref().ok_or_else(|| {
         error_with_message(
             DriverErrorKind::NotImplemented,
@@ -119,12 +109,7 @@ pub extern "C" fn pci_setup_msix(
         ));
     }
 
-    let dma_device = open_device_handle(dev).map_err(|error| {
-        error_with_message(
-            error,
-            format_args!("cannot open DMA device for PCI MSI-X setup"),
-        )
-    })?;
+    let dma_device = *ext.dma.get().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
     let request = MsiBindingRequest::from_pci(
         request,
         MsiRequester::pci(ext.seg, ext.bus, ext.dev, ext.func),

@@ -15,8 +15,9 @@ use crate::structs::executor_domain::UserExecutorDomain;
 use crate::structs::io_request::request::{FileObject, IO_STATUS_INVALID_PARAMETER, IoRequestOutput};
 use hashbrown::HashMap;
 use kernel_executor::global_async::ExecutorDomainState;
-use kernel_types::device::{DeviceObject, ModuleHandle};
+use kernel_types::device::{DevNode, DeviceObject, ModuleHandle};
 use kernel_types::executor::UserExecutorDomainInfo;
+use kernel_types::io::IoTarget;
 use kernel_types::object_manager::{
     ObjectInformationClass, ObjectTag, OmError, UserDeviceInfo, UserIoBufferBackingInfo,
     UserModuleInfo, UserObjectBasicInfo, UserProgramInfo, UserQueueInfo,
@@ -110,7 +111,7 @@ pub enum ObjectPayload {
     CompletionQueue(Arc<CompletionQueue>),
     File(Arc<FileObject>),
     Module(ModuleHandle),
-    Device(Arc<DeviceObject>),
+    Device(IoTarget<Arc<DeviceObject>, Arc<DevNode>>),
     IoBufferBacking(Arc<MappedIoBufferBacking>),
     ExecutorDomain(Arc<UserExecutorDomain>),
 }
@@ -472,12 +473,10 @@ impl ObjectBehavior for ProgramHandle {
     }
 }
 
-impl ObjectBehavior for Arc<DeviceObject> {
+impl ObjectBehavior for IoTarget<Arc<DeviceObject>, Arc<DevNode>> {
     fn class(&self) -> ObjectTag {
         ObjectTag::Device
     }
-
-
 
     fn query(
         &self,
@@ -488,12 +487,16 @@ impl ObjectBehavior for Arc<DeviceObject> {
         if information_class != ObjectInformationClass::Device as u32 {
             return Err(ObjectQueryError::UnsupportedClass);
         }
+        let device = match self {
+            IoTarget::Exact(device, _) => device.clone(),
+            _ => self.resolve_device().map_err(|_| ObjectQueryError::InvalidObject)?,
+        };
         output.write(&UserDeviceInfo {
-            generation: self.generation(),
-            protocol_generation: self.protocol_generation(),
-            dispatch_tickets: self.active_dispatches().min(u32::MAX as usize) as u32,
-            started: self.is_started() as u32,
-            removed: self.is_removed() as u32,
+            generation: device.generation(),
+            protocol_generation: device.protocol_generation(),
+            dispatch_tickets: device.active_dispatches().min(u32::MAX as usize) as u32,
+            started: device.is_started() as u32,
+            removed: device.is_removed() as u32,
             reserved: 0,
         })
     }

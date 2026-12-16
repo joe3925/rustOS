@@ -12,7 +12,7 @@ use kernel_types::{
 use kernel_types::async_ffi::AbiFuture;
 use kernel_types::device::{DevNode, DeviceObject};
 use kernel_types::error::{DriverErrorKind, ErrorBacktrace, ErrorKind, KernelError};
-use kernel_types::io::{DeviceOps, IoHandler, IoTarget, IoTargetSource};
+use kernel_types::io::{DeviceOps, IoHandler, IoRoute, IoTarget, IoTargetSource};
 use kernel_types::pnp::{
     DriverStep, InitComplete, PnpOp, QueryDeviceRelations, QueryId,
     QueryResources, RegisterDmaBacking, RemoveDevice, StartDevice, StopDevice, SurpriseRemoval,
@@ -262,23 +262,20 @@ async fn call_one_device<K: RoutedOperation + ?Sized>(
 }
 
 async fn call_down_stack<K: RoutedOperation + ?Sized>(
-    dev: Arc<DeviceObject>,
+    target: IoTarget<Arc<DeviceObject>, Arc<DevNode>>,
     req: &mut K,
 ) -> Result<DriverStep, KernelError> {
+    let (snapshot, index) = match target.resolve_stack().map_err(routing_error)? {
+        IoRoute::Single(device) => return call_one_device(&device, req).await,
+        IoRoute::Stack { layers, index } => (layers, index),
+    };
+    let dev = &snapshot[index].device;
     let first = dev.acquire_dispatch().map_err(routing_error)?;
-    match unsafe { K::invoke_at(&dev, req) }.await {
+    match unsafe { K::invoke_at(dev, req) }.await {
         Some(Err(error)) => return Err(error),
         Some(Ok(DriverStep::Complete)) => return Ok(DriverStep::Complete),
         Some(Ok(DriverStep::Continue)) | None => {}
     }
-    let snapshot = dev.devnode()
-        .and_then(|node| node.stack.read().as_ref().map(|stack| stack.snapshot()));
-    let Some(snapshot) = snapshot else {
-        return req.default_result_for_unhandled();
-    };
-    let Some(index) = snapshot.iter().position(|layer| Arc::ptr_eq(&layer.device, &dev)) else {
-        return Err(routing_error(DriverErrorKind::NoSuchDevice));
-    };
     if index == 0 {
         return req.default_result_for_unhandled();
     }
@@ -305,7 +302,7 @@ macro_rules! routing_api {
                 target: impl IoTargetSource + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                let target = unsafe { target.resolve_target() }.map_err(routing_error)?;
+                let target = target.resolve_target().map_err(routing_error)?;
                 call_one_device(&target, req).await
             }
 
@@ -313,30 +310,23 @@ macro_rules! routing_api {
                 target: impl IoTargetSource + Send,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                let target = unsafe { target.resolve_target() }.map_err(routing_error)?;
-                call_down_stack(target, req).await
+                call_down_stack(target.into_target().map_err(routing_error)?, req).await
             }
 
             pub async fn send_next_lower<K: $bound + ?Sized>(
                 from: Arc<DeviceObject>,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                let Some(target) = from.lower() else {
-                    return Err(routing_error(DriverErrorKind::NoSuchDevice));
-                };
-                call_down_stack(target, req).await
+                let generation = from.generation();
+                call_down_stack(IoTarget::Below(from, generation), req).await
             }
 
             pub async fn send_to_stack_top<K: $bound + ?Sized>(
                 dev_node_weak: Weak<DevNode>,
                 req: &mut K,
             ) -> Result<DriverStep, KernelError> {
-                match dev_node_weak.upgrade().and_then(|node| {
-                    node.stack.read().as_ref().and_then(|stack| stack.get_top_device_object())
-                }) {
-                    Some(target) => call_down_stack(target, req).await,
-                    None => Err(routing_error(DriverErrorKind::NoSuchDevice)),
-                }
+                let node = dev_node_weak.upgrade().ok_or_else(|| routing_error(DriverErrorKind::NoSuchDevice))?;
+                call_down_stack(IoTarget::Top(node), req).await
             }
 
             pub fn resolve_target(link_path: &str) -> Option<IoTarget> {

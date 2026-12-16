@@ -4,20 +4,22 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::{Any, type_name};
 use core::future::poll_fn;
-use core::marker::PhantomData;
 use core::mem::take;
 use core::pin::pin;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use crate::{EvtDriverDeviceAdd, EvtDriverProbeDevice, EvtDriverUnload};
-use crate::error::{DriverErrorKind, ErrorKind, KernelError};
+use crate::error::DriverErrorKind;
 use crate::fs::Path;
 use crate::io::DeviceOps;
 use crate::memory::Module;
 use crate::pnp::{BootType, DeviceIds, DriverRole, DriverUnloadPolicy, PnpOps};
 use kernel_sync::queues::waiter_queue::WaiterQueue;
 use spin::{Mutex, Once, RwLock};
+
+mod routing;
+pub use routing::*;
+use routing::{ProtocolEntry, ProtocolRoute};
 
 const DISPATCH_WAITED: usize = 4;
 const DISPATCH_COUNT: usize = 8;
@@ -195,6 +197,7 @@ pub struct DeviceStack {
     pub upper: Vec<StackLayer>,
     pub public_protocols: Vec<PublicProtocol>,
     attached: Arc<[AttachedLayer]>,
+    pending: Option<(usize, Arc<[AttachedLayer]>)>,
 }
 
 impl Default for DeviceStack {
@@ -212,6 +215,7 @@ impl DeviceStack {
             upper: Vec::new(),
             public_protocols: Vec::new(),
             attached: Arc::from([]),
+            pending: None,
         }
     }
 
@@ -239,6 +243,29 @@ impl DeviceStack {
         self.attached.clone()
     }
 
+    pub fn snapshot_for(&self, device: &DeviceObject) -> Arc<[AttachedLayer]> {
+        if let Some((index, layers)) = &self.pending
+            && core::ptr::eq(layers[*index].device.as_ref(), device)
+        {
+            return layers.clone();
+        }
+        self.snapshot()
+    }
+
+    pub unsafe fn stage_filter(&mut self, index: usize, layer: AttachedLayer) -> Result<(), DriverErrorKind> {
+        if self.pending.is_some() || index == 0 || index > self.attached.len()
+            || !matches!(layer.role, StackRole::LowerFilter | StackRole::UpperFilter)
+            || self.attached[index - 1].role > layer.role
+            || self.attached.get(index).is_some_and(|next| next.role < layer.role)
+        {
+            return Err(DriverErrorKind::InvalidParameter);
+        }
+        let mut layers = self.attached.to_vec();
+        layers.insert(index, layer);
+        self.pending = Some((index, layers.into()));
+        Ok(())
+    }
+
     pub unsafe fn attach(&mut self, layer: AttachedLayer) -> Result<(), DriverErrorKind> {
         if self.attached.iter().any(|existing| {
             Arc::ptr_eq(&existing.device, &layer.device)
@@ -256,6 +283,12 @@ impl DeviceStack {
     }
 
     pub unsafe fn detach_top(&mut self, device: &Arc<DeviceObject>) -> Result<(), DriverErrorKind> {
+        if let Some((index, layers)) = &self.pending
+            && Arc::ptr_eq(&layers[*index].device, device)
+        {
+            self.pending = None;
+            return Ok(());
+        }
         if !self.attached.last().is_some_and(|layer| Arc::ptr_eq(&layer.device, device)) {
             return Err(DriverErrorKind::InvalidParameter);
         }
@@ -275,6 +308,7 @@ pub struct DevNode {
     pub class: Option<String>,
     state: AtomicU8,
     pub stack: RwLock<Option<DeviceStack>>,
+    routes: Mutex<Vec<Weak<ProtocolRoute>>>,
 }
 
 impl DevNode {
@@ -298,6 +332,7 @@ impl DevNode {
             class,
             state: AtomicU8::new(DevNodeState::Initialized as u8),
             stack: RwLock::new(Some(DeviceStack::new())),
+            routes: Mutex::new(Vec::new()),
         })
     }
 
@@ -339,160 +374,6 @@ impl DevNode {
             _ => DevNodeState::Faulted,
         }
     }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ProtocolId(pub u128);
-
-/// Safety: for a given `ID`, `VTable` must always be the same layout.
-pub unsafe trait Protocol: 'static {
-    const ID: ProtocolId;
-
-    type VTable: Sync + 'static;
-}
-
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy)]
-struct ErasedProtocolVtable {
-    ptr: NonNull<()>,
-}
-
-impl ErasedProtocolVtable {
-    #[inline]
-    fn from_static<T: Sync + 'static>(vtable: &'static T) -> Self {
-        Self {
-            ptr: NonNull::from(vtable).cast(),
-        }
-    }
-
-    #[inline]
-    unsafe fn as_static<T: Sync + 'static>(self) -> &'static T {
-        unsafe { self.ptr.cast::<T>().as_ref() }
-    }
-}
-
-unsafe impl Send for ErasedProtocolVtable {}
-unsafe impl Sync for ErasedProtocolVtable {}
-
-#[derive(Debug, Clone, Copy)]
-struct ProtocolEntry {
-    id: ProtocolId,
-    vtable: ErasedProtocolVtable,
-    generation: u64,
-}
-
-#[derive(Debug)]
-pub struct ProtocolDependency {
-    pub consumer: Weak<DeviceObject>,
-    pub provider: Weak<DeviceObject>,
-    pub consumer_generation: u64,
-    pub provider_generation: u64,
-}
-
-pub struct ProtocolBinding {
-    provider: Arc<DeviceObject>,
-    consumer: Weak<DeviceObject>,
-    consumer_generation: u64,
-    provider_generation: u64,
-    entry: ProtocolEntry,
-    dependency: Option<Arc<ProtocolDependency>>,
-}
-
-pub struct ProtocolHandle<P: Protocol> {
-    pub(crate) provider: Arc<DeviceObject>,
-    pub(crate) vtable: &'static P::VTable,
-    consumer: Weak<DeviceObject>,
-    consumer_generation: u64,
-    provider_generation: u64,
-    entry_generation: u64,
-    dependency: Option<Arc<ProtocolDependency>>,
-    _protocol: PhantomData<P>,
-}
-
-pub(crate) struct ProtocolDispatch<'a> {
-    device: &'a DeviceObject,
-}
-
-impl Drop for ProtocolDispatch<'_> {
-    fn drop(&mut self) {
-        if self.device.protocol_calls.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.device.protocol_idle.notify_all();
-        }
-    }
-}
-
-impl<P: Protocol> Clone for ProtocolHandle<P> {
-    fn clone(&self) -> Self {
-        Self {
-            provider: self.provider.clone(), vtable: self.vtable,
-            consumer: self.consumer.clone(), consumer_generation: self.consumer_generation,
-            provider_generation: self.provider_generation, entry_generation: self.entry_generation,
-            dependency: self.dependency.clone(), _protocol: PhantomData,
-        }
-    }
-}
-
-impl<P: Protocol> ProtocolHandle<P> {
-    pub(crate) fn acquire(&self) -> Result<(DeviceDispatch<'_>, ProtocolDispatch<'_>), KernelError> {
-        self.provider.protocol_calls.fetch_add(1, Ordering::AcqRel);
-        let protocol = ProtocolDispatch { device: &self.provider };
-        let dispatch = self.provider.acquire_dispatch()
-            .map_err(|kind| KernelError::from_parts(ErrorKind::Driver(kind), None, None))?;
-        self.validate().map_err(|kind| KernelError::from_parts(ErrorKind::Driver(kind), None, None))?;
-        Ok((dispatch, protocol))
-    }
-
-    pub fn entry_generation(&self) -> u64 {
-        self.entry_generation
-    }
-
-    pub fn validate(&self) -> Result<(), DriverErrorKind> {
-        let consumer = self.consumer.upgrade().ok_or(DriverErrorKind::NoSuchDevice)?;
-        if consumer.is_removed() || consumer.generation() != self.consumer_generation
-            || self.provider.is_removed() || self.provider.generation() != self.provider_generation
-            || !self.provider.protocols.read().iter().any(|entry| entry.id == P::ID && entry.generation == self.entry_generation)
-        {
-            return Err(DriverErrorKind::NoSuchDevice);
-        }
-        Ok(())
-    }
-}
-
-unsafe extern "C" {
-    fn pnp_open_protocol(
-        consumer: &Arc<DeviceObject>,
-        node: Option<&Arc<DevNode>>,
-        id: ProtocolId,
-        public: bool,
-    ) -> Result<ProtocolBinding, DriverErrorKind>;
-}
-
-impl ProtocolBinding {
-    fn typed<P: Protocol>(self) -> Result<ProtocolHandle<P>, DriverErrorKind> {
-        if self.entry.id != P::ID {
-            return Err(DriverErrorKind::InvalidParameter);
-        }
-        Ok(ProtocolHandle {
-            provider: self.provider, consumer: self.consumer, consumer_generation: self.consumer_generation,
-            vtable: unsafe { self.entry.vtable.as_static::<P::VTable>() },
-            provider_generation: self.provider_generation, entry_generation: self.entry.generation,
-            dependency: self.dependency, _protocol: PhantomData,
-        })
-    }
-}
-
-pub fn register_protocol<P: Protocol>(device: &Arc<DeviceObject>, vtable: &'static P::VTable) -> Result<(), DriverErrorKind> {
-    let _dispatch = device.acquire_dispatch()?;
-    if device.register_protocol::<P>(vtable) { Ok(()) } else { Err(DriverErrorKind::InvalidParameter) }
-}
-
-pub fn open_protocol_to_next_lower<P: Protocol>(consumer: &Arc<DeviceObject>) -> Result<ProtocolHandle<P>, DriverErrorKind> {
-    unsafe { pnp_open_protocol(consumer, None, P::ID, false) }?.typed()
-}
-
-pub fn open_protocol_at_stack_top<P: Protocol>(consumer: &Arc<DeviceObject>, node: &Arc<DevNode>) -> Result<ProtocolHandle<P>, DriverErrorKind> {
-    unsafe { pnp_open_protocol(consumer, Some(node), P::ID, false) }?.typed()
 }
 
 #[derive(Debug)]
@@ -562,7 +443,7 @@ impl DeviceObject {
     pub fn lower(&self) -> Option<Arc<DeviceObject>> {
         let node = self.dev_node.get()?.upgrade()?;
         let stack = node.stack.read();
-        let snapshot = stack.as_ref()?.snapshot();
+        let snapshot = stack.as_ref()?.snapshot_for(self);
         let index = snapshot.iter().position(|layer| core::ptr::eq(layer.device.as_ref(), self))?;
         index.checked_sub(1).map(|index| snapshot[index].device.clone())
     }
@@ -582,6 +463,12 @@ impl DeviceObject {
 
     #[inline]
     pub fn acquire_dispatch(&self) -> Result<DeviceDispatch<'_>, DriverErrorKind> {
+        self.reserve_dispatch()?;
+        Ok(DeviceDispatch { device: self, lifecycle: false })
+    }
+
+    #[inline]
+    fn reserve_dispatch(&self) -> Result<(), DriverErrorKind> {
         let mut current = self.admission.load(Ordering::Acquire);
         loop {
             if current & 2 != 0 {
@@ -592,7 +479,7 @@ impl DeviceObject {
             }
             let next = current.checked_add(DISPATCH_COUNT).ok_or(DriverErrorKind::InsufficientResources)?;
             match self.admission.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(DeviceDispatch { device: self, lifecycle: false }),
+                Ok(_) => return Ok(()),
                 Err(actual) => current = actual,
             }
         }
@@ -713,7 +600,8 @@ impl DeviceObject {
         }).map_err(|_| DriverErrorKind::DeviceNotReady)?;
         self.started.store(false, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
-        self.protocols.write().clear();
+        let protocols = take(&mut *self.protocols.write());
+        drop(protocols);
         self.bump_protocol_generation();
         Ok(())
     }
@@ -741,46 +629,6 @@ impl DeviceObject {
     #[inline]
     pub fn set_started(&self, started: bool) {
         self.started.store(started, Ordering::Release);
-    }
-
-    fn register_protocol<P>(&self, vtable: &'static P::VTable) -> bool
-    where
-        P: Protocol,
-    {
-        let Ok(_dispatch) = self.acquire_dispatch() else { return false; };
-        if self.owner().is_some_and(|owner| !owner.runtime.bindings_open()) { return false; }
-        let mut protocols = self.protocols.write();
-
-        if protocols.iter().any(|entry| entry.id == P::ID) {
-            return false;
-        }
-
-        let generation = self.bump_protocol_generation();
-
-        protocols.push(ProtocolEntry {
-            id: P::ID,
-            vtable: ErasedProtocolVtable::from_static(vtable),
-            generation,
-        });
-
-        true
-    }
-
-    pub unsafe fn bind_protocol(
-        self: &Arc<Self>, consumer: &Arc<DeviceObject>, id: ProtocolId,
-        dependency: Option<Arc<ProtocolDependency>>,
-    ) -> Result<ProtocolBinding, DriverErrorKind> {
-        let _dispatch = self.acquire_dispatch()?;
-        let entry = self.protocols.read().iter().copied().find(|entry| entry.id == id)
-            .ok_or(DriverErrorKind::NotImplemented)?;
-        Ok(ProtocolBinding {
-            provider: self.clone(), consumer: Arc::downgrade(consumer), consumer_generation: consumer.generation(),
-            provider_generation: self.generation(), entry, dependency,
-        })
-    }
-
-    pub fn has_protocol(&self, id: ProtocolId) -> bool {
-        self.protocols.read().iter().any(|entry| entry.id == id)
     }
 
 }
@@ -888,8 +736,4 @@ pub fn publish_stack_protocol<P: Protocol>(node: &Arc<DevNode>) -> Result<(), Dr
     } else {
         Err(DriverErrorKind::InvalidParameter)
     }
-}
-
-pub fn open_public_protocol<P: Protocol>(consumer: &Arc<DeviceObject>, node: &Arc<DevNode>) -> Result<ProtocolHandle<P>, DriverErrorKind> {
-    unsafe { pnp_open_protocol(consumer, Some(node), P::ID, true) }?.typed()
 }

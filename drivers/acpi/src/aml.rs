@@ -584,7 +584,7 @@ pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
         return out;
     };
 
-    for entry in entries.iter() {
+    for entry in entries {
         let Object::Package(fields) = &**entry else {
             continue;
         };

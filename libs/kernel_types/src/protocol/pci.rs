@@ -1,29 +1,27 @@
-use alloc::sync::Arc;
-use crate::device::{DeviceObject, Protocol, ProtocolHandle, ProtocolId};
+use kernel_macros::protocol;
 use crate::error::KernelError;
 use crate::irq::{IrqHandle, IrqHandler, IrqHandlerDescriptor, MsiRequest};
 use crate::pci::{Bar, MsixInfo, PciConfigWidth};
 
-checked_protocol!(PciProtocol, PciProtocolVTable, 0x10000000000000000000000000000006, {
-    get_bar(index: u8) -> Option<Bar>,
-    get_config_space_phys() -> Option<(u64, u64)>,
-    read_config(offset: u16, width: PciConfigWidth) -> u32,
-    write_config(offset: u16, width: PciConfigWidth, value: u32) -> (),
-    get_gsi() -> Option<u16>,
-    get_interrupt_line() -> Option<u8>,
-    get_msix() -> Option<MsixInfo>,
-    setup_msix_raw(request: MsiRequest, handler: &IrqHandlerDescriptor, ctx: usize) -> IrqHandle,
-});
+#[protocol]
+pub trait PciProtocol {
+    fn get_bar(&self, index: u8) -> Result<Option<Bar>, KernelError>;
+    fn get_config_space_phys(&self) -> Result<Option<(u64, u64)>, KernelError>;
+    fn read_config(&self, offset: u16, width: PciConfigWidth) -> Result<u32, KernelError>;
+    fn write_config(&self, offset: u16, width: PciConfigWidth, value: u32) -> Result<(), KernelError>;
+    fn get_gsi(&self) -> Result<Option<u16>, KernelError>;
+    fn get_interrupt_line(&self) -> Result<Option<u8>, KernelError>;
+    fn get_msix(&self) -> Result<Option<MsixInfo>, KernelError>;
+    fn setup_msix_raw(&self, request: MsiRequest, handler: &IrqHandlerDescriptor, ctx: usize) -> Result<IrqHandle, KernelError>;
+}
 
-impl ProtocolHandle<PciProtocol> {
+impl PciClient {
     pub fn setup_msix(
         &self,
         request: MsiRequest,
         handler: IrqHandler,
         ctx: usize,
     ) -> Result<IrqHandle, KernelError> {
-        let _dispatch = self.acquire()?;
-        let context = Arc::clone(&self.provider);
-        (self.vtable.setup_msix_raw)(&context, request, &handler.descriptor(), ctx)
+        self.setup_msix_raw(request, &handler.descriptor(), ctx)
     }
 }

@@ -16,10 +16,7 @@ use core::future::Future;
 use core::hint::{cold_path, unlikely};
 use core::panic::PanicInfo;
 use core::slice;
-use kernel_api::device::{
-    DeviceInit, DeviceObject, DriverObject, open_public_protocol, publish_stack_protocol,
-    register_protocol,
-};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
 use kernel_api::error::{
     DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
@@ -31,8 +28,8 @@ use kernel_api::kernel_types::io::{
     PartitionInfo,
 };
 use kernel_api::kernel_types::pnp::DeviceIds;
-use kernel_api::kernel_types::protocol::disk::PartitionInfoProtocol;
-use kernel_api::kernel_types::protocol::volmgr::{VolumeProtocol, VolumeProtocolVTable};
+use kernel_api::protocol::disk::{PartitionInfoClient, PartitionInfoProtocol};
+use kernel_api::protocol::volmgr::{VolumeClient, VolumeProtocol};
 use kernel_api::pnp::io::send_down_stack;
 use kernel_api::pnp::{
     DriverStep, InitComplete, PnpOps, QueryDeviceRelations, RegisterDmaBacking,
@@ -485,7 +482,7 @@ pub async fn vol_init_complete<'req, 'data, 'b>(
     _req: &'b mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
     let devnode = dev.devnode().unwrap();
-    let proto = match open_public_protocol::<PartitionInfoProtocol>(dev, &devnode) {
+    let proto = match PartitionInfoClient::open_public(dev, &devnode) {
         Ok(p) => p,
         Err(e) => {
             cold_path();
@@ -654,10 +651,11 @@ async fn vol_pdo_start<'req, 'data, 'b>(
     _req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Some(dn) = dev.devnode() {
-        register_protocol::<VolumeProtocol>(dev, &VOLMGR_INFO_VTABLE)
+        VolumeClient::register_ext::<VolPdoExt>(dev)
+            .and_then(|()| VolumeClient::activate(dev))
             .map_err(error)
             .with_context(|| "registering the volmgr volume protocol")?;
-        publish_stack_protocol::<VolumeProtocol>(&dn)
+        publish_stack_protocol::<VolumeClient>(&dn)
             .map_err(error)
             .with_context(|| "publishing the volmgr volume protocol")?;
     }
@@ -694,8 +692,8 @@ async fn vol_pdo_register_dma_backing<'req, 'data, 'b>(
     Ok(DriverStep::Complete)
 }
 
-extern "C" fn vol_partition_info(device: &Arc<DeviceObject>) -> Result<PartitionInfo, KernelError> {
-    let dx = ext::<VolPdoExt>(device);
-    Ok(dx.part.clone())
+impl VolumeProtocol for VolPdoExt {
+    fn partition_info(&self) -> Result<PartitionInfo, KernelError> {
+        Ok(self.part.clone())
+    }
 }
-const VOLMGR_INFO_VTABLE: VolumeProtocolVTable = VolumeProtocolVTable::new(vol_partition_info);

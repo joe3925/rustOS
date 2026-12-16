@@ -15,7 +15,7 @@ pub unsafe extern "C" fn RustosPgoCapture(profile: &mut Vec<u8>) -> bool {
 }
 
 pub use kernel_executor::async_ffi;
-pub use kernel_types::{request, status};
+pub use kernel_types::{protocol, request, status};
 
 pub use kernel_routing;
 pub use kernel_types;

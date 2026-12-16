@@ -51,18 +51,18 @@ const READ_AHEAD_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const READ_AHEAD_REQUESTS: usize = 2;
 
 trait ReadDestination {
-    fn copy_from_slice(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError>;
+    fn copy_from_slice_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError>;
 }
 
 impl ReadDestination for [u8] {
-    fn copy_from_slice(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError> {
+    fn copy_from_slice_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError> {
         self[offset..offset + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
 }
 
 impl ReadDestination for IoBuffer<'_, '_, FromDevice> {
-    fn copy_from_slice(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError> {
+    fn copy_from_slice_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError> {
         IoBuffer::copy_from_slice(self, offset, bytes)
     }
 }
@@ -1146,7 +1146,7 @@ where
                     None => page.data_lock.read().await,
                 };
                 unsafe {
-                    out.copy_from_slice(
+                    out.copy_from_slice_at(
                         dst_pos,
                         &self.pages.page_slice(&page, &guard)?[block_off..block_off + take],
                     )
@@ -1976,7 +1976,7 @@ where
                     None => page.data_lock.read().await,
                 };
                 unsafe {
-                    if let Err(error) = out.copy_from_slice(
+                    if let Err(error) = out.copy_from_slice_at(
                         output_offset + dst_pos,
                         &self.page_slice(page, &guard)?[block_off..block_off + take],
                     ) {

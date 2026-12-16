@@ -17,10 +17,7 @@ use core::panic::PanicInfo;
 use core::slice;
 use kernel_api::kernel_types::storage::{BIOS_BOOT, EFI_SYSTEM, PartitionGeometry};
 mod gpt;
-use kernel_api::device::{
-    DevNode, DeviceInit, DeviceObject, DriverObject, open_public_protocol, publish_stack_protocol,
-    register_protocol,
-};
+use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::dma::{
     FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc,
@@ -31,9 +28,7 @@ use kernel_api::kernel_types::io::{
     DeviceWrite, DeviceWriteOp, DiskInfo, PartitionInfo,
 };
 use kernel_api::kernel_types::pnp::DeviceIds;
-use kernel_api::kernel_types::protocol::disk::{
-    DiskInfoProtocol, DiskInfoProtocolVTable, PartitionInfoProtocol, PartitionInfoProtocolVTable,
-};
+use kernel_api::protocol::disk::{DiskInfoClient, DiskInfoProtocol, PartitionInfoClient, PartitionInfoProtocol};
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::{send_next_lower, send_to_stack_top};
 use kernel_api::pnp::{
@@ -212,10 +207,11 @@ async fn partmgr_pdo_start<'req, 'data, 'b>(
     let dn = dev
         .devnode()
         .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
-    register_protocol::<PartitionInfoProtocol>(dev, &PARTITION_INFO_VTABLE)
+    PartitionInfoClient::register_ext::<PartDevExt>(dev)
+        .and_then(|()| PartitionInfoClient::activate(dev))
         .map_err(error)
         .with_context(|| "registering the partition information protocol")?;
-    publish_stack_protocol::<PartitionInfoProtocol>(&dn)
+    publish_stack_protocol::<PartitionInfoClient>(&dn)
         .map_err(error)
         .with_context(|| "publishing the partition information protocol")?;
     Ok(DriverStep::Continue)
@@ -240,7 +236,7 @@ pub async fn partmgr_init_complete<'req, 'data, 'b>(
     let dx = ext::<PartMgrExt>(&dev);
 
     let devnode = dev.devnode().unwrap();
-    let proto = match open_public_protocol::<DiskInfoProtocol>(dev, &devnode) {
+    let proto = match DiskInfoClient::open_public(dev, &devnode) {
         Ok(p) => p,
         Err(kind) => {
             cold_path();
@@ -406,13 +402,11 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
     Ok(DriverStep::Continue)
 }
 
-extern "C" fn part_partition_info(
-    device: &Arc<DeviceObject>,
-) -> Result<PartitionInfo, KernelError> {
-    let dx = ext::<PartDevExt>(device);
-    Ok(dx.part.clone())
+impl PartitionInfoProtocol for PartDevExt {
+    fn query(&self) -> Result<PartitionInfo, KernelError> {
+        Ok(self.part.clone())
+    }
 }
-const PARTITION_INFO_VTABLE: PartitionInfoProtocolVTable = PartitionInfoProtocolVTable::new(part_partition_info);
 
 #[lifecycle_handler]
 async fn part_remove(_dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {

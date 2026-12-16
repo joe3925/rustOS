@@ -9,7 +9,7 @@ use crate::{
     EvtIoWrite, for_each_fs_operation,
 };
 use crate::async_ffi::AbiFuture;
-use crate::device::{DeviceObject};
+use crate::device::{AttachedLayer, DevNode, DeviceObject};
 use crate::error::{DriverErrorKind, KernelError};
 use crate::pnp::DriverStep;
 use crate::request::{
@@ -19,77 +19,147 @@ use crate::request::{
 };
 use kernel_sync::queues::waiter_queue::RawWaiterQueue;
 
+#[repr(C)]
 #[derive(Clone, Debug)]
-pub struct IoTarget {
-    device: Weak<DeviceObject>,
-    generation: u64,
+pub enum IoTarget<D = Weak<DeviceObject>, N = Weak<DevNode>> {
+    Top(N),
+    Below(D, u64),
+    Exact(D, u64),
+}
+
+impl IoTarget {
+    pub fn top(node: &Arc<DevNode>) -> Self {
+        Self::Top(Arc::downgrade(node))
+    }
+
+    pub fn below(device: &Arc<DeviceObject>) -> Self {
+        Self::Below(Arc::downgrade(device), device.generation())
+    }
+
+    pub fn exact(device: &Arc<DeviceObject>) -> Self {
+        Self::Exact(Arc::downgrade(device), device.generation())
+    }
+
+    pub fn resolve(&self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
+        self.into_target()?.resolve_device()
+    }
+}
+
+pub enum IoRoute {
+    Single(Arc<DeviceObject>),
+    Stack { layers: Arc<[AttachedLayer]>, index: usize },
+}
+
+impl IoTarget<Arc<DeviceObject>, Arc<DevNode>> {
+    pub fn downgrade(&self) -> IoTarget {
+        match self {
+            Self::Top(node) => IoTarget::top(node),
+            Self::Below(device, generation) => IoTarget::Below(Arc::downgrade(device), *generation),
+            Self::Exact(device, generation) => IoTarget::Exact(Arc::downgrade(device), *generation),
+        }
+    }
+
+    pub fn resolve_stack(&self) -> Result<IoRoute, DriverErrorKind> {
+        let missing = DriverErrorKind::NoSuchDevice;
+        let (layers, index) = match self {
+            Self::Top(node) => {
+                let layers = node.stack.read().as_ref().ok_or(missing)?.snapshot();
+                let index = layers.len().checked_sub(1).ok_or(missing)?;
+                (layers, index)
+            }
+            Self::Below(device, generation) | Self::Exact(device, generation) => {
+                if device.is_removed() || device.generation() != *generation {
+                    return Err(missing);
+                }
+                let below = matches!(self, Self::Below(..));
+                let Some(node) = device.devnode() else {
+                    return if below { Err(missing) } else { Ok(IoRoute::Single(device.clone())) };
+                };
+                let layers = node.stack.read().as_ref().ok_or(missing)?.snapshot_for(device);
+                let anchor = layers.iter().position(|layer| Arc::ptr_eq(&layer.device, device))
+                    .ok_or(missing)?;
+                let index = if below { anchor.checked_sub(1).ok_or(missing)? } else { anchor };
+                (layers, index)
+            }
+        };
+        Ok(IoRoute::Stack { layers, index })
+    }
+
+    pub fn resolve_device(&self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
+        if let Self::Exact(device, generation) = self {
+            if device.is_removed() || device.generation() != *generation {
+                return Err(DriverErrorKind::NoSuchDevice);
+            }
+            return Ok(device.clone());
+        }
+        match self.resolve_stack()? {
+            IoRoute::Single(device) => Ok(device),
+            IoRoute::Stack { layers, index } => Ok(layers[index].device.clone()),
+        }
+    }
 }
 
 impl From<&Arc<DeviceObject>> for IoTarget {
-    #[inline]
     fn from(device: &Arc<DeviceObject>) -> Self {
-        Self { device: Arc::downgrade(device), generation: device.generation() }
+        Self::exact(device)
     }
 }
 
 impl From<Arc<DeviceObject>> for IoTarget {
-    #[inline]
     fn from(device: Arc<DeviceObject>) -> Self {
-        Self { device: Arc::downgrade(&device), generation: device.generation() }
+        Self::exact(&device)
     }
 }
 
-impl IoTarget {
-    #[inline]
-    pub unsafe fn resolve(&self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
-        let device = self.device.upgrade().ok_or(DriverErrorKind::NoSuchDevice)?;
-        if device.generation() != self.generation || device.is_removed() {
-            return Err(DriverErrorKind::NoSuchDevice);
-        }
-        Ok(device)
+impl From<&Arc<DeviceObject>> for IoTarget<Arc<DeviceObject>, Arc<DevNode>> {
+    fn from(device: &Arc<DeviceObject>) -> Self {
+        Self::Exact(device.clone(), device.generation())
     }
 }
 
 pub trait IoTargetSource {
-    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind>;
-}
+    fn into_target(self) -> Result<IoTarget<Arc<DeviceObject>, Arc<DevNode>>, DriverErrorKind>;
 
-impl IoTargetSource for IoTarget {
-    #[inline]
-    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
-        unsafe { self.resolve() }
+    fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind>
+    where
+        Self: Sized,
+    {
+        self.into_target()?.resolve_device()
     }
 }
 
 impl IoTargetSource for &IoTarget {
-    #[inline]
-    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
-        unsafe { self.resolve() }
+    fn into_target(self) -> Result<IoTarget<Arc<DeviceObject>, Arc<DevNode>>, DriverErrorKind> {
+        let missing = DriverErrorKind::NoSuchDevice;
+        Ok(match self {
+            IoTarget::Top(node) => IoTarget::Top(node.upgrade().ok_or(missing)?),
+            IoTarget::Below(device, generation) => IoTarget::Below(device.upgrade().ok_or(missing)?, *generation),
+            IoTarget::Exact(device, generation) => IoTarget::Exact(device.upgrade().ok_or(missing)?, *generation),
+        })
+    }
+}
+
+impl IoTargetSource for IoTarget {
+    fn into_target(self) -> Result<IoTarget<Arc<DeviceObject>, Arc<DevNode>>, DriverErrorKind> {
+        (&self).into_target()
     }
 }
 
 impl IoTargetSource for Arc<DeviceObject> {
-    #[inline]
-    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
-        if self.is_removed() {
-            return Err(DriverErrorKind::NoSuchDevice);
-        }
-        Ok(self)
+    fn into_target(self) -> Result<IoTarget<Arc<DeviceObject>, Arc<DevNode>>, DriverErrorKind> {
+        let generation = self.generation();
+        Ok(IoTarget::Exact(self, generation))
     }
 }
 
 impl IoTargetSource for &Arc<DeviceObject> {
-    #[inline]
-    unsafe fn resolve_target(self) -> Result<Arc<DeviceObject>, DriverErrorKind> {
-        if self.is_removed() {
-            return Err(DriverErrorKind::NoSuchDevice);
-        }
-        Ok(self.clone())
+    fn into_target(self) -> Result<IoTarget<Arc<DeviceObject>, Arc<DevNode>>, DriverErrorKind> {
+        Ok(self.into())
     }
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, kernel_macros::ProtocolType)]
 pub struct GptHeader {
     pub signature: [u8; 8],
     pub revision: u32,
@@ -109,7 +179,7 @@ pub struct GptHeader {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, kernel_macros::RequestPayload)]
+#[derive(Clone, Copy, Debug, kernel_macros::RequestPayload, kernel_macros::ProtocolType)]
 pub struct DiskInfo {
     pub logical_block_size: u32,
     pub physical_block_size: u32,
@@ -119,7 +189,7 @@ pub struct DiskInfo {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, kernel_macros::RequestPayload)]
+#[derive(Debug, Clone, kernel_macros::RequestPayload, kernel_macros::ProtocolType)]
 pub struct PartitionInfo {
     pub disk: DiskInfo,
     pub gpt_header: Option<GptHeader>,
@@ -134,7 +204,7 @@ pub struct BlkRead {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, kernel_macros::ProtocolType)]
 pub struct GptPartitionEntry {
     pub partition_type_guid: [u8; 16],
     pub unique_partition_guid: [u8; 16],

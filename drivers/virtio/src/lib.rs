@@ -24,10 +24,7 @@ use core::time::Duration;
 use dev_ext::{CLOSED, ChildExt, DevExt, DevExtInner, QueueState, Transport};
 use io::VirtioPdoIo;
 use kernel_api::{println, request_handler};
-use kernel_api::device::{
-    DeviceInit, DeviceObject, DriverObject, open_protocol_to_next_lower, publish_stack_protocol,
-    register_protocol,
-};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
 use kernel_api::dma::{map_buffer, map_persistent_contiguous_backing, query_device_state};
 use kernel_api::error::{
     DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
@@ -46,8 +43,8 @@ use kernel_api::kernel_types::irq::{
 use kernel_api::kernel_types::pci::{BarKind, PciConfigWidth};
 use kernel_api::kernel_types::mmio::MmioRegion;
 use kernel_api::kernel_types::pnp::DeviceIds;
-use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtocolVTable};
-use kernel_api::kernel_types::protocol::pci::PciProtocol;
+use kernel_api::protocol::disk::DiskInfoClient;
+use kernel_api::protocol::pci::{PciClient, PciProtocol};
 use kernel_api::memory::{PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations, QueryId,
@@ -308,9 +305,8 @@ pub(crate) async fn wait_completion_hybrid(
     record_completion_fit_sample(&qs.completion_poll, byte_len, elapsed_ns);
     result
 }
+
 #[inline(always)]
-
-
 pub(crate) fn check_blk_status(operation: &str, status: u8) -> Result<(), KernelError> {
     match status {
         VIRTIO_BLK_S_OK => Ok(()),
@@ -422,7 +418,7 @@ async fn virtio_init_complete(
     let dx = dev.try_devext::<DevExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
     let _transition = dx.transition()?;
     if dx.inner().is_some() { return Err(error(DriverErrorKind::DeviceNotReady)); }
-    let proto = match open_protocol_to_next_lower::<PciProtocol>(dev) {
+    let proto = match PciClient::open_lower(dev) {
         Ok(p) => p,
         Err(e) => {
             println!("virtio-blk: no PCI protocol on parent");
@@ -837,10 +833,11 @@ pub async fn virtio_pdo_start(
     req: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Some(dn) = _dev.devnode() {
-            register_protocol::<DiskInfoProtocol>(_dev, &VIRTIO_DISK_INFO_VTABLE)
+            DiskInfoClient::register_field::<ChildExt, _>(_dev, |ext| &ext.disk_info)
+                .and_then(|()| DiskInfoClient::activate(_dev))
                 .map_err(error)
                 .with_context(|| "registering the virtio disk-info protocol")?;
-            publish_stack_protocol::<DiskInfoProtocol>(&dn)
+            publish_stack_protocol::<DiskInfoClient>(&dn)
                 .map_err(error)
                 .with_context(|| "publishing the virtio disk-info protocol")?;
     }
@@ -873,12 +870,3 @@ pub async fn virtio_pdo_register_dma_backing<'data>(
         .with_context(|| "mapping persistent contiguous DMA backing for virtio-blk")?;
     Ok(DriverStep::Complete)
 }
-
-extern "C" fn virtio_disk_info(device: &Arc<DeviceObject>) -> Result<DiskInfo, KernelError> {
-    let ext = device
-        .try_devext::<ChildExt>()
-        .map_err(|_| error(DriverErrorKind::NoSuchDevice))
-        .with_context(|| "querying disk geometry from a virtio PDO without child state")?;
-    Ok(ext.disk_info)
-}
-const VIRTIO_DISK_INFO_VTABLE: DiskInfoProtocolVTable = DiskInfoProtocolVTable::new(virtio_disk_info);

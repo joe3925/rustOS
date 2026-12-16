@@ -25,7 +25,7 @@ pub struct KernelError {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum ErrorKind {
     Driver(DriverErrorKind),
     File(FileErrorKind),
@@ -33,7 +33,7 @@ pub enum ErrorKind {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum DriverErrorKind {
     NotImplemented,
     InvalidParameter,
@@ -49,7 +49,7 @@ pub enum DriverErrorKind {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum FileErrorKind {
     AlreadyExists,
     PathNotFound,
@@ -91,7 +91,7 @@ impl FileErrorKind {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum RegistryErrorKind {
     KeyAlreadyExists,
     KeyNotFound,

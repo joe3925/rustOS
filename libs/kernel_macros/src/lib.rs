@@ -1,4 +1,5 @@
 use proc_macro::TokenStream;
+use syn::{Fields, Index, ItemTrait, Member, TraitItem};
 use proc_macro2::Span;
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
@@ -10,6 +11,197 @@ use syn::{
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
+
+#[proc_macro_derive(ProtocolType)]
+pub fn derive_protocol_type(input: TokenStream) -> TokenStream {
+    let mut input = parse_macro_input!(input as DeriveInput);
+    let name = &input.ident;
+    let repr: Vec<_> = input.attrs.iter().filter(|a| a.path().is_ident("repr")).collect();
+    if repr.is_empty() {
+        return Error::new_spanned(name, "protocol types require an explicit repr").into_compile_error().into();
+    }
+    let mut schema = quote!(::kernel_api::protocol::Schema::of::<Self>().name(stringify!(#(#repr)*)));
+    let mut fields = Vec::new();
+    match &input.data {
+        Data::Struct(data) => fields.push((None, &data.fields)),
+        Data::Enum(data) => {
+            let simple = data.variants.iter().all(|v| matches!(v.fields, Fields::Unit));
+            for variant in &data.variants {
+                let tag = &variant.ident;
+                if simple {
+                    schema.extend(quote!(.name(stringify!(#tag))));
+                    schema.extend(quote!(.number(Self::#tag as u128)));
+                } else if variant.discriminant.is_some() {
+                    return Error::new_spanned(variant, "explicit tags on data variants are unsupported")
+                        .into_compile_error().into();
+                }
+                if !simple {
+                    fields.push((Some(tag), &variant.fields));
+                }
+            }
+        }
+        Data::Union(_) => return Error::new_spanned(name, "protocol unions are unsupported").into_compile_error().into(),
+    }
+    for (variant, members) in fields {
+        if let Some(tag) = variant {
+            schema.extend(quote!(.name(stringify!(#tag))));
+        }
+        let count = members.len();
+        schema.extend(quote!(.number(#count as u128)));
+        for (index, field) in members.iter().enumerate() {
+            let key = field.ident.clone().map(Member::Named).unwrap_or_else(|| Member::Unnamed(Index::from(index)));
+            let ty = &field.ty;
+            schema.extend(quote!(.name(stringify!(#key)).field::<#ty>()));
+            if variant.is_none() {
+                schema.extend(quote!(.number(::core::mem::offset_of!(Self, #key) as u128)));
+            }
+        }
+    }
+    for param in input.generics.type_params_mut() {
+        param.bounds.push(parse_quote!(::kernel_api::protocol::ProtocolType));
+    }
+    let (params, args, predicates) = input.generics.split_for_impl();
+    quote! {
+        unsafe impl #params ::kernel_api::protocol::ProtocolType for #name #args #predicates {
+            const SCHEMA: ::kernel_api::protocol::Schema = #schema;
+        }
+    }.into()
+}
+
+#[proc_macro_attribute]
+pub fn protocol(_: TokenStream, item: TokenStream) -> TokenStream {
+    let mut input = parse_macro_input!(item as ItemTrait);
+    let name = &input.ident;
+    let vis = &input.vis;
+    let stem = name.to_string();
+    let client = format_ident!("{}Client", stem.strip_suffix("Protocol").unwrap_or(&stem));
+    let table = format_ident!("{}VTable", name);
+    let mut slots = Vec::new();
+    let mut callbacks = Vec::new();
+    let mut entries = Vec::new();
+    let mut methods = Vec::new();
+    let mut schema = quote!(::kernel_api::protocol::Schema::of::<#table>()
+        .name(concat!(module_path!(), "::", stringify!(#name)))
+        .name("extern C ProtocolReceiver"));
+    if !input.generics.params.is_empty() || !input.supertraits.is_empty() || input.unsafety.is_some() {
+        return Error::new_spanned(name, "expected a concrete protocol").into_compile_error().into();
+    }
+    for item in &mut input.items {
+        let TraitItem::Fn(method) = item else {
+            return Error::new_spanned(item, "expected a protocol method").into_compile_error().into();
+        };
+        let sig = &method.sig;
+        if !sig.generics.params.is_empty() || sig.unsafety.is_some() || sig.abi.is_some()
+            || sig.variadic.is_some() || sig.constness.is_some() || sig.generics.where_clause.is_some()
+        {
+            return Error::new_spanned(sig, "expected a concrete fn or async fn signature").into_compile_error().into();
+        }
+        if !sig.receiver().is_some_and(|r| r.reference.is_some() && r.mutability.is_none() && r.colon_token.is_none()) {
+            return Error::new_spanned(sig, "protocol methods require &self").into_compile_error().into();
+        }
+        let slot = &sig.ident;
+        let mode = sig.asyncness;
+        let ReturnType::Type(_, result) = &sig.output else {
+            return Error::new_spanned(sig, "expected Result<T, KernelError>").into_compile_error().into();
+        };
+        let mut args = Vec::new();
+        let mut types = Vec::new();
+        let count = sig.inputs.len() - 1;
+        schema.extend(quote!(.name(stringify!(#mode fn #slot)).number(#count as u128)));
+        for input in sig.inputs.iter().skip(1) {
+            let FnArg::Typed(arg) = input else { unreachable!() };
+            let Pat::Ident(ident) = arg.pat.as_ref() else {
+                return Error::new_spanned(arg, "expected a named argument").into_compile_error().into();
+            };
+            let mut ty = *arg.ty.clone();
+            let arg_name = &ident.ident;
+            args.push(arg_name);
+            schema.extend(quote!(.name(stringify!(#arg_name)).field::<#ty>()));
+            if let Type::Reference(reference) = &mut ty {
+                if reference.lifetime.is_some() {
+                    return Error::new_spanned(reference, "use an elided protocol argument lifetime")
+                        .into_compile_error().into();
+                }
+                reference.lifetime = Some(parse_quote!('__call));
+            }
+            types.push(ty);
+        }
+        schema.extend(quote!(.field::<#result>()));
+        let invoke = quote!(<__Provider as #name>::#slot(__provider, #(#args),*));
+        let (abi, body, wait) = if mode.is_some() {
+            (
+                quote!(::kernel_api::async_ffi::AbiFuture<'__call, #result>),
+                quote!(::kernel_api::async_ffi::FutureExt::into_abi(#invoke)),
+                quote!(.await),
+            )
+        } else {
+            (quote!(#result), invoke, quote!())
+        };
+        slots.push(quote! {
+            #slot: for<'__call> unsafe extern "C" fn(
+                &'__call ::kernel_api::device::ProtocolReceiver, #(#types),*
+            ) -> #abi
+        });
+        callbacks.push(quote! {
+            unsafe extern "C" fn #slot<'__call, __Provider: #name + Sync + 'static>(
+                __receiver: &'__call ::kernel_api::device::ProtocolReceiver, #(#args: #types),*
+            ) -> #abi {
+                let __provider = unsafe { __receiver.get::<__Provider>() };
+                #body
+            }
+        });
+        entries.push(quote!(#slot: #table::#slot::<__Provider>));
+        methods.push(quote! {
+            #sig {
+                let __guard = self.0.acquire()?;
+                let (__receiver, __table) = __guard.parts();
+                unsafe { (__table.#slot)(__receiver, #(#args),*) } #wait
+            }
+        });
+        if mode.is_some() {
+            let output = parse_quote!(-> impl ::core::future::Future<Output = #result> + Send);
+            method.sig.asyncness = None;
+            method.sig.output = output;
+            if let Some(default) = method.default.take() {
+                method.default = Some(parse_quote!({ async move #default }));
+            }
+        }
+    }
+    quote! {
+        #input
+
+        #[derive(Clone)]
+        #vis struct #client(::kernel_api::device::ProtocolHandle<Self>);
+
+        impl ::core::ops::Deref for #client {
+            type Target = ::kernel_api::device::ProtocolHandle<Self>;
+
+            fn deref(&self) -> &Self::Target { &self.0 }
+        }
+
+        impl ::core::convert::From<::kernel_api::device::ProtocolHandle<Self>> for #client {
+            fn from(handle: ::kernel_api::device::ProtocolHandle<Self>) -> Self { Self(handle) }
+        }
+
+        impl #name for #client { #(#methods)* }
+
+        const _: () = {
+            #[repr(C)]
+            #vis struct #table { #(#slots,)* }
+
+            impl #table { #(#callbacks)* }
+
+            unsafe impl ::kernel_api::device::Protocol for #client {
+                type VTable = #table;
+                const ID: ::kernel_api::device::ProtocolId = ::kernel_api::device::ProtocolId(#schema.0);
+            }
+
+            unsafe impl<__Provider: #name + Sync + 'static> ::kernel_api::device::ProtocolProvider<__Provider> for #client {
+                const TABLE: &'static #table = &#table { #(#entries,)* };
+            }
+        };
+    }.into()
+}
 
 #[derive(Default)]
 struct GenericUseCollector {

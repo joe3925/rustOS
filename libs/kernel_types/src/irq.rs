@@ -64,7 +64,7 @@ impl MsiRequester {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub struct MsiTarget {
     pub mode: u32,
     pub platform_cpu_id: PlatformCpuId,
@@ -113,7 +113,7 @@ impl MsiMessage {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, kernel_macros::RequestPayload)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, kernel_macros::RequestPayload, kernel_macros::ProtocolType)]
 pub struct MsiRequest {
     pub target: MsiTarget,
     pub table_index: u16,
@@ -176,7 +176,7 @@ impl MsiBindingRequest {
     }
 }
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum IrqRegistrationError {
     InvalidCpu,
     InvalidVector,
@@ -189,7 +189,7 @@ pub enum IrqRegistrationError {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum MsiBindError {
     InterruptContext,
     InvalidHandler,
@@ -233,7 +233,7 @@ pub fn set_irq_context_query(query: IrqContextQuery) {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub struct IrqHandle {
     pub id: usize,
     pub generation: usize,
@@ -295,7 +295,7 @@ pub enum IrqHandler {
 }
 
 #[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum IrqAction {
     NotMine,
     Handled,
@@ -319,7 +319,7 @@ pub type IrqSoftFn = for<'a> extern "C" fn(
 );
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, kernel_macros::ProtocolType)]
 pub struct IrqHandlerDescriptor {
     pub kind: u32,
     pub hard: Option<IrqIsrFn>,

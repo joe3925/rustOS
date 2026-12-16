@@ -16,10 +16,7 @@ use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
 use dev_ext::{ControllerState, DevExt, Ports};
-use kernel_api::device::{
-    DeviceInit, DeviceObject, DriverObject, ProtocolHandle, open_protocol_to_next_lower,
-    publish_stack_protocol, register_protocol,
-};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
 use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::irq::{
     HardwareInterruptId, IrqAction, IrqHandle, IrqHandleExt, IrqHandleRef, IrqHandler,
@@ -34,8 +31,8 @@ use kernel_api::kernel_types::pci::BarKind;
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::kernel_types::port::Port;
-use kernel_api::kernel_types::protocol::disk::{DiskInfoProtocol, DiskInfoProtocolVTable};
-use kernel_api::kernel_types::protocol::pci::PciProtocol;
+use kernel_api::protocol::disk::DiskInfoClient;
+use kernel_api::protocol::pci::{PciClient, PciProtocol};
 use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations, QueryId,
@@ -594,7 +591,7 @@ async fn ide_init_complete<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     req: &'b mut InitComplete,
 ) -> Result<DriverStep, KernelError> {
-    let proto = match open_protocol_to_next_lower::<PciProtocol>(dev) {
+    let proto = match PciClient::open_lower(dev) {
         Ok(proto) => Some(proto),
         Err(DriverErrorKind::NoSuchDevice) => None,
         Err(error_kind) => {
@@ -775,16 +772,6 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, wo
     Ok(())
 }
 
-const DISK_INFO_VTABLE: DiskInfoProtocolVTable = DiskInfoProtocolVTable::new(ide_disk_info);
-
-extern "C" fn ide_disk_info(device: &Arc<DeviceObject>) -> Result<DiskInfo, KernelError> {
-    let cdx = device
-        .try_devext::<ChildExt>()
-        .map_err(|_| error(DriverErrorKind::NoSuchDevice))
-        .with_context(|| "accessing IDE disk protocol state")?;
-    Ok(cdx.disk_info)
-}
-
 #[derive(Default, Clone, Copy)]
 struct IdeBars {
     cmd: u16,
@@ -792,7 +779,7 @@ struct IdeBars {
     gsi: Option<u32>,
 }
 
-fn parse_ide_bars(proto: Option<&ProtocolHandle<PciProtocol>>) -> Result<IdeBars, KernelError> {
+fn parse_ide_bars(proto: Option<&PciClient>) -> Result<IdeBars, KernelError> {
     let mut bars = IdeBars::default();
 
     if let Some(proto) = proto {
@@ -1160,10 +1147,11 @@ pub async fn ide_pdo_start<'req, 'data, 'b>(
     req: &'b mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
     if let Some(dn) = _pdo.devnode() {
-        register_protocol::<DiskInfoProtocol>(_pdo, &DISK_INFO_VTABLE)
+        DiskInfoClient::register_field::<ChildExt, _>(_pdo, |ext| &ext.disk_info)
+            .and_then(|()| DiskInfoClient::activate(_pdo))
             .map_err(error)
             .with_context(|| "registering the IDE disk-info protocol")?;
-        publish_stack_protocol::<DiskInfoProtocol>(&dn)
+        publish_stack_protocol::<DiskInfoClient>(&dn)
             .map_err(error)
             .with_context(|| "publishing the IDE disk-info protocol")?;
     }

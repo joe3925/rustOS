@@ -125,12 +125,10 @@ macro_rules! kernel_exports {
     fn pnp_request_driver_unload(name: ::alloc::string::String) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::kernel_types::pnp::DriverUnloadResult, ::kernel_types::error::KernelError>>;
     fn pnp_request_removal(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::sync::Arc<::kernel_types::pnp::RemovalReport>, ::kernel_types::error::KernelError>>;
 
-    fn pnp_open_protocol(
+    fn pnp_bind_dependency(
         consumer: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
-        node: Option<&::alloc::sync::Arc<::kernel_types::device::DevNode>>,
-        id: ::kernel_types::device::ProtocolId,
-        public: bool,
-    ) -> Result<::kernel_types::device::ProtocolBinding, ::kernel_types::error::DriverErrorKind>;
+        provider: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+    ) -> Result<Option<::alloc::sync::Arc<::kernel_types::device::ProtocolDependency>>, ::kernel_types::error::DriverErrorKind>;
 
     fn pnp_create_child_devnode_and_pdo_with_init<'init>(
         parent: &'init ::alloc::sync::Arc<::kernel_types::device::DeviceObject>,

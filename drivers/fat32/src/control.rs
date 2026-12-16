@@ -13,15 +13,12 @@ use alloc::sync::Arc;
 use core::num::NonZeroU32;
 use core::sync::atomic::AtomicU64;
 use fatfs::{Error, FileSystem, FsOptions, IoKind, Read};
-use kernel_api::device::{
-    DeviceInit, DeviceObject, DriverObject, ProtocolHandle, open_protocol_to_next_lower,
-    open_public_protocol,
-};
+use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_api::kernel_types::io::IoTarget;
 use kernel_api::kernel_types::pnp::{ProbeContext, ProbeOutcome};
-use kernel_api::kernel_types::protocol::volmgr::VolumeProtocol;
+use kernel_api::protocol::volmgr::{VolumeClient, VolumeProtocol};
 use kernel_api::kernel_types::storage::PartitionGeometry;
 use kernel_api::pnp::io::send_down_stack;
 use kernel_api::pnp::{
@@ -38,7 +35,7 @@ pub fn ext_mut<'a, T: 'static>(dev: &'a Arc<DeviceObject>) -> &'a T {
         .expect("failed to get FAT32 device extension")
 }
 
-fn volume_geometry(protocol: &ProtocolHandle<VolumeProtocol>) -> Result<(u16, u64), KernelError> {
+fn volume_geometry(protocol: &VolumeClient) -> Result<(u16, u64), KernelError> {
     let info = protocol.partition_info()
         .with_context(|| "querying FAT32 volume partition information")?;
     let entry = info.gpt_entry.ok_or_else(|| {
@@ -69,7 +66,7 @@ extern "C" fn fat32_probe<'a>(
     context: &'a ProbeContext,
 ) -> AbiFuture<'a, ProbeOutcome> {
     async move {
-        let protocol = match open_public_protocol::<VolumeProtocol>(&context.owner, &context.devnode) {
+        let protocol = match VolumeClient::open_public(&context.owner, &context.devnode) {
             Ok(protocol) => protocol,
             Err(kind) => {
                 return ProbeOutcome::Error(
@@ -160,7 +157,7 @@ async fn fat32_start(
     device: &Arc<DeviceObject>,
     _request: &mut StartDevice,
 ) -> Result<DriverStep, KernelError> {
-    let protocol = match open_protocol_to_next_lower::<VolumeProtocol>(device) {
+    let protocol = match VolumeClient::open_lower(device) {
         Ok(protocol) => protocol,
         Err(kind) => {
             return Err(error(kind))
@@ -168,11 +165,7 @@ async fn fat32_start(
         }
     };
     let (sector_size, sectors) = volume_geometry(&protocol)?;
-    let Some(volume_target) = device.lower() else {
-        return Err(error(DriverErrorKind::NoSuchDevice))
-            .with_context(|| "starting FAT32 without a lower volume target");
-    };
-    let volume_target = IoTarget::from(volume_target);
+    let volume_target = IoTarget::below(device);
 
     let block = BlockDev::new(
         volume_target.clone(),

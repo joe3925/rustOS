@@ -1,5 +1,6 @@
 use crate::cargo_data::{
-    BuildOutputs, CargoMetadata, CargoOutput, CargoProfile, CargoTarget, PackageInfo,
+    BuildOutputs, CargoMessage, CargoMetadata, CargoOutput, CargoProfile, CargoTarget,
+    CompilerArtifact, PackageInfo,
 };
 use crate::config::{BootPackageSource, load_platform};
 use crate::{build_std_args, cargo, stub_rustflags_env};
@@ -911,7 +912,7 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
         }
     }
     outputs.records.retain(|key, _| valid_records.contains(key));
-    let project = assemble(root, &directory, &cache, &mut outputs)?;
+    let project = assemble(root, &directory, &cache, &mut outputs, offline)?;
     let bytes = to_vec_pretty(&project).map_err(|error| error.to_string())?;
     publish(&directory.join("rust-project.json"), &bytes)?;
     publish(
@@ -925,11 +926,77 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
     Ok(())
 }
 
+fn collect_proc_macro(
+    directory: &Path,
+    graph: &Resolved,
+    artifact: &CompilerArtifact,
+    snapshots: &mut BTreeMap<PathBuf, Snapshot>,
+    macros: &mut BTreeMap<UnitKey, (u128, String)>,
+) -> Result<(), String> {
+    let source = PathBuf::from(path_string(&artifact.target.src_path));
+    let mut candidates = graph.units.iter().filter(|unit| {
+        unit.mode == UnitMode::Build
+            && unit.pkg_id == artifact.package_id
+            && unit.target.src_path == source
+            && unit.target.is_proc_macro()
+            && unit.features == artifact.features
+            && unit.profile == artifact.profile
+    });
+    let (Some(unit), None) = (candidates.next(), candidates.next()) else {
+        return Ok(());
+    };
+    for path in &artifact.filenames {
+        let Some(extension @ ("dll" | "so" | "dylib")) =
+            path.extension().and_then(|extension| extension.to_str())
+        else {
+            continue;
+        };
+        let Ok(metadata) = fs::metadata(path) else {
+            continue;
+        };
+        let stamp = (
+            metadata.len(),
+            metadata
+                .modified()
+                .map_err(|error| error.to_string())?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        let snapshot = match snapshots
+            .get(path)
+            .filter(|snapshot| snapshot.stamp == stamp && snapshot.path.is_file())
+        {
+            Some(snapshot) => snapshot.path.clone(),
+            None => {
+                let bytes = fs::read(path).map_err(|error| error.to_string())?;
+                let folder = directory.join("proc-macros");
+                fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+                let snapshot = folder.join(format!("{}.{extension}", digest(&bytes)?));
+                publish(&snapshot, &bytes)?;
+                snapshots.insert(
+                    path.clone(),
+                    Snapshot {
+                        stamp,
+                        path: snapshot.clone(),
+                    },
+                );
+                snapshot
+            }
+        };
+        if macros.get(&unit.key).is_none_or(|(old, _)| *old < stamp.1) {
+            macros.insert(unit.key.clone(), (stamp.1, path_string(snapshot)));
+        }
+    }
+    Ok(())
+}
+
 fn assemble(
     root: &Path,
     directory: &Path,
     cache: &GraphCache,
     outputs: &mut OutputCache,
+    offline: bool,
 ) -> Result<RustProject, String> {
     let mut nodes = BTreeMap::new();
     let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -961,62 +1028,7 @@ fn assemble(
                 }
             }
             for artifact in &records.proc_macros {
-                let source = PathBuf::from(path_string(&artifact.target.src_path));
-                let mut candidates = graph.units.iter().filter(|unit| {
-                    unit.mode == UnitMode::Build
-                        && unit.pkg_id == artifact.package_id
-                        && unit.target.src_path == source
-                        && unit.target.is_proc_macro()
-                        && unit.features == artifact.features
-                        && unit.profile == artifact.profile
-                });
-                let (Some(unit), None) = (candidates.next(), candidates.next()) else {
-                    continue;
-                };
-                for path in &artifact.filenames {
-                    let Some(extension @ ("dll" | "so" | "dylib")) =
-                        path.extension().and_then(|extension| extension.to_str())
-                    else {
-                        continue;
-                    };
-                    let Ok(metadata) = fs::metadata(path) else {
-                        continue;
-                    };
-                    let stamp = (
-                        metadata.len(),
-                        metadata
-                            .modified()
-                            .map_err(|error| error.to_string())?
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos(),
-                    );
-                    let snapshot = match outputs
-                        .snapshots
-                        .get(path)
-                        .filter(|snapshot| snapshot.stamp == stamp && snapshot.path.is_file())
-                    {
-                        Some(snapshot) => snapshot.path.clone(),
-                        None => {
-                            let bytes = fs::read(path).map_err(|error| error.to_string())?;
-                            let folder = directory.join("proc-macros");
-                            fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-                            let snapshot = folder.join(format!("{}.{extension}", digest(&bytes)?));
-                            publish(&snapshot, &bytes)?;
-                            outputs.snapshots.insert(
-                                path.clone(),
-                                Snapshot {
-                                    stamp,
-                                    path: snapshot.clone(),
-                                },
-                            );
-                            snapshot
-                        }
-                    };
-                    if macros.get(&unit.key).is_none_or(|(old, _)| *old < stamp.1) {
-                        macros.insert(unit.key.clone(), (stamp.1, path_string(snapshot)));
-                    }
-                }
+                collect_proc_macro(directory, graph, artifact, &mut outputs.snapshots, &mut macros)?;
             }
         }
 
@@ -1120,6 +1132,49 @@ fn assemble(
             }
             local_keys.insert(index, key.clone());
             nodes.insert(key, node);
+        }
+    }
+
+    for graph in &cache.graphs {
+        let missing: Vec<_> = graph.units.iter().filter(|unit| {
+            unit.mode == UnitMode::Build
+                && unit.target.is_proc_macro()
+                && !macros.contains_key(&unit.key)
+        }).collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let mut command = cargo(root);
+        command
+            .args(["build", "--lib", "--message-format=json-render-diagnostics"])
+            .arg("--manifest-path")
+            .arg(&graph.context.manifest)
+            .args(["--target", &graph.context.target])
+            .arg("--target-dir")
+            .arg(directory.join("cargo"))
+            .args(["--config", "profile.dev.opt-level=0"])
+            .envs(&graph.context.env);
+        if offline {
+            command.arg("--offline");
+        }
+        for unit in &missing {
+            command.args(["-p", &unit.pkg_id]);
+        }
+        for line in query(&mut command)?.split(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            if let CargoMessage::CompilerArtifact(artifact) = from_slice(line)
+                .map_err(|error| format!("Invalid Cargo macro output: {error}"))?
+                && artifact.target.is_proc_macro()
+            {
+                collect_proc_macro(directory, graph, &artifact, &mut outputs.snapshots, &mut macros)?;
+            }
+        }
+        for unit in missing {
+            if !macros.contains_key(&unit.key) {
+                return Err(format!("Missing IDE proc-macro artifact for {}", unit.pkg_id));
+            }
         }
     }
 

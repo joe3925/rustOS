@@ -56,7 +56,7 @@ impl<F: FnMut(u16) -> Option<u32>> Iterator for PciCapabilities<F> {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub struct EcamSegment {
     pub base: u64,
     pub seg: u16,
@@ -120,7 +120,7 @@ impl PciConfigAddress {
 
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum PciConfigWidth {
     Byte = 1,
     Word = 2,
@@ -147,14 +147,16 @@ pub enum PciWindow {
     Interrupt { vector: u32, level: bool, sharable: bool },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, kernel_macros::ProtocolType)]
 pub struct PrtEntry {
     pub device: u8,
     pub pin: u8,
     pub gsi: u16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum BarKind {
     None,
     Io,
@@ -162,7 +164,8 @@ pub enum BarKind {
     Mem64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, kernel_macros::ProtocolType)]
 pub struct Bar {
     pub kind: BarKind,
     pub base: u64,
@@ -170,7 +173,8 @@ pub struct Bar {
     pub prefetch: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub struct MsixInfo {
     pub cap_offset: u16,
     pub table_bar: u8,

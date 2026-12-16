@@ -217,7 +217,7 @@ impl IoBufferExtent {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, kernel_macros::ProtocolType)]
 pub enum IoBufferError {
     DmaCleanupRetained,
     AllocationFailed,
