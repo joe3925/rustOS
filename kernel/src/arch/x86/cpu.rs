@@ -61,6 +61,7 @@ const IA32_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 #[inline(always)]
 fn wrmsr(msr: u32, val: u64) {
+    #[cfg_attr(irq_check, irq::trusted(unsafe))]
     unsafe {
         asm!(
             "wrmsr",
