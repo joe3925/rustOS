@@ -595,13 +595,13 @@ impl FileSystem for Fat32Fs {
                 ctx.pos.store(params.offset, Ordering::Release);
                 return Ok(());
             }
-            let cached = {
-                let mut cached = match cursor {
-                    Some((revision, cached)) if revision == state.revision => cached,
-                    _ => state.cached.clone(),
-                };
-                cached.refresh_dir_entry_from(&state.cached);
-                cached
+            let (cached, save_cursor) = match cursor {
+                Some((revision, mut cached)) if revision == state.revision => {
+                    cached.refresh_dir_entry_from(&state.cached);
+                    let save_cursor = !cached.is_contiguous();
+                    (cached, save_cursor)
+                }
+                _ => (state.cached.clone(), !state.cached.is_contiguous()),
             };
             let mut file = cached.into_file(&vdx.fs);
             let mut lease = vdx.acquire_io(node.owner)?;
@@ -617,7 +617,7 @@ impl FileSystem for Fat32Fs {
                 result
             }
             .await;
-            {
+            if save_cursor {
                 let mut handles = vdx.handles.lock();
                 if let Ok((index, generation)) = handles.index_and_generation(params.fs_file_id) {
                     let slot = &mut handles.slots[index];

@@ -4,6 +4,7 @@ use crate::benchmarking::{
     bench_measure_with_tolerance, bench_region_begin, bench_region_end, bench_span_begin,
     bench_submit_rip_sample, register_suite,
 };
+use crate::drivers::drive::vfs::VFS;
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::drivers::pnp::device::DevNodeExt;
 use crate::drivers::pnp::request::DpcFn;
@@ -15,7 +16,6 @@ use kernel_abi::PixelFormat;
 use kernel_types::protocol::display::{BOOT_DISPLAY, DisplayMode};
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::file_system::file::{File, attach_system_volume};
-use crate::file_system::file_provider::VFS_PROVIDER;
 use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
 use crate::machine::machine_info;
 use crate::memory::dma::{
@@ -653,7 +653,7 @@ pub extern "C" fn vfs_notify_label_published(
         return;
     };
 
-    VFS_PROVIDER.set_label(label_str.to_string(), symlink_str.to_string());
+    VFS.set_label(label_str.to_string(), symlink_str.to_string());
 }
 
 /// Notify VFS that a drive label has been unpublished.
@@ -669,7 +669,7 @@ pub extern "C" fn vfs_notify_label_unpublished(label_ptr: *const u8, label_len: 
         return;
     };
 
-    VFS_PROVIDER.remove_label(label_str);
+    VFS.remove_label(label_str);
 }
 
 #[unsafe(no_mangle)]

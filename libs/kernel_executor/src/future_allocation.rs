@@ -3,7 +3,7 @@ use core::ptr::NonNull;
 
 #[derive(Debug)]
 pub struct FutureAllocation {
-    pub ptr: NonNull<u8>,
+    pub ptr: NonNull<()>,
     pub layout: Layout,
 }
 
@@ -13,12 +13,12 @@ impl FutureAllocation {
     #[inline]
     pub(crate) fn allocate(size: usize, align: usize) -> Option<Self> {
         let layout = Layout::from_size_align(size.max(1), align.max(1)).ok()?;
-        let ptr = NonNull::new(unsafe { alloc(layout) })?;
+        let ptr = NonNull::new(unsafe { alloc(layout) }.cast())?;
         Some(Self { ptr, layout })
     }
 
     #[inline]
     pub(crate) unsafe fn release(self) {
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        unsafe { dealloc(self.ptr.as_ptr().cast(), self.layout) };
     }
 }

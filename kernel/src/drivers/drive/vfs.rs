@@ -38,14 +38,12 @@ pub struct Vfs {
     target_cache: RwLock<BTreeMap<String, IoTarget>>,
 }
 
-impl Vfs {
-    pub fn new() -> Self {
-        Self {
-            label_map: RwLock::new(BTreeMap::new()),
-            target_cache: RwLock::new(BTreeMap::new()),
-        }
-    }
+pub(crate) static VFS: Vfs = Vfs {
+    label_map: RwLock::new(BTreeMap::new()),
+    target_cache: RwLock::new(BTreeMap::new()),
+};
 
+impl Vfs {
     pub fn set_label(&self, label: String, mount_symlink: String) {
         let tgt = PNP_MANAGER.resolve_targetio_from_symlink(mount_symlink.clone());
         let mut map = self.label_map.write();

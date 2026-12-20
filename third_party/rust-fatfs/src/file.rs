@@ -45,6 +45,7 @@ pub struct File<'a, IO: ReadWriteSeek, TP, OCC> {
     first_cluster: Option<u32>,
     // Note: if offset points between clusters current_cluster is the previous cluster
     current_cluster: Option<u32>,
+    contiguous_len: u32,
     // current position in this file
     offset: u32,
     // file dir entry editor - None for root dir
@@ -62,6 +63,7 @@ pub struct File<'a, IO: ReadWriteSeek, TP, OCC> {
 pub struct CachedFileState {
     first_cluster: Option<u32>,
     current_cluster: Option<u32>,
+    contiguous_len: u32,
     offset: u32,
     entry: Option<DirEntryEditor>,
 }
@@ -74,12 +76,17 @@ impl CachedFileState {
             .unwrap_or(0) as u64
     }
 
+    pub fn is_contiguous(&self) -> bool {
+        u64::from(self.contiguous_len) >= self.size()
+    }
+
     /// Recreates a [`File`] from cached open state.
     #[must_use]
     pub fn into_file<'a, IO: ReadWriteSeek, TP, OCC>(self, fs: &'a FileSystem<IO, TP, OCC>) -> File<'a, IO, TP, OCC> {
         File {
             first_cluster: self.first_cluster,
             current_cluster: self.current_cluster,
+            contiguous_len: self.contiguous_len,
             offset: self.offset,
             entry: self.entry,
             fs,
@@ -97,6 +104,11 @@ impl CachedFileState {
     /// This is used after operations such as rename which move the directory
     /// entry but should not reset an already-open file handle's current offset.
     pub fn refresh_dir_entry_from(&mut self, fresh: &Self) {
+        if self.first_cluster != fresh.first_cluster {
+            self.contiguous_len = fresh.contiguous_len;
+        } else {
+            self.contiguous_len = self.contiguous_len.min(fresh.size() as u32);
+        }
         self.first_cluster = fresh.first_cluster;
         self.entry = fresh.entry.clone();
     }
@@ -151,6 +163,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> File<'a, IO, 
             first_cluster,
             entry,
             fs,
+            contiguous_len: 0,
             current_cluster: None, // cluster before first one
             offset: 0,
         }
@@ -162,6 +175,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> File<'a, IO, 
         CachedFileState {
             first_cluster: self.first_cluster,
             current_cluster: self.current_cluster,
+            contiguous_len: self.contiguous_len,
             offset: self.offset,
             entry: self.entry,
         }
@@ -184,6 +198,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> File<'a, IO, 
     /// Will panic if this is the root directory.
     pub async fn truncate(&mut self) -> Result<(), Error<IO::Error>> {
         trace!("File::truncate");
+        self.contiguous_len = self.contiguous_len.min(self.offset);
         if let Some(ref mut e) = self.entry {
             e.set_size(self.offset);
             if self.offset == 0 {
@@ -319,6 +334,7 @@ impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> File<'a, IO, 
     }
 
     fn set_first_cluster(&mut self, cluster: u32) {
+        self.contiguous_len = 0;
         self.first_cluster = Some(cluster);
         if let Some(ref mut e) = self.entry {
             e.set_first_cluster(self.first_cluster, self.fs.fat_type());
@@ -360,6 +376,7 @@ impl<IO: ReadWriteSeek, TP, OCC> Clone for File<'_, IO, TP, OCC> {
         File {
             first_cluster: self.first_cluster,
             current_cluster: self.current_cluster,
+            contiguous_len: self.contiguous_len,
             offset: self.offset,
             entry: self.entry.clone(),
             fs: self.fs,
@@ -612,6 +629,63 @@ where
         self.read_iobuffer_with(&mut *disk, buffer, kind).await
     }
 
+    fn record_run(&mut self, offset: u32, cluster: u32, len: usize) {
+        if offset <= self.contiguous_len
+            && self.first_cluster.is_some_and(|first| {
+                cluster.checked_sub(first) == Some(offset / self.fs.cluster_size())
+            })
+        {
+            let end = offset.saturating_add(u32::try_from(len).unwrap_or(u32::MAX));
+            self.contiguous_len = self.contiguous_len.max(end);
+        }
+    }
+
+    #[inline(always)]
+    async fn io_run<R: ReadWriteSeek<Error = IO::Error>>(
+        &mut self,
+        disk: &mut R,
+        len: usize,
+        writing: bool,
+    ) -> Result<Option<(u32, usize)>, Error<IO::Error>> {
+        let cluster_size = self.fs.cluster_size();
+        if self.contiguous_len.saturating_sub(self.offset) as usize >= len {
+            if let Some(first) = self.first_cluster {
+                return Ok(Some((first + self.offset / cluster_size, len)));
+            }
+        }
+
+        let within = self.offset % cluster_size;
+        let current = if within == 0 {
+            match self.current_cluster {
+                None => self.first_cluster,
+                Some(n) => self.fs.cluster_iter_with(&mut *disk, n).next().await.transpose()?,
+            }
+        } else {
+            self.current_cluster
+        };
+        let Some(cluster) = current else {
+            return Ok(None);
+        };
+        let mut bytes = len.min((cluster_size - within) as usize);
+        let mut last = cluster;
+        while bytes < len {
+            match self.fs.cluster_iter_with(&mut *disk, last).next().await {
+                Some(next) => {
+                    let next = next?;
+                    if next != last + 1 {
+                        break;
+                    }
+                    last = next;
+                }
+                None if writing => return Err(Error::CorruptedFileSystem),
+                None => break,
+            }
+            bytes += (len - bytes).min(cluster_size as usize);
+        }
+        self.record_run(self.offset, cluster, bytes);
+        Ok(Some((cluster, bytes)))
+    }
+
     pub async fn read_iobuffer_with<'buffer, R>(
         &mut self,
         disk: &mut R,
@@ -635,38 +709,11 @@ where
 
         while total_read < total_len {
             let offset_in_cluster = self.offset % cluster_size;
-            let current_cluster_opt = if offset_in_cluster == 0 {
-                match self.current_cluster {
-                    None => self.first_cluster,
-                    Some(n) => match self.fs.cluster_iter_with(&mut *disk, n).next().await {
-                        Some(Err(err)) => return Err(err),
-                        Some(Ok(n)) => Some(n),
-                        None => None,
-                    },
-                }
-            } else {
-                self.current_cluster
-            };
-
-            let Some(current_cluster) = current_cluster_opt else {
+            let Some((current_cluster, read_size)) =
+                self.io_run(disk, total_len - total_read, false).await?
+            else {
                 return Ok(total_read);
             };
-
-            let max_read_size = total_len - total_read;
-            let mut read_size = max_read_size.min((cluster_size - offset_in_cluster) as usize);
-            let mut last_cluster = current_cluster;
-            while read_size < max_read_size {
-                let next_cluster = match self.fs.cluster_iter_with(&mut *disk, last_cluster).next().await {
-                    Some(Err(err)) => return Err(err),
-                    Some(Ok(n)) => n,
-                    None => break,
-                };
-                if next_cluster != last_cluster + 1 {
-                    break;
-                }
-                last_cluster = next_cluster;
-                read_size += (max_read_size - read_size).min(cluster_size as usize);
-            }
 
             let piece = take_io_run(&mut buffer, total_len - total_read, read_size)
                 .map_err(|_| Error::InvalidInput)?;
@@ -775,6 +822,7 @@ where
                 let (cluster, bytes) = self
                     .prepare_write_run(offset, previous, (end - u64::from(offset)) as usize)
                     .await?;
+                self.record_run(offset, cluster, bytes);
                 let within = u64::from(offset) % cluster_size;
                 previous = Some(cluster + ((within + bytes as u64 - 1) / cluster_size) as u32);
                 offset += bytes as u32;
@@ -808,38 +856,10 @@ where
         let mut buffer = Some(buffer);
         while total_written < total_len {
             let offset_in_cluster = self.offset % cluster_size;
-            let current_cluster = if offset_in_cluster == 0 {
-                match self.current_cluster {
-                    None => self.first_cluster.ok_or(Error::CorruptedFileSystem)?,
-                    Some(previous) => {
-                        match self.fs.cluster_iter_with(&mut *disk, previous).next().await {
-                            Some(cluster) => cluster?,
-                            None => return Err(Error::CorruptedFileSystem),
-                        }
-                    }
-                }
-            } else {
-                self.current_cluster.ok_or(Error::CorruptedFileSystem)?
-            };
-            let remaining = total_len - total_written;
-            let mut write_size = remaining.min((cluster_size - offset_in_cluster) as usize);
-            let mut last_cluster = current_cluster;
-            while write_size < remaining {
-                let next = match self
-                    .fs
-                    .cluster_iter_with(&mut *disk, last_cluster)
-                    .next()
-                    .await
-                {
-                    Some(cluster) => cluster?,
-                    None => return Err(Error::CorruptedFileSystem),
-                };
-                if next != last_cluster + 1 {
-                    break;
-                }
-                last_cluster = next;
-                write_size += (remaining - write_size).min(cluster_size as usize);
-            }
+            let (current_cluster, write_size) = self
+                .io_run(disk, total_len - total_written, true)
+                .await?
+                .ok_or(Error::CorruptedFileSystem)?;
             let piece = take_io_run(&mut buffer, total_len - total_written, write_size)
                 .map_err(|_| Error::InvalidInput)?;
             let physical =
@@ -1058,6 +1078,8 @@ impl<IO: ReadWriteSeek, TP: TimeProvider, OCC: OemCpConverter> File<'_, IO, TP, 
         let old_offset_in_clusters = self.fs.clusters_from_bytes(u64::from(self.offset));
         let new_cluster = if new_offset == 0 {
             None
+        } else if new_offset <= self.contiguous_len {
+            self.first_cluster.map(|first| first + new_offset_in_clusters - 1)
         } else if new_offset_in_clusters == old_offset_in_clusters {
             self.current_cluster
         } else if let Some(first_cluster) = self.first_cluster {

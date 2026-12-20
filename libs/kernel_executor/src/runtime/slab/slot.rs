@@ -46,7 +46,7 @@ enum JoinWakeStep {
 }
 
 type TaskPollFn = for<'cx> unsafe fn(&TaskSlot, &mut Context<'cx>) -> bool;
-type TaskDropFn = unsafe fn(*mut u8);
+type TaskDropFn = unsafe fn(*mut ());
 type TaskCancelFn = unsafe fn(&TaskSlot, usize);
 const CONTROL_ABORT_REQUESTED: u8 = 1;
 pub(crate) const RESULT_ABANDONED: usize = 0;

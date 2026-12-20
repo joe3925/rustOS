@@ -67,7 +67,7 @@ impl<T> AbiFuture<'_, T> {
         unsafe {
             (self.drop_fn)(self.allocation.ptr);
             FutureAllocation {
-                ptr: NonNull::new_unchecked(self.allocation.ptr.cast()),
+                ptr: NonNull::new_unchecked(self.allocation.ptr),
                 layout: Layout::from_size_align_unchecked(
                     self.allocation.capacity as usize,
                     self.allocation.align as usize,
@@ -127,7 +127,7 @@ where
         let storage = FutureAllocation::allocate(size_of::<F>(), align_of::<F>())
             .expect("AbiFuture allocation failed");
         let allocation = AbiFutureAllocation {
-            ptr: storage.ptr.as_ptr().cast(),
+            ptr: storage.ptr.as_ptr(),
             reserved: [0; 2],
             capacity,
             align,
