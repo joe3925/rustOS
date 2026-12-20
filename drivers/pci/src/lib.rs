@@ -13,25 +13,24 @@ use dev_ext::{
 use kernel_api::{println, request_handler};
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
 use kernel_api::dma::{open_device_handle, register_pci_pdo};
-use kernel_api::kernel_types::irq::{IrqHandle, IrqHandlerDescriptor, MsiRequest};
+use kernel_api::kernel_types::irq::IrqHandle;
 use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::dma::{
     DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE, DMA_PCI_IDENTITY_FLAG_BUS_MASTER_ENABLED,
     DmaPciDeviceIdentity,
 };
-use kernel_api::kernel_types::pci::{Bar, EcamSegment, MsixInfo, PciConfiguration, PciConfigAddress, PciConfigWidth, PrtEntry};
-use kernel_api::pci::PciConfig;
+use kernel_api::kernel_types::pci::{Bar, BarKind, EcamSegment, MsixInfo, PciConfiguration, PciConfigAddress, PciConfigWidth, PrtEntry};
+use kernel_api::pci::{PciConfig, PciInterruptMode, PciVector};
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::protocol::pci::{PciClient, PciProtocol};
 use kernel_api::memory::KernelMapping;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOps, QueryDeviceRelations, QueryId,
-    QueryResources, ResourceSet, StartDevice, create_child_with_init,
+    QueryResources, ResourceSet, StartDevice, create_child_with_init, get_boot_framebuffer, register_boot_display_adapter,
 };
 use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::runtime::{TaskOutcome, spawn_blocking_owned};
-use msix::pci_setup_msix;
 use spin::Once;
 #[cfg(not(test))]
 use core::panic::PanicInfo;
@@ -41,7 +40,7 @@ use kernel_api::util::panic_common;
 extern crate alloc;
 
 mod dev_ext;
-mod msix;
+mod interrupts;
 
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
 
@@ -74,13 +73,22 @@ impl PciProtocol for PciPdoExt {
         Ok(self.msix)
     }
 
-    fn setup_msix_raw(
+    fn allocate_interrupts_raw(
         &self,
-        request: MsiRequest,
-        handler: &IrqHandlerDescriptor,
-        ctx: usize,
-    ) -> Result<IrqHandle, KernelError> {
-        pci_setup_msix(self, request, handler, ctx)
+        minimum: u16,
+        vectors: &[PciVector],
+        wired: Option<PciVector>,
+    ) -> Result<(PciInterruptMode, Vec<IrqHandle>), KernelError> {
+        let mut active = self.interrupts.lock();
+        if active.is_some() { return Err(error(DriverErrorKind::DeviceNotReady)); }
+        let allocation = self.allocate_vectors(minimum, vectors, wired)?;
+        let result = (allocation.mode, allocation.handles.clone());
+        *active = Some(allocation);
+        Ok(result)
+    }
+
+    fn release_interrupts(&self, first: IrqHandle) -> Result<(), KernelError> {
+        self.release_vectors(Some(first), true)
     }
 }
 
@@ -309,6 +317,13 @@ pub async fn pci_pdo_start(
         .devnode()
         .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
     let p = _dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
+    if p.class == 0x03 && let Some((base, mode)) = unsafe { get_boot_framebuffer() } {
+        if p.bars.iter().any(|bar| matches!(bar.kind, BarKind::Mem32 | BarKind::Mem64) && bar.base != 0
+            && base >= bar.base && base.checked_add(mode.size).zip(bar.base.checked_add(bar.size))
+                .is_some_and(|(end, limit)| end <= limit)) {
+            unsafe { register_boot_display_adapter(&dn) };
+        }
+    }
     let mut flags = DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE;
     if (p.command & (1 << 2)) != 0 {
         flags |= DMA_PCI_IDENTITY_FLAG_BUS_MASTER_ENABLED;
@@ -328,10 +343,10 @@ pub async fn pci_pdo_start(
             config_space_phys: p.cfg_phys,
         },
     ).map_err(error).with_context(|| "registering PCI DMA identity")?;
-    if p.msix.is_some() {
+    if p.msix.is_some() || p.msi.is_some() {
         p.dma.try_call_once(|| open_device_handle(_dev))
             .map_err(error)
-            .with_context(|| "opening the PCI DMA handle for MSI-X")?;
+            .with_context(|| "opening the PCI DMA handle for message interrupts")?;
     }
     PciClient::register_ext::<PciPdoExt>(_dev)
         .and_then(|()| PciClient::activate(_dev))
@@ -352,11 +367,17 @@ pub async fn pci_pdo_query_devrels(
 }
 
 #[lifecycle_handler]
-async fn remove(_device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+async fn remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
+    if let Ok(pdo) = device.try_devext::<PciPdoExt>() {
+        pdo.release_vectors(None, true).map_err(RemovalError::Incomplete)?;
+    }
     Ok(())
 }
 
 #[lifecycle_handler]
-async fn force_remove(_device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+async fn force_remove(device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+    if let Ok(pdo) = device.try_devext::<PciPdoExt>() {
+        pdo.release_vectors(None, false)?;
+    }
     Ok(())
 }

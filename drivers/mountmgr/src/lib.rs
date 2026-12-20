@@ -21,6 +21,7 @@ use kernel_api::fs::{
 };
 use kernel_api::kernel_types::device::DevNodeState;
 use kernel_api::kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
+use kernel_api::kernel_types::device::DeviceAccess;
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
 use kernel_api::kernel_types::pnp::{DeviceEvent, PnpOps, RemovalCause, RemovalError};
 use kernel_api::protocol::volmgr::{VolumeClient, VolumeProtocol};
@@ -154,6 +155,7 @@ impl DeviceControlHandler for MountMgrControl {
             }
             IOCTL_MOUNTMGR_RESYNC => {
                 MANAGER.lock().await.assign_all_labels().await?;
+                request.set_data_t(Vec::<u8>::new());
                 Ok(DriverStep::Complete)
             }
             _ => Err(error::error(DriverErrorKind::NotImplemented)),
@@ -246,6 +248,11 @@ pub extern "C" fn DriverEntry(_driver: &Arc<DriverObject>) -> Result<(), KernelE
         ..PnpOps::new()
     }));
     init.ops.register::<DeviceControlOp, MountMgrControl>();
+    init.user_ioctls = &[
+        (IOCTL_MOUNTMGR_QUERY, DeviceAccess::Observe),
+        (IOCTL_MOUNTMGR_LIST_FS, DeviceAccess::Observe),
+        (IOCTL_MOUNTMGR_RESYNC, DeviceAccess::Configure),
+    ];
     let control = create_control_device_and_link(
         _driver,
         "mountmgr".to_string(),

@@ -612,19 +612,20 @@ pub fn evaluate_prt(ctx: &mut AmlContext, dev: &AmlName) -> Vec<PrtEntry> {
         };
 
         // Field 2: Source - 0/"" means hardwired GSI, otherwise link device name
-        let gsi = match &*fields[2] {
+        let source = fields[2].clone().unwrap_reference();
+        let gsi = match &*source {
             Object::Integer(0) => u16::try_from(source_index).ok(),
             Object::String(s) if s.is_empty() => u16::try_from(source_index).ok(),
-            Object::String(source) => {
-                let link = AmlName::from_str(source).ok();
-                let irqs = link
-                    .as_ref()
-                    .and_then(|l| irqs_from_crs(ctx, l))
-                    .unwrap_or_default();
-                irqs.get(source_index)
-                    .and_then(|irq| u16::try_from(*irq).ok())
+            source => {
+                let link = match source {
+                    Object::NamePath { name, scope } => ctx.namespace.lock().search(name, scope).ok(),
+                    Object::String(path) => AmlName::from_str(path).ok()
+                        .and_then(|name| ctx.namespace.lock().search(&name, dev).ok()),
+                    _ => None,
+                };
+                link.and_then(|(name, _)| irqs_from_crs(ctx, &name))
+                    .and_then(|irqs| u16::try_from(*irqs.get(source_index)?).ok())
             }
-            _ => None,
         };
 
         if let Some(gsi) = gsi {

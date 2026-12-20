@@ -1,3 +1,4 @@
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use core::future::poll_fn;
 use kernel_executor::runtime::{current_task_token, spawn_detached, wake_task};
@@ -33,7 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, compiler_
 use core::task::{Context, Poll};
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::irq::{
-    AtomicIrqMeta, DropHook, HardwareInterruptId, IrqAction, IrqFrame, IrqHandle, IrqHandleInner,
+    AtomicIrqMeta, DropHook, HardwareInterruptId, InterruptTrigger, IrqAction, IrqFrame, IrqHandle, IrqHandleInner,
     IrqHandleRef, IrqHandler, IrqHandlerDescriptor, IrqMeta, IrqRegistrationError, IrqWaitResult,
     MAX_WAITERS_PER_HANDLE, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU, MsiBindError, MsiBinding,
     MsiBindingRequest, MsiTarget, WAITER_CLAIMED,
@@ -76,7 +77,7 @@ struct IrqRegistration {
     entry_options: InterruptEntryOptions,
 }
 
-static BINDING_LIFECYCLE: Mutex<()> = Mutex::new(());
+static BINDING_LIFECYCLE: Mutex<BTreeMap<u32, (u32, InterruptTrigger)>> = Mutex::new(BTreeMap::new());
 
 #[unsafe(no_mangle)]
 pub extern "C" fn irq_handle_create(drop_hook: DropHook) -> IrqHandle {
@@ -869,14 +870,16 @@ impl IrqManager {
             );
             yield_now();
         }
-        let lifecycle = BINDING_LIFECYCLE.lock();
+        let mut lifecycle = BINDING_LIFECYCLE.lock();
         let registration = unsafe { (*entry.registration.get()).assume_init_read() };
         if entry.vector != NO_VECTOR {
             let slot = &IRQ_VECTORS[entry.vector];
             if slot.users.fetch_sub(1, Ordering::AcqRel) == 1 && registration.source != NO_SOURCE {
-                ActivePlatform::unbind_wired_interrupt(HardwareInterruptId(
-                    registration.source as u32,
-                ));
+                let source = HardwareInterruptId(registration.source as u32);
+                if lifecycle.get(&source.0).is_some_and(|&(id, _)| id as usize == entry.vector) {
+                    lifecycle.remove(&source.0);
+                    ActivePlatform::unbind_wired_interrupt(source);
+                }
             }
         }
         registration.inner.close();
@@ -971,6 +974,7 @@ fn register_vector(
 
 pub fn bind_wired_interrupt(
     source: HardwareInterruptId,
+    trigger: InterruptTrigger,
     descriptor: &IrqHandlerDescriptor,
     ctx: usize,
 ) -> IrqHandle {
@@ -981,13 +985,19 @@ pub fn bind_wired_interrupt(
     if matches!(handler, IrqHandler::Soft(_)) {
         return null_handle();
     }
-    let lifecycle = BINDING_LIFECYCLE.lock();
+    let mut lifecycle = BINDING_LIFECYCLE.lock();
+    let assigned = lifecycle.get(&source.0).copied();
+    if assigned.is_some_and(|(_, active)| active != trigger) {
+        return null_handle();
+    }
+    let vector = assigned.map(|(id, _)| id).or_else(|| ActivePlatform::wired_interrupt_id(source));
     let mut owner_cpu = ActivePlatform::current_cpu_id();
-    if let Some(interrupt_id) = ActivePlatform::wired_interrupt_id(source) {
+    if let Some(interrupt_id) = vector {
         let Some(slot) = IRQ_VECTORS.get(interrupt_id as usize) else {
             return null_handle();
         };
         if slot.users.load(Ordering::Acquire) != 0 {
+            if assigned.is_none() { return null_handle(); }
             owner_cpu = slot.owner_cpu.load(Ordering::Relaxed);
         }
     }
@@ -1001,16 +1011,7 @@ pub fn bind_wired_interrupt(
         return null_handle();
     }
     let target = *owner.platform_cpu_id.get().unwrap();
-    let (interrupt_id, handle, activate) = if let Some(interrupt_id) =
-        ActivePlatform::wired_interrupt_id(source)
-    {
-        if interrupt_id as usize >= MAX_INTERRUPT_IDS {
-            return null_handle();
-        }
-        let activate = IRQ_VECTORS[interrupt_id as usize]
-            .users
-            .load(Ordering::Acquire)
-            == 0;
+    let (interrupt_id, handle) = if let Some(interrupt_id) = vector {
         let Ok(handle) = irq_manager().install_handle(
             IrqRegistration {
                 route: IrqRoute::Wired {
@@ -1027,17 +1028,20 @@ pub fn bind_wired_interrupt(
         ) else {
             return null_handle();
         };
-        (interrupt_id, handle, activate)
+        (interrupt_id, handle)
     } else {
         let Ok((vector, handle)) = register_vector(handler, ctx, Some(source), owner_cpu) else {
             return null_handle();
         };
-        (u32::from(vector), handle, true)
+        (u32::from(vector), handle)
     };
-    if activate && !ActivePlatform::bind_wired_interrupt(source, interrupt_id, target) {
-        drop(lifecycle);
-        irq_manager().unregister_handle(handle);
-        return null_handle();
+    if assigned.is_none() {
+        if !ActivePlatform::bind_wired_interrupt(source, trigger, interrupt_id, target) {
+            drop(lifecycle);
+            irq_manager().unregister_handle(handle);
+            return null_handle();
+        }
+        lifecycle.insert(source.0, (interrupt_id, trigger));
     }
     handle
 }
@@ -1138,7 +1142,7 @@ pub fn irq_dispatch(interrupt_id: u32, frame: &mut InterruptFrame) {
                 forget(registration);
                 unsafe { queue_softirq(entry) };
             }
-            if action != IrqAction::NotMine {
+            if action != IrqAction::NotMine && slot.users.load(Ordering::Acquire) == 1 {
                 break;
             }
         }

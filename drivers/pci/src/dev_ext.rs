@@ -8,7 +8,8 @@ use kernel_api::memory::{KernelMapping, PhysAddr, VirtAddr, map_mmio_region};
 use kernel_api::pci::PciConfig;
 use kernel_api::error::KernelError;
 use kernel_api::status::PageMapError;
-use spin::Once;
+use spin::{Mutex, Once};
+use crate::interrupts::InterruptAllocation;
 #[cfg(not(target_arch = "aarch64"))]
 use core::ptr::{read_volatile, write_volatile};
 #[cfg(target_arch = "aarch64")]
@@ -49,6 +50,8 @@ pub struct PciPdoExt {
     pub bars: [Bar; 6],
 
     pub msix: Option<MsixInfo>,
+    pub msi: Option<u16>,
+    pub interrupts: Mutex<Option<InterruptAllocation>>,
 }
 
 impl PciPdoExt {
@@ -81,14 +84,21 @@ impl ConfigAccess for MappedConfig {
     }
 }
 
-fn probe_msix_capability(config: &impl ConfigAccess) -> Option<MsixInfo> {
+fn probe_interrupts(config: &impl ConfigAccess) -> Option<(Option<MsixInfo>, Option<u16>)> {
+    let mut msix = None;
+    let mut msi = None;
     for capability in PciCapabilities::new(|offset| config.read32(offset)).ok()? {
         let capability = capability.ok()?;
         let cap_ptr = capability.offset;
         let cap_header = capability.header;
         let cap_id = (cap_header & 0xff) as u8;
 
-        if cap_id == 0x11 {
+        if cap_id == 0x05 {
+            let size = if cap_header & (1 << 23) != 0 { 14 } else { 10 };
+            if cap_ptr + size <= 256 {
+                msi = Some(cap_ptr);
+            }
+        } else if cap_id == 0x11 {
             if cap_ptr > 0xF4 {
                 return None;
             }
@@ -103,7 +113,7 @@ fn probe_msix_capability(config: &impl ConfigAccess) -> Option<MsixInfo> {
             let pba_bar = (pba_reg & 0x7) as u8;
             let pba_offset = pba_reg & !0x7;
 
-            return Some(MsixInfo {
+            msix = Some(MsixInfo {
                 cap_offset: cap_ptr,
                 table_bar,
                 table_offset,
@@ -113,7 +123,7 @@ fn probe_msix_capability(config: &impl ConfigAccess) -> Option<MsixInfo> {
             });
         }
     }
-    None
+    Some((msix, msi))
 }
 
 #[inline]
@@ -319,7 +329,7 @@ fn probe_function_with(
         }
     }
 
-    let msix = probe_msix_capability(config);
+    let (msix, msi) = probe_interrupts(config).unwrap_or_default();
 
     Some(PciPdoExt {
         seg,
@@ -343,6 +353,8 @@ fn probe_function_with(
         dma: Once::new(),
         bars,
         msix,
+        msi,
+        interrupts: Mutex::new(None),
     })
 }
 

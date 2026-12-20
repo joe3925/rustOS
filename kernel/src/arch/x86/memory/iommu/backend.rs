@@ -329,6 +329,7 @@ fn domain_info_from_raw(handle: u64, raw: &IommuDomain) -> DeviceMmuDomainInfo {
         domain_id: handle,
         translation_unit_index: raw.remapper_index,
         iova_start: raw.iova_start,
+        low_iova_end: 0xfee0_0000,
         iova_end: raw.iova_end,
         capabilities: x86_iommu_capabilities(),
     }

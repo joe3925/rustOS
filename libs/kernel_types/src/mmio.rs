@@ -3,6 +3,7 @@ use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 
 use crate::arch::VirtAddr;
+use crate::dma::{dma_read_barrier, dma_write_barrier};
 use crate::memory::KernelMapping;
 
 pub struct MmioRegion {
@@ -71,5 +72,30 @@ impl<T> MmioRegister<T> {
     #[inline]
     pub fn as_ptr(&self) -> *mut T {
         self.address.as_u64() as *mut T
+    }
+}
+
+impl<T: Copy> MmioRegister<T> {
+    #[inline]
+    pub unsafe fn read_relaxed(&self) -> T {
+        unsafe { self.as_ptr().read_volatile() }
+    }
+
+    #[inline]
+    pub unsafe fn write_relaxed(&self, value: T) {
+        unsafe { self.as_ptr().write_volatile(value) }
+    }
+
+    #[inline]
+    pub unsafe fn read(&self) -> T {
+        let value = unsafe { self.read_relaxed() };
+        dma_read_barrier();
+        value
+    }
+
+    #[inline]
+    pub unsafe fn write(&self, value: T) {
+        dma_write_barrier();
+        unsafe { self.write_relaxed(value) };
     }
 }

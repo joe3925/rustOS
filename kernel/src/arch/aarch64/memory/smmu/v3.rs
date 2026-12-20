@@ -40,7 +40,7 @@ use kernel_types::arch::PhysAddr;
 use kernel_types::dma::{
     DMA_IOMMU_VENDOR_ARM_SMMU, DeviceMmuPlatformDeviceIdentity, DmaPciDeviceIdentity,
 };
-use kernel_types::irq::{HardwareInterruptId, IrqFrame, IrqHandle, IrqHandleRef, IrqHandler};
+use kernel_types::irq::{HardwareInterruptId, InterruptTrigger, IrqFrame, IrqHandle, IrqHandleRef, IrqHandler};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
 
@@ -739,6 +739,7 @@ impl SmmuV3 {
             }
             let handle = bind_wired_interrupt(
                 HardwareInterruptId(interrupt),
+                InterruptTrigger::Platform,
                 &IrqHandler::Hard(smmu_v3_interrupt).descriptor(),
                 self as *const Self as usize,
             );
@@ -1315,6 +1316,7 @@ impl DeviceMmuBackend for SmmuV3 {
             domain_id: id,
             translation_unit_index: 0,
             iova_start: PAGE_SIZE,
+            low_iova_end: 0,
             iova_end: (1u64 << input_bits) - PAGE_SIZE,
             capabilities: self.info().capabilities,
         })

@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use core::hint::{cold_path, unlikely};
 use core::mem::{offset_of, size_of};
 use core::ptr::{read_volatile, write_volatile};
-use crate::dma_region::ContiguousDmaRegion;
+use kernel_api::dma::{CoherentDmaRegion, DmaConstraints};
 use crate::pci::{
     COMMON_DEVICE_FEATURE, COMMON_DEVICE_FEATURE_SELECT, COMMON_DEVICE_STATUS,
     COMMON_DRIVER_FEATURE, COMMON_DRIVER_FEATURE_SELECT, common_read_u32, common_read_u8,
@@ -229,7 +229,7 @@ pub struct BlkSlot {
 }
 
 pub struct BlkIoSlots {
-    pub pool: ContiguousDmaRegion,
+    pub pool: CoherentDmaRegion,
     pub slot_count: usize,
 }
 
@@ -240,9 +240,7 @@ impl BlkIoSlots {
     pub fn new(slot_count: usize, device: &Arc<DeviceObject>) -> Result<Self, KernelError> {
         let slot_bytes = size_of::<BlkSlot>();
         let mapped_bytes = slot_count * slot_bytes;
-        let alloc_bytes = mapped_bytes.div_ceil(4096) * 4096;
-        let pool =
-            ContiguousDmaRegion::new_with_alloc(device, mapped_bytes, alloc_bytes, slot_bytes)?;
+        let pool = CoherentDmaRegion::new(device, mapped_bytes, DmaConstraints::default())?;
 
         // initialize statuses to 0xFF (sentinel)
         unsafe {

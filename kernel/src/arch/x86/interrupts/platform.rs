@@ -14,7 +14,7 @@ use crate::arch::x86::platform::X86Platform;
 use crate::platform::InterruptPlatform;
 use crate::structs::per_cpu::PERCPU_IS_IN_INTERRUPT_OFF;
 use kernel_types::irq::{
-    HardwareInterruptId, MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
+    HardwareInterruptId, InterruptTrigger, MSI_KIND_MSI, MSI_KIND_MSIX, MSI_TARGET_ANY, MSI_TARGET_PLATFORM_CPU,
     MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId,
 };
 use super::apic::controller::APIC;
@@ -172,6 +172,7 @@ impl InterruptPlatform for X86Platform {
 
     fn bind_wired_interrupt(
         source: HardwareInterruptId,
+        trigger: InterruptTrigger,
         interrupt_id: u32,
         target: PlatformCpuId,
     ) -> bool {
@@ -184,7 +185,7 @@ impl InterruptPlatform for X86Platform {
         let Some(apic) = APIC.get() else {
             return false;
         };
-        apic.bind_wired_interrupt(source.0, vector, destination)
+        apic.bind_wired_interrupt(source.0, vector, destination, trigger == InterruptTrigger::Level)
     }
 
     fn unbind_wired_interrupt(source: HardwareInterruptId) {

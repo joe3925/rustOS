@@ -12,6 +12,7 @@ use kernel_types::io::IoTarget;
 use kernel_types::object_manager::OmError;
 
 pub use kernel_types::pnp::*;
+pub use kernel_sys::{get_boot_framebuffer, register_boot_display_adapter, release_boot_framebuffer, withdraw_boot_framebuffer, retire_boot_framebuffer, register_device_memory, revoke_device_memory};
 
 pub fn raise_device_error(
     device: &Arc<DeviceObject>,
@@ -32,6 +33,20 @@ pub fn request_driver_unload(name: String) -> AbiFuture<'static, Result<DriverUn
 
 pub fn request_removal(node: &Arc<DevNode>) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
     unsafe { kernel_sys::pnp_request_removal(node) }
+}
+
+pub fn report_disconnection(
+    enumerator: &Arc<DeviceObject>,
+    node: &Arc<DevNode>,
+) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
+    unsafe { kernel_sys::pnp_report_disconnection(enumerator, node) }
+}
+
+pub fn invalidate_device_relations(
+    device: &Arc<DeviceObject>,
+    relation: DeviceRelationType,
+) -> AbiFuture<'static, Result<(), KernelError>> {
+    unsafe { kernel_sys::pnp_invalidate_device_relations(device, relation) }
 }
 
 pub fn query_stored_device_id(

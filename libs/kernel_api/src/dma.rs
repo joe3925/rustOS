@@ -1,14 +1,18 @@
 use alloc::sync::Arc;
+use core::ptr::write_bytes;
+use crate::error::{KernelError, error, error_with_message};
+use crate::memory::{PageFlags, VirtAddr, allocate_auto_contiguous_kernel_mapping};
+pub use kernel_types::dma::{DmaConstraints, dma_read_barrier, dma_write_barrier, sync_for_cpu, sync_for_device};
 use kernel_sys::{
     kernel_dma_base_page_size, kernel_dma_map_buffer, kernel_dma_map_persistent_contiguous_backing,
     kernel_dma_open_device_handle, kernel_dma_query_device_state, kernel_dma_register_pci_pdo,
-    kernel_dma_register_platform_pdo,
+    kernel_dma_register_platform_pdo, kernel_dma_set_address_mask,
 };
 use kernel_types::device::DeviceObject;
 use kernel_types::dma::{
-    DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
+    Bidirectional, DeviceMmuPlatformDeviceIdentity, DmaBufferView, DmaDeviceHandle, DmaDeviceState, DmaMapError,
     DmaMappingStrategy, DmaPciDeviceIdentity, IoBuffer, IoBufferAccess,
-    IoBufferBacking, IoBufferError,
+    IoBufferBacking, IoBufferBackingConfig, IoBufferError,
 };
 use kernel_types::error::DriverErrorKind;
 
@@ -34,6 +38,10 @@ pub fn open_device_handle(
     device: &Arc<DeviceObject>,
 ) -> Result<DmaDeviceHandle, DriverErrorKind> {
     unsafe { kernel_dma_open_device_handle(device) }
+}
+
+pub fn set_address_mask(device: &Arc<DeviceObject>, mask: u64) -> Result<(), DriverErrorKind> {
+    unsafe { kernel_dma_set_address_mask(device, mask) }
 }
 
 pub fn query_device_state(device: &Arc<DeviceObject>) -> Option<DmaDeviceState> {
@@ -136,4 +144,59 @@ pub fn map_persistent_contiguous_backing(
     backing: &IoBufferBacking<'_>,
 ) -> Result<(), DmaMapError> {
     unsafe { kernel_dma_map_persistent_contiguous_backing(device, backing) }
+}
+
+pub struct CoherentDmaRegion {
+    buffer: IoBuffer<'static, 'static, Bidirectional>,
+    base: VirtAddr,
+    address: u64,
+}
+
+impl CoherentDmaRegion {
+    pub fn new(
+        device: &Arc<DeviceObject>,
+        bytes: usize,
+        constraints: DmaConstraints,
+    ) -> Result<Self, KernelError> {
+        let invalid = || error(DriverErrorKind::InvalidParameter);
+        let page_size = dma_base_page_size();
+        if bytes == 0 || bytes > u32::MAX as usize || !page_size.is_power_of_two()
+            || !constraints.alignment.is_power_of_two()
+            || constraints.boundary != 0 && (!constraints.boundary.is_power_of_two() || bytes as u64 > constraints.boundary)
+        {
+            return Err(invalid());
+        }
+        let size = bytes.checked_next_multiple_of(page_size).ok_or_else(invalid)?;
+        let flags = PageFlags::PRESENT | PageFlags::WRITABLE;
+        let mapping = allocate_auto_contiguous_kernel_mapping(size as u64, flags)
+            .map_err(|cause| error_with_message(DriverErrorKind::InsufficientResources,
+                format_args!("allocating {size} bytes for DMA failed with {cause:?}")))?;
+        let base = mapping.address();
+        unsafe { write_bytes(base.as_u64() as *mut u8, 0, size) };
+        let mut config = IoBufferBackingConfig::worst_case_for_len(bytes);
+        config.lease_capacity = 1;
+        config.dma_record_capacity = 1;
+        let backing = unsafe { IoBufferBacking::from_mapping(Arc::new(mapping), 0, bytes, config) }
+            .map_err(|cause| error_with_message(DriverErrorKind::InsufficientResources,
+                format_args!("creating DMA backing failed with {cause:?}")))?;
+        let lease = backing.lease_bidirectional(0, bytes).map_err(|_| invalid())?;
+        let buffer = map_buffer(device, lease, DmaMappingStrategy::Constrained(constraints))
+            .map_err(|(_, cause)| error_with_message(DriverErrorKind::InsufficientResources,
+                format_args!("mapping {bytes} bytes for DMA failed with {cause:?}")))?;
+        let segment = buffer.dma_segments().next()
+            .filter(|segment| segment.byte_len as usize == bytes).ok_or_else(invalid)?;
+        Ok(Self { buffer, base, address: segment.dma_addr })
+    }
+
+    pub fn base_va(&self) -> VirtAddr {
+        self.base
+    }
+
+    pub fn as_ptr<T>(&self) -> *mut T {
+        self.base.as_u64() as *mut T
+    }
+
+    pub fn dma_addr_at(&self, offset: usize) -> Option<u64> {
+        (offset < self.buffer.len()).then(|| self.address + offset as u64)
+    }
 }

@@ -38,6 +38,13 @@ pub(super) struct RemovalOperation {
     work: Mutex<RemovalWork>,
 }
 
+fn merge_cause(left: Option<RemovalCause>, right: Option<RemovalCause>) -> Option<RemovalCause> {
+    match (left, right) {
+        (Some(RemovalCause::DeviceFault), _) | (_, Some(RemovalCause::DeviceFault)) => Some(RemovalCause::DeviceFault),
+        _ => left.or(right),
+    }
+}
+
 impl PnpManager {
     pub fn request_removal(
         &self,
@@ -51,6 +58,11 @@ impl PnpManager {
         }
         let completion = Arc::new(RemovalCompletion { result: Mutex::new((None, Vec::new())) });
         let mut topology = self.topology.lock();
+        if root.state() == DevNodeState::Deleted {
+            return async {
+                Err(error_with_message(DriverErrorKind::NoSuchDevice, format_args!("device already removed")))
+            }.into_abi();
+        }
         let mut pending = vec![(root.clone(), false)];
         let mut visited = BTreeSet::new();
         let mut nodes = Vec::new();
@@ -78,6 +90,9 @@ impl PnpManager {
                 }
             }
         }
+        if mandatory == Some(RemovalCause::DeviceFault) {
+            topology.fatal_paths.extend(nodes.iter().map(|node| node.instance_path.clone()));
+        }
         topology.frozen.extend(visited.iter().copied());
         let mut overlaps = Vec::new();
         for operation in &topology.removals {
@@ -92,7 +107,7 @@ impl PnpManager {
                 let mut other = merged.work.lock();
                 work.nodes.append(&mut other.nodes);
                 work.completions.append(&mut other.completions);
-                work.mandatory = work.mandatory.or(other.mandatory);
+                work.mandatory = merge_cause(work.mandatory, other.mandatory);
                 work.quiesced.append(&mut other.quiesced);
                 work.isolation_errors.append(&mut other.isolation_errors);
                 work.waiters.append(&mut other.waiters);
@@ -102,7 +117,7 @@ impl PnpManager {
             let mut unique = BTreeSet::new();
             work.nodes.retain(|node| unique.insert(Arc::as_ptr(node) as usize));
             work.completions.push(completion.clone());
-            work.mandatory = work.mandatory.or(mandatory);
+            work.mandatory = merge_cause(work.mandatory, mandatory);
             (operation.clone(), false)
         } else {
             let operation = Arc::new(RemovalOperation { work: Mutex::new(RemovalWork {
@@ -118,7 +133,6 @@ impl PnpManager {
             if work.mandatory.is_some() {
                 let nodes = work.nodes.clone();
                 for node in nodes {
-                    topology.fatal_paths.insert(node.instance_path.clone());
                     let snapshot = node.stack.read().as_ref().map(|stack| stack.snapshot());
                     if let Some(snapshot) = snapshot {
                         for layer in snapshot.iter() { unsafe { layer.device.close_dispatch(); } }
@@ -380,7 +394,6 @@ impl PnpManager {
             report.mandatory = work.mandatory.is_some();
             for node in &work.nodes {
                 let key = Arc::as_ptr(node) as usize;
-                if report.mandatory { topology.fatal_paths.insert(node.instance_path.clone()); }
                 if node.state() == DevNodeState::Deleted {
                     topology.frozen.remove(&key);
                 } else {

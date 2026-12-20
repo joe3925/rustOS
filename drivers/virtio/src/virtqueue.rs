@@ -1,9 +1,10 @@
 use alloc::sync::Arc;
 use core::hint::{cold_path, likely, unlikely};
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU16, Ordering, fence};
-use crate::completion::MAX_COMPLETION_SLOTS;
-use crate::dma_region::ContiguousDmaRegion;
+use core::sync::atomic::{AtomicU16, Ordering};
+use alloc::vec::Vec;
+use kernel_api::completion::CompletionHandle;
+use kernel_api::dma::{CoherentDmaRegion, DmaConstraints, dma_read_barrier, dma_write_barrier};
 use crate::pci::{
     COMMON_QUEUE_DESC, COMMON_QUEUE_DEVICE, COMMON_QUEUE_DRIVER, COMMON_QUEUE_ENABLE,
     COMMON_QUEUE_NOTIFY_OFF, COMMON_QUEUE_SELECT, COMMON_QUEUE_SIZE, common_read_u16,
@@ -36,13 +37,14 @@ pub struct VirtqUsedElem {
 }
 
 pub struct Virtqueue {
+    pub completions: Vec<Option<CompletionHandle<u8>>>,
     pub idx: u16,
     pub size: u16,
     notify: MmioRegister<u16>,
 
-    desc: ContiguousDmaRegion,
-    avail: ContiguousDmaRegion,
-    used: ContiguousDmaRegion,
+    desc: CoherentDmaRegion,
+    avail: CoherentDmaRegion,
+    used: CoherentDmaRegion,
 
     pub free_head: u16,
     pub num_free: u16,
@@ -84,17 +86,22 @@ impl Virtqueue {
                 format_args!("cfg size from pcie is 0"),
             ));
         }
-        let size = max_size.min(MAX_COMPLETION_SLOTS as u16);
+        let size = max_size.min(1024);
+        let mut completions = Vec::new();
+        completions.try_reserve_exact(size as usize).map_err(|_| error_with_message(
+            DriverErrorKind::InsufficientResources, format_args!("allocating virtqueue completion handles"),
+        ))?;
+        completions.resize_with(size as usize, || None);
         unsafe { common_write_u16(common_cfg, COMMON_QUEUE_SIZE, size) };
 
         let desc_bytes = align_up(size as u64 * 16, 4096);
-        let desc = ContiguousDmaRegion::new(device, desc_bytes as usize, 1)?;
+        let desc = CoherentDmaRegion::new(device, desc_bytes as usize, DmaConstraints::default())?;
 
         let avail_bytes = align_up(6 + size as u64 * 2, 4096);
-        let avail = ContiguousDmaRegion::new(device, avail_bytes as usize, 1)?;
+        let avail = CoherentDmaRegion::new(device, avail_bytes as usize, DmaConstraints::default())?;
 
         let used_bytes = align_up(6 + size as u64 * 8, 4096);
-        let used = ContiguousDmaRegion::new(device, used_bytes as usize, 1)?;
+        let used = CoherentDmaRegion::new(device, used_bytes as usize, DmaConstraints::default())?;
 
         unsafe {
             for i in 0..size {
@@ -134,6 +141,7 @@ impl Virtqueue {
 
         Ok(Self {
             idx: queue_idx,
+            completions,
             size,
             desc,
             avail,
@@ -220,6 +228,7 @@ impl Virtqueue {
         let ring_entry = avail_base.wrapping_add(2 + (avail_idx % self.size) as usize);
         unsafe {
             write_volatile(ring_entry, head);
+            dma_write_barrier();
             let avail_idx_ptr_mut = avail_base.add(1) as *mut AtomicU16;
             (*avail_idx_ptr_mut).store(
                 avail_idx.wrapping_add(1),
@@ -244,8 +253,7 @@ impl Virtqueue {
 
     /// Write to the device's notify register to kick the queue.
     pub(crate) unsafe fn notify(&self) {
-        fence(Ordering::SeqCst);
-        unsafe { write_volatile(self.notify.as_ptr(), self.idx) };
+        unsafe { self.notify.write(self.idx) };
     }
 
     /// Pop one completed entry from the used ring.
@@ -260,6 +268,7 @@ impl Virtqueue {
             return None;
         }
 
+        dma_read_barrier();
         let elem_offset = 4 + (last % self.size) as usize * 8;
         let elem_ptr = (self.used_va().as_u64() + elem_offset as u64) as *const VirtqUsedElem;
         let elem = unsafe { read_volatile(elem_ptr) };

@@ -6,8 +6,12 @@ use core::any::Any;
 use core::hash::{BuildHasherDefault, Hasher};
 use core::mem::take;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use crate::executable::program::{MessageQueue, PROGRAM_MANAGER, ProgramHandle};
+use crate::executable::program::{PROGRAM_MANAGER, ProgramHandle};
+use crate::structs::io_request::message::MessageQueue;
 use crate::memory::io_buffer::MappedIoBufferBacking;
+use crate::memory::section::MemorySection;
+use crate::object_manager::behavior::CONSUME_BIT;
+use crate::memory::user_pins::UserView;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::TaskHandle;
 use crate::structs::completion_queue::CompletionQueue;
@@ -41,7 +45,6 @@ unsafe impl ObjectQueryInfo for UserDeviceInfo {}
 const OBJECT_ALIVE: u8 = 0;
 const OBJECT_DEAD: u8 = 1;
 
-pub type TaskQueueRef = Arc<MessageQueue>;
 pub type ObjRef = Arc<dyn Any + Send + Sync>;
 
 #[derive(Default)]
@@ -107,13 +110,15 @@ pub enum ObjectPayload {
 
     Program(ProgramHandle),
     Thread(TaskHandle),
-    Queue(TaskQueueRef),
+    Queue(Arc<MessageQueue>),
     CompletionQueue(Arc<CompletionQueue>),
     File(Arc<FileObject>),
     Module(ModuleHandle),
     Device(IoTarget<Arc<DeviceObject>, Arc<DevNode>>),
     IoBufferBacking(Arc<MappedIoBufferBacking>),
     ExecutorDomain(Arc<UserExecutorDomain>),
+    MemorySection(Arc<MemorySection>),
+    MappingTarget(Arc<UserView>),
 }
 
 #[derive(Debug)]
@@ -127,13 +132,23 @@ pub struct Object {
 }
 
 impl Object {
-    pub fn user_handle_opened(&self) {
+    pub fn user_handle_opened(&self, interface: InterfaceMask) {
+        if let ObjectPayload::Queue(queue) = &self.payload
+            && !queue.system && interface.bits() & CONSUME_BIT != 0 {
+            queue.receivers.fetch_add(1, Ordering::Relaxed);
+        }
         if let ObjectPayload::ExecutorDomain(domain) = &self.payload {
             domain.user_handle_opened();
         }
     }
 
-    pub fn user_handle_closed(&self) {
+    pub fn user_handle_closed(&self, interface: InterfaceMask) {
+        if let ObjectPayload::Queue(queue) = &self.payload
+            && !queue.system && interface.bits() & CONSUME_BIT != 0
+            && queue.receivers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            queue.shutdown();
+            self.mark_dead();
+        }
         if let ObjectPayload::ExecutorDomain(domain) = &self.payload {
             domain.user_handle_closed();
         }
@@ -175,6 +190,8 @@ impl Object {
             ObjectPayload::Device(_) => ObjectTag::Device,
             ObjectPayload::IoBufferBacking(_) => ObjectTag::IoBufferBacking,
             ObjectPayload::ExecutorDomain(_) => ObjectTag::ExecutorDomain,
+            ObjectPayload::MemorySection(_) => ObjectTag::MemorySection,
+            ObjectPayload::MappingTarget(_) => ObjectTag::MappingTarget,
         }
     }
 
@@ -222,6 +239,8 @@ impl Object {
             ObjectPayload::Device(body) => body,
             ObjectPayload::IoBufferBacking(body) => body,
             ObjectPayload::ExecutorDomain(body) => body,
+            ObjectPayload::MemorySection(body) => body,
+            ObjectPayload::MappingTarget(body) => body,
         }
     }
 
@@ -274,6 +293,8 @@ impl Object {
             ObjectPayload::Directory(_)
             | ObjectPayload::Symlink(_)
             | ObjectPayload::Generic(_)
+            | ObjectPayload::MemorySection(_)
+            | ObjectPayload::MappingTarget(_)
             | ObjectPayload::Device(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
         }
     }
@@ -415,7 +436,19 @@ impl ObjectBehavior for Arc<MappedIoBufferBacking> {
     }
 }
 
-impl ObjectBehavior for TaskQueueRef {
+impl ObjectBehavior for Arc<MemorySection> {
+    fn class(&self) -> ObjectTag {
+        ObjectTag::MemorySection
+    }
+}
+
+impl ObjectBehavior for Arc<UserView> {
+    fn class(&self) -> ObjectTag {
+        ObjectTag::MappingTarget
+    }
+}
+
+impl ObjectBehavior for Arc<MessageQueue> {
     fn class(&self) -> ObjectTag {
         ObjectTag::Queue
     }
@@ -988,6 +1021,8 @@ impl ObjectManager {
                 | ObjectTag::Module
                 | ObjectTag::Device
                 | ObjectTag::IoBufferBacking
+                | ObjectTag::MemorySection
+                | ObjectTag::MappingTarget
                 | ObjectTag::ExecutorDomain => {
                     if idx + 1 == comps.len() {
                         return Ok(next);

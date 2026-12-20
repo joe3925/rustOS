@@ -5,3 +5,4 @@ pub mod heap;
 pub mod io_buffer;
 pub mod paging;
 pub mod user_pins;
+pub mod section;

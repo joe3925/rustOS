@@ -636,6 +636,7 @@ impl PnpManager {
             }
             let pdo = DeviceObject::new(init.await?);
             let dev_node = DevNode::new_child(name, instance_path.clone(), ids, class, &parent);
+            dev_node.enumerator.call_once(|| Arc::downgrade(enumerator));
             pdo.attach_devnode(&dev_node);
             unsafe { pdo.attach_owner(owner) };
             dev_node.set_pdo(pdo.clone());
@@ -928,14 +929,14 @@ impl PnpManager {
         if let Some(hint) = Self::preferred_function_driver(dn) {
             if let Some(index) = candidates
                 .iter()
-                .position(|candidate| candidate.pkg.name == hint)
+                .position(|candidate| candidate.name == hint)
             {
                 candidates[..=index].rotate_right(1);
             }
         }
 
         for candidate in candidates {
-            let driver = self.ensure_loaded(&candidate.pkg).await?;
+            let driver = self.ensure_loaded(&candidate).await?;
             let outcome = self.probe_driver(&driver, dn, &target).await;
             match outcome {
                 ProbeOutcome::Match => return Ok(Some(driver)),

@@ -12,10 +12,18 @@ macro_rules! kernel_exports {
     fn random_number() -> u64;
     fn wait_duration(time: ::core::time::Duration) -> ();
     fn get_rsdp() -> u64;
+    fn get_boot_framebuffer() -> Option<(u64, ::kernel_types::protocol::display::DisplayMode)>;
+    fn release_boot_framebuffer() -> Option<u64>;
+    fn withdraw_boot_framebuffer() -> ();
+    fn register_boot_display_adapter(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ();
+    fn retire_boot_framebuffer(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
+    fn register_device_memory(base: u64, length: u64, cache: ::kernel_types::memory::PhysicalMappingCache) -> Option<u64>;
+    fn revoke_device_memory(id: u64) -> ();
     fn get_device_tree() -> Result<Option<&'static ::kernel_types::fdt::DeviceTree>, ::kernel_types::error::DriverErrorKind>;
     fn get_current_task_id() -> Option<u64>;
     fn get_current_cpu_id() -> usize;
     fn get_current_platform_cpu_id() -> usize;
+    fn kernel_sleep_until(deadline: u64) -> ::kernel_types::async_ffi::AbiFuture<'static, ()>;
     fn kernel_cycle_counter_frequency_hz() -> u64;
     fn kernel_capture_error_backtrace(output: &mut ::kernel_types::error::ErrorBacktrace) -> ();
     fn kernel_resolve_error_context_module(instruction_pointer: usize) -> Option<::alloc::string::String>;
@@ -29,6 +37,7 @@ macro_rules! kernel_exports {
 
     fn kernel_interrupt_bind_wired(
         source: ::kernel_types::irq::HardwareInterruptId,
+        trigger: ::kernel_types::irq::InterruptTrigger,
         handler: &::kernel_types::irq::IrqHandlerDescriptor,
         ctx: usize,
     ) -> ::kernel_types::irq::IrqHandle;
@@ -59,6 +68,10 @@ macro_rules! kernel_exports {
     fn kernel_dma_register_platform_pdo(
         pdo: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
         identity: ::kernel_types::dma::DeviceMmuPlatformDeviceIdentity,
+    ) -> Result<(), ::kernel_types::error::DriverErrorKind>;
+    fn kernel_dma_set_address_mask(
+        device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
+        mask: u64,
     ) -> Result<(), ::kernel_types::error::DriverErrorKind>;
     fn kernel_dma_open_device_handle(
         device: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,
@@ -124,6 +137,7 @@ macro_rules! kernel_exports {
     fn pnp_restart_devices(instance_paths: ::alloc::vec::Vec<::alloc::string::String>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
     fn pnp_request_driver_unload(name: ::alloc::string::String) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::kernel_types::pnp::DriverUnloadResult, ::kernel_types::error::KernelError>>;
     fn pnp_request_removal(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::sync::Arc<::kernel_types::pnp::RemovalReport>, ::kernel_types::error::KernelError>>;
+    fn pnp_report_disconnection(enumerator: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>, node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::sync::Arc<::kernel_types::pnp::RemovalReport>, ::kernel_types::error::KernelError>>;
 
     fn pnp_bind_dependency(
         consumer: &::alloc::sync::Arc<::kernel_types::device::DeviceObject>,

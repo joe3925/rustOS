@@ -3,7 +3,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::{Any, type_name};
-use core::future::poll_fn;
+use core::future::{Future, poll_fn};
 use core::mem::take;
 use core::ops::Deref;
 use core::pin::pin;
@@ -338,6 +338,7 @@ impl DeviceStack {
 pub struct DevNode {
     pub name: String,
     pub parent: Once<Weak<DevNode>>,
+    pub enumerator: Once<Weak<DeviceObject>>,
     pub children: RwLock<Vec<Arc<DevNode>>>,
     pub instance_path: String,
     pub ids: DeviceIds,
@@ -362,6 +363,7 @@ impl DevNode {
         Arc::new(Self {
             name,
             parent: parent_once,
+            enumerator: Once::new(),
             children: RwLock::new(Vec::new()),
             instance_path,
             ids,
@@ -417,6 +419,7 @@ impl DevNode {
 pub struct DeviceObject {
     dev_ext: DevExtBox,
     ops: DeviceOps,
+    pub user_ioctls: Box<[(u32, DeviceAccess)]>,
     pnp_ops: Option<PnpOps>,
     dev_node: Once<Weak<DevNode>>,
     started: AtomicBool,
@@ -429,7 +432,8 @@ pub struct DeviceObject {
     generation: AtomicU64,
     idle_waiter: WaiterQueue,
     tasks: Mutex<(bool, Vec<Arc<DeviceTaskState>>)>,
-    task_stop: AtomicBool,
+    quiesce_epoch: AtomicU64,
+    quiesce_waiters: WaiterQueue,
     owner: Once<Arc<DriverObject>>,
 }
 
@@ -452,6 +456,7 @@ impl DeviceObject {
         Arc::new(Self {
             dev_ext,
             ops: init.ops,
+            user_ioctls: init.user_ioctls.into(),
             pnp_ops: init.pnp_ops,
             dev_node: Once::new(),
             started: AtomicBool::new(false),
@@ -464,7 +469,8 @@ impl DeviceObject {
             generation: AtomicU64::new(1),
             idle_waiter: WaiterQueue::new(),
             tasks: Mutex::new((false, Vec::new())),
-            task_stop: AtomicBool::new(false),
+            quiesce_epoch: AtomicU64::new(0),
+            quiesce_waiters: WaiterQueue::new(),
             owner: Once::new(),
         })
     }
@@ -549,7 +555,22 @@ impl DeviceObject {
     }
 
     pub unsafe fn close_dispatch(&self) {
-        self.admission.fetch_or(1, Ordering::AcqRel);
+        if self.admission.fetch_or(1, Ordering::AcqRel) & 1 == 0 {
+            self.quiesce_epoch.fetch_add(1, Ordering::AcqRel);
+            self.quiesce_waiters.notify_all();
+        }
+    }
+
+    pub fn quiescing(&self) -> impl Future<Output = ()> + Send + '_ {
+        let epoch = self.quiesce_epoch.load(Ordering::Acquire);
+        let closed = self.admission.load(Ordering::Acquire) & 1 != 0;
+        async move {
+            let mut waiter = pin!(self.quiesce_waiters.registration());
+            poll_fn(|cx| waiter.as_mut().poll_until(cx, || {
+                (closed || self.admission.load(Ordering::Acquire) & 1 != 0
+                    || self.quiesce_epoch.load(Ordering::Acquire) != epoch).then_some(())
+            })).await
+        }
     }
 
     pub unsafe fn register_task(&self) -> Result<Arc<DeviceTaskState>, DriverErrorKind> {
@@ -565,7 +586,6 @@ impl DeviceObject {
 
     pub unsafe fn stop_tasks(&self) {
         self.tasks.lock().0 = true;
-        self.task_stop.store(true, Ordering::Release);
     }
 
     pub async fn join_tasks(&self) {
@@ -669,9 +689,20 @@ impl DeviceObject {
 
 }
 
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceAccess {
+    Observe,
+    Submit,
+    Consume,
+    Configure,
+    AcquireMemory,
+}
+
 #[repr(C)]
 #[derive(Debug)]
 pub struct DeviceInit {
+    pub user_ioctls: &'static [(u32, DeviceAccess)],
     pub ops: DeviceOps,
     pub pnp_ops: Option<PnpOps>,
     pub(crate) dev_ext_ready: Option<DevExtBox>,
@@ -711,6 +742,7 @@ impl DeviceInit {
     pub fn new() -> Self {
         Self {
             ops: DeviceOps::empty(),
+            user_ioctls: &[],
             pnp_ops: None,
             dev_ext_ready: None,
         }

@@ -25,6 +25,14 @@ pub type PlatformCpuId = u32;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardwareInterruptId(pub u32);
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterruptTrigger {
+    Platform,
+    Edge,
+    Level,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MsiRequester {

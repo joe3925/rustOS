@@ -1,5 +1,6 @@
 use core::sync::atomic::Ordering;
-use crate::executable::program::{UserHandle, UserMessage};
+use crate::executable::program::UserHandle;
+use crate::structs::io_request::message::{MessageSend, QueueLayout};
 use crate::platform::{ActivePlatform, InterruptPlatform};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{SYSCALL_ACTIVE, SYSCALL_EXIT_PENDING, yield_terminated_task};
@@ -83,11 +84,11 @@ make_wrapper!(
 );
 make_wrapper!(wrap_io_cancel, sys_io_cancel, UserHandle, RequestId);
 make_wrapper!(wrap_get_thread, sys_get_thread,);
-make_wrapper!(wrap_mq_request, sys_mq_request, UserHandle, *const UserMessage);
-make_wrapper!(wrap_mq_route_add, sys_rule_add, *const UserRoutingRule);
-make_wrapper!(wrap_mq_route_clear, sys_rule_clear, *const UserRoutingRule);
-make_wrapper!(wrap_get_default_mq_handle, sys_get_default_mq_handle,);
-make_wrapper!(wrap_create_mq, sys_create_mq,);
+make_wrapper!(wrap_mq_request, sys_mq_request, UserHandle, *const MessageSend);
+make_wrapper!(wrap_mq_claim, sys_mq_claim, UserHandle, u64, *mut u64, usize);
+make_wrapper!(wrap_mq_notify, sys_mq_notify, UserHandle, *mut QueueLayout);
+make_wrapper!(wrap_system_mq, sys_system_mq, *mut QueueLayout);
+make_wrapper!(wrap_create_mq, sys_create_mq, u32, u32, *mut QueueLayout);
 make_wrapper!(
     wrap_object_acquire,
     sys_object_acquire,
@@ -123,6 +124,14 @@ make_wrapper!(
 );
 make_wrapper!(wrap_get_working_dir, sys_get_working_dir, UserHandle);
 
+make_wrapper!(wrap_section_create, sys_section_create, u64);
+make_wrapper!(wrap_view_reserve, sys_view_reserve, u64, *mut u64);
+make_wrapper!(wrap_section_map, sys_section_map, UserHandle, UserHandle, u32);
+
+make_wrapper!(wrap_service_list, sys_service_list, *mut u8, usize);
+make_wrapper!(wrap_service_publish, sys_service_publish, u64, usize, UserHandle, u32);
+make_wrapper!(wrap_service_connect, sys_service_connect, u64, usize);
+
 const SYSCALL_TABLE: &[Handler] = &[
     wrap_print,
     wrap_destroy,
@@ -135,9 +144,9 @@ const SYSCALL_TABLE: &[Handler] = &[
     wrap_io_cancel,
     wrap_get_thread,
     wrap_mq_request,
-    wrap_mq_route_add,
-    wrap_mq_route_clear,
-    wrap_get_default_mq_handle,
+    wrap_mq_claim,
+    wrap_mq_notify,
+    wrap_system_mq,
     wrap_create_mq,
     wrap_object_acquire,
     wrap_object_close,
@@ -150,6 +159,12 @@ const SYSCALL_TABLE: &[Handler] = &[
     wrap_executor_domain_configure,
     wrap_object_query,
     wrap_get_working_dir,
+    wrap_section_create,
+    wrap_view_reserve,
+    wrap_section_map,
+    wrap_service_list,
+    wrap_service_publish,
+    wrap_service_connect,
 ];
 
 #[cfg_attr(target_arch = "aarch64", unsafe(export_name = "aarch64_syscall_dispatch"))]

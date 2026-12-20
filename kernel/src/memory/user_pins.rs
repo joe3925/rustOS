@@ -1,17 +1,18 @@
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::copy_nonoverlapping;
 use core::sync::atomic::{AtomicU64, Ordering};
 use crate::memory::paging::address_space::{AddressSpaceRoot, destroy_user_address_space};
-use crate::memory::paging::layout::align_up_to_base_page;
-use crate::memory::paging::map::{map_user_range_locked, unmap_user_range_locked};
+use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
+use crate::memory::paging::map::{map_contiguous_physical_range, map_user_range_locked, unmap_borrowed, unmap_user_range_locked};
 use crate::memory::paging::types::PhysicalMemoryIter;
 use crate::platform::{ActivePlatform, PagingPlatform, resolve_mapping_in_root};
 use crate::util::boot_info;
-use kernel_types::arch::{PageFlags, VirtAddr};
+use kernel_types::arch::{PageFlags, PhysAddr, VirtAddr};
 use kernel_types::dma::PhysicalFrameExtent;
-use kernel_types::memory::{RangeManager, RangeReservation};
+use kernel_types::memory::{PhysicalMappingCache, RangeManager, RangeReservation};
 use kernel_types::status::PageMapError;
 use spin::{Mutex, MutexGuard};
 
@@ -162,6 +163,7 @@ struct PinTree {
     root: Option<Box<PinNode>>,
     deferred_teardown: Option<DeferredTeardown>,
     pending_images: Vec<RangeReservation>,
+    views: BTreeMap<u64, (RangeReservation, u64)>,
 }
 
 impl Default for PinTree {
@@ -171,6 +173,7 @@ impl Default for PinTree {
             closed: false,
             deferred_teardown: None,
             pending_images: Vec::new(),
+            views: BTreeMap::new(),
         }
     }
 }
@@ -203,7 +206,8 @@ impl PinTree {
     }
 
     fn overlaps(&self, start: u64, end: u64) -> bool {
-        overlaps(&self.root, start, end)
+        self.views.range(..end).next_back().is_some_and(|(_, (range, _))| range.end().as_u64() > start)
+            || overlaps(&self.root, start, end)
     }
 }
 
@@ -276,6 +280,9 @@ impl UserMemoryPins {
             return;
         }
         tree.closed = true;
+        for (start, (_range, size)) in core::mem::take(&mut tree.views) {
+            unsafe { unmap_borrowed(root, VirtAddr::new(start), size) };
+        }
         if tree.root.is_some() {
             debug_assert!(tree.deferred_teardown.is_none());
             tree.deferred_teardown = Some(DeferredTeardown { root, tracker });
@@ -350,6 +357,9 @@ impl UserMemoryLock<'_> {
         mut access: Option<&mut dyn FnMut(*mut u8, usize, usize)>,
     ) -> Result<(), ()> {
         let end = start.checked_add(len as u64).ok_or(())?;
+        if self.tree.views.range(..end).next_back().is_some_and(|(_, (range, _))| range.end().as_u64() > start) {
+            return Err(());
+        }
         if require_user {
             let layout = ActivePlatform::user_virtual_layout();
             if !(layout.start..layout.end).contains(&start) || end > layout.end {
@@ -526,5 +536,93 @@ fn teardown_user_mappings(root: AddressSpaceRoot, tracker: &RangeManager) {
                 .expect("failed to tear down user mapping");
         }
         destroy_user_address_space(root).expect("failed to destroy inactive user address space");
+    }
+}
+
+#[derive(Debug)]
+pub struct UserView {
+    pub address: VirtAddr,
+    pub memory: Arc<UserMemoryPins>,
+}
+
+impl UserView {
+    pub fn reserve(
+        memory: &Arc<UserMemoryPins>,
+        tracker: &Arc<RangeManager>,
+        size: u64,
+    ) -> Result<Self, PageMapError> {
+        let mut tree = memory.tree.lock();
+        if tree.closed || size == 0 {
+            return Err(PageMapError::TranslationFailed);
+        }
+        let range = tracker.reserve_auto(size).map_err(|_| PageMapError::NoMemory)?;
+        let address = range.start();
+        tree.views.insert(address.as_u64(), (range, 0));
+        Ok(Self {
+            address,
+            memory: memory.clone(),
+        })
+    }
+
+    pub unsafe fn map(
+        &self,
+        size: u64,
+        cache: Option<PhysicalMappingCache>,
+        mut page_at: impl FnMut(u64) -> Option<(PhysAddr, bool)>,
+    ) -> Result<(), PageMapError> {
+        let mut tree = self.memory.tree.lock();
+        let base = self.address;
+        let page = base_page_size();
+        let (range, mapped) = tree
+            .views
+            .get_mut(&base.as_u64())
+            .ok_or(PageMapError::TranslationFailed)?;
+        if *mapped != 0 || !range.contains(0, size) || !size.is_multiple_of(page) {
+            return Err(PageMapError::RangePinned);
+        }
+        let root = self.memory.address_space_root;
+        while *mapped < size {
+            let result =
+                page_at(*mapped)
+                    .ok_or(PageMapError::TranslationFailed)
+                    .and_then(|(phys, writable)| {
+                        let mut flags =
+                            PageFlags::PRESENT | PageFlags::USER_ACCESSIBLE | PageFlags::NO_EXECUTE;
+                        if writable {
+                            flags |= PageFlags::WRITABLE;
+                        }
+                        unsafe {
+                            map_contiguous_physical_range(root, base + *mapped, phys, page, flags, cache)
+                        }
+                    });
+            if let Err(error) = result {
+                unsafe { unmap_borrowed(root, base, *mapped) };
+                *mapped = 0;
+                return Err(error);
+            }
+            *mapped += page;
+        }
+        Ok(())
+    }
+
+    pub fn is_live(&self) -> bool {
+        !self.memory.tree.lock().closed
+    }
+
+    pub fn unmap(&self) {
+        let mut tree = self.memory.tree.lock();
+        if let Some((_, size)) = tree.views.get_mut(&self.address.as_u64()) {
+            unsafe { unmap_borrowed(self.memory.address_space_root, self.address, *size) };
+            *size = 0;
+        }
+    }
+}
+
+impl Drop for UserView {
+    fn drop(&mut self) {
+        let mut tree = self.memory.tree.lock();
+        if let Some((_range, size)) = tree.views.remove(&self.address.as_u64()) {
+            unsafe { unmap_borrowed(self.memory.address_space_root, self.address, size) };
+        }
     }
 }

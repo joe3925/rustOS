@@ -1,0 +1,18 @@
+[package]
+name = "monitormgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+
+[lib]
+name = "monitormgr"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+
+[package.metadata.rustos-driver]
+configuration = "src/monitormgr.toml"
+
+[dependencies]
+kernel_api = { workspace = true }

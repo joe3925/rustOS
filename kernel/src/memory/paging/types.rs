@@ -5,6 +5,7 @@ use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
 use crate::platform::resolve_mapping_in_root;
 use kernel_types::arch::{PhysAddr, VirtAddr};
 use kernel_types::dma::PhysicalFrameExtent;
+use kernel_types::memory::PhysicalMappingCache;
 
 pub struct TableReclaims {
     frames: [PhysAddr; 32],
@@ -60,6 +61,7 @@ pub struct UserVmLayout {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedMapping {
+    pub cache: Option<PhysicalMappingCache>,
     pub mapping_size: u64,
     pub phys_addr: PhysAddr,
     pub user_readable: bool,

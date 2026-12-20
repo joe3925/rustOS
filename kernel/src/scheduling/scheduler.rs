@@ -129,6 +129,10 @@ impl Timer {
             .div_ceil(1_000_000_000);
         let deadline = ActivePlatform::cycle_counter()
             .saturating_add(cycles.min(u64::MAX as u128) as u64);
+        Self::at(deadline)
+    }
+
+    pub(crate) fn at(deadline: u64) -> Self {
         Self { deadline, id: 0 }
     }
 
@@ -315,6 +319,7 @@ impl Scheduler {
 
         let platform_cpu_id = ActivePlatform::current_platform_cpu_id();
         let core = self.build_core(cpu_id, platform_cpu_id);
+        self.restore_thread_local_storage(&core.idle_task);
         self.cores[cpu_id].store(Box::into_raw(core), Ordering::Release);
         self.num_cores();
     }

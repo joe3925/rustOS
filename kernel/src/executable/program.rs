@@ -21,13 +21,12 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use async_lock::OnceCell;
-use core::fmt;
-use core::fmt::{Debug, Formatter};
 use core::future::{Future, poll_fn};
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 use kernel_executor::runtime::{TaskOutcome, spawn};
-use kernel_sync::queues::AsyncMpmcQueue;
+use crate::structs::io_request::message::{MessageQueue, Packet};
+use crate::executable::security::Security;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::Path;
@@ -42,7 +41,6 @@ use spin::{Mutex, RwLock};
 
 type ObjectRef = Arc<Object>;
 pub type ProgramHandle = Arc<RwLock<Program>>;
-pub type QueueHandle = Arc<MessageQueue>;
 pub type UserHandle = u64;
 
 const INITIAL_HANDLE_CAPACITY: usize = 128;
@@ -55,55 +53,6 @@ fn obj_as_program(obj: &ObjectRef) -> Option<ProgramHandle> {
         _ => None,
     }
 }
-#[repr(u32)]
-pub enum DeliveryError {
-    Closed = 1,
-    Blocked = 2,
-}
-
-pub(crate) struct QueuedMessage {
-    pub message: Message,
-    pub recipient: Option<u64>,
-    pub sender: Option<Weak<Object>>,
-    pub receipt: Option<Arc<Object>>,
-}
-
-pub struct MessageQueue {
-    pub(crate) queue: AsyncMpmcQueue<QueuedMessage>,
-}
-
-impl Debug for MessageQueue {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessageQueue")
-            .field("queued", &self.queue.len())
-            .field("closed", &self.queue.is_closed())
-            .finish()
-    }
-}
-
-impl MessageQueue {
-    pub fn new() -> Self {
-        Self {
-            queue: AsyncMpmcQueue::new(),
-        }
-    }
-
-    pub(crate) fn push_message(&self, msg: QueuedMessage) -> Result<(), DeliveryError> {
-        self.queue.push(msg).map_err(|_| DeliveryError::Closed)
-    }
-
-    pub fn shutdown(&self) {
-        self.queue.shutdown();
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.queue.is_closed()
-    }
-
-    pub fn len(&self) -> usize {
-        self.queue.len()
-    }
-}
 #[derive(Debug)]
 struct HandleSlot {
     generation: u32,
@@ -113,10 +62,10 @@ struct HandleSlot {
 
 impl HandleSlot {
     fn retire(&mut self) -> Option<ObjectRef> {
-        let object = self.entry.take().map(|entry| entry.object);
-        if let Some(object) = &object {
-            object.user_handle_closed();
-        }
+        let object = self.entry.take().map(|entry| {
+            entry.object.user_handle_closed(entry.interface);
+            entry.object
+        });
         if self.generation == i32::MAX as u32 {
             self.retired = true;
         } else if !self.retired {
@@ -214,7 +163,7 @@ impl HandleTable {
         let slot_index = self.free.pop().ok_or(())?;
         let slot = self.slots.get_mut(slot_index as usize).ok_or(())?;
         debug_assert!(!slot.retired && slot.entry.is_none());
-        object.user_handle_opened();
+        object.user_handle_opened(interface);
         slot.entry = Some(HandleEntry { object, interface });
         Ok(Self::encode(slot_index, slot.generation))
     }
@@ -293,112 +242,6 @@ impl HandleTable {
     }
 }
 
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MessageId {
-    KeyDown = 0x0001,
-    KeyUp = 0x0002,
-    MouseMove = 0x0003,
-    MouseClick = 0x0004,
-    WindowClose = 0x0005,
-    TimerExpired = 0x0006,
-    IoComplete = 0x0007,
-    ProcessExit = 0x0008,
-    User(u32),
-}
-
-#[derive(Debug, Clone)]
-pub struct Message {
-    pub id: MessageId,
-    pub sender: Option<UserHandle>,
-    pub delivery: Option<UserHandle>,
-    pub wparam: usize,
-    pub lparam: usize,
-    pub timestamp: u64,
-}
-
-impl MessageId {
-    pub fn from_wire(kind: u32, value: u32) -> Option<Self> {
-        if kind != 9 && value != 0 {
-            return None;
-        }
-        Some(match kind {
-            1 => Self::KeyDown,
-            2 => Self::KeyUp,
-            3 => Self::MouseMove,
-            4 => Self::MouseClick,
-            5 => Self::WindowClose,
-            6 => Self::TimerExpired,
-            7 => Self::IoComplete,
-            8 => Self::ProcessExit,
-            9 => Self::User(value),
-            _ => return None,
-        })
-    }
-
-    pub fn to_wire(self) -> (u32, u32) {
-        match self {
-            Self::KeyDown => (1, 0),
-            Self::KeyUp => (2, 0),
-            Self::MouseMove => (3, 0),
-            Self::MouseClick => (4, 0),
-            Self::WindowClose => (5, 0),
-            Self::TimerExpired => (6, 0),
-            Self::IoComplete => (7, 0),
-            Self::ProcessExit => (8, 0),
-            Self::User(value) => (9, value),
-        }
-    }
-}
-
-#[repr(transparent)]
-pub struct UserMessage(pub [u8; 48]);
-
-impl UserMessage {
-    pub fn decode(&self) -> Option<Message> {
-        let id = MessageId::from_wire(
-            u32::from_le_bytes(self.0[0..4].try_into().ok()?),
-            u32::from_le_bytes(self.0[4..8].try_into().ok()?),
-        )?;
-        Some(Message {
-            id,
-            sender: None,
-            delivery: None,
-            wparam: usize::try_from(u64::from_le_bytes(self.0[24..32].try_into().ok()?)).ok()?,
-            lparam: usize::try_from(u64::from_le_bytes(self.0[32..40].try_into().ok()?)).ok()?,
-            timestamp: u64::from_le_bytes(self.0[40..48].try_into().ok()?),
-        })
-    }
-
-    pub fn encode(message: &Message) -> Self {
-        let (kind, value) = message.id.to_wire();
-        let mut bytes = [0; 48];
-        bytes[0..4].copy_from_slice(&kind.to_le_bytes());
-        bytes[4..8].copy_from_slice(&value.to_le_bytes());
-        bytes[8..16].copy_from_slice(&message.sender.unwrap_or(0).to_le_bytes());
-        bytes[16..24].copy_from_slice(&message.delivery.unwrap_or(0).to_le_bytes());
-        bytes[24..32].copy_from_slice(&(message.wparam as u64).to_le_bytes());
-        bytes[32..40].copy_from_slice(&(message.lparam as u64).to_le_bytes());
-        bytes[40..48].copy_from_slice(&message.timestamp.to_le_bytes());
-        Self(bytes)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum RoutingAction {
-    Block,
-    Allow,
-    Reroute(QueueHandle),
-}
-
-#[derive(Clone, Debug)]
-pub struct RoutingRule {
-    pub msg_id: MessageId,
-    pub from_pid: Option<u64>,
-    pub action: RoutingAction,
-}
-
-pub type RuleList = Vec<RoutingRule>;
 pub trait Exportable {
     fn exports(&self) -> Vec<Export>;
     fn name(&self) -> String;
@@ -425,10 +268,9 @@ pub struct Program {
     pub handle_table: RwLock<HandleTable>,
     pub working_dir: Path,
 
-    pub default_queue: QueueHandle,
-    pub extra_queues: Mutex<BTreeMap<u64, QueueHandle>>,
-
-    pub routing_rules: Mutex<RuleList>,
+    pub security: Security,
+    pub system_queue: Mutex<Option<Arc<MessageQueue>>>,
+    pub queues: Mutex<Vec<Weak<MessageQueue>>>,
     pub user_memory: Arc<UserMemoryPins>,
 }
 impl Exportable for Program {
@@ -488,10 +330,10 @@ impl Program {
             tracker,
             handle_table: RwLock::new(HandleTable::new()),
             working_dir,
-            default_queue: Arc::new(MessageQueue::new()),
             user_memory: Arc::new(UserMemoryPins::new(address_space_root)),
-            extra_queues: Mutex::new(BTreeMap::new()),
-            routing_rules: Mutex::new(Vec::new()),
+            security: Security::default(),
+            system_queue: Mutex::new(None),
+            queues: Mutex::new(Vec::new()),
         }
     }
     pub fn exportables(&self) -> impl Iterator<Item = Box<dyn Exportable + '_>> {
@@ -963,55 +805,6 @@ impl Program {
         self.handle_table.read().handle_to_program(pid)
     }
 
-    pub fn add_routing_rule(&self, rule: RoutingRule) -> bool {
-        let mut rules = self.routing_rules.lock();
-
-        if let RoutingAction::Reroute(_) = rule.action {
-            if rules
-                .iter()
-                .any(|r| r.msg_id == rule.msg_id && matches!(r.action, RoutingAction::Reroute(_)))
-            {
-                return false;
-            }
-        }
-
-        rules.push(rule);
-        true
-    }
-
-    pub fn clear_routing_rule(&self, msg_id: MessageId, from_pid: Option<u64>) {
-        let mut rules = self.routing_rules.lock();
-        rules.retain(|r| !(r.msg_id == msg_id && r.from_pid == from_pid));
-    }
-
-    pub fn receive_message(
-        &self,
-        msg: Message,
-        sender_pid: u64,
-        sender: Arc<Object>,
-        receipt: Option<Arc<Object>>,
-    ) -> Result<(), DeliveryError> {
-        if self.terminating || !sender.is_alive() {
-            return Err(DeliveryError::Closed);
-        }
-        let queue = {
-            let rules = self.routing_rules.lock();
-            let rule = rules.iter().find(|rule| {
-                rule.msg_id == msg.id && rule.from_pid.is_none_or(|pid| pid == sender_pid)
-            });
-            match rule.map(|rule| &rule.action) {
-                Some(RoutingAction::Block) => return Err(DeliveryError::Blocked),
-                Some(RoutingAction::Reroute(queue)) => queue.clone(),
-                Some(RoutingAction::Allow) | None => self.default_queue.clone(),
-            }
-        };
-        queue.push_message(QueuedMessage {
-            message: msg,
-            recipient: Some(self.pid),
-            sender: Some(Arc::downgrade(&sender)),
-            receipt,
-        })
-    }
 }
 
 pub struct ProgramManager {
@@ -1027,7 +820,7 @@ impl ProgramManager {
         }
     }
 
-    pub fn add_program(&self, mut prog: Program) -> Result<u64, OmError> {
+    pub fn add_program(&self, mut prog: Program) -> Result<ProgramHandle, OmError> {
         OBJECT_MANAGER.ensure_standard_roots()?;
         let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
         prog.pid = pid;
@@ -1038,10 +831,6 @@ impl ProgramManager {
         let handle = Arc::new(RwLock::new(prog));
         let mut entries = vec![
             (format!("\\Process\\{}\\Program", pid), Object::new(ObjectPayload::Program(handle.clone()))),
-            (
-                format!("\\Process\\{}\\Resources\\Queues\\Default", pid),
-                Object::new(ObjectPayload::Queue(handle.read().default_queue.clone())),
-            ),
         ];
         for module in handle.read().modules.read().iter() {
             module.write().parent_pid = pid;
@@ -1068,7 +857,7 @@ impl ProgramManager {
             }
             OBJECT_MANAGER.link_many(entries)?;
             programs.insert(pid, handle.clone());
-            Ok(pid)
+            Ok(handle.clone())
         };
         if let Some(task) = main {
             scheduler().try_add_task_on(task.clone(), None, || OmError::OutOfMemory, |id| {
@@ -1129,8 +918,10 @@ impl ProgramManager {
             }
             {
                 let program = handle.read();
-                program.default_queue.shutdown();
-                for queue in program.extra_queues.lock().values() {
+                if let Some(queue) = program.system_queue.lock().take() {
+                    queue.shutdown();
+                }
+                for queue in program.queues.lock().drain(..).filter_map(|q| q.upgrade()) {
                     queue.shutdown();
                 }
                 program.handle_table.write().drain();
@@ -1138,7 +929,22 @@ impl ProgramManager {
             memory.teardown_or_defer(root, tracker);
             let retired = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{pid}"));
             self.programs.write().remove(&pid);
-            let exited = handle.read().exited.clone();
+            let (ready, parent, exited) = {
+                let program = handle.read();
+                let security = &program.security;
+                let ready = if let Some(service) = &security.service {
+                    security.session.running.lock().remove(&service.name);
+                    service.endpoints.lock().clear();
+                    Some(service.ready.clone())
+                } else if security.supervisor { Some(security.session.ready.clone()) } else { None };
+                (ready, security.parent.upgrade(), program.exited.clone())
+            };
+            if let Some(ready) = ready { let _ = ready.set(false).await; }
+            if let Some(queue) = parent {
+                let _ = queue.post(Packet {
+                    sender: 0, kind: 1, data: pid.to_le_bytes().to_vec(), handles: Vec::new(), delivery: None,
+                });
+            }
             let _ = exited.set(()).await;
             match retired {
                 Ok(()) | Err(OmError::NotFound) => Ok(()),

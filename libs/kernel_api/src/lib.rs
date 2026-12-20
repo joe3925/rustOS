@@ -22,6 +22,7 @@ pub use kernel_types::io::{
 pub use kernel_types::{protocol, request, status};
 
 pub use kernel_routing;
+pub use kernel_sync::completion;
 pub use kernel_types;
 
 pub use acpi;

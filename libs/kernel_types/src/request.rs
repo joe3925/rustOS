@@ -1131,6 +1131,7 @@ pub struct FlushOwner {
 #[repr(C)]
 #[derive(Debug)]
 pub struct DeviceControl<'data> {
+    pub memory_export: Option<u64>,
     pub code: u32,
     pub data: IoctlData<'data>,
 }
@@ -1138,7 +1139,7 @@ pub struct DeviceControl<'data> {
 impl<'data> DeviceControl<'data> {
     #[inline]
     pub fn new(code: u32, data: IoctlData<'data>) -> Self {
-        Self { code, data }
+        Self { code, data, memory_export: None }
     }
 
     #[inline]
@@ -1146,6 +1147,7 @@ impl<'data> DeviceControl<'data> {
         Self {
             code,
             data: IoctlData::from_t(typed_payload),
+            memory_export: None,
         }
     }
 

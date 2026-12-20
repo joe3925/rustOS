@@ -77,11 +77,11 @@ impl ApicImpl {
         })
     }
 
-    pub(crate) fn bind_wired_interrupt(&self, source: u32, vector: u8, destination: u8) -> bool {
+    pub(crate) fn bind_wired_interrupt(&self, source: u32, vector: u8, destination: u8, level: bool) -> bool {
         let Some(ioapic) = self.ioapics.iter().find(|ioapic| ioapic.owns(source)) else {
             return false;
         };
-        ioapic.unmask_irq(source, vector, destination);
+        ioapic.unmask_irq(source, vector, destination, level);
         true
     }
 

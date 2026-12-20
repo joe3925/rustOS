@@ -45,13 +45,13 @@ impl Ioapic {
         source >= self.gsi_base && source < self.gsi_base + self.entry_count
     }
 
-    pub fn unmask_irq(&self, source: u32, vector: u8, destination: u8) {
+    pub fn unmask_irq(&self, source: u32, vector: u8, destination: u8, level: bool) {
         let _access = self.access.lock();
         let irq = source - self.gsi_base;
         let reg_low = 0x10 + (irq as u32) * 2;
         let reg_high = reg_low + 1;
 
-        let low = vector as u32;
+        let low = u32::from(vector) | (u32::from(level) << 15);
         let high = (destination as u32) << 24;
 
         unsafe {

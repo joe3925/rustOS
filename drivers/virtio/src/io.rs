@@ -290,7 +290,7 @@ async fn wait_submitted_batch<D: BlockDirection>(
     while let Some(submitted) = flight.completions.pop() {
         let submitted = flight.current.insert(submitted);
         let result =
-            match wait_completion_hybrid(&mut submitted.completion, submitted.byte_len).await {
+            match wait_completion_hybrid(submitted.queue, &mut submitted.completion, submitted.byte_len).await {
                 Ok(device_status) => check_blk_status(operation, device_status),
                 Err(_) => Err(error_with_message(
                     DriverErrorKind::DeviceError,
@@ -373,7 +373,7 @@ where
                     break;
                 };
 
-                let completion = match qs.completion_slots.alloc(qs) {
+                let (completion, handle) = match qs.completion_slots.alloc() {
                     Some(completion) => completion,
                     None => {
                         cold_path();
@@ -448,9 +448,10 @@ where
                     .submit_request(&mut vq, D::REQUEST_TYPE, cursor.sector, segments, D::IS_WRITE)
                 {
                     Ok(head) => {
-                        qs.completion_slots.attach(head, &completion);
+                        assert!(vq.completions[head as usize].replace(handle).is_none());
                         if qs.polling.load(Ordering::Acquire) { qs.wake_drain(); }
                         submitted_slot.write(SubmittedCompletion {
+                            queue: qs,
                             completion,
                             byte_len: chunk_len,
                         });
@@ -565,7 +566,7 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
             None => wait_for_pending_op_slot(qs, pool).await?,
         };
         let buffer = buffer.take().ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
-        let mapped_buffer = map_request_buffer(&parent, buffer).map_err(error)
+        let mapped_buffer = map_request_buffer(&parent, inner.dma_device, buffer).map_err(error)
             .with_context(|| format!("DMA-mapping virtio-blk {operation} at offset {offset} with length {len}"))?;
         lease.write(PendingBlockOp { sector: offset >> 9, len, mapped_buffer });
         pending.push(lease);

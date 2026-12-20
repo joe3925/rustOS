@@ -7,8 +7,8 @@ use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr::{drop_in_place, eq};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use crate::completion::CompletionToken;
-use crate::dev_ext::DevExtInner;
+use kernel_api::completion::CompletionToken;
+use crate::dev_ext::{DevExtInner, QueueState};
 use crate::{drain_queue_completions, quiesce};
 use kernel_api::runtime::KernelStopwatch;
 use kernel_api::kernel_types::dma::{IoBuffer, IoBufferAccess};
@@ -30,7 +30,8 @@ where
 }
 
 pub(crate) struct SubmittedCompletion<'completion> {
-    pub(crate) completion: CompletionToken<'completion>,
+    pub(crate) queue: &'completion QueueState,
+    pub(crate) completion: CompletionToken<'completion, u8>,
     pub(crate) byte_len: usize,
 }
 
@@ -261,7 +262,7 @@ impl<D: IoBufferAccess + 'static> Drop for InFlight<'_, '_, '_, D> {
         let timer = KernelStopwatch::start();
         'drain: loop {
             let Some(submitted) = self.current.take().or_else(|| self.completions.pop()) else { return; };
-            let queue = submitted.completion.queue;
+            let queue = submitted.queue;
             while !submitted.completion.is_ready() {
                 if queue.closed.load(Ordering::Acquire) || timer.elapsed() >= Duration::from_secs(2) {
                     if quiesce(self.inner, false).is_ok() { return; }

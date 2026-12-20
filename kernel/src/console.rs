@@ -2,8 +2,16 @@ use core::fmt;
 use core::convert::Infallible;
 use core::fmt::{Arguments, Write};
 use core::str::from_utf8;
-use core::sync::atomic::{AtomicBool, Ordering};
-use crate::platform::{ActivePlatform, ConsolePlatform};
+use alloc::sync::Weak;
+use alloc::vec::Vec;
+use kernel_types::device::DevNode;
+use kernel_types::arch::{PhysAddr, VirtAddr};
+use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
+use crate::memory::paging::address_space::kernel_address_space_root;
+use crate::memory::paging::layout::{align_up_to_base_page, base_page_size, kernel_space_base};
+use crate::memory::paging::mmio::map_physical_pages;
+use kernel_types::protocol::display::DisplayMode;
+use crate::platform::{ActivePlatform, ConsolePlatform, resolve_mapping_in_root};
 use crate::util::take_framebuffer;
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -11,7 +19,7 @@ use embedded_graphics::mono_font::iso_8859_5::FONT_9X18;
 use embedded_graphics::pixelcolor::Rgb888;
 use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, RgbColor, Size};
 use embedded_graphics::text::{Baseline, Text, TextStyle, TextStyleBuilder};
-use kernel_abi::PixelFormat;
+use kernel_abi::{FrameBuffer, PixelFormat};
 use spin::mutex::SpinMutex;
 
 const FRAMEBUFFER_CONSOLE: bool = true;
@@ -44,6 +52,9 @@ impl fmt::Write for ConsoleWriter<'_> {
 }
 
 pub struct Screen {
+    _mapping: Option<KernelMapping>,
+    pub(crate) physical: u64,
+    pub(crate) cache: Option<PhysicalMappingCache>,
     pub buffer_start: &'static mut [u8],
     pub width: usize,
     pub height: usize,
@@ -51,7 +62,7 @@ pub struct Screen {
     pub bytes_per_pixel: usize,
     pub pixel_format: PixelFormat,
 
-    stride: usize,
+    pub(crate) stride: usize,
 
     red_offset: usize,
     green_offset: usize,
@@ -65,7 +76,6 @@ impl Screen {
         let mut console = CONSOLE.lock();
         if console.is_none() {
             *console = Console::new();
-            CONSOLE_READY.store(true, Ordering::Release);
         }
         if let Some(console) = console.as_mut() {
             console.screen.buffer_start.fill(0);
@@ -111,10 +121,42 @@ impl Screen {
         let stride = info.stride as usize;
         let bpp = info.bytes_per_pixel as usize;
 
+        let size = info.byte_len as u64;
+        if size == 0 || width < FONT_WIDTH || height < FONT_HEIGHT || width > stride
+            || bpp == 0 || stride.checked_mul(bpp)?.checked_mul(height)? > info.byte_len {
+            return None;
+        }
+        let root = kernel_address_space_root();
+        let start = VirtAddr::new(fb.buffer_start());
+        let mapping = resolve_mapping_in_root(root, start)?;
+        let physical = mapping.phys_addr.as_u64();
+        let page = base_page_size();
+        let offset = physical % page;
+        let span = align_up_to_base_page(size.checked_add(offset)?)?;
+        let base = physical - offset;
+        let first = start.as_u64().checked_sub(offset)?;
+        base.checked_add(span)?;
+        first.checked_add(span)?;
+        for index in (0..span).step_by(page as usize) {
+            let entry = resolve_mapping_in_root(root, VirtAddr::new(first + index))?;
+            if entry.phys_addr.as_u64() != base + index || entry.cache != mapping.cache {
+                return None;
+            }
+        }
+        let owned = if start < kernel_space_base() {
+            let alias = map_physical_pages(PhysAddr::new(base), span, mapping.cache?).ok()?;
+            fb = unsafe { FrameBuffer::new(alias.address().as_u64() + offset, info) };
+            Some(alias)
+        } else {
+            None
+        };
         let buffer_start = unsafe { fb.into_buffer_mut() };
         buffer_start.fill(0);
 
         Some(Self {
+            _mapping: owned,
+            physical,
+            cache: mapping.cache,
             width,
             height,
             stride,
@@ -434,7 +476,17 @@ impl fmt::Write for Console {
 }
 
 pub static CONSOLE: SpinMutex<Option<Console>> = SpinMutex::new(None);
-static CONSOLE_READY: AtomicBool = AtomicBool::new(false);
+pub(crate) struct FirmwareDisplay {
+    pub info: Option<(u64, DisplayMode)>,
+    pub cache: Option<PhysicalMappingCache>,
+    pub adapters: Vec<Weak<DevNode>>,
+    pub region: Option<u64>,
+    pub retired: bool,
+}
+
+pub(crate) static FIRMWARE_DISPLAY: SpinMutex<FirmwareDisplay> = SpinMutex::new(FirmwareDisplay {
+    info: None, cache: None, adapters: Vec::new(), region: None, retired: false,
+});
 
 #[derive(Clone, Copy)]
 pub(crate) enum OutputKind {
@@ -516,11 +568,8 @@ pub(crate) fn _print_atomic(message: &str) {
 
 pub(crate) unsafe fn _panic_print(args: Arguments, framebuffer: bool) {
     let mut unavailable = None;
-    let console = if framebuffer && CONSOLE_READY.load(Ordering::Acquire) {
-        unsafe { &mut *CONSOLE.as_mut_ptr() }
-    } else {
-        &mut unavailable
-    };
+    let mut guard = if framebuffer { CONSOLE.try_lock() } else { None };
+    let console = guard.as_deref_mut().unwrap_or(&mut unavailable);
     if let Some(console) = console.as_mut() {
         console.pending_len = 0;
         console.cursor_pose.x = console.cursor_pose.x.min(console.screen.width.saturating_sub(FONT_WIDTH));

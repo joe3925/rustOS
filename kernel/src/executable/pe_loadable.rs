@@ -1,4 +1,9 @@
-use super::program::{PROGRAM_MANAGER, Program};
+use super::program::{PROGRAM_MANAGER, Program, ProgramHandle};
+use super::security::Security;
+use crate::object_manager::behavior::{CONSUME_BIT, OBSERVE_BIT};
+use crate::object_manager::manager::{InterfaceMask, Object, ObjectPayload};
+use crate::structs::io_request::message::MessageQueue;
+use kernel_types::object_manager::ObjectTag;
 use super::tls_entry;
 use crate::file_system::file::File;
 use crate::memory::paging::address_space::create_user_address_space;
@@ -331,7 +336,7 @@ impl PELoader {
         Ok((mapped, handle))
     }
 
-    pub async fn load(&mut self) -> Result<u64, LoadError> {
+    pub async fn load(&mut self, security: Security) -> Result<ProgramHandle, LoadError> {
         if self.pe.is_dll {
             return Err(LoadError::IsNotExecutable);
         }
@@ -395,9 +400,29 @@ impl PELoader {
         program.install_tls(self)?;
         program.tls_entry = tls_entry::map(&program)?;
 
+        let queue = MessageQueue::create(&program.user_memory, &program.tracker, 128, 65536, true)?;
+        let system = program.create_user_handle_with_interface(
+            Object::new(ObjectPayload::Queue(queue.clone())),
+            InterfaceMask::new(ObjectTag::Queue, OBSERVE_BIT | CONSUME_BIT),
+        );
+        if system == 0 { return Err(LoadError::NoMemory); }
+        let layout = queue.layout().ok_or(LoadError::NoMemory)?;
+        *program.system_queue.lock() = Some(queue);
+        let role = if security.supervisor { 1u64 } else if security.service.is_some() { 2 } else { 0 };
+        let name = security.service.as_ref().map_or("", |service| service.name.as_str());
+        let mut startup = Vec::new();
+        for field in [1, role, system, layout.consumed, layout.published, layout.descriptors,
+            layout.payload, layout.slots as u64, layout.bytes as u64, name.len() as u64] {
+            startup.extend_from_slice(&field.to_le_bytes());
+        }
+        startup.extend_from_slice(name.as_bytes());
+        let (address, mut allocation) = program.allocate_user_data(startup.len() as u64, 8)?;
+        program.user_memory.lock().write_user(address, &startup).map_err(|_| LoadError::NoMemory)?;
+        allocation.range.take().unwrap().into_allocated_range();
+        program.security = security;
         let thread = Task::new_user_mode(
             entry_addr as usize,
-            0,
+            address as usize,
             stack_base.as_u64()..stack_top.as_u64(),
             self.pe.stack_commit,
             &program,
@@ -410,10 +435,10 @@ impl PELoader {
 
         program.main_thread = Some(thread);
 
-        let pid = PROGRAM_MANAGER.add_program(program).map_err(LoadError::Publish)?;
+        let child = PROGRAM_MANAGER.add_program(program).map_err(LoadError::Publish)?;
         pending.tracker = None;
 
-        Ok(pid)
+        Ok(child)
     }
 
     pub async fn resolve_imports(&mut self, program: &mut Program) -> Result<(), LoadError> {

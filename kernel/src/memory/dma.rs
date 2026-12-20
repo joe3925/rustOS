@@ -4,7 +4,7 @@ use kernel_types::pnp::IommuFaultRecord;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::mem::replace;
-use core::array::from_fn;
+use alloc::vec::Vec;
 use crate::drivers::pnp::device::DevNodeExt;
 use crate::machine::machine_info;
 use crate::memory::device_mmu::{
@@ -15,7 +15,7 @@ use crate::platform::discover_required_device_mmu;
 use kernel_types::device::DeviceObject;
 use kernel_types::dma::{
     DMA_IOMMU_VENDOR_ARM_SMMU, DMA_PCI_IDENTITY_FLAG_BUS_MASTER_CAPABLE, DeviceMmuPlatformDeviceIdentity, DmaBufferView,
-    DmaCleanupRetained, DmaDeviceHandle, DmaDeviceState, DmaMapError, DmaMappedBuffer, DmaMappingStrategy,
+    DmaCleanupRetained, DmaConstraints, DmaDirection, DmaDeviceHandle, DmaDeviceState, DmaMapError, DmaMappedBuffer, DmaMappingStrategy,
     DmaPciDeviceIdentity, IoBufferBacking, IoBufferDmaMappingLayout, IoBufferStorage, PhysicalFrameExtent,
 };
 use kernel_types::error::DriverErrorKind;
@@ -87,6 +87,26 @@ pub fn unregister_device(device: &Arc<DeviceObject>) -> Result<(), DriverErrorKi
     manager().unregister_device(device)
 }
 
+pub fn set_dma_address_mask(device: &Arc<DeviceObject>, mask: u64) -> Result<(), DriverErrorKind> {
+    if mask == 0 || mask & mask.wrapping_add(1) != 0 {
+        return Err(DriverErrorKind::InvalidParameter);
+    }
+    let key = device_key(&resolve_hardware_pdo(device)?);
+    let state = manager().state.lock();
+    let registration = state.devices.get(&key).ok_or(DriverErrorKind::NoSuchDevice)?;
+    let mut runtime = registration.runtime.lock();
+    if runtime.unregistering || runtime.in_flight_operations != 0
+        || runtime.persistent_mmio.iter().any(Option::is_some)
+        || state.pending_unmaps.iter().any(|slot| {
+            matches!(slot, MappingSlot::Live(mapping) | MappingSlot::Retained(mapping) if mapping.device_key == key)
+        })
+    {
+        return Err(DriverErrorKind::DeviceNotReady);
+    }
+    runtime.address_mask = mask;
+    Ok(())
+}
+
 pub fn map_persistent_contiguous_backing<'backing, 'data>(
     device: &Arc<DeviceObject>,
     backing: &'backing IoBufferBacking<'data>,
@@ -94,8 +114,6 @@ pub fn map_persistent_contiguous_backing<'backing, 'data>(
 where
     'data: 'backing,
 {
-    const ACCESS_BIDIRECTIONAL: u8 = 3;
-
     if backing.is_empty() {
         return Err(DmaMapError::InvalidSize);
     }
@@ -108,24 +126,19 @@ where
         .dma_buffer_view()
         .map_err(|_| DmaMapError::InvalidSize)?;
 
-    let mapped = map_buffer(device, &view, DmaMappingStrategy::SingleContiguous)?;
-    let (error, mapped) = match mapped.layout() {
-        IoBufferDmaMappingLayout::Contiguous { byte_len, .. } if byte_len == backing.len() => {
-            match backing.attach_persistent_dma_mapping(0, backing.len(), ACCESS_BIDIRECTIONAL, mapped) {
-                Ok(()) => return Ok(()),
-                Err((_, mapped)) => (DmaMapError::InvalidSize, mapped),
-            }
-        }
-        _ => (DmaMapError::RemappingUnavailable, mapped),
+    let mapped = map_buffer(device, &view, DmaMappingStrategy::SingleContiguous, true)?;
+    let Err((_, mapped)) = backing.attach_persistent_dma_mapping(mapped) else {
+        return Ok(());
     };
     mapped.unmap().map_err(|_| DmaMapError::CleanupRetained)?;
-    Err(error)
+    Err(DmaMapError::InvalidSize)
 }
 
 pub fn map_buffer(
     device: &Arc<DeviceObject>,
     buffer: &DmaBufferView<'_>,
     strategy: DmaMappingStrategy,
+    persistent: bool,
 ) -> Result<DmaMappedBuffer, DmaMapError> {
     let m = manager();
 
@@ -135,12 +148,29 @@ pub fn map_buffer(
     };
 
     let active = m.begin_mapping(key)?;
-    let slot = {
+    let (slot, address_mask) = {
         let mut state = m.state.lock();
-        let index = state.pending_unmaps.iter().position(|slot| matches!(slot, MappingSlot::Free))
-            .ok_or(DmaMapError::RemappingUnavailable)?;
-        state.pending_unmaps[index] = MappingSlot::Busy;
-        index
+        let mut runtime = active.guard.registration.runtime.lock();
+        if persistent && runtime.persistent_slot.is_some() {
+            return Err(DmaMapError::PersistentBackingInUse);
+        }
+        let index = match state.free_slot {
+            Some(index) => {
+                let MappingSlot::Free(next) = state.pending_unmaps[index] else { unreachable!() };
+                state.free_slot = next;
+                state.pending_unmaps[index] = MappingSlot::Busy;
+                index
+            }
+            None => {
+                state.pending_unmaps.try_reserve(1).map_err(|_| DmaMapError::RemappingUnavailable)?;
+                state.pending_unmaps.push(MappingSlot::Busy);
+                state.pending_unmaps.len() - 1
+            }
+        };
+        if persistent {
+            runtime.persistent_slot = Some(index);
+        }
+        (index, runtime.address_mask)
     };
     let mut pending = PendingUnmap {
         device_key: key,
@@ -149,7 +179,7 @@ pub fn map_buffer(
         storage: buffer.storage(),
     };
     let prepared = prepare_dma_mapping(
-        &m.device_mmu, &active.domain, buffer, strategy, &mut pending.records,
+        &m.device_mmu, &active.domain, buffer, strategy, address_mask, &mut pending.records,
     );
     let layout = match prepared {
         Ok(layout) => layout,
@@ -177,6 +207,7 @@ fn prepare_dma_mapping(
     domain: &Arc<DeviceMmuDomain>,
     buffer: &DmaBufferView<'_>,
     strategy: DmaMappingStrategy,
+    address_mask: u64,
     records: &mut PendingMappingRecords,
 ) -> Result<IoBufferDmaMappingLayout, DmaMapError> {
     let device_page_size_u64 = domain.device_page_size();
@@ -194,8 +225,32 @@ fn prepare_dma_mapping(
         return Err(DmaMapError::InvalidSize);
     };
 
+    let mut constraints = match strategy {
+        DmaMappingStrategy::Constrained(constraints) => constraints,
+        _ => DmaConstraints::default(),
+    };
+    constraints.max_address = constraints.max_address.min(address_mask);
+    if !constraints.alignment.is_power_of_two()
+        || constraints.boundary != 0 && !constraints.boundary.is_power_of_two()
+    {
+        return Err(DmaMapError::InvalidSize);
+    }
+    if let DmaMappingStrategy::Constrained(_) = strategy {
+        let offset = first_dma_page_offset(buffer, device_page_size).ok_or(DmaMapError::InvalidSize)? as u64;
+        if offset % constraints.alignment != 0 {
+            return Err(DmaMapError::InvalidSize);
+        }
+        if constraints.boundary != 0 {
+            if buffer_len as u64 > constraints.boundary - offset % constraints.boundary {
+                return Err(DmaMapError::InvalidSize);
+            }
+            if constraints.boundary < device_page_size_u64 {
+                constraints.boundary = 0;
+            }
+        }
+    }
     let map_iova = |records: &mut PendingMappingRecords| {
-        let iova_base = domain.alloc_iova(map_size, None).ok_or(DmaMapError::RemappingUnavailable)?;
+        let iova_base = domain.alloc_iova(map_size, None, constraints).ok_or(DmaMapError::RemappingUnavailable)?;
         if let Err(error) = records.push_range(iova_base, iommu_page_count, device_page_size, false) {
             records.len = 0;
             domain.free_iova(iova_base, map_size);
@@ -206,7 +261,7 @@ fn prepare_dma_mapping(
     };
 
     let layout = match strategy {
-        DmaMappingStrategy::SingleContiguous => {
+        DmaMappingStrategy::SingleContiguous | DmaMappingStrategy::Constrained(_) => {
             if buffer_len > u32::MAX as usize {
                 return Err(DmaMapError::InvalidSize);
             }
@@ -273,7 +328,7 @@ fn prepare_dma_mapping(
             }
         }
         DmaMappingStrategy::FullIdentity => {
-            map_identity_frames(device_mmu, domain, buffer, device_page_size, records)?;
+            map_identity_frames(device_mmu, domain, buffer, device_page_size, records, constraints)?;
             IoBufferDmaMappingLayout::IdentityExtents
         }
     };
@@ -574,6 +629,7 @@ fn map_phys_run_to_iova(
     phys_base: u64,
     page_count: usize,
     device_page_size: usize,
+    direction: DmaDirection,
 ) -> Result<(), DmaMapError> {
     let len = (page_count as u64)
         .checked_mul(device_page_size as u64)
@@ -585,7 +641,11 @@ fn map_phys_run_to_iova(
             iova_base,
             phys_base,
             len,
-            DeviceMmuMapPermissions::ReadWrite,
+            match direction {
+                DmaDirection::ToDevice => DeviceMmuMapPermissions::Read,
+                DmaDirection::FromDevice => DeviceMmuMapPermissions::Write,
+                DmaDirection::Bidirectional => DeviceMmuMapPermissions::ReadWrite,
+            },
         )
         .map_err(map_device_mmu_error)
 }
@@ -613,6 +673,7 @@ fn map_buffer_frames_to_iova(
                     phys_base,
                     page_count,
                     device_page_size,
+                    buffer.direction,
                 )?;
 
                 let advance = page_count
@@ -634,6 +695,7 @@ fn map_identity_frames(
     buffer: &DmaBufferView<'_>,
     device_page_size: usize,
     records: &mut PendingMappingRecords,
+    constraints: DmaConstraints,
 ) -> Result<(), DmaMapError> {
     let described = for_each_buffer_extent(buffer, |frames, frame_offset, byte_len| {
         for_each_covered_page_run(
@@ -651,11 +713,11 @@ fn map_identity_frames(
     for index in 0..count {
         let record = records.records[index];
         let bytes = record.page_count as u64 * domain.device_page_size();
-        domain.alloc_iova(bytes, Some(record.iova_base)).ok_or(DmaMapError::RemappingUnavailable)?;
+        domain.alloc_iova(bytes, Some(record.iova_base), constraints).ok_or(DmaMapError::RemappingUnavailable)?;
         records.len += 1;
         map_phys_run_to_iova(
             device_mmu, domain, record.iova_base, record.iova_base,
-            record.page_count as usize, device_page_size,
+            record.page_count as usize, device_page_size, buffer.direction,
         )?;
     }
     Ok(())
@@ -707,7 +769,12 @@ fn rollback_mappings(
             domain.free_iova(first.iova_base, pages * domain.device_page_size());
         }
     }
-    m.state.lock().pending_unmaps[slot] = MappingSlot::Free;
+    let mut state = m.state.lock();
+    let mut runtime = registration.runtime.lock();
+    if runtime.persistent_slot == Some(slot) {
+        runtime.persistent_slot = None;
+    }
+    state.release_slot(slot);
     Ok(())
 }
 
@@ -884,10 +951,10 @@ impl DmaManager {
         drop(runtime);
         state.devices.remove(&key);
         if let Some(domain) = retired {
-            while let Some(slot) = state.pending_unmaps.iter_mut().find(|slot| {
+            while let Some(slot) = state.pending_unmaps.iter().position(|slot| {
                 matches!(slot, MappingSlot::Retained(pending) if Arc::ptr_eq(&pending.domain, &domain))
             }) {
-                let pending = replace(slot, MappingSlot::Free);
+                let pending = state.release_slot(slot);
                 drop(state);
                 drop(pending);
                 state = self.state.lock();
@@ -989,7 +1056,10 @@ impl DmaManager {
             .ok_or(DeviceMmuError::NoBackingFrame)?;
 
         let iova_page = domain
-            .alloc_iova(page_size, None)
+            .alloc_iova(page_size, None, DmaConstraints {
+                max_address: runtime.address_mask,
+                ..DmaConstraints::default()
+            })
             .ok_or(DeviceMmuError::IovaSpaceExhausted)?;
 
         if let Err(err) = self.device_mmu.map_mmio_range(
@@ -1059,22 +1129,27 @@ impl DmaManager {
 
 struct DmaManagerState {
     devices: BTreeMap<usize, Arc<RegisteredDmaDevice>>,
-    pending_unmaps: [MappingSlot; MAX_PENDING_UNMAPS],
+    pending_unmaps: Vec<MappingSlot>,
+    free_slot: Option<usize>,
 }
-
-const MAX_PENDING_UNMAPS: usize = 256;
 
 impl DmaManagerState {
     fn new() -> Self {
         Self {
             devices: BTreeMap::new(),
-            pending_unmaps: from_fn(|_| MappingSlot::Free),
+            pending_unmaps: Vec::new(),
+            free_slot: None,
         }
+    }
+
+    fn release_slot(&mut self, index: usize) -> MappingSlot {
+        let next = self.free_slot.replace(index);
+        replace(&mut self.pending_unmaps[index], MappingSlot::Free(next))
     }
 }
 
 enum MappingSlot {
-    Free,
+    Free(Option<usize>),
     Busy,
     Live(PendingUnmap),
     Retained(PendingUnmap),
@@ -1114,6 +1189,8 @@ impl DomainActivation {
 
 struct RegisteredDmaRuntime {
     activation: DomainActivation,
+    persistent_slot: Option<usize>,
+    address_mask: u64,
     persistent_mmio: [Option<PersistentMmioMapping>; MAX_PERSISTENT_MMIO_MAPPINGS],
     unregistering: bool,
     in_flight_operations: usize,
@@ -1123,6 +1200,8 @@ impl RegisteredDmaRuntime {
     fn new() -> Self {
         Self {
             activation: DomainActivation::Inactive,
+            persistent_slot: None,
+            address_mask: u64::MAX,
             persistent_mmio: [None; MAX_PERSISTENT_MMIO_MAPPINGS],
             unregistering: false,
             in_flight_operations: 0,

@@ -33,3 +33,9 @@ source = { kind = "local-cargo", manifest = "../../drivers/i8042/Cargo.toml" }
 
 [virtio]
 source = { kind = "local-cargo", manifest = "../../drivers/virtio/Cargo.toml" }
+
+[bootfb]
+source = { kind = "local-cargo", manifest = "../../drivers/bootfb/Cargo.toml" }
+
+[monitormgr]
+source = { kind = "local-cargo", manifest = "../../drivers/monitormgr/Cargo.toml" }

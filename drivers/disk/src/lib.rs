@@ -11,6 +11,7 @@ use core::hint::cold_path;
 use core::num::NonZeroU32;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
+use kernel_api::kernel_types::device::DeviceAccess;
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::io::{
@@ -132,7 +133,17 @@ impl DeviceControlHandler for DiskIo {
                 let info = proto.query()
                     .with_context(|| "querying disk identification information")?;
 
-                req.set_data_t::<DiskInfo>(info);
+                if req.data.view::<Vec<u8>>().is_some() {
+                    let mut bytes = Vec::with_capacity(32);
+                    bytes.extend_from_slice(&info.logical_block_size.to_le_bytes());
+                    bytes.extend_from_slice(&info.physical_block_size.to_le_bytes());
+                    bytes.extend_from_slice(&info.total_logical_blocks.to_le_bytes());
+                    bytes.extend_from_slice(&info.total_bytes_low.to_le_bytes());
+                    bytes.extend_from_slice(&info.total_bytes_high.to_le_bytes());
+                    req.set_data_t(bytes);
+                } else {
+                    req.set_data_t(info);
+                }
                 Ok(DriverStep::Complete)
             }
             _ => send_next_lower(Arc::clone(dev), req)
@@ -190,6 +201,7 @@ pub extern "C" fn disk_device_add(
     dev_init.ops.register::<DeviceReadOp, DiskIo>();
     dev_init.ops.register::<DeviceWriteOp, DiskIo>();
     dev_init.ops.register::<DeviceControlOp, DiskIo>();
+    dev_init.user_ioctls = &[(IOCTL_DRIVE_IDENTIFY, DeviceAccess::Observe)];
     dev_init.ops.register::<DeviceFlushOp, DiskIo>();
 
     let mut pnp_vt = PnpOps::new();

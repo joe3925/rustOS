@@ -1,7 +1,24 @@
-use kernel_macros::protocol;
+use alloc::vec::Vec;
+use kernel_macros::{ProtocolType, protocol};
 use crate::error::KernelError;
-use crate::irq::{IrqHandle, IrqHandler, IrqHandlerDescriptor, MsiRequest};
+use crate::irq::{IrqHandle, IrqHandlerDescriptor, MsiTarget};
 use crate::pci::{Bar, MsixInfo, PciConfigWidth};
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ProtocolType)]
+pub enum PciInterruptMode {
+    Msix,
+    Msi,
+    Wired,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, ProtocolType)]
+pub struct PciVector {
+    pub target: MsiTarget,
+    pub handler: IrqHandlerDescriptor,
+    pub context: usize,
+}
 
 #[protocol]
 pub trait PciProtocol {
@@ -12,16 +29,11 @@ pub trait PciProtocol {
     fn get_gsi(&self) -> Result<Option<u16>, KernelError>;
     fn get_interrupt_line(&self) -> Result<Option<u8>, KernelError>;
     fn get_msix(&self) -> Result<Option<MsixInfo>, KernelError>;
-    fn setup_msix_raw(&self, request: MsiRequest, handler: &IrqHandlerDescriptor, ctx: usize) -> Result<IrqHandle, KernelError>;
-}
-
-impl PciClient {
-    pub fn setup_msix(
+    fn allocate_interrupts_raw(
         &self,
-        request: MsiRequest,
-        handler: IrqHandler,
-        ctx: usize,
-    ) -> Result<IrqHandle, KernelError> {
-        self.setup_msix_raw(request, &handler.descriptor(), ctx)
-    }
+        minimum: u16,
+        vectors: &[PciVector],
+        wired: Option<PciVector>,
+    ) -> Result<(PciInterruptMode, Vec<IrqHandle>), KernelError>;
+    fn release_interrupts(&self, first: IrqHandle) -> Result<(), KernelError>;
 }

@@ -1,6 +1,11 @@
 use crate::error::{DriverErrorKind, KernelError, error, error_with_message};
 use crate::memory::{PhysAddr, base_page_size, map_mmio_region};
-use core::ptr::{read_volatile, write_volatile};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use crate::device::DeviceObject;
+use crate::irq::{IrqHandle, IrqHandleExt};
+use crate::protocol::pci::{PciClient, PciProtocol};
+pub use crate::protocol::pci::{PciInterruptMode, PciVector};
 use kernel_sys::{kernel_pci_read_config, kernel_pci_write_config};
 use kernel_types::mmio::MmioRegion;
 pub use kernel_types::pci::{EcamSegment, PciConfigAddress, PciConfigWidth};
@@ -39,9 +44,9 @@ impl PciConfig {
             let invalid = || error(DriverErrorKind::InvalidParameter);
             return Ok(unsafe {
                 match width {
-                    PciConfigWidth::Byte => u32::from(read_volatile(region.register::<u8>(offset).ok_or_else(invalid)?.as_ptr())),
-                    PciConfigWidth::Word => u32::from(read_volatile(region.register::<u16>(offset).ok_or_else(invalid)?.as_ptr())),
-                    PciConfigWidth::Dword => read_volatile(region.register::<u32>(offset).ok_or_else(invalid)?.as_ptr()),
+                    PciConfigWidth::Byte => u32::from(region.register::<u8>(offset).ok_or_else(invalid)?.read()),
+                    PciConfigWidth::Word => u32::from(region.register::<u16>(offset).ok_or_else(invalid)?.read()),
+                    PciConfigWidth::Dword => region.register::<u32>(offset).ok_or_else(invalid)?.read(),
                 }
             });
         }
@@ -58,11 +63,9 @@ impl PciConfig {
             let invalid = || error(DriverErrorKind::InvalidParameter);
             unsafe {
                 match width {
-                    PciConfigWidth::Byte => write_volatile(region.register::<u8>(offset).ok_or_else(invalid)?.as_ptr(),
-                        u8::try_from(value).map_err(|_| invalid())?),
-                    PciConfigWidth::Word => write_volatile(region.register::<u16>(offset).ok_or_else(invalid)?.as_ptr(),
-                        u16::try_from(value).map_err(|_| invalid())?),
-                    PciConfigWidth::Dword => write_volatile(region.register::<u32>(offset).ok_or_else(invalid)?.as_ptr(), value),
+                    PciConfigWidth::Byte => region.register::<u8>(offset).ok_or_else(invalid)?.write(u8::try_from(value).map_err(|_| invalid())?),
+                    PciConfigWidth::Word => region.register::<u16>(offset).ok_or_else(invalid)?.write(u16::try_from(value).map_err(|_| invalid())?),
+                    PciConfigWidth::Dword => region.register::<u32>(offset).ok_or_else(invalid)?.write(value),
                 }
             }
             return Ok(());
@@ -70,5 +73,46 @@ impl PciConfig {
         unsafe { kernel_pci_write_config(address, width, value) }.then_some(())
             .ok_or_else(|| error_with_message(DriverErrorKind::DeviceError,
                 format_args!("PCI {width:?} write failed at {address:?}")))
+    }
+}
+
+pub struct PciInterrupts {
+    provider: PciClient,
+    mode: PciInterruptMode,
+    handles: Vec<IrqHandle>,
+}
+
+impl PciInterrupts {
+    pub fn allocate(
+        provider: &PciClient,
+        owner: &Arc<DeviceObject>,
+        minimum: u16,
+        vectors: &[PciVector],
+        wired: Option<PciVector>,
+    ) -> Result<Self, KernelError> {
+        let (mode, handles) = provider.allocate_interrupts_raw(minimum, vectors, wired)?;
+        let allocation = Self { provider: provider.clone(), mode, handles };
+        for handle in &allocation.handles {
+            handle.set_device(owner).map_err(error)?;
+        }
+        Ok(allocation)
+    }
+
+    pub fn mode(&self) -> PciInterruptMode {
+        self.mode
+    }
+
+    pub fn handles(&self) -> &[IrqHandle] {
+        &self.handles
+    }
+}
+
+impl Drop for PciInterrupts {
+    fn drop(&mut self) {
+        if let Some(&first) = self.handles.first() {
+            if self.provider.release_interrupts(first).is_err() {
+                for handle in &self.handles { handle.unregister(); }
+            }
+        }
     }
 }

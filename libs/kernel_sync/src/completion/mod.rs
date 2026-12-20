@@ -1,4 +1,7 @@
 pub mod port;
+mod slots;
+
+pub use slots::{CompletionError, CompletionHandle, CompletionTable, CompletionToken};
 
 pub use port::{CompletionPort, PortPermit, PortReserveError, PortResizeError};
 

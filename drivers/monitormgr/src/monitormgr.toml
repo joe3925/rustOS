@@ -1,0 +1,5 @@
+image = "monitormgr.dll"
+start = "demand"
+role = "function"
+class = "DisplayOutput"
+hwids = []

@@ -27,6 +27,8 @@ pub enum ObjectTag {
     Device,
     IoBufferBacking,
     ExecutorDomain,
+    MemorySection,
+    MappingTarget,
 }
 
 impl TryFrom<u32> for ObjectTag {
@@ -46,6 +48,8 @@ impl TryFrom<u32> for ObjectTag {
             9 => Self::Device,
             10 => Self::IoBufferBacking,
             11 => Self::ExecutorDomain,
+            12 => Self::MemorySection,
+            13 => Self::MappingTarget,
             _ => return Err(()),
         })
     }

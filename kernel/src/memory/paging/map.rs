@@ -398,6 +398,13 @@ pub(in crate::memory) unsafe fn unmap_user_range_locked(
     }
 }
 
+pub(in crate::memory) unsafe fn unmap_borrowed(root: AddressSpaceRoot, base: VirtAddr, length: u64) {
+    if length != 0 {
+        unsafe { unmap_range_with_disposition(root, base, length, UnmapFrameDisposition::KeepFrame) }
+            .expect("inconsistent borrowed mapping");
+    }
+}
+
 pub(crate) unsafe fn unmap_kernel_range_unchecked(addr: VirtAddr, size: u64) {
     unsafe {
         unmap_range_with_disposition(

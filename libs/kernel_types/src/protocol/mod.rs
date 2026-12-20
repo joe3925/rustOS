@@ -1,3 +1,5 @@
+use crate::dma::{IoBufferAccess, OwnedIoBuffer};
+use kernel_sync::completion::CompletionHandle;
 use crate::error::{ErrorKind, KernelError};
 use crate::irq::{IrqAction, IrqIsrFn, IrqSoftFn, IrqTopFn};
 use alloc::vec::Vec;
@@ -52,6 +54,14 @@ macro_rules! scalar {
 
 scalar!((), bool, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, IrqIsrFn, IrqSoftFn);
 
+unsafe impl<A: IoBufferAccess> ProtocolType for OwnedIoBuffer<A> {
+    const SCHEMA: Schema = Schema::of::<Self>().name(type_name::<A>()).number(1);
+}
+
+unsafe impl<T: ProtocolType> ProtocolType for CompletionHandle<T> {
+    const SCHEMA: Schema = Schema::of::<Self>().field::<T>().number(1);
+}
+
 unsafe impl ProtocolType for IrqTopFn {
     const SCHEMA: Schema = Schema::of::<Self>().field::<IrqAction>();
 }
@@ -84,5 +94,6 @@ unsafe impl<A: ProtocolType, B: ProtocolType> ProtocolType for (A, B) {
 
 pub mod acpi;
 pub mod disk;
+pub mod display;
 pub mod pci;
 pub mod volmgr;

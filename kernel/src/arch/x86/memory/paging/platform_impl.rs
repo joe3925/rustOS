@@ -185,6 +185,12 @@ impl PagingPlatform for X86Platform {
                     WalkEntry::Invalid(_) => return None,
                     WalkEntry::Table(table) => walk.step_in(table).ok()?,
                     WalkEntry::Leaf(leaf) => return Some(ResolvedMapping {
+                        cache: match (flags.contains(PageTableFlags::CACHE_DISABLE), flags.contains(PageTableFlags::WRITE_THROUGH)) {
+                            (false, false) => Some(PhysicalMappingCache::Cached),
+                            (true, false) => Some(PhysicalMappingCache::Uncached),
+                            (true, true) => Some(PhysicalMappingCache::WriteCombining),
+                            (false, true) => None,
+                        },
                         mapping_size: TableGeometry::<Amd64, Granule4KiB>::level_span(leaf.level())?,
                         phys_addr: PhysAddr::new(walk.output(&leaf).ok()?.raw()),
                         user_readable: user,

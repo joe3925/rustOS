@@ -20,8 +20,10 @@ mod buffer;
 mod construction;
 mod descriptors;
 mod segments;
+mod sync;
 
 pub use backing::*;
 pub use buffer::*;
 pub use descriptors::*;
 pub use segments::*;
+pub use sync::*;

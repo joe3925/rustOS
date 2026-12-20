@@ -2,6 +2,7 @@ use alloc::sync::Arc;
 use kernel_types::device::DeviceObject;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
+use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
 use crate::kernel_types::runtime::Stopwatch;
@@ -9,17 +10,51 @@ pub use kernel_executor::blocking_task::BlockingJoin;
 use kernel_executor::blocking_task::PreparedBlocking;
 use kernel_sys::{
     kernel_block_on_context, kernel_cycle_counter_frequency_hz, kernel_spawn_blocking_many_raw,
-    kernel_spawn_blocking_raw,
+    kernel_sleep_until, kernel_spawn_blocking_raw,
     kernel_spawn_detached_abi, kernel_spawn_joinable_abi, kernel_task_cancellation_guard, kernel_yield_now,
 };
 use kernel_types::arch::{Platform, PlatformInfo};
-use kernel_types::async_ffi::FutureExt;
+use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::error::DriverErrorKind;
 use kernel_types::runtime::{BlockOnContext, BlockOnThreadState, TaskCancellationGuard};
 
 extern crate alloc;
 
 pub use kernel_sync::completion::TaskOutcome;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Instant(u64);
+
+impl Instant {
+    pub fn now() -> Self {
+        Self(cycle_counter())
+    }
+
+    pub fn after(duration: Duration) -> Self {
+        let ticks = duration.as_nanos().saturating_mul(cycle_counter_frequency_hz() as u128)
+            .div_ceil(1_000_000_000);
+        Self((u128::from(Self::now().0) + ticks).min(u128::from(u64::MAX - 1)) as u64)
+    }
+}
+
+pub fn sleep_until(deadline: Instant) -> AbiFuture<'static, ()> {
+    unsafe { kernel_sleep_until(deadline.0) }
+}
+
+pub fn sleep(duration: Duration) -> AbiFuture<'static, ()> {
+    sleep_until(Instant::after(duration))
+}
+
+pub async fn timeout<F: Future>(duration: Duration, future: F) -> Result<F::Output, DriverErrorKind> {
+    let mut future = pin!(future);
+    let mut timer = pin!(sleep(duration));
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        timer.as_mut().poll(cx).map(|()| Err(DriverErrorKind::Timeout))
+    }).await
+}
 
 pub fn spawn_owned<F, R>(context: &Arc<DeviceObject>, run: F) -> Result<(), DriverErrorKind>
 where

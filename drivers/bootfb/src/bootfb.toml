@@ -1,0 +1,4 @@
+image = "bootfb.dll"
+start = "demand"
+role = "function"
+hwids = ["PLATFORM\\BOOTFB"]

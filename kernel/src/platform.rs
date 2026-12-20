@@ -14,7 +14,7 @@ use crate::memory::paging::types::{
 };
 use crate::profiling::backtrace::{StackBounds, UnwindStart, UnwindStep};
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
-use kernel_types::irq::{HardwareInterruptId, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::irq::{HardwareInterruptId, InterruptTrigger, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
 use kernel_types::memory::{Module, PhysicalMappingCache, RangeGeometry};
 use kernel_types::pci::PciConfigAddress;
 use kernel_types::status::PageMapError;
@@ -109,6 +109,7 @@ pub trait InterruptPlatform: CpuPlatform {
 
     fn bind_wired_interrupt(
         source: HardwareInterruptId,
+        trigger: InterruptTrigger,
         interrupt_id: u32,
         target: PlatformCpuId,
     ) -> bool;

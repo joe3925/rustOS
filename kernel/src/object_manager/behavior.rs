@@ -33,7 +33,9 @@ pub enum ObjectOperation {
     Consume,
     Wait,
     Configure,
-    Message,
+    AcquireMemory,
+    Map,
+    Transfer,
     Destroy,
 }
 
@@ -151,20 +153,24 @@ pub const SUBMIT_BIT: u64 = 1 << 1;
 pub const CONSUME_BIT: u64 = 1 << 2;
 pub const WAIT_BIT: u64 = 1 << 3;
 pub const CONFIGURE_BIT: u64 = 1 << 4;
-pub const MESSAGE_BIT: u64 = 1 << 5;
+pub const ACQUIRE_MEMORY_BIT: u64 = 1 << 5;
 pub const DESTROY_BIT: u64 = 1 << 6;
+pub const MAP_BIT: u64 = 1 << 7;
+pub const TRANSFER_BIT: u64 = 1 << 8;
 
 pub const fn standard_interfaces(class: ObjectTag) -> InterfaceMask {
     let bits = match class {
-        ObjectTag::Program => OBSERVE_BIT | WAIT_BIT | MESSAGE_BIT | DESTROY_BIT,
+        ObjectTag::Program => OBSERVE_BIT | WAIT_BIT | DESTROY_BIT,
         ObjectTag::Thread => OBSERVE_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT,
-        ObjectTag::Queue => OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | CONFIGURE_BIT | DESTROY_BIT,
+        ObjectTag::Queue => OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | TRANSFER_BIT | DESTROY_BIT,
+        ObjectTag::MemorySection => MAP_BIT,
+        ObjectTag::MappingTarget => MAP_BIT | TRANSFER_BIT,
         ObjectTag::CompletionQueue => {
             OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT
         }
         ObjectTag::File => OBSERVE_BIT | SUBMIT_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT,
         ObjectTag::Module => OBSERVE_BIT | DESTROY_BIT,
-        ObjectTag::Device => OBSERVE_BIT | SUBMIT_BIT | CONFIGURE_BIT,
+        ObjectTag::Device => OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | CONFIGURE_BIT | ACQUIRE_MEMORY_BIT,
         ObjectTag::IoBufferBacking => OBSERVE_BIT | SUBMIT_BIT | DESTROY_BIT,
         ObjectTag::ExecutorDomain => OBSERVE_BIT | SUBMIT_BIT | CONFIGURE_BIT | DESTROY_BIT,
         ObjectTag::Generic => {
@@ -185,7 +191,9 @@ pub const fn interface_for_operation(
         ObjectOperation::Consume => CONSUME_BIT,
         ObjectOperation::Wait => WAIT_BIT,
         ObjectOperation::Configure => CONFIGURE_BIT,
-        ObjectOperation::Message => MESSAGE_BIT,
+        ObjectOperation::AcquireMemory => ACQUIRE_MEMORY_BIT,
+        ObjectOperation::Map => MAP_BIT,
+        ObjectOperation::Transfer => TRANSFER_BIT,
         ObjectOperation::Destroy => DESTROY_BIT,
     };
     InterfaceMask::new(class, bit)

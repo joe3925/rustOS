@@ -11,7 +11,7 @@ use kernel_types::device::DeviceObject;
 use kernel_types::error::DriverErrorKind;
 
 pub use kernel_types::irq::{
-    HardwareInterruptId, IRQ_WAIT_FAILED, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqHandle,
+    HardwareInterruptId, InterruptTrigger, IRQ_WAIT_FAILED, IRQ_WAIT_CLOSED, IRQ_WAIT_NULL, IRQ_WAIT_OK, IrqAction, IrqHandle,
     IrqHandleRef, IrqHandler, IrqHandlerDescriptor, IrqIsrFn, IrqMeta, IrqSoftFn, IrqTopFn,
     IrqRegistrationError, IrqWaitResult, MsiBindError, MsiBinding, MsiBindingRequest, MsiMessage,
     MsiRequest, MsiRequester, MsiTarget,
@@ -68,10 +68,11 @@ impl IrqHandleExt for IrqHandle {
 
 pub fn bind_wired_interrupt(
     source: HardwareInterruptId,
+    trigger: InterruptTrigger,
     handler: IrqHandler,
     ctx: usize,
 ) -> Option<IrqHandle> {
-    let h = unsafe { kernel_interrupt_bind_wired(source, &handler.descriptor(), ctx) };
+    let h = unsafe { kernel_interrupt_bind_wired(source, trigger, &handler.descriptor(), ctx) };
 
     if h.is_closed() { None } else { Some(h) }
 }

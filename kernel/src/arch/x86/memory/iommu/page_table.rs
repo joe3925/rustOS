@@ -409,12 +409,9 @@ fn amd_permission_flags(permissions: DeviceMmuMapPermissions) -> u64 {
 }
 
 fn intel_permission_flags(permissions: DeviceMmuMapPermissions) -> u64 {
-    let mut flags = PTE_P;
-    if matches!(
-        permissions,
-        DeviceMmuMapPermissions::Write | DeviceMmuMapPermissions::ReadWrite
-    ) {
-        flags |= PTE_RW;
+    match permissions {
+        DeviceMmuMapPermissions::Read => PTE_P,
+        DeviceMmuMapPermissions::Write => PTE_RW,
+        DeviceMmuMapPermissions::ReadWrite => PTE_P | PTE_RW,
     }
-    flags
 }

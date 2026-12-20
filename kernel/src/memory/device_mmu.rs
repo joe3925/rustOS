@@ -1,6 +1,8 @@
 pub(crate) mod firmware;
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
+use kernel_types::dma::DmaConstraints;
 use kernel_types::dma::DeviceMmuPlatformDeviceIdentity;
 use kernel_types::dma::DmaPciDeviceIdentity;
 use spin::Mutex;
@@ -133,6 +135,7 @@ pub struct DeviceMmuDomainInfo {
     pub domain_id: u64,
     pub translation_unit_index: u32,
     pub iova_start: u64,
+    pub low_iova_end: u64,
     pub iova_end: u64,
     pub capabilities: DeviceMmuCapabilities,
 }
@@ -144,8 +147,9 @@ pub struct DeviceMmuDomain {
     capabilities: DeviceMmuCapabilities,
     page_size: u64,
     iova_start: u64,
+    low_iova_end: u64,
     iova_end: u64,
-    iova_allocations: Mutex<[Option<CachedIovaRange>; MAX_IOVA_ALLOCATIONS]>,
+    iova_allocations: Mutex<Vec<CachedIovaRange>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,8 +157,6 @@ struct CachedIovaRange {
     base: u64,
     size: u64,
 }
-
-const MAX_IOVA_ALLOCATIONS: usize = 1024;
 
 impl DeviceMmuDomain {
     pub fn new(info: DeviceMmuDomainInfo) -> DeviceMmuResult<Self> {
@@ -171,8 +173,9 @@ impl DeviceMmuDomain {
             capabilities: info.capabilities,
             page_size: granularity,
             iova_start: info.iova_start,
+            low_iova_end: info.low_iova_end,
             iova_end: info.iova_end,
-            iova_allocations: Mutex::new([None; MAX_IOVA_ALLOCATIONS]),
+            iova_allocations: Mutex::new(Vec::new()),
         })
     }
 
@@ -197,62 +200,60 @@ impl DeviceMmuDomain {
     }
 
     #[inline]
-    pub fn alloc_iova(&self, size: u64, fixed: Option<u64>) -> Option<u64> {
-        let granularity = self.device_page_size();
-        let size = size.checked_add(granularity - 1)? & !(granularity - 1);
-        let preferred_alignment = self
-            .capabilities
-            .supported_superpage_sizes
-            .iter()
-            .copied()
-            .filter(|page_size| *page_size <= size)
-            .max()
-            .unwrap_or(granularity);
-        let mut allocations = self.iova_allocations.lock();
-        let free_slot = allocations.iter().position(|slot| slot.is_none())?;
-        if let Some(base) = fixed {
-            let end = base.checked_add(size)?;
-            if base % granularity != 0 || end > self.iova_end || allocations.iter().flatten().any(|range| {
-                range.base < end && base < range.base + range.size
-            }) {
-                return None;
-            }
-            allocations[free_slot] = Some(CachedIovaRange { base, size });
-            return Some(base);
+    pub fn alloc_iova(&self, size: u64, fixed: Option<u64>, constraints: DmaConstraints) -> Option<u64> {
+        let page = self.device_page_size();
+        let size = size.checked_add(page - 1)? & !(page - 1);
+        let alignment = constraints.alignment.max(page);
+        let boundary = constraints.boundary;
+        if size == 0 || !constraints.alignment.is_power_of_two()
+            || boundary != 0 && (!boundary.is_power_of_two() || size > boundary)
+        {
+            return None;
         }
-        for alignment in [preferred_alignment, granularity] {
-            let mut candidate = self.iova_start;
-            loop {
-                candidate = candidate.checked_add(alignment - 1)? & !(alignment - 1);
-                let end = candidate.checked_add(size)?;
-                if end > self.iova_end {
-                    break;
+        let preferred = self.capabilities.supported_superpage_sizes.iter().copied()
+            .filter(|&bytes| bytes <= size).max().unwrap_or(page).max(alignment);
+        let limit = self.iova_end.min(constraints.max_address.saturating_add(1));
+        let mut allocations = self.iova_allocations.lock();
+        allocations.try_reserve(1).ok()?;
+        for (start, end) in [(self.iova_start, limit), (page, self.low_iova_end.min(limit))] {
+            if end.saturating_sub(start) < size { continue; }
+            for align in [preferred, alignment] {
+                let mut base = fixed.unwrap_or(start);
+                if base < start || base >= end { continue; }
+                let mut index = allocations.partition_point(|r| r.base + r.size <= base);
+                loop {
+                    let Some(next) = base.checked_add(align - 1) else { break; };
+                    base = next & !(align - 1);
+                    if boundary != 0 && base % boundary > boundary - size {
+                        let Some(next) = base.checked_add(boundary - 1) else { break; };
+                        base = next & !(boundary - 1);
+                    }
+                    if base > end - size || fixed.is_some_and(|address| base != address) {
+                        break;
+                    }
+                    while index < allocations.len() && allocations[index].base + allocations[index].size <= base {
+                        index += 1;
+                    }
+                    if index == allocations.len() || base + size <= allocations[index].base {
+                        allocations.insert(index, CachedIovaRange { base, size });
+                        return Some(base);
+                    }
+                    if fixed.is_some() { break; }
+                    base = allocations[index].base + allocations[index].size;
+                    index += 1;
                 }
-                let overlap = allocations.iter().flatten().find(|range| {
-                    range.base < end && candidate < range.base + range.size
-                });
-                if let Some(range) = overlap {
-                    candidate = range.base.checked_add(range.size)?;
-                } else {
-                    allocations[free_slot] = Some(CachedIovaRange {
-                        base: candidate,
-                        size,
-                    });
-                    return Some(candidate);
-                }
+                if align == alignment { break; }
             }
         }
         None
     }
 
-    #[inline]
     pub fn free_iova(&self, base: u64, size: u64) {
         let mut allocations = self.iova_allocations.lock();
-        if let Some(slot) = allocations
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|range| range.base == base && range.size == size))
-        {
-            *slot = None;
+        if let Ok(index) = allocations.binary_search_by_key(&base, |range| range.base) {
+            if allocations[index].size == size {
+                allocations.remove(index);
+            }
         }
     }
 }

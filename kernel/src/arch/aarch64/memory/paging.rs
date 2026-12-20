@@ -287,15 +287,18 @@ fn resolve_in_root(
             }
         }
     };
-    let permissions = decode_semantic_leaf::<Format, Regime, Granule, MapperConfig>(
+    let attributes = decode_semantic_leaf::<Format, Regime, Granule, MapperConfig>(
         &config, leaf.level(), *leaf.fields(),
-    ).ok()?.permissions;
+    ).ok()?;
+    let permissions = attributes.permissions;
     user_readable &= matches!(permissions.data.unprivileged, DataRights::Read | DataRights::ReadWrite);
     user_writable &= permissions.data.unprivileged == DataRights::ReadWrite;
     user_executable &= permissions.execute.unprivileged();
     writable &= permissions.data.privileged == DataRights::ReadWrite;
     executable &= permissions.execute.privileged();
     Some(ResolvedMapping {
+        cache: [PhysicalMappingCache::Cached, PhysicalMappingCache::WriteCombining, PhysicalMappingCache::Uncached]
+            .into_iter().find(|cache| leaf_attributes(PageFlags::PRESENT, Some(*cache)).memory == attributes.memory),
         mapping_size: TableGeometry::<Format, Granule>::level_span(leaf.level())?,
         phys_addr: PhysAddr::new(walk.output(&leaf).ok()?.raw()),
         user_readable,

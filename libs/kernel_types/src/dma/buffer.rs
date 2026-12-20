@@ -9,6 +9,28 @@ use core::ops::Deref;
 use fmt::{Debug, Formatter};
 use ptr::{copy_nonoverlapping, read};
 
+#[repr(C)]
+pub struct OwnedIoBuffer<Access: IoBufferAccess> {
+    backing: Arc<IoBufferBacking<'static>>,
+    lease: LeaseHandle,
+    offset: usize,
+    len: usize,
+    access: PhantomData<fn() -> Access>,
+}
+
+impl<Access: IoBufferAccess> OwnedIoBuffer<Access> {
+    pub fn into_buffer(self) -> IoBuffer<'static, 'static, Access> {
+        let this = ManuallyDrop::new(self);
+        IoBuffer::new_owned(unsafe { read(&this.backing) }, this.lease, this.offset, this.len)
+    }
+}
+
+impl<Access: IoBufferAccess> Drop for OwnedIoBuffer<Access> {
+    fn drop(&mut self) {
+        self.backing.release_lease(self.lease);
+    }
+}
+
 pub struct IoBuffer<'backing, 'data, Access: IoBufferAccess> {
     source: IoBufferSource<'backing, 'data, Access>,
     offset: usize,
@@ -245,12 +267,22 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
     }
 
     pub fn try_into_owned(self) -> Result<IoBuffer<'static, 'static, Access>, Self> {
+        self.into_owned_lease().map(OwnedIoBuffer::into_buffer)
+    }
+
+    pub fn into_owned_lease(self) -> Result<OwnedIoBuffer<Access>, Self> {
         let this = ManuallyDrop::new(self);
         match &this.source {
             IoBufferSource::Backing { backing: LeaseBacking::Owned(backing), lease }
                 if backing.storage.is_some() =>
             {
-                Ok(IoBuffer::new_owned(unsafe { read(backing) }, *lease, this.offset, this.len))
+                Ok(OwnedIoBuffer {
+                    backing: unsafe { read(backing) },
+                    lease: *lease,
+                    offset: this.offset,
+                    len: this.len,
+                    access: PhantomData,
+                })
             }
             _ => Err(ManuallyDrop::into_inner(this)),
         }
@@ -416,6 +448,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         if let Some(backing) = self.backing() {
             backing.ensure_available()?;
             return Ok(DmaBufferView::from_iobuffer_parts(
+                Access::DIRECTION,
                 backing.storage.as_ref(),
                 &backing.extents,
                 &backing.frames,
@@ -432,6 +465,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                     .ok_or(IoBufferError::PhysicalDescriptionMissing)?
                     .phys;
                 Ok(DmaBufferView::from_iobuffer_parts(
+                    Access::DIRECTION,
                     None,
                     &phys.extents,
                     &phys.frames,
@@ -729,7 +763,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
 
     fn dma_mapping_snapshot(
         &self,
-    ) -> Result<Option<(usize, usize, IoBufferDmaMappingLayout)>, IoBufferError> {
+    ) -> Result<Option<(usize, usize, IoBufferDmaMappingLayout, DmaDeviceHandle)>, IoBufferError> {
         if let Some(backing) = self.backing() {
             backing.ensure_available()?;
         }
@@ -748,7 +782,11 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                 .details
                 .as_ref()
                 .and_then(|details| details.dma.as_ref())
-                .map(|dma| (dma.mapped_start, dma.mapped_len, dma.mapping.as_ref().unwrap().layout()))),
+                .map(|dma| {
+                    let mapping = dma.mapping.as_ref().unwrap();
+                    (dma.mapped_start, dma.mapped_len, mapping.layout(),
+                        DmaDeviceHandle(Arc::as_ptr(&mapping.mapped_by) as u64))
+                })),
         }
     }
 
@@ -757,9 +795,13 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             .is_ok_and(|mapping| mapping.is_some())
     }
 
+    pub fn mapped_device(&self) -> Option<DmaDeviceHandle> {
+        self.dma_mapping_snapshot().ok().flatten().map(|mapping| mapping.3)
+    }
+
     pub fn dma_segments(&self) -> IoBufferDmaSegmentIter<'_> {
         if let Some(backing) = self.backing() {
-            let Ok(Some((mapped_start, mapped_len, layout))) = self.dma_mapping_snapshot() else {
+            let Ok(Some((mapped_start, mapped_len, layout, _))) = self.dma_mapping_snapshot() else {
                 return IoBufferDmaSegmentIter::empty();
             };
             return IoBufferDmaSegmentIter::new(

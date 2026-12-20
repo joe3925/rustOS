@@ -19,7 +19,7 @@ use dev_ext::{ControllerState, DevExt, Ports};
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
 use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::irq::{
-    HardwareInterruptId, IrqAction, IrqHandle, IrqHandleExt, IrqHandleRef, IrqHandler,
+    HardwareInterruptId, InterruptTrigger, IrqAction, IrqHandle, IrqHandleExt, IrqHandleRef, IrqHandler,
     bind_wired_interrupt, irq_wait_ok,
 };
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, ToDevice};
@@ -636,7 +636,8 @@ async fn ide_init_complete<'req, 'data, 'b>(
 
         let irq_handle = if let Some(gsi) = bars.gsi {
             bind_wired_interrupt(
-                HardwareInterruptId(gsi as u32),
+                HardwareInterruptId(gsi),
+                InterruptTrigger::Level,
                 IrqHandler::Split {
                     hard: ide_isr,
                     soft: ide_signal_interrupt,

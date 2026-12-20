@@ -13,7 +13,7 @@ use aarch64_cpu::asm::barrier::{SY, dsb, isb};
 use core::arch::asm;
 use core::hint::spin_loop;
 use kernel_types::arch::PhysAddr;
-use kernel_types::irq::{MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::irq::{InterruptTrigger, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use spin::Mutex;
 
@@ -188,18 +188,12 @@ impl GicV3 {
         }
     }
 
-    pub(crate) fn unmask_spi(&self, intid: u32, target: PlatformCpuId) -> bool {
+    pub(crate) fn unmask_spi(&self, intid: u32, target: PlatformCpuId, trigger: InterruptTrigger) -> bool {
         assert!((SPI_START..=SPI_END).contains(&intid));
         let Some(route) = route_affinity(target) else {
             return false;
         };
-        let _lock = self.distributor_lock.lock();
-        unsafe {
-            self.write64(0x6100 + (intid as u32 - 32) * 8, route);
-            self.write32(0x100 + (intid as u32 / 32) * 4, 1 << (intid % 32));
-            self.wait_rwp();
-        }
-        dsb(SY);
+        self.configure_spi(intid, route, trigger);
         true
     }
 
@@ -221,7 +215,7 @@ impl GicV3 {
                 msi.unbind(vector);
                 return Err(MsiBindError::UnknownCpu);
             };
-            self.configure_msi_spi(intid, route);
+            self.configure_spi(intid, route, InterruptTrigger::Edge);
         }
         Ok(binding.message)
     }
@@ -235,18 +229,20 @@ impl GicV3 {
         }
     }
 
-    fn configure_msi_spi(&self, intid: u32, route: u64) {
+    fn configure_spi(&self, intid: u32, route: u64, trigger: InterruptTrigger) {
         assert!((SPI_START..=SPI_END).contains(&intid));
         let _lock = self.distributor_lock.lock();
         unsafe {
             self.write32(0x180 + (intid / 32) * 4, 1 << (intid % 32));
             self.wait_rwp();
             self.write64(0x6100 + (intid - 32) * 8, route);
-            let offset = 0xc00 + (intid / 16) * 4;
-            let shift = (intid % 16) * 2;
-            let config = self.read32(offset) | 0b10 << shift;
-            self.write32(offset, config);
-            self.write32(0x280 + (intid / 32) * 4, 1 << (intid % 32));
+            if trigger != InterruptTrigger::Platform {
+                let offset = 0xc00 + (intid / 16) * 4;
+                let bit = 0b10 << ((intid % 16) * 2);
+                let config = self.read32(offset);
+                self.write32(offset, if trigger == InterruptTrigger::Edge { config | bit } else { config & !bit });
+                self.write32(0x280 + (intid / 32) * 4, 1 << (intid % 32));
+            }
             self.write32(0x100 + (intid / 32) * 4, 1 << (intid % 32));
             self.wait_rwp();
         }

@@ -5,16 +5,21 @@ use crate::benchmarking::{
     bench_submit_rip_sample, register_suite,
 };
 use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::drivers::pnp::device::DevNodeExt;
 use crate::drivers::pnp::request::DpcFn;
 use crate::drivers::pnp::tasks::{BlockingTaskOwner, CodeTask, DeviceTask};
 use crate::error::error;
+use crate::console::{CONSOLE, FIRMWARE_DISPLAY};
+use crate::memory::section::{register_region, revoke_region};
+use kernel_abi::PixelFormat;
+use kernel_types::protocol::display::{BOOT_DISPLAY, DisplayMode};
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::file_system::file::{File, switch_to_vfs};
 use crate::file_system::file_provider::VFS_PROVIDER;
 use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
 use crate::machine::machine_info;
 use crate::memory::dma::{
-    get_info, map_buffer, map_persistent_contiguous_backing, open_device_handle,
+    get_info, map_buffer, map_persistent_contiguous_backing, open_device_handle, set_dma_address_mask,
     query_device_state, register_pci_pdo, register_platform_pdo,
 };
 use crate::memory::heap::allocator::KernelAllocator;
@@ -32,7 +37,7 @@ use crate::registry::reg::{
     create_key, delete_key, delete_value, get_value, list_keys, list_values, set_value,
 };
 use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
-use crate::scheduling::scheduler::{SCHEDULER, scheduler};
+use crate::scheduling::scheduler::{SCHEDULER, Timer, scheduler};
 use crate::scheduling::task::Task;
 use crate::scheduling::tls::current_block_on_thread_state;
 use crate::util::boot_info;
@@ -66,7 +71,7 @@ use kernel_types::fdt::DeviceTree;
 use kernel_types::fs::{OpenFlagsMask, Path};
 use kernel_types::io::IoTarget;
 use kernel_types::irq::{
-    HardwareInterruptId, IrqHandle, IrqHandlerDescriptor, MsiBindError, MsiBinding, MsiBindingRequest,
+    HardwareInterruptId, InterruptTrigger, IrqHandle, IrqHandlerDescriptor, MsiBindError, MsiBinding, MsiBindingRequest,
     PlatformCpuId,
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
@@ -77,6 +82,11 @@ use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, RemovalCause, Re
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
 use kernel_types::runtime::{BlockOnContext, PreparedBlocking, TaskCancellationGuard};
 use kernel_types::status::{Data, PageMapError, TaskError};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kernel_sleep_until(deadline: u64) -> AbiFuture<'static, ()> {
+    Timer::at(deadline).into_abi()
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: String) -> u64 {
@@ -118,10 +128,11 @@ pub unsafe extern "C" fn kernel_free(ptr: *mut u8, layout: Layout) {
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_interrupt_bind_wired(
     source: HardwareInterruptId,
+    trigger: InterruptTrigger,
     handler: &IrqHandlerDescriptor,
     ctx: usize,
 ) -> IrqHandle {
-    bind_wired_interrupt(source, handler, ctx)
+    bind_wired_interrupt(source, trigger, handler, ctx)
 }
 
 #[unsafe(no_mangle)]
@@ -185,6 +196,14 @@ pub extern "C" fn kernel_dma_open_device_handle(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn kernel_dma_set_address_mask(
+    device: &Arc<DeviceObject>,
+    mask: u64,
+) -> Result<(), DriverErrorKind> {
+    set_dma_address_mask(device, mask)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_query_device_state(
     device: &Arc<DeviceObject>,
 ) -> Option<DmaDeviceState> {
@@ -196,7 +215,7 @@ pub extern "C" fn kernel_dma_map_buffer<'regions>(
     buffer: &DmaBufferView<'regions>,
     strategy: DmaMappingStrategy,
 ) -> Result<DmaMappedBuffer, DmaMapError> {
-    map_buffer(device, buffer, strategy)
+    map_buffer(device, buffer, strategy, false)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_dma_map_persistent_contiguous_backing(
@@ -346,6 +365,18 @@ pub extern "C" fn pnp_request_driver_unload(
     PNP_MANAGER.request_driver_unload(name)
 }
 
+pub extern "C" fn pnp_report_disconnection(
+    enumerator: &Arc<DeviceObject>,
+    node: &Arc<DevNode>,
+) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
+    if !node.enumerator.get().and_then(|weak| weak.upgrade())
+        .is_some_and(|owner| Arc::ptr_eq(&owner, enumerator))
+    {
+        return async { Err(error(DriverErrorKind::InvalidParameter)) }.into_abi();
+    }
+    PNP_MANAGER.request_removal(node, Some(RemovalCause::Disconnected))
+}
+
 pub extern "C" fn pnp_request_removal(
     node: &Arc<DevNode>,
 ) -> AbiFuture<'static, Result<Arc<RemovalReport>, KernelError>> {
@@ -388,6 +419,117 @@ pub extern "C" fn pnp_set_preferred_function_driver(
 
 pub extern "C" fn pnp_queue_dpc(func: DpcFn, arg: usize) {
     PNP_MANAGER.queue_dpc(func, arg)
+}
+
+pub extern "C" fn get_boot_framebuffer() -> Option<(u64, DisplayMode)> {
+    let mut boot = FIRMWARE_DISPLAY.lock();
+    if boot.retired {
+        return None;
+    }
+    if boot.info.is_some() {
+        return boot.info;
+    }
+    let console = CONSOLE.lock();
+    let screen = &console.as_ref()?.screen;
+    let base = screen.physical;
+    let size = screen.total_size as u64;
+    let pitch = screen.stride.checked_mul(screen.bytes_per_pixel)?;
+    let mode = DisplayMode {
+        width: screen.width.try_into().ok()?,
+        height: screen.height.try_into().ok()?,
+        pitch: pitch.try_into().ok()?,
+        bytes_per_pixel: screen.bytes_per_pixel.try_into().ok()?,
+        size,
+        refresh_millihertz: 0,
+        format: match screen.pixel_format {
+            PixelFormat::Rgb => 1,
+            PixelFormat::Bgr => 2,
+            PixelFormat::U8 => 3,
+            PixelFormat::Unknown {
+                red_position,
+                green_position,
+                blue_position,
+            } => {
+                0x80000000 | (red_position as u32) << 16 | (green_position as u32) << 8 | blue_position as u32
+            }
+        },
+    };
+    boot.cache = screen.cache;
+    boot.info = Some((base, mode));
+    boot.info
+}
+
+pub extern "C" fn release_boot_framebuffer() -> Option<u64> {
+    let mut boot = FIRMWARE_DISPLAY.lock();
+    if boot.retired {
+        return None;
+    }
+    if boot.region.is_none() {
+        let (base, mode) = boot.info?;
+        let id = register_region(base, mode.size, boot.cache?)?;
+        let mut console = CONSOLE.lock();
+        if let Some(screen) = console.take() {
+            screen.screen.buffer_start.fill(0);
+        }
+        boot.region = Some(id);
+    }
+    boot.region
+}
+
+pub extern "C" fn withdraw_boot_framebuffer() {
+    if let Some(id) = FIRMWARE_DISPLAY.lock().region.take() {
+        revoke_region(id);
+    }
+}
+
+pub extern "C" fn register_boot_display_adapter(node: &Arc<DevNode>) {
+    let mut boot = FIRMWARE_DISPLAY.lock();
+    boot.adapters
+        .retain(|weak| weak.strong_count() != 0 && weak.as_ptr() != Arc::as_ptr(node));
+    if !boot.retired {
+        boot.adapters.push(Arc::downgrade(node));
+    }
+}
+
+pub extern "C" fn retire_boot_framebuffer(
+    node: &Arc<DevNode>,
+) -> AbiFuture<'static, Result<bool, KernelError>> {
+    let node = node.clone();
+    async move {
+        {
+            let mut boot = FIRMWARE_DISPLAY.lock();
+            boot.adapters.retain(|weak| weak.strong_count() != 0);
+            if boot.retired || boot.info.is_none() {
+                return Ok(false);
+            }
+            if boot.adapters.len() != 1 {
+                return Err(error(DriverErrorKind::DeviceNotReady));
+            }
+            if boot.adapters[0].as_ptr() != Arc::as_ptr(&node) {
+                return Ok(false);
+            }
+            boot.retired = true;
+            CONSOLE.lock().take();
+            if let Some(id) = boot.region.take() {
+                revoke_region(id);
+            }
+        }
+        if let Some(display) = PNP_MANAGER.root().find_child_by_path(BOOT_DISPLAY) {
+            PNP_MANAGER
+                .request_removal(&display, Some(RemovalCause::Disconnected))
+                .await?;
+        }
+        Ok(true)
+    }
+    .into_abi()
+}
+
+pub extern "C" fn register_device_memory(base: u64, length: u64, cache: PhysicalMappingCache) -> Option<u64> {
+    register_region(base, length, cache)
+}
+
+pub extern "C" fn revoke_device_memory(id: u64) {
+    revoke_region(id);
 }
 
 pub extern "C" fn get_rsdp() -> u64 {

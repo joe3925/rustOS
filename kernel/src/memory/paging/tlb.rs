@@ -109,10 +109,7 @@ fn trigger_tlb_shootdown_request(root: AddressSpaceRoot, ranges: Option<&[TlbSho
         TLB_SHOOTDOWN_ACKS[current_cpu].store(sequence, Ordering::SeqCst);
     }
 
-    if !sent {
-        clear_tlb_shootdown_request();
-        return;
-    }
+    assert!(sent, "cannot retire mappings without a TLB shootdown");
 
     for cpu in 0..cpu_count {
         if cpu == current_cpu {

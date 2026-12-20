@@ -11,8 +11,28 @@ mod sealed {
     pub trait WritableAccess {}
 }
 
-pub trait IoBufferAccess: sealed::IoBufferAccess {}
-impl<T: sealed::IoBufferAccess> IoBufferAccess for T {}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaDirection {
+    ToDevice,
+    FromDevice,
+    Bidirectional,
+}
+
+pub trait IoBufferAccess: sealed::IoBufferAccess {
+    const DIRECTION: DmaDirection;
+}
+
+impl IoBufferAccess for ToDevice {
+    const DIRECTION: DmaDirection = DmaDirection::ToDevice;
+}
+
+impl IoBufferAccess for FromDevice {
+    const DIRECTION: DmaDirection = DmaDirection::FromDevice;
+}
+
+impl IoBufferAccess for Bidirectional {
+    const DIRECTION: DmaDirection = DmaDirection::Bidirectional;
+}
 
 pub trait WritableIoBufferAccess: IoBufferAccess + WritableAccess {}
 impl<T: IoBufferAccess + WritableAccess> WritableIoBufferAccess for T {}
@@ -88,8 +108,22 @@ pub const fn iobuffer_worst_case_lease_count(byte_len: usize, granularity: usize
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmaConstraints {
+    pub max_address: u64,
+    pub alignment: u64,
+    pub boundary: u64,
+}
+
+impl Default for DmaConstraints {
+    fn default() -> Self {
+        Self { max_address: u64::MAX, alignment: 1, boundary: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaMappingStrategy {
     SingleContiguous,
+    Constrained(DmaConstraints),
     ContiguousChunks { chunk_size: usize },
     FullIdentity,
     ScatterGather,
@@ -97,6 +131,7 @@ pub enum DmaMappingStrategy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaMapError {
+    PersistentBackingInUse,
     CleanupRetained,
     NoIommu,
     RemappingUnavailable,
@@ -274,6 +309,7 @@ pub enum IoBufferError {
     DmaMappingNotFound,
     DmaMappingAccessDenied,
     DmaMappingRangeNotCovered,
+    AlreadyMapped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,7 +542,7 @@ unsafe impl Sync for DmaRecord {}
 #[derive(Debug)]
 pub struct DmaMappedBuffer {
     layout: IoBufferDmaMappingLayout,
-    mapped_by: Arc<DeviceObject>,
+    pub(super) mapped_by: Arc<DeviceObject>,
     unmap: DmaUnmapFn,
     cookie: usize,
 }

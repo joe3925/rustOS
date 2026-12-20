@@ -13,7 +13,7 @@ no_default_features = true
 target = "../drivers/aarch64-rustos-driver.json"
 
 package_catalog = "common/boot-packages.toml"
-boot_package_selection = ["root", "devicetree", "acpi", "pci", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "virtio"]
+boot_package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "virtio"]
 
 [stub]
 manifest = "../boot/kernel_stub/Cargo.toml"

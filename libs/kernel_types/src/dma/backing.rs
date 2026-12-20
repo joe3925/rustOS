@@ -35,9 +35,12 @@ impl RetainedDmaRecord<'_> {
         record.release().expect("unpublished DMA mapping had multiple owners")
     }
 
-    fn snapshot(&self) -> (usize, usize, IoBufferDmaMappingLayout) {
+    fn snapshot(&self) -> (usize, usize, IoBufferDmaMappingLayout, DmaDeviceHandle) {
         let payload = unsafe { self.record.payload() };
-        (payload.mapped_start, payload.mapped_len, payload.mapping.layout())
+        (
+            payload.mapped_start, payload.mapped_len, payload.mapping.layout(),
+            DmaDeviceHandle(Arc::as_ptr(&payload.mapping.mapped_by) as u64),
+        )
     }
 }
 
@@ -283,6 +286,7 @@ pub(super) struct LeaseSnapshot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub(super) struct LeaseHandle {
     pub(super) index: usize,
     pub(super) generation: usize,
@@ -318,7 +322,7 @@ pub struct IoBufferBacking<'data> {
     lease_scan_end: AtomicUsize,
     dma_records: Box<[DmaRecord]>,
     dma_alloc_cursor: AtomicUsize,
-    persistent_dma_count: AtomicUsize,
+    persistent_dma_record: AtomicUsize,
 
     overlap: RadixMap,
     overlap_granularity: usize,
@@ -437,22 +441,27 @@ impl<'data> IoBufferBacking<'data> {
 
     pub fn attach_persistent_dma_mapping(
         &self,
-        mapped_start: usize,
-        mapped_len: usize,
-        access: u8,
         mapping: DmaMappedBuffer,
     ) -> Result<(), (IoBufferError, DmaMappedBuffer)> {
-        if let Err(err) = self.validate_range(mapped_start, mapped_len) {
-            return Err((err, mapping));
+        if !matches!(mapping.layout(), IoBufferDmaMappingLayout::Contiguous { byte_len, .. } if byte_len == self.len()) {
+            return Err((IoBufferError::InvalidRange, mapping));
         }
-        self.insert_dma_record(DmaRecordPayload {
-            mapped_start,
-            mapped_len,
-            access,
+        let reserved = NO_DMA_RECORD - 1;
+        if self.persistent_dma_record.compare_exchange(
+            NO_DMA_RECORD, reserved, Ordering::AcqRel, Ordering::Acquire,
+        ).is_err() {
+            return Err((IoBufferError::AlreadyMapped, mapping));
+        }
+        let result = self.insert_dma_record(DmaRecordPayload {
+            mapped_start: 0,
+            mapped_len: self.len(),
+            access: ACCESS_BIDIRECTIONAL,
             mapping,
-        }, true)?;
-        self.persistent_dma_count.fetch_add(1, Ordering::Release);
-        Ok(())
+        }, true);
+        self.persistent_dma_record.store(
+            result.as_ref().copied().unwrap_or(NO_DMA_RECORD), Ordering::Release,
+        );
+        result.map(|_| ())
     }
 
     #[inline(always)]
@@ -507,7 +516,7 @@ impl<'data> IoBufferBacking<'data> {
             lease_scan_end: AtomicUsize::new(lease_scan_end),
             dma_records: dma_records.into_boxed_slice(),
             dma_alloc_cursor: AtomicUsize::new(0),
-            persistent_dma_count: AtomicUsize::new(0),
+            persistent_dma_record: AtomicUsize::new(NO_DMA_RECORD),
             overlap,
             overlap_granularity: config.overlap_granularity,
         })
@@ -758,40 +767,26 @@ impl<'data> IoBufferBacking<'data> {
         len: usize,
         access: u8,
     ) -> Result<Option<RetainedDmaRecord<'_>>, IoBufferError> {
-        if self.persistent_dma_count.load(Ordering::Acquire) == 0 {
+        let index = self.persistent_dma_record.load(Ordering::Acquire);
+        let Some(record) = self.dma_records.get(index) else { return Ok(None); };
+        if !record.try_retain(true)? {
             return Ok(None);
         }
-        let end = start
-            .checked_add(len)
+        let retained = RetainedDmaRecord { record, index };
+        let payload = unsafe { record.payload() };
+        let end = start.checked_add(len).ok_or(IoBufferError::LengthOverflow)?;
+        let mapped_end = payload.mapped_start.checked_add(payload.mapped_len)
             .ok_or(IoBufferError::LengthOverflow)?;
-
-        for (index, record) in self.dma_records.iter().enumerate() {
-            if !record.try_retain(true)? {
-                continue;
-            }
-            let retained = RetainedDmaRecord { record, index };
-            let payload = unsafe { record.payload() };
-
-            let Some(mapped_end) = payload.mapped_start.checked_add(payload.mapped_len) else {
-                return Err(IoBufferError::LengthOverflow);
-            };
-
-            let matches = start >= payload.mapped_start
-                && end <= mapped_end
-                && dma_access_allows(payload.access, access);
-            if matches {
-                return Ok(Some(retained));
-            }
-        }
-
-        Ok(None)
+        Ok((start >= payload.mapped_start && end <= mapped_end
+            && dma_access_allows(payload.access, access)).then_some(retained))
     }
+
     fn persistent_dma_record_snapshot_for_range(
         &self,
         start: usize,
         len: usize,
         access: u8,
-    ) -> Result<Option<(usize, usize, IoBufferDmaMappingLayout)>, IoBufferError> {
+    ) -> Result<Option<(usize, usize, IoBufferDmaMappingLayout, DmaDeviceHandle)>, IoBufferError> {
         let Some(retained) = self.try_retain_persistent_dma_record_for_range(start, len, access)?
         else {
             return Ok(None);
@@ -801,12 +796,9 @@ impl<'data> IoBufferBacking<'data> {
     pub(super) fn dma_record_snapshot_for_lease(
         &self,
         snapshot: LeaseSnapshot,
-    ) -> Result<Option<(usize, usize, IoBufferDmaMappingLayout)>, IoBufferError> {
+    ) -> Result<Option<(usize, usize, IoBufferDmaMappingLayout, DmaDeviceHandle)>, IoBufferError> {
         if snapshot.dma_record != NO_DMA_RECORD {
-            let (mapped_start, mapped_len, layout) =
-                self.dma_record_snapshot(snapshot.dma_record)?;
-
-            return Ok(Some((mapped_start, mapped_len, layout)));
+            return self.dma_record_snapshot(snapshot.dma_record).map(Some);
         }
 
         self.persistent_dma_record_snapshot_for_range(snapshot.start, snapshot.len, snapshot.access)
@@ -985,7 +977,7 @@ impl<'data> IoBufferBacking<'data> {
     pub(super) fn dma_record_snapshot(
         &self,
         index: usize,
-    ) -> Result<(usize, usize, IoBufferDmaMappingLayout), IoBufferError> {
+    ) -> Result<(usize, usize, IoBufferDmaMappingLayout, DmaDeviceHandle), IoBufferError> {
         Ok(self.retain_dma_record(index)?.snapshot())
     }
 
@@ -1010,7 +1002,7 @@ impl<'data> IoBufferBacking<'data> {
             debug_assert!(!record.is_active());
             *record = DmaRecord::empty();
         }
-        self.persistent_dma_count.store(0, Ordering::Relaxed);
+        self.persistent_dma_record.store(NO_DMA_RECORD, Ordering::Relaxed);
     }
 
     fn ensure_virtual_backed(&self) -> Result<(), IoBufferError> {

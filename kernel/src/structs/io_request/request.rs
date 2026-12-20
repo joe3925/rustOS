@@ -8,25 +8,30 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use crate::executable::program::{Program, ProgramHandle, QueueHandle, UserHandle, UserMessage};
+use crate::executable::program::{PROGRAM_MANAGER, Program, ProgramHandle, UserHandle};
+use crate::executable::pe_loadable::PELoader;
+use crate::executable::security::Security;
 use crate::file_system::file::{File, FileTransferError};
-use crate::object_manager::behavior::{CONFIGURE_BIT, MESSAGE_BIT, OBSERVE_BIT};
 use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::Timer;
 use crate::util::generate_guid;
 use kernel_executor::runtime::abort_task_if;
-use kernel_routing::io::send_down_stack;
+use kernel_routing::io::send_to_device;
 use kernel_sync::completion::TaskToken;
 use kernel_types::guid_to_string;
 use kernel_types::object_manager::{ObjectTag, OmError};
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{DriverErrorKind, ErrorKind, FileErrorKind, KernelError};
 use kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
-use kernel_types::io::{DiskInfo, IOCTL_DRIVE_IDENTIFY, IoTarget};
-use kernel_types::request::{DeviceControl, IoctlData};
+use kernel_types::io::IoTarget;
+use kernel_types::device::DeviceAccess;
+use kernel_types::status::PageMapError;
+use crate::memory::section::MemorySection;
+use crate::object_manager::behavior::{DESTROY_BIT, OBSERVE_BIT, WAIT_BIT};
+use kernel_types::request::DeviceControl;
 use spin::{Mutex, RwLock};
-use super::message::{MessageSendFuture};
+use super::message::{MessageQueue, MessageReceipt, Packet};
 
 pub type RequestId = u64;
 
@@ -50,10 +55,14 @@ pub enum IoOpcode {
     FileDelete = 4,
     ListDir = 5,
     ChangeDirectory = 6,
-    MqReceive = 7,
+    MqWait = 7,
     ObjectDestroy = 8,
     MessageSendAwait = 9,
     ModuleLoad = 10,
+    MessageSend = 11,
+    Launch = 12,
+    SignalReady = 13,
+    WaitReady = 14,
 
     TimerWait = 66,
     ProcessWait = 67,
@@ -69,10 +78,14 @@ impl IoOpcode {
             4 => Some(Self::FileDelete),
             5 => Some(Self::ListDir),
             6 => Some(Self::ChangeDirectory),
-            7 => Some(Self::MqReceive),
+            7 => Some(Self::MqWait),
             8 => Some(Self::ObjectDestroy),
             9 => Some(Self::MessageSendAwait),
             10 => Some(Self::ModuleLoad),
+            11 => Some(Self::MessageSend),
+            12 => Some(Self::Launch),
+            13 => Some(Self::SignalReady),
+            14 => Some(Self::WaitReady),
             66 => Some(Self::TimerWait),
             67 => Some(Self::ProcessWait),
             68 => Some(Self::Ioctl),
@@ -206,6 +219,7 @@ struct FileObjectState {
 }
 
 pub struct FileObject {
+    pub flags: OpenFlagsMask,
     state: Mutex<FileObjectState>,
 }
 
@@ -216,8 +230,9 @@ impl Debug for FileObject {
 }
 
 impl FileObject {
-    pub fn new(file: File) -> Self {
+    pub fn new(file: File, flags: OpenFlagsMask) -> Self {
         Self {
+            flags,
             state: Mutex::new(FileObjectState {
                 file: Some(file),
                 closed: false,
@@ -367,20 +382,14 @@ pub enum KernelIoOp {
         owner: ProgramHandle,
         path: Path,
     },
-    MqReceive {
-        owner: ProgramHandle,
-        queue: QueueHandle,
-        buffer: IoBuffer<'static, 'static, FromDevice>,
-    },
+    Launch { owner: ProgramHandle, path: Path, security: Security },
+    SignalReady { ready: Arc<OnceCell<bool>> },
+    WaitReady { ready: Arc<OnceCell<bool>> },
+    MqWait { queue: Arc<MessageQueue>, observed: u64 },
     ObjectDestroy {
         object: Arc<Object>,
     },
-    MessageSendAwait {
-        target: ProgramHandle,
-        buffer: IoBuffer<'static, 'static, ToDevice>,
-        sender: Arc<Object>,
-        sender_pid: u64,
-    },
+    MessageSend { queue: Arc<MessageQueue>, packet: Packet },
     ModuleLoad {
         owner: ProgramHandle,
         path: Path,
@@ -395,7 +404,10 @@ pub enum KernelIoOp {
     Ioctl {
         target: IoTarget,
         code: u32,
-        buffer: IoBuffer<'static, 'static, FromDevice>,
+        owner: ProgramHandle,
+        access: DeviceAccess,
+        input: Vec<u8>,
+        buffer: Option<IoBuffer<'static, 'static, FromDevice>>,
     },
 }
 
@@ -409,9 +421,12 @@ impl KernelIoOp {
             Self::FileDeleteHandle { .. } | Self::FileDeletePath { .. } => IoOpcode::FileDelete,
             Self::ListDir { .. } => IoOpcode::ListDir,
             Self::ChangeDirectory { .. } => IoOpcode::ChangeDirectory,
-            Self::MqReceive { .. } => IoOpcode::MqReceive,
+            Self::Launch { .. } => IoOpcode::Launch,
+            Self::SignalReady { .. } => IoOpcode::SignalReady,
+            Self::WaitReady { .. } => IoOpcode::WaitReady,
+            Self::MqWait { .. } => IoOpcode::MqWait,
             Self::ObjectDestroy { .. } => IoOpcode::ObjectDestroy,
-            Self::MessageSendAwait { .. } => IoOpcode::MessageSendAwait,
+            Self::MessageSend { packet, .. } => if packet.delivery.is_some() { IoOpcode::MessageSendAwait } else { IoOpcode::MessageSend },
             Self::ModuleLoad { .. } => IoOpcode::ModuleLoad,
             Self::TimerWait { .. } => IoOpcode::TimerWait,
             Self::ProcessWait { .. } => IoOpcode::ProcessWait,
@@ -441,46 +456,38 @@ impl KernelIoOp {
             Self::FileDeletePath { path } => run_file_delete_path(path).await.into(),
             Self::ListDir { owner, path } => run_list_dir(owner, path).await.into(),
             Self::ChangeDirectory { owner, path } => run_change_directory(owner, path).await.into(),
-            Self::MqReceive { owner, queue, mut buffer } => {
-                let size = size_of::<UserMessage>();
-                if buffer.len() < size {
-                    return IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL);
-                }
-                let Ok(queued) = queue.queue.recv().await else {
-                    return IoRequestOutput::error(IO_STATUS_CANCELLED);
+            Self::Launch { owner, path, security } => {
+                let Ok(mut loader) = PELoader::new(&path).await else {
+                    return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
                 };
-                let owner = owner.read();
-                if owner.terminating || queued.recipient.is_some_and(|pid| pid != owner.pid) {
-                    return IoRequestOutput::error(IO_STATUS_CANCELLED);
+                let Ok(child) = loader.load(security).await else {
+                    return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
+                };
+                let pid = child.read().pid;
+                let program = owner.read();
+                let handle = if program.terminating { 0 } else {
+                    program.create_user_handle_with_interface(Object::new(ObjectPayload::Program(child)),
+                        InterfaceMask::new(ObjectTag::Program, OBSERVE_BIT | WAIT_BIT | DESTROY_BIT))
+                };
+                if handle == 0 {
+                    drop(PROGRAM_MANAGER.kill_program(pid));
+                    return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
                 }
-                let mut message = queued.message;
-                if let Some(sender) = queued.sender.and_then(|sender| sender.upgrade()).filter(|sender| sender.is_alive()) {
-                    let interface = InterfaceMask::new(ObjectTag::Program, OBSERVE_BIT | MESSAGE_BIT);
-                    let handle = owner.create_user_handle_with_interface(sender, interface);
-                    if handle == 0 {
-                        return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
-                    }
-                    message.sender = Some(handle);
-                }
-                if let Some(receipt) = queued.receipt {
-                    let interface = InterfaceMask::new(ObjectTag::Generic, CONFIGURE_BIT);
-                    let handle = owner.create_user_handle_with_interface(receipt, interface);
-                    if handle == 0 {
-                        if let Some(sender) = message.sender {
-                            owner.close_user_handle(sender);
-                        }
-                        return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
-                    }
-                    message.delivery = Some(handle);
-                }
-                if buffer.copy_from_slice(0, &UserMessage::encode(&message).0).is_err() {
-                    for handle in [message.sender, message.delivery].into_iter().flatten() {
-                        owner.close_user_handle(handle);
-                    }
-                    return IoRequestOutput::error(IO_STATUS_BUFFER_TOO_SMALL);
-                }
-                IoRequestOutput::success(size as u64, 0)
+                IoRequestOutput::success(handle, pid)
             }
+            Self::SignalReady { ready } => match ready.set(true).await {
+                Ok(_) => IoRequestOutput::success(0, 0),
+                Err(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
+            },
+            Self::WaitReady { ready } => if *ready.wait().await {
+                IoRequestOutput::success(0, 0)
+            } else {
+                IoRequestOutput::error(IO_STATUS_CANCELLED)
+            },
+            Self::MqWait { queue, observed } => match queue.wait(observed).await {
+                Ok(head) => IoRequestOutput::success(head, 0),
+                Err(()) => IoRequestOutput::error(IO_STATUS_INVALID_HANDLE),
+            },
             Self::ObjectDestroy { object } => {
                 let output = object.destroy().await;
                 if output.status == IO_STATUS_SUCCESS {
@@ -489,23 +496,17 @@ impl KernelIoOp {
                 }
                 output
             }
-            Self::MessageSendAwait {
-                target,
-                buffer,
-                sender,
-                sender_pid,
-            } => {
-                let mut wire = UserMessage([0; 48]);
-                let result = buffer.copy_to_slice(0, &mut wire.0);
-                drop(buffer);
-                match result {
-                    Ok(()) => {
-                        let Some(message) = wire.decode() else {
-                            return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
-                        };
-                        MessageSendFuture::new(target, message, sender_pid, sender).await
-                    }
-                    Err(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
+            Self::MessageSend { queue, packet } => {
+                let delivery = packet.delivery.clone();
+                if let Err(error) = queue.post(packet) {
+                    return IoRequestOutput::error(match error {
+                        PageMapError::NoMemory => IO_STATUS_NO_MEMORY,
+                        _ => IO_STATUS_MESSAGE_ERROR_BASE,
+                    });
+                }
+                match delivery {
+                    Some(delivery) => MessageReceipt(delivery).await,
+                    None => IoRequestOutput::success(0, 0),
                 }
             }
             Self::ModuleLoad {
@@ -521,9 +522,9 @@ impl KernelIoOp {
                 exited.wait().await;
                 IoRequestOutput::success(0, 0)
             }
-            Self::Ioctl { target, code, mut buffer } => {
-                let mut request = DeviceControl::new(code, IoctlData::empty());
-                if let Err(error) = send_down_stack(target, &mut request).await {
+            Self::Ioctl { target, code, input, mut buffer, owner, access } => {
+                let mut request = DeviceControl::new_t(code, input);
+                if let Err(error) = send_to_device(target, &mut request).await {
                     return IoRequestOutput::error(match error.kind() {
                         ErrorKind::Driver(DriverErrorKind::NotImplemented) => IO_STATUS_NOT_SUPPORTED,
                         ErrorKind::Driver(DriverErrorKind::InvalidParameter) => IO_STATUS_INVALID_PARAMETER,
@@ -532,34 +533,31 @@ impl KernelIoOp {
                         _ => IO_STATUS_DEVICE_ERROR,
                     });
                 }
-                let mut disk = [0u8; 32];
-                let bytes = if code == IOCTL_DRIVE_IDENTIFY {
-                    let Some(info) = request.data.view::<DiskInfo>() else {
-                        return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
-                    };
-                    disk[..4].copy_from_slice(&info.logical_block_size.to_le_bytes());
-                    disk[4..8].copy_from_slice(&info.physical_block_size.to_le_bytes());
-                    disk[8..16].copy_from_slice(&info.total_logical_blocks.to_le_bytes());
-                    disk[16..24].copy_from_slice(&info.total_bytes_low.to_le_bytes());
-                    disk[24..].copy_from_slice(&info.total_bytes_high.to_le_bytes());
-                    disk.as_slice()
-                } else {
-                    let Some(blob) = request.data.view::<Vec<u8>>() else {
-                        return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
-                    };
-                    blob.as_slice()
+                let Some(bytes) = request.data.view::<Vec<u8>>() else {
+                    return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
                 };
-                if buffer.len() < bytes.len() {
+                if buffer.as_ref().map_or(0, |buf| buf.len()) < bytes.len() {
                     return IoRequestOutput {
                         status: IO_STATUS_BUFFER_TOO_SMALL,
                         result: bytes.len() as u64,
                         extra: 0,
                     };
                 }
-                if buffer.copy_from_slice(0, bytes).is_err() {
+                if buffer.as_mut().is_some_and(|buf| buf.copy_from_slice(0, bytes).is_err()) {
                     return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
                 }
-                IoRequestOutput::success(bytes.len() as u64, 0)
+                let handle = if let Some(id) = request.memory_export {
+                    if access != DeviceAccess::AcquireMemory { return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER); }
+                    let program = owner.read();
+                    if program.terminating { return IoRequestOutput::error(IO_STATUS_CANCELLED); }
+                    let Some(section) = MemorySection::acquire(id) else {
+                        return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
+                    };
+                    let handle = program.create_user_handle_for_object(Object::new(ObjectPayload::MemorySection(section)));
+                    if handle == 0 { return IoRequestOutput::error(IO_STATUS_NO_MEMORY); }
+                    handle
+                } else { 0 };
+                IoRequestOutput::success(bytes.len() as u64, handle)
             }
         }
     }
@@ -816,7 +814,7 @@ async fn run_file_open(
     let handle = program.publish_resource(
         "IoEndpoints",
         guid_to_string(&generate_guid()),
-        ObjectPayload::File(Arc::new(FileObject::new(file))),
+        ObjectPayload::File(Arc::new(FileObject::new(file, flags))),
     ).map_err(|error| match error {
         OmError::OutOfMemory => IoOperationError::NoMemory,
         _ => IoOperationError::InvalidHandle,

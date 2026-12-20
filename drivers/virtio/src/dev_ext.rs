@@ -5,13 +5,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 
 use kernel_api::irq::IrqHandle;
-use kernel_api::kernel_types::dma::{FromDevice, ToDevice};
+use kernel_api::kernel_types::dma::{DmaDeviceHandle, FromDevice, ToDevice};
 use kernel_api::kernel_types::io::DiskInfo;
 use spin::{Mutex, Once, RwLock};
 use core::task::Waker;
 
 use crate::blk::BlkIoSlots;
-use crate::completion::CompletionTable;
+use kernel_api::completion::CompletionTable;
+use kernel_api::pci::PciInterrupts;
 use crate::outstanding::{Pending, SlotPool, Submitted};
 use crate::virtqueue::Virtqueue;
 use crate::pci::VirtioPciCaps;
@@ -24,7 +25,7 @@ pub struct QueueState {
     pub queue: RwLock<Virtqueue>,
     pub arena: BlkIoSlots,
     pub irq_handle: Once<IrqHandle>,
-    pub completion_slots: CompletionTable,
+    pub completion_slots: Arc<CompletionTable<u8>>,
     pub completion_poll: Arc<CompletionPollPolicy>,
     pub read_ops: SlotPool<Pending<FromDevice>>,
     pub write_ops: SlotPool<Pending<ToDevice>>,
@@ -83,6 +84,8 @@ pub enum Transport {
 }
 
 pub struct DevExtInner {
+    pub dma_device: DmaDeviceHandle,
+    pub interrupts: Mutex<Option<PciInterrupts>>,
     pub controller: Arc<DeviceObject>,
     pub operations: AtomicUsize,
     pub transport: Mutex<Transport>,

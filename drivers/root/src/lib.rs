@@ -11,7 +11,7 @@ use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, PnpOps, QueryDeviceRelations, StartDevice,
-    get_device_tree, get_rsdp,
+    get_boot_framebuffer, get_device_tree, get_rsdp,
     create_child_with_init,
 };
 use kernel_api::util::panic_common;
@@ -69,6 +69,7 @@ pub async fn root_query_devrels(
     }
 
     for (present, name, instance, hardware, compatible) in [
+        (unsafe { get_boot_framebuffer() }.is_some(), "BootFB", "PLATFORM\\BOOTFB\\0", "PLATFORM\\BOOTFB", None),
         (get_rsdp().is_some(), "ACPI", "ACPI\\ROOT\\0", "ACPI\\ROOT", None),
         (get_device_tree().map_err(error)?.is_some(), "devicetree", "FDT\\ROOT\\0", "FDT\\ROOT", Some("OF\\root")),
     ] {

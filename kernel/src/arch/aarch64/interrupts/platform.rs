@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use crate::arch::aarch64::memory::device_mmu::prepare_msi_message;
 use crate::arch::aarch64::platform::Aarch64Platform;
 use crate::platform::{CpuPlatform, InterruptPlatform};
-use kernel_types::irq::{HardwareInterruptId, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
+use kernel_types::irq::{HardwareInterruptId, InterruptTrigger, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
 use super::controller::{
     PANIC_STOP_SGI, SCHEDULER_SGI, SPI_END, SPI_START, TLB_SHOOTDOWN_SGI, VIRTUAL_TIMER_PPI,
 };
@@ -87,13 +87,14 @@ impl InterruptPlatform for Aarch64Platform {
     }
     fn bind_wired_interrupt(
         source: HardwareInterruptId,
+        trigger: InterruptTrigger,
         interrupt_id: u32,
         target: PlatformCpuId,
     ) -> bool {
         if source.0 != interrupt_id || !(SPI_START..=SPI_END).contains(&source.0) {
             return false;
         }
-        controller().unmask_spi(source.0, target)
+        controller().unmask_spi(source.0, target, trigger)
     }
     fn unbind_wired_interrupt(source: HardwareInterruptId) {
         if (SPI_START..=SPI_END).contains(&source.0) {
