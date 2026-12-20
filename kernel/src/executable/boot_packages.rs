@@ -1,96 +1,159 @@
-use alloc::collections::BTreeSet;
-use alloc::string::String;
-use alloc::vec::Vec;
-use core::mem::size_of;
-use kernel_abi::{BootByteSlice, BootPackage, MAX_BOOT_PACKAGES};
+use crate::drivers::pnp::driver_index::read_driver_package;
+use crate::memory::paging::frame_alloc::KernelFrameAllocator;
+use crate::memory::paging::types::MappingSize;
 use crate::util::boot_info;
+use crate::{BOOT_PAYLOAD, registry};
+use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::mem::{align_of, size_of};
+use core::ops::{Deref, Range};
+use core::slice::from_raw_parts;
+use core::str::from_utf8;
+use kernel_abi::{BootSlice, MAX_BOOT_DRIVERS, MemoryRegionKind};
+use kernel_types::arch::PhysAddr;
+use kernel_types::device::DriverPackage;
+use kernel_types::fs::Path;
+use kernel_types::pnp::BootType;
 
-#[derive(Clone)]
-pub struct BootPkg {
-    pub name: String,
-    pub toml: Vec<u8>,
-    pub image: Vec<u8>,
+struct BootArena {
+    physical_address: u64,
+    range: Range<usize>,
 }
 
-pub fn take_boot_packages() -> Vec<BootPkg> {
-
-    let boot = boot_info();
-    let packages = &boot.boot_packages;
-    if packages.len() > MAX_BOOT_PACKAGES {
-        panic!("boot info contains too many boot packages");
-    }
-    validate_stub_slice(
-        packages.as_ptr() as usize,
-        packages
+impl BootArena {
+    fn checked<'a, T>(&'a self, slice: &'a BootSlice<T>) -> &'a [T] {
+        if slice.is_empty() {
+            return &[];
+        }
+        let start = slice.as_ptr() as usize;
+        let end = slice
             .len()
-            .saturating_mul(size_of::<BootPackage>()),
-        boot.stub_base,
-        boot.stub_size,
-        "boot package table",
-    );
-    let descriptors = packages.as_slice();
-    let mut names = BTreeSet::new();
-    let mut owned = Vec::with_capacity(descriptors.len());
-    for descriptor in descriptors {
-        let name_bytes = copy_stub_bytes(&descriptor.name, boot.stub_base, boot.stub_size, "name");
-        let name = String::from_utf8(name_bytes).expect("boot package name is not UTF-8");
-        if name.is_empty()
-            || name.contains('/')
-            || name.contains('\\')
-            || name.contains('\0')
-            || name.contains("..")
-        {
-            panic!("invalid boot package name `{name}`");
-        }
-        if !names.insert(name.clone()) {
-            panic!("duplicate boot package `{name}` in boot info");
-        }
-        let toml = copy_stub_bytes(
-            &descriptor.configuration,
-            boot.stub_base,
-            boot.stub_size,
-            "configuration",
+            .checked_mul(size_of::<T>())
+            .and_then(|len| start.checked_add(len))
+            .expect("boot data range overflow");
+        assert!(
+            start.is_multiple_of(align_of::<T>())
+                && self.range.start <= start
+                && end <= self.range.end,
+            "invalid boot data range"
         );
-        let image = copy_stub_bytes(&descriptor.image, boot.stub_base, boot.stub_size, "image");
-        if toml.is_empty() || image.is_empty() {
-            panic!("boot package `{name}` contains an empty artifact");
+        slice.as_slice()
+    }
+}
+
+impl Drop for BootArena {
+    fn drop(&mut self) {
+        unsafe {
+            KernelFrameAllocator::release_reserved_mapping_frame(
+                PhysAddr::new(self.physical_address),
+                MappingSize {
+                    bytes: self.range.len() as u64,
+                },
+            );
         }
-        owned.push(BootPkg { name, toml, image });
     }
-    owned
 }
 
-fn copy_stub_bytes(
-    bytes: &BootByteSlice,
-    stub_base: u64,
-    stub_size: u64,
-    what: &str,
-) -> Vec<u8> {
-    validate_stub_slice(
-        bytes.as_ptr() as usize,
-        bytes.len(),
-        stub_base,
-        stub_size,
-        what,
+pub(crate) struct BootImage {
+    arena: Arc<BootArena>,
+    offset: usize,
+    len: usize,
+}
+
+impl Deref for BootImage {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        unsafe {
+            from_raw_parts(
+                (self.arena.range.start + self.offset) as *const u8,
+                self.len,
+            )
+        }
+    }
+}
+
+pub(crate) struct BootstrappedDriver {
+    pub package: Arc<DriverPackage>,
+    pub image: BootImage,
+}
+
+pub(crate) fn take_boot_drivers() -> Vec<BootstrappedDriver> {
+    let boot = boot_info();
+    let payload = BOOT_PAYLOAD
+        .lock()
+        .take()
+        .expect("boot payload already consumed")
+        .0;
+    let phys = payload.physical_address;
+    let len = payload
+        .page_count
+        .checked_mul(4096)
+        .expect("boot payload size overflow");
+    let end = phys.checked_add(len).expect("boot payload range overflow");
+    assert!(len > 0 && phys.is_multiple_of(4096) && end <= boot.arch_info.physical_memory_len);
+    assert!(
+        boot.memory_regions
+            .iter()
+            .any(|r| r.kind == MemoryRegionKind::Bootloader && r.start <= phys && end <= r.end),
+        "boot payload was not reserved"
     );
-    bytes.as_slice().to_vec()
-}
+    let offset = boot.arch_info.physical_memory_offset;
+    let top = offset.checked_add(end).expect("boot mapping overflow");
+    let range = (top - len) as usize..top as usize;
+    let arena = Arc::new(BootArena {
+        physical_address: phys,
+        range,
+    });
+    assert!((1..=MAX_BOOT_DRIVERS).contains(&payload.drivers.len()));
+    registry::init(
+        [
+            arena.checked(&payload.snapshots[0]),
+            arena.checked(&payload.snapshots[1]),
+        ],
+        arena.checked(&payload.wal),
+        boot.read_only,
+    )
+    .expect("invalid boot registry");
 
-fn validate_stub_slice(ptr: usize, len: usize, stub_base: u64, stub_size: u64, what: &str) {
-    if len == 0 {
-        return;
+    let mut names = BTreeSet::new();
+    let mut drivers = Vec::with_capacity(payload.drivers.len());
+    for info in arena.checked(&payload.drivers) {
+        let name = from_utf8(arena.checked(&info.service_name)).expect("invalid boot service name");
+        assert!(
+            !name.is_empty()
+                && !name.contains(['/', '\\', '\0'])
+                && names.insert(name.to_ascii_lowercase()),
+            "invalid or duplicate boot service {name}"
+        );
+        let package = read_driver_package(name).expect("boot service missing from registry");
+        let image_path =
+            from_utf8(arena.checked(&info.image_path)).expect("invalid boot driver path");
+        let toml_path = from_utf8(arena.checked(&info.toml_path)).expect("invalid boot TOML path");
+        assert!(
+            package.start == BootType::Boot
+                && package.role as u32 == info.role
+                && package.unload as u32 == info.unload
+                && package.toml_path == toml_path
+                && package.image_path
+                    == Path::from_string(image_path).expect("invalid driver path"),
+            "boot service metadata mismatch for {name}"
+        );
+        let toml = from_utf8(arena.checked(&info.toml)).expect("invalid boot driver TOML encoding");
+        let image = arena.checked(&info.image);
+        assert!(
+            !toml.is_empty() && !image.is_empty(),
+            "empty boot file for {name}"
+        );
+        drivers.push(BootstrappedDriver {
+            package,
+            image: BootImage {
+                arena: arena.clone(),
+                offset: image.as_ptr() as usize - arena.range.start,
+                len: image.len(),
+            },
+        });
     }
-    if ptr == 0 {
-        panic!("boot package {what} has a null pointer");
-    }
-    let start = ptr as u64;
-    let end = start
-        .checked_add(len as u64)
-        .expect("boot package range overflow");
-    let stub_end = stub_base
-        .checked_add(stub_size)
-        .expect("kernel stub range overflow");
-    if start < stub_base || end > stub_end {
-        panic!("boot package {what} lies outside kernel stub memory");
-    }
+    drivers
 }

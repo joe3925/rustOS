@@ -1,532 +1,357 @@
-use bootloader::{BootConfig, UefiBoot};
-use fatfs::{Dir, FileSystem, FormatVolumeOptions, FsOptions, ReadWriteSeek, format_volume};
+use fatfs::{
+    Dir, FatType, FileSystem, FormatVolumeOptions, FsOptions, ReadWriteSeek, format_volume,
+};
+use fscommon::StreamSlice;
 use gpt::GptConfig;
 use gpt::disk::LogicalBlockSize;
 use gpt::mbr::ProtectiveMBR;
-use gpt::partition_types::EFI;
-use rustos_build_support::path_with_rust_linkers;
+use gpt::partition::Partition;
+use gpt::partition_types::{BASIC, EFI};
+use registry_format::{
+    Key, Registry, RegistrySnapshot, SCHEMA_VERSION, SERVICES_ROOT, SNAPSHOT_VERSION, SNAPSHOTS,
+    Value, encode_frame, escape_key, value,
+};
 use serde::Deserialize;
-use serde_json::{Value, from_str};
-use std::env::var_os;
-use std::fmt::{self, Display, Formatter};
-use std::fs;
-use std::fs::{File, OpenOptions, create_dir_all};
-use std::io::{Read, Seek, SeekFrom, copy};
-use std::num::NonZeroU32;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::fs::{File, create_dir_all, read_to_string};
+use std::io::{Read, copy};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use tempfile::{Builder, NamedTempFile};
+use tempfile::NamedTempFile;
+use toml::from_str;
 
-const AARCH64_BOOTLOADER_REPOSITORY: &str = "https://github.com/joe3925/aarch64-bootloader.git";
-const STUB_MANIFEST: &str = include_str!("../../kernel_stub/Cargo.toml");
-const AARCH64_BOOTLOADER_PACKAGE: &str = "aarch64-bootloader";
-const AARCH64_BOOTLOADER_TARGET: &str = "aarch64-unknown-uefi";
-const AARCH64_EFI_PATH: &str = "/EFI/BOOT/BOOTAA64.EFI";
-const AARCH64_STARTUP_PATH: &str = "/startup.nsh";
-const AARCH64_STARTUP: &[u8] = b"FS0:\\EFI\\BOOT\\BOOTAA64.EFI\r\n";
-const AARCH64_CONFIG_ENV: &str = "RUSTOS_BOOT_CONFIG_PATH";
 const MIB: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "provider", deny_unknown_fields)]
-pub enum BootloaderSpec {
-    #[serde(rename = "rust-osdev-x86_64")]
-    X86Uefi { firmware: Firmware },
-    #[serde(rename = "rustos-aarch64")]
-    Aarch64Uefi {
-        firmware: Firmware,
-        config_path: ImagePath,
-        payload_path: ImagePath,
-        framebuffer_width: Dimension,
-        framebuffer_height: Dimension,
-    },
-}
-
-impl BootloaderSpec {
-    pub fn provider(&self) -> &'static str {
-        match self {
-            Self::X86Uefi { .. } => "rust-osdev-x86_64",
-            Self::Aarch64Uefi { .. } => "rustos-aarch64",
-        }
-    }
-
-    pub fn firmware(&self) -> &'static str {
-        "uefi"
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Firmware {
-    Uefi,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(try_from = "String")]
-pub enum Dimension {
-    Auto,
-    Pixels(NonZeroU32),
-}
-
-impl TryFrom<String> for Dimension {
-    type Error = String;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value == "auto" {
-            Ok(Self::Auto)
-        } else {
-            value
-                .parse()
-                .map(Self::Pixels)
-                .map_err(|_| format!("invalid framebuffer dimension `{value}`"))
-        }
-    }
-}
-
-impl Display for Dimension {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => formatter.write_str("auto"),
-            Self::Pixels(value) => value.fmt(formatter),
-        }
-    }
-}
+const CLASS_LIST: &[(&str, &str)] = &[
+    ("disk", "Block storage"),
+    ("volume", "Mountable partitions"),
+    ("kbd", "Keyboards"),
+    ("mouse", "Pointing devices"),
+    ("hid", "Human Interface Devices"),
+    ("display", "Display controller"),
+    ("gpu", "3D accelerator"),
+    ("net", "Network adapters"),
+    ("usb", "USB host controllers / hubs"),
+    ("battery", "Battery / power sources"),
+    ("wifi", "Wireless LAN"),
+    ("serial", "Serial ports / UART"),
+    ("parallel", "Parallel ports"),
+];
 
 pub struct ImageRequest<'a> {
-    pub workspace_root: &'a Path,
-    pub platform_id: &'a str,
-    pub stub: &'a Path,
+    pub kernel: &'a Path,
+    pub loader: &'a Path,
+    pub target: &'a str,
     pub output: &'a Path,
-    pub release: bool,
-    pub offline: bool,
-    pub bootloader: &'a BootloaderSpec,
+    pub drivers: Vec<(&'a str, &'a Path, &'a Path)>,
 }
 
-pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, String> {
-    if !request.stub.is_file() {
-        return Err(format!(
-            "kernel stub does not exist: {}",
-            request.stub.display()
-        ));
-    }
-    ensure_output_parent(request.output)?;
-
-    let output_parent = request
-        .output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let staged = NamedTempFile::new_in(output_parent)
-        .map_err(|err| format!("failed to stage boot image: {err}"))?;
-    match request.bootloader {
-        BootloaderSpec::X86Uefi { .. } => {
-            create_x86_64_image(request.stub, staged.path())?;
-        }
-        BootloaderSpec::Aarch64Uefi {
-            config_path,
-            payload_path,
-            framebuffer_width,
-            framebuffer_height,
-            ..
-        } => {
-            let layout = Aarch64ImageLayout::new(
-                config_path.clone(),
-                payload_path.clone(),
-                *framebuffer_width,
-                *framebuffer_height,
-            )?;
-            let bootloader = build_aarch64_bootloader(&request, &layout)?;
-            create_aarch64_image(&bootloader, request.stub, staged.path(), &layout)?;
-        }
-    }
-
-    staged
-        .as_file()
-        .sync_all()
-        .map_err(|err| format!("failed to flush boot image: {err}"))?;
-    staged.persist(request.output).map_err(|err| {
-        format!(
-            "failed to publish boot image {}: {err}",
-            request.output.display()
-        )
-    })?;
-    Ok(request.output.to_path_buf())
+#[derive(Deserialize)]
+struct Driver {
+    image: String,
+    start: String,
+    role: Option<String>,
+    unload: Option<String>,
+    class: Option<String>,
+    #[serde(default)]
+    hwids: Vec<String>,
+    filter: Option<Filter>,
+    #[serde(default)]
+    registry: Vec<RegWrite>,
 }
 
-fn ensure_output_parent(output: &Path) -> Result<(), String> {
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        create_dir_all(parent).map_err(|err| {
-            format!(
-                "failed to create boot image directory {}: {err}",
-                parent.display()
-            )
-        })?;
-    }
-    Ok(())
+#[derive(Deserialize)]
+struct Filter {
+    position: String,
+    order: Option<u32>,
+    #[serde(flatten)]
+    target: BTreeMap<String, String>,
 }
 
-fn create_x86_64_image(stub: &Path, output: &Path) -> Result<(), String> {
-    let config = BootConfig::default();
-    let mut boot = UefiBoot::new(stub);
-    boot.set_boot_config(&config);
-    boot.create_disk_image(output)
-        .map_err(|err| format!("failed to create UEFI image {}: {err}", output.display()))
+#[derive(Deserialize)]
+struct RegWrite {
+    path: String,
+    values: BTreeMap<String, toml::Value>,
 }
 
-struct Aarch64ImageLayout {
-    config_path: ImagePath,
-    payload_path: ImagePath,
-    framebuffer_width: Dimension,
-    framebuffer_height: Dimension,
+fn key<'a>(registry: &'a mut Registry, path: &str) -> &'a mut Key {
+    let mut parts = path.split(['/', '\\']).filter(|s| !s.is_empty());
+    let mut current = registry
+        .root
+        .entry(parts.next().unwrap().into())
+        .or_default();
+    for part in parts {
+        current = current.sub_keys.entry(part.into()).or_default();
+    }
+    current
 }
 
-impl Aarch64ImageLayout {
-    fn new(
-        config_path: ImagePath,
-        payload_path: ImagePath,
-        framebuffer_width: Dimension,
-        framebuffer_height: Dimension,
-    ) -> Result<Self, String> {
-        let efi_path = ImagePath::parse(AARCH64_EFI_PATH, "AArch64 EFI path")?;
-        let startup_path = ImagePath::parse(AARCH64_STARTUP_PATH, "AArch64 startup path")?;
-        let paths = [&config_path, &payload_path, &efi_path, &startup_path];
-        for (index, path) in paths.iter().enumerate() {
-            if paths[index + 1..]
-                .iter()
-                .any(|other| path.collides_with(other))
-            {
-                return Err("AArch64 boot image paths must not collide".to_string());
-            }
-        }
-        Ok(Self {
-            config_path,
-            payload_path,
-            framebuffer_width,
-            framebuffer_height,
-        })
-    }
-
-    fn config(&self) -> Vec<u8> {
-        format!(
-            "kernel={}\nframebuffer_width={}\nframebuffer_height={}\nphysical_memory=dynamic\n",
-            self.payload_path.as_uefi_path(),
-            self.framebuffer_width,
-            self.framebuffer_height
-        )
-        .into_bytes()
-    }
+fn set(key: &mut Key, name: &str, data: value::Value) {
+    key.values.insert(name.into(), Value { value: Some(data) });
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
-#[serde(try_from = "String")]
-pub struct ImagePath {
-    uefi: String,
-    fat: String,
+fn append(key: &mut Key, service: &str) {
+    set(
+        key,
+        &key.values.len().to_string(),
+        value::Value::Str(service.into()),
+    );
 }
 
-impl TryFrom<String> for ImagePath {
-    type Error = String;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value, "boot image path")
-    }
-}
-
-impl ImagePath {
-    fn parse(value: &str, what: &str) -> Result<Self, String> {
-        if !value.starts_with('/') || value.contains('\\') {
-            return Err(format!(
-                "{what} must be an absolute slash-separated path: `{value}`"
-            ));
-        }
-        let mut parts = Vec::new();
-        for part in value[1..].split('/') {
-            if part.is_empty() || part == "." || part == ".." {
-                return Err(format!("{what} contains an invalid component: `{value}`"));
-            }
-            parts.push(part);
-        }
-        if parts.is_empty() {
-            return Err(format!("{what} must name a file: `{value}`"));
-        }
-        let fat = parts.join("/");
-        Ok(Self {
-            uefi: format!("\\{}", parts.join("\\")),
-            fat,
-        })
-    }
-
-    fn as_uefi_path(&self) -> &str {
-        &self.uefi
-    }
-
-    fn as_fat_path(&self) -> &str {
-        &self.fat
-    }
-
-    fn collides_with(&self, other: &Self) -> bool {
-        let left = self.fat.to_ascii_lowercase();
-        let right = other.fat.to_ascii_lowercase();
-        left == right
-            || left
-                .strip_prefix(&right)
-                .is_some_and(|tail| tail.starts_with('/'))
-            || right
-                .strip_prefix(&left)
-                .is_some_and(|tail| tail.starts_with('/'))
-    }
-}
-
-fn build_aarch64_bootloader(
-    request: &ImageRequest<'_>,
-    layout: &Aarch64ImageLayout,
-) -> Result<PathBuf, String> {
-    let stub_manifest: toml::Value = toml::from_str(STUB_MANIFEST)
-        .map_err(|err| format!("invalid kernel stub manifest: {err}"))?;
-    let revision =
-        stub_manifest["target"]["cfg(target_arch = \"aarch64\")"]["dependencies"]["bootloader-api"]
-            ["rev"]
-            .as_str()
-            .ok_or("AArch64 bootloader API must pin a revision")?;
-    if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("AArch64 bootloader revision must be a full commit hash".to_string());
-    }
-    let source_dir = request
-        .workspace_root
-        .join("target/bootloader-sources")
-        .join(revision);
-    if source_dir.exists() {
-        verify_bootloader_source(&source_dir, revision)?;
-    } else {
-        if request.offline {
-            return Err(format!(
-                "AArch64 bootloader source is not available offline: {}",
-                source_dir.display()
-            ));
-        }
-        let parent = source_dir
-            .parent()
-            .ok_or("bootloader cache has no parent")?;
-        create_dir_all(parent)
-            .map_err(|error| format!("cannot create bootloader cache: {error}"))?;
-        let staged = Builder::new()
-            .prefix("checkout-")
-            .tempdir_in(parent)
-            .map_err(|error| format!("cannot stage bootloader checkout: {error}"))?;
-        let output = Command::new("git")
-            .args(["clone", "--no-checkout", AARCH64_BOOTLOADER_REPOSITORY])
-            .arg(staged.path())
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "cloning AArch64 bootloader failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        let output = Command::new("git")
-            .current_dir(staged.path())
-            .args(["checkout", "--detach", revision])
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!(
-                "selecting AArch64 bootloader revision failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            ));
-        }
-        verify_bootloader_source(staged.path(), revision)?;
-        if let Err(error) = fs::rename(staged.path(), &source_dir) {
-            if !source_dir.exists() {
-                return Err(format!(
-                    "publishing AArch64 bootloader checkout failed: {error}"
-                ));
-            }
-            verify_bootloader_source(&source_dir, revision)?;
-        }
-    }
-    let manifest = source_dir.join("bootloader/Cargo.toml");
-
-    let cargo = var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let target_dir = request
-        .workspace_root
-        .join("target/cargo")
-        .join(request.platform_id)
-        .join("bootloader");
-    let mut command = Command::new(cargo);
-    command
-        .current_dir(request.workspace_root)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .args(["-p", AARCH64_BOOTLOADER_PACKAGE, "--target"])
-        .arg(AARCH64_BOOTLOADER_TARGET)
-        .args(["--message-format", "json-render-diagnostics"])
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env(AARCH64_CONFIG_ENV, layout.config_path.as_uefi_path());
-    if request.release {
-        command.arg("--release");
-    }
-    if request.offline {
-        command.arg("--offline");
-    }
-    if let Some(path) = path_with_rust_linkers() {
-        command.env("PATH", path);
-    }
-
-    let output = command
-        .output()
-        .map_err(|err| format!("failed to execute Cargo for AArch64 bootloader: {err}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !output.status.success() {
-        emit_cargo_diagnostics(&stdout);
-        return Err(format!(
-            "building AArch64 bootloader failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-
-    find_cargo_executable(&stdout, AARCH64_BOOTLOADER_PACKAGE).ok_or_else(|| {
-        "Cargo did not report the AArch64 bootloader executable artifact".to_string()
-    })
-}
-
-fn verify_bootloader_source(source: &Path, revision: &str) -> Result<(), String> {
-    let head = Command::new("git")
-        .current_dir(source)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|error| error.to_string())?;
-    let status = Command::new("git")
-        .current_dir(source)
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !head.status.success()
-        || String::from_utf8_lossy(&head.stdout).trim() != revision
-        || !status.status.success()
-        || !status.stdout.is_empty()
-        || !source.join("bootloader/Cargo.toml").is_file()
-    {
-        return Err(format!(
-            "bootloader cache is incomplete, modified, or at the wrong revision: {}",
-            source.display()
-        ));
-    }
-    Ok(())
-}
-
-fn emit_cargo_diagnostics(stdout: &str) {
-    for line in stdout.lines() {
-        let Ok(message) = from_str::<Value>(line) else {
-            continue;
+impl Driver {
+    fn register(
+        self,
+        registry: &mut Registry,
+        name: &str,
+        image_path: &str,
+        toml_path: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let role = match (self.role.as_deref(), self.filter.is_some()) {
+            (Some("service"), false) => 0,
+            (Some("function"), false) => 1,
+            (None | Some("filter"), true) => 2,
+            _ => return Err(format!("{name}: invalid role or filter").into()),
         };
-        if let Some(rendered) = message
-            .get("message")
-            .and_then(|message| message.get("rendered"))
-            .and_then(Value::as_str)
-        {
-            eprint!("{rendered}");
-        }
-    }
-}
-
-fn find_cargo_executable(stdout: &str, package: &str) -> Option<PathBuf> {
-    stdout
-        .lines()
-        .filter_map(|line| from_str::<Value>(line).ok())
-        .find_map(|message| {
-            if message.get("reason")?.as_str()? != "compiler-artifact"
-                || message.get("target")?.get("name")?.as_str()? != package
-            {
-                return None;
-            }
-            let kinds = message.get("target")?.get("kind")?.as_array()?;
-            if !kinds.iter().any(|kind| kind.as_str() == Some("bin")) {
-                return None;
-            }
-            message.get("executable")?.as_str().map(PathBuf::from)
-        })
-}
-
-fn create_aarch64_image(
-    bootloader: &Path,
-    stub: &Path,
-    output: &Path,
-    layout: &Aarch64ImageLayout,
-) -> Result<(), String> {
-    let config = layout.config();
-    enum Input<'a> {
-        Host(&'a Path),
-        Bytes(&'a [u8]),
-    }
-    let entries = [
-        (AARCH64_EFI_PATH, Input::Host(bootloader)),
-        (AARCH64_STARTUP_PATH, Input::Bytes(AARCH64_STARTUP)),
-        (layout.payload_path.as_fat_path(), Input::Host(stub)),
-        (
-            layout.config_path.as_fat_path(),
-            Input::Bytes(config.as_slice()),
-        ),
-    ];
-    let sizes: Result<Vec<_>, String> = entries
-        .iter()
-        .map(|(_, source)| match source {
-            Input::Host(path) => file_len(path, "boot image input"),
-            Input::Bytes(bytes) => Ok(bytes.len() as u64),
-        })
-        .collect();
-    let partition_size = fat_partition_size(&sizes?)?;
-    let fat_file = NamedTempFile::new()
-        .map_err(|err| format!("failed to create temporary FAT image: {err}"))?;
-    fat_file
-        .as_file()
-        .set_len(partition_size)
-        .map_err(|err| format!("failed to size temporary FAT image: {err}"))?;
-    format_volume(
-        fat_file.as_file(),
-        FormatVolumeOptions::new().volume_label(*b"RUSTOSBOOT "),
-    )
-    .map_err(|err| format!("failed to format AArch64 EFI partition: {err}"))?;
-
-    {
-        let filesystem = FileSystem::new(fat_file.as_file(), FsOptions::new())
-            .map_err(|err| format!("failed to open AArch64 EFI partition: {err}"))?;
-        let root = filesystem.root_dir();
-        for (path, source) in entries {
-            match source {
-                Input::Host(source) => {
-                    let file = File::open(source)
-                        .map_err(|err| format!("failed to open {}: {err}", source.display()))?;
-                    write_image_entry(&root, path, file)?;
+        let start = match self.start.as_str() {
+            "boot" => 0,
+            "demand" => 1,
+            "disabled" => 2,
+            _ => return Err(format!("{name}: invalid start").into()),
+        };
+        let unload = match self.unload.as_deref() {
+            Some("pinned") | None => 0,
+            Some("explicit") => 1,
+            _ => return Err(format!("{name}: invalid unload policy").into()),
+        };
+        let service = key(registry, &format!("{SERVICES_ROOT}/{name}"));
+        set(
+            service,
+            "ImagePath",
+            value::Value::Str(format!("C:/{image_path}")),
+        );
+        set(
+            service,
+            "TomlPath",
+            value::Value::Str(format!("C:/{toml_path}")),
+        );
+        set(service, "Start", value::Value::U32(start));
+        set(service, "Role", value::Value::U32(role));
+        set(service, "UnloadPolicy", value::Value::U32(unload));
+        if role == 1 {
+            for id in &self.hwids {
+                if id.is_empty() {
+                    return Err(format!("{name}: empty hardware ID").into());
                 }
-                Input::Bytes(bytes) => write_image_entry(&root, path, bytes)?,
+                append(service.sub_keys.entry("Hwids".into()).or_default(), id);
+            }
+            if let Some(class) = self.class.filter(|s| !s.is_empty()) {
+                set(service, "Class", value::Value::Str(class.clone()));
+                let k = key(registry, &format!("SYSTEM/CurrentControlSet/Class/{class}"));
+                for list in ["UpperFilters", "LowerFilters"] {
+                    k.sub_keys.entry(list.into()).or_default();
+                }
+                append(k.sub_keys.entry("Members".into()).or_default(), name);
+                if self.hwids.is_empty() {
+                    set(k, "Class", value::Value::Str(name.into()));
+                    if !k.values.contains_key("Version") {
+                        set(k, "Version", value::Value::U32(1));
+                    }
+                    if !k.values.contains_key("Description") {
+                        set(k, "Description", value::Value::Str(class));
+                    }
+                }
+            }
+        } else if let Some(filter) = self.filter {
+            let pos = filter.position;
+            let list = match pos.as_str() {
+                "upper" => "UpperFilters",
+                "lower" => "LowerFilters",
+                _ => return Err(format!("{name}: invalid filter position").into()),
+            };
+            if filter.target.len() != 1 {
+                return Err(format!("{name}: expected one filter target").into());
+            }
+            let (kind, target) = filter.target.into_iter().next().unwrap();
+            if target.is_empty() || !matches!(kind.as_str(), "class" | "hwid" | "driver") {
+                return Err(format!("{name}: invalid filter target").into());
+            }
+            let order = filter.order.unwrap_or(100);
+            let details = service.sub_keys.entry("Filter".into()).or_default();
+            set(details, "Position", value::Value::Str(pos.clone()));
+            set(details, "Order", value::Value::U32(order));
+            set(details, "TargetKind", value::Value::Str(kind.clone()));
+            set(details, "Target", value::Value::Str(target.clone()));
+            if kind == "class" {
+                append(
+                    key(
+                        registry,
+                        &format!("SYSTEM/CurrentControlSet/Class/{target}/{list}"),
+                    ),
+                    name,
+                );
+            }
+            let k = key(
+                registry,
+                &format!(
+                    "SYSTEM/CurrentControlSet/Filters/{kind}/{}/{pos}/{name}",
+                    escape_key(&target)
+                ),
+            );
+            set(k, "Order", value::Value::U32(order));
+            set(k, "Service", value::Value::Str(name.into()));
+        }
+        for reg in self.registry {
+            if reg.path.trim_matches(['/', '\\']).is_empty() {
+                return Err(format!("{name}: empty registry path").into());
+            }
+            let k = key(registry, &reg.path);
+            for (field, data) in reg.values {
+                set(
+                    k,
+                    &field,
+                    match data {
+                        toml::Value::String(s) => value::Value::Str(s),
+                        toml::Value::Integer(n) => value::Value::U32(n.try_into()?),
+                        _ => return Err(format!("{name}: invalid registry value {field}").into()),
+                    },
+                );
             }
         }
+        Ok(())
     }
-
-    create_gpt_disk(fat_file.path(), output)
 }
 
-fn fat_partition_size(file_sizes: &[u64]) -> Result<u64, String> {
-    let contents = file_sizes.iter().try_fold(0u64, |sum, size| {
-        sum.checked_add(*size)
-            .ok_or_else(|| "AArch64 boot image contents are too large".to_string())
-    })?;
-    let wanted = contents
-        .checked_add(MIB)
-        .ok_or_else(|| "AArch64 boot image size overflow".to_string())?;
-    let rounded = wanted
-        .checked_add(MIB - 1)
-        .ok_or_else(|| "AArch64 boot image size overflow".to_string())?
-        / MIB
-        * MIB;
-    Ok(rounded.max(4 * MIB))
+pub fn format_efi_partition(
+    mut volume: impl ReadWriteSeek,
+    sector_size: u16,
+    target: &str,
+    loader: &Path,
+    system: &Partition,
+) -> Result<(), Box<dyn Error>> {
+    let fallback = match target {
+        "aarch64-unknown-uefi" => "EFI/BOOT/BOOTAA64.EFI",
+        "x86_64-unknown-uefi" => "EFI/BOOT/BOOTX64.EFI",
+        _ => return Err("unsupported UEFI architecture".into()),
+    };
+    let options = FormatVolumeOptions::new()
+        .fat_type(FatType::Fat32)
+        .bytes_per_sector(sector_size);
+    format_volume(&mut volume, options)?;
+    volume.rewind()?;
+    let fs = FileSystem::new(volume, FsOptions::new())?;
+    if fs.fat_type() != FatType::Fat32 {
+        return Err("EFI partition is too small for FAT32".into());
+    }
+    let config = format!(
+        "version = 1\n[system]\npartition = \"{}\"\n[framebuffer]\nwidth = 1280\nheight = 720\n",
+        system.part_guid
+    );
+    write_image_entry(&fs.root_dir(), fallback, File::open(loader)?)?;
+    write_image_entry(&fs.root_dir(), "EFI/rustOS/boot.toml", config.as_bytes())?;
+    fs.unmount()?;
+    Ok(())
 }
 
-fn file_len(path: &Path, what: &str) -> Result<u64, String> {
-    fs::metadata(path)
-        .map(|metadata| metadata.len())
-        .map_err(|err| format!("failed to read {what} {}: {err}", path.display()))
+pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = request.output.parent().ok_or("invalid image path")?;
+    create_dir_all(dir)?;
+    let mut image = NamedTempFile::new_in(dir)?;
+    let disk = image.as_file_mut();
+    let esp_size = 64 * MIB;
+    let os_size = 256 * MIB;
+    let disk_size = esp_size + os_size + 4 * MIB;
+    disk.set_len(disk_size)?;
+    ProtectiveMBR::with_lb_size((disk_size / 512 - 1) as u32).overwrite_lba0(disk)?;
+    let block = LogicalBlockSize::Lb512;
+    let mut table = GptConfig::new()
+        .writable(true)
+        .initialized(false)
+        .logical_block_size(block)
+        .create_from_device(Box::new(&mut *disk), None)?;
+    table.update_partitions(Default::default())?;
+    let esp = table.add_partition("EFI", esp_size, EFI, 0, Some(2048))?;
+    let os = table.add_partition("rustOS", os_size, BASIC, 0, Some(2048))?;
+    let system = table.partitions()[&os].clone();
+    let esp_start = table.partitions()[&esp].bytes_start(block)?;
+    let os_start = table.partitions()[&os].bytes_start(block)?;
+    table.write()?;
+    format_efi_partition(
+        StreamSlice::new(&mut *disk, esp_start, esp_start + esp_size)?,
+        512,
+        request.target,
+        request.loader,
+        &system,
+    )?;
+    {
+        let options = FormatVolumeOptions::new()
+            .fat_type(FatType::Fat32)
+            .bytes_per_cluster(512);
+        format_volume(
+            StreamSlice::new(&mut *disk, os_start, os_start + os_size)?,
+            options,
+        )?;
+        let fs = FileSystem::new(
+            StreamSlice::new(&mut *disk, os_start, os_start + os_size)?,
+            FsOptions::new(),
+        )?;
+        {
+            let root = fs.root_dir();
+            write_image_entry(&root, "system/kernel.exe", File::open(request.kernel)?)?;
+            let mut registry = Registry {
+                schema_version: SCHEMA_VERSION,
+                ..Registry::default()
+            };
+            set(
+                key(&mut registry, "SYSTEM/SETUP"),
+                "FirstBoot",
+                value::Value::Bool(true),
+            );
+            for &(class, description) in CLASS_LIST {
+                let k = key(
+                    &mut registry,
+                    &format!("SYSTEM/CurrentControlSet/Class/{class}"),
+                );
+                set(k, "Class", value::Value::Str(String::new()));
+                set(k, "Description", value::Value::Str(description.into()));
+                set(k, "Version", value::Value::U32(1));
+                for list in ["UpperFilters", "LowerFilters", "Members"] {
+                    k.sub_keys.entry(list.into()).or_default();
+                }
+            }
+            let mut seen = BTreeSet::new();
+            for &(name, configuration, binary) in &request.drivers {
+                let text = read_to_string(configuration)?;
+                let driver: Driver = from_str(&text).map_err(|e| format!("{name}: {e}"))?;
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    || !seen.insert(name.to_ascii_lowercase())
+                    || !driver.image.eq_ignore_ascii_case(&format!("{name}.dll"))
+                {
+                    return Err(
+                        format!("invalid or duplicate package {name} ({})", driver.image).into(),
+                    );
+                }
+                let image_path = format!("system/mod/{}", driver.image);
+                let toml_path = format!("system/toml/{name}.toml");
+                driver.register(&mut registry, name, &image_path, &toml_path)?;
+                write_image_entry(&root, &image_path, File::open(binary)?)?;
+                write_image_entry(&root, &toml_path, text.as_bytes())?;
+            }
+            let snapshot = encode_frame(
+                SNAPSHOT_VERSION,
+                0,
+                &RegistrySnapshot {
+                    registry: Some(registry),
+                },
+            )?;
+            write_image_entry(&root, &SNAPSHOTS[0][3..], snapshot.as_slice())?;
+        }
+        fs.unmount()?;
+    }
+    disk.sync_all()?;
+    image.persist(request.output)?;
+    Ok(request.output.to_owned())
 }
 
 fn write_image_entry<T: ReadWriteSeek>(
@@ -564,59 +389,4 @@ fn create_fat_file<'a, T: ReadWriteSeek>(
         };
     }
     Err(format!("image path does not name a file: {image_path}"))
-}
-
-fn create_gpt_disk(fat_image: &Path, output: &Path) -> Result<(), String> {
-    let mut disk = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(output)
-        .map_err(|err| format!("failed to create GPT image {}: {err}", output.display()))?;
-    let partition_size = file_len(fat_image, "temporary FAT image")?;
-    let disk_size = partition_size
-        .checked_add(64 * 1024)
-        .ok_or_else(|| "AArch64 GPT image size overflow".to_string())?;
-    disk.set_len(disk_size)
-        .map_err(|err| format!("failed to size GPT image {}: {err}", output.display()))?;
-
-    let mbr = ProtectiveMBR::with_lb_size(
-        u32::try_from((disk_size / 512).saturating_sub(1)).unwrap_or(u32::MAX),
-    );
-    mbr.overwrite_lba0(&mut disk)
-        .map_err(|err| format!("failed to write protective MBR: {err}"))?;
-
-    let block_size = LogicalBlockSize::Lb512;
-    let mut table = GptConfig::new()
-        .writable(true)
-        .initialized(false)
-        .logical_block_size(block_size)
-        .create_from_device(Box::new(&mut disk), None)
-        .map_err(|err| format!("failed to initialize GPT: {err}"))?;
-    table
-        .update_partitions(Default::default())
-        .map_err(|err| format!("failed to initialize GPT partitions: {err}"))?;
-    let id = table
-        .add_partition("boot", partition_size, EFI, 0, None)
-        .map_err(|err| format!("failed to add EFI System Partition: {err}"))?;
-    let start = table
-        .partitions()
-        .get(&id)
-        .ok_or_else(|| "new EFI System Partition is missing".to_string())?
-        .bytes_start(block_size)
-        .map_err(|err| format!("failed to locate EFI System Partition: {err}"))?;
-    table
-        .write()
-        .map_err(|err| format!("failed to write GPT: {err}"))?;
-
-    disk.seek(SeekFrom::Start(start))
-        .map_err(|err| format!("failed to seek to EFI System Partition: {err}"))?;
-    copy(
-        &mut File::open(fat_image)
-            .map_err(|err| format!("failed to reopen temporary FAT image: {err}"))?,
-        &mut disk,
-    )
-    .map_err(|err| format!("failed to copy EFI System Partition into GPT image: {err}"))?;
-    Ok(())
 }

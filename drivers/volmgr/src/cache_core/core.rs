@@ -19,6 +19,7 @@ use core::ptr::write_bytes;
 use core::slice::{self, from_raw_parts, from_raw_parts_mut};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
+use kernel_api::benchmark::span;
 use kernel_api::kernel_types::dma::{
     FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig,
     IoBufferError, ToDevice,
@@ -601,14 +602,18 @@ where
             .ok_or(CacheError::InvalidConfig)?;
 
         let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        let mapping = span("volume-cache.map");
         let cache_mapping = allocate_auto_contiguous_kernel_mapping(cache_bytes as u64, flags)
             .map_err(|_| CacheError::InsufficientResources)?;
         let cache_base = cache_mapping.address();
+        drop(mapping);
 
         unsafe {
+            let _zero = span("volume-cache.zero");
             write_bytes(cache_base.as_u64() as *mut u8, 0, cache_bytes);
         }
 
+        let backing = span("volume-cache.backing");
         let mut backing_cfg = IoBufferBackingConfig::worst_case_for_len(cache_bytes);
         backing_cfg.lease_capacity = backing_cfg.lease_capacity.max(backing_blocks);
         backing_cfg.dma_record_capacity = backing_cfg.dma_record_capacity.max(backing_blocks);
@@ -617,6 +622,7 @@ where
             IoBufferBacking::from_mapping(Arc::new(cache_mapping), 0, cache_bytes, backing_cfg)
         }
         .map_err(CacheError::InvalidIoBuffer)?;
+        drop(backing);
 
         if cfg.dma_map_entire_cache {
             backend.dma_map_cache(&cache_backing).await.map_err(CacheError::Backend)?;

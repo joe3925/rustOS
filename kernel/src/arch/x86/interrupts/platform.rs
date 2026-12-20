@@ -1,7 +1,7 @@
 use alloc::boxed::Box;
 use core::arch::asm;
 use core::ptr::copy_nonoverlapping;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicPtr, Ordering};
 use crate::arch::x86::cpu::{
     current_is_in_interrupt, current_is_in_interrupt_atomic, current_percpu, platform_cpu_id,
 };
@@ -19,14 +19,20 @@ use kernel_types::irq::{
 };
 use super::apic::controller::APIC;
 use super::apic::local::{IpiDest, IpiKind, LAPIC};
-use super::entry::{EntryOptions, EntryStack, InterruptCompletion};
+use super::entry::{DispatchHook, EntryOptions, EntryStack, InterruptCompletion};
 use x86_64::VirtAddr;
 use x86_64::instructions::interrupts::{are_enabled, disable, enable, enable_and_hlt};
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
 impl InterruptPlatform for X86Platform {
+    type LocalInterruptState = AtomicPtr<InterruptDescriptorTable>;
+    type DispatchHook = DispatchHook;
     type InterruptFrame = InterruptStackFrame;
     type InterruptEntryOptions = EntryOptions;
+
+    fn soft_irq_ready(cpu: &Self::PerCpuState) -> bool {
+        cpu.soft_irq_stack_top.load(Ordering::Acquire) != 0
+    }
 
     #[inline(never)]
     fn configure_local_interrupt_entry(interrupt_id: u32, options: &EntryOptions) {
@@ -41,7 +47,7 @@ impl InterruptPlatform for X86Platform {
         let stub = IRQ_VECTOR_STUBS[vector as usize - 32][variant];
         assert!(!Self::interrupts_enabled());
         let cpu = current_percpu();
-        let mut table = cpu.interrupt_table.load(Ordering::Relaxed);
+        let mut table = cpu.local_interrupts.load(Ordering::Relaxed);
         let first = table.is_null();
         unsafe {
             if first {
@@ -52,7 +58,7 @@ impl InterruptPlatform for X86Platform {
                     1,
                 );
                 table = Box::into_raw(allocation.assume_init());
-                cpu.interrupt_table.store(table, Ordering::Release);
+                cpu.local_interrupts.store(table, Ordering::Release);
             }
             let gate = (&mut *table)[vector]
                 .set_handler_addr(VirtAddr::new(stub as *const () as u64));

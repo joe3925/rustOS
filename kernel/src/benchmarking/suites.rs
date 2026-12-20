@@ -2,7 +2,7 @@ use alloc::{format, vec};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::hint::black_box;
-use crate::platform::{ActivePlatform, CpuPlatform};
+use crate::platform::{ActivePlatform, BenchmarkPlatform, CpuPlatform};
 use crate::structs::stopwatch::Stopwatch;
 use kernel_types::async_ffi::{AbiFuture, FutureExt};
 use kernel_types::benchmark::{
@@ -13,7 +13,7 @@ use kernel_types::dma::{
 };
 use super::{
     bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_measure_with_tolerance,
-    bench_region, heap, spawn,
+    bench_region, boot, heap, spawn,
 };
 use super::boot_state::current_repetition;
 use super::c_drive::bench_c_drive_io;
@@ -21,8 +21,6 @@ use super::multi_file::multi_file_suite;
 use super::scheduler::{handoff, lifecycle};
 use super::scheduler::dispatch::suite;
 use super::task_batch::run_task_batch;
-#[cfg(target_arch = "x86_64")]
-use super::{irq_wake, scheduler_wake};
 
 /// Independent boots dominate confidence. More boots narrow uncertainty but increase CI time.
 /// Ten is the practical minimum for xtask's 99% model; 8â€“12 is the recommended range.
@@ -52,7 +50,14 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
     } else {
         3
     };
-    vec![
+    let mut suites = vec![
+        BenchSuiteDescriptor::new(
+            "boot",
+            "Kernel entry to system volume attachment",
+            vec!["boot".to_string()],
+            boot::suite,
+        )
+        .with_independent_boots(INDEPENDENT_BOOTS),
         BenchSuiteDescriptor::new(
             "scheduler.dispatch",
             "Kernel thread yields, preemption, CPU balance, priorities, and domains",
@@ -74,22 +79,9 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
             lifecycle::suite,
         )
         .with_independent_boots(INDEPENDENT_BOOTS),
-        #[cfg(target_arch = "x86_64")]
-        BenchSuiteDescriptor::new(
-            "scheduler.wake",
-            "IRQ return, parked wakes, nesting, and normal queue order",
-            vec!["irq".to_string(), "scheduler".to_string()],
-            scheduler_wake::suite,
-        )
-        .with_independent_boots(4),
-        #[cfg(target_arch = "x86_64")]
-        BenchSuiteDescriptor::new(
-            "irq.wake",
-            "APIC interrupt to shared IRQ waiter resume",
-            vec!["irq".to_string(), "executor".to_string()],
-            irq_wake::suite,
-        )
-        .with_independent_boots(5),
+    ];
+    ActivePlatform::add_benchmark_suites(&mut suites);
+    suites.extend([
         BenchSuiteDescriptor::new(
             "heap.mimalloc",
             "Parallel mimalloc allocation and free",
@@ -139,7 +131,8 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
             iobuffer_suite,
         )
         .with_independent_boots(INDEPENDENT_BOOTS),
-    ]
+    ]);
+    suites
 }
 
 extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {

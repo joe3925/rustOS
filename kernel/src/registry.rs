@@ -4,67 +4,34 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use core::mem::replace;
 use alloc::vec::Vec;
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::bench_span_guard;
 use crate::println;
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use kernel_executor::runtime::{TaskOutcome, spawn};
 use crate::error::error;
 use crate::file_system::file::File;
-use crate::file_system::file_provider::{Provider, ProviderKind, install_file_provider};
 use kernel_sync::locks::AsyncMutex;
 use kernel_types::error::{
     ErrorKind, FileErrorKind, KernelError, RegistryErrorKind,
 };
 use kernel_types::fs::{OpenFlags, Path};
 use kernel_types::status::Data;
-use prost::Message;
 use reg::get_value;
 use registry_format::{
-    OWNED_SNAPSHOT_VERSION, WAL_VERSION, BootOwnership, CreateKey, DeleteKey, DeleteValue, Delta, Key, Registry, RegistryBatch,
-    RegistrySnapshot, SetValue, Value, decode_frame, delta, encode_frame, reconcile, value,
+    SNAPSHOT_VERSION, WAL_VERSION, SNAPSHOTS, WAL_PATH, CreateKey, DeleteKey, DeleteValue, Delta, Key, Registry, RegistryBatch,
+    RegistrySnapshot, SetValue, Value, recover, delta, encode_frame, reconcile, value,
 };
-use registry_format::reconcile::{canonical_path, decode_owned_snapshot, merge};
+use registry_format::reconcile::canonical_path;
 use spin::{Once, RwLock};
-#[cfg(feature = "boot-timings")]
-use crate::structs::stopwatch::Stopwatch;
-
-const REG_PATH: &str = "C:\\system\\registry\\registry.pb";
-const WAL_PATH: &str = "C:\\system\\registry\\registry.wal";
-
-const REGISTRY_SCHEMA_VERSION: u32 = 1;
-const SNAPSHOT_VERSION: u32 = 1;
-
-
-const SNAPSHOT_PATHS: [&str; 2] = [
-    "C:\\system\\registry\\registry.0.pb",
-    "C:\\system\\registry\\registry.1.pb",
-];
 
 const MIN_CHECKPOINT_BYTES: u64 = 256 * 1024;
-const CLASS_LIST: &[(&str, &str)] = &[
-    ("disk", "Block storage"),
-    ("volume", "Mountable partitions"),
-    ("kbd", "Keyboards"),
-    ("mouse", "Pointing devices"),
-    ("hid", "Human Interface Devices"),
-    ("display", "Display controller"),
-    ("gpu", "3D accelerator"),
-    ("net", "Network adapters"),
-    ("usb", "USB host controllers / hubs"),
-    ("battery", "Battery / power sources"),
-    ("wifi", "Wireless LAN"),
-    ("serial", "Serial ports / UART"),
-    ("parallel", "Parallel ports"),
-];
 
 struct RegistryState {
     registry: Arc<Registry>,
     wal_seq: u64,
-    deltas_since_snapshot: u64,
-    bootstrap: bool,
-    ownership: BootOwnership,
-    boot_deletes: Vec<Delta>,
     wal_bytes: u64,
-    snapshot_slot: Option<usize>,
+    snapshot_slot: usize,
 }
 
 struct RegistryStore {
@@ -72,8 +39,10 @@ struct RegistryStore {
     io: AsyncMutex<RegistryIo>,
 }
 
-#[derive(Default)]
 struct RegistryIo {
+    initial: Option<(Arc<Registry>, u64)>,
+    pending: Vec<u8>,
+    read_only: bool,
     wal: Option<File>,
     truncate_before_append: Option<u64>,
 }
@@ -109,8 +78,6 @@ fn data_from_value(value: Value) -> Result<Data, KernelError> {
 pub(crate) enum Edit {
     Create(String),
     Set(SetValue),
-    SetDefault(SetValue),
-    Append(String, String),
     Delete(DeleteKey),
     DeleteValue(DeleteValue),
 }
@@ -123,35 +90,17 @@ impl Edit {
             data: Some(value_from_data(data)),
         })
     }
-
-    pub(crate) fn set_default(path: &str, name: &str, data: Data) -> Self {
-        Self::SetDefault(SetValue {
-            key_path: path.to_string(),
-            name: name.to_string(),
-            data: Some(value_from_data(data)),
-        })
-    }
-}
-
-struct PreparedBatch {
-    registry: Arc<Registry>,
-    sequence: u64,
-    record: Option<Vec<u8>>,
-    boot_deletes: Vec<Delta>,
-    changed: bool,
 }
 
 impl RegistryStore {
     async fn commit(&'static self, edits: Vec<Edit>) -> Result<bool, KernelError> {
         let mut io = self.io.lock().await;
-        let (mut registry, sequence, bootstrap) = {
+        let (mut registry, sequence) = {
             let state = self.state.read();
-            (state.registry.clone(), state.wal_seq, state.bootstrap)
+            (state.registry.clone(), state.wal_seq)
         };
         let mut changes = Vec::with_capacity(edits.len());
-        let mut boot_deletes = Vec::new();
         for edit in edits {
-            let only_if_missing = matches!(edit, Edit::SetDefault(_));
             let operation = match edit {
                 Edit::Create(path) => {
                     if path_parts(&path).next().is_none() {
@@ -162,33 +111,15 @@ impl RegistryStore {
                     }
                     delta::Delta::CreateKey(CreateKey { path })
                 }
-                Edit::SetDefault(value) | Edit::Set(value) => {
+                Edit::Set(value) => {
                     let key = walk(&registry, &value.key_path)
                         .ok_or_else(|| error(RegistryErrorKind::KeyNotFound))?;
                     if let Some(old) = key.values.get(&value.name) {
-                        if only_if_missing || Some(old) == value.data.as_ref() {
+                        if Some(old) == value.data.as_ref() {
                             continue;
                         }
                     }
                     delta::Delta::SetValue(value)
-                }
-                Edit::Append(key_path, entry) => {
-                    let key = walk(&registry, &key_path)
-                        .ok_or_else(|| error(RegistryErrorKind::KeyNotFound))?;
-                    let value = Value { value: Some(value::Value::Str(entry)) };
-                    if key.values.values().any(|existing| existing == &value) {
-                        continue;
-                    }
-                    let index = match key.values.keys().filter_map(|name| name.parse::<u32>().ok()).max() {
-                        Some(last) => last.checked_add(1)
-                            .ok_or_else(|| error(RegistryErrorKind::EncodingFailed))?,
-                        None => 0,
-                    };
-                    delta::Delta::SetValue(SetValue {
-                        key_path,
-                        name: index.to_string(),
-                        data: Some(value),
-                    })
                 }
                 Edit::Delete(key) => delta::Delta::DeleteKey(key),
                 Edit::DeleteValue(value) => delta::Delta::DeleteValue(value),
@@ -200,9 +131,6 @@ impl RegistryStore {
                 _ => true,
             };
             let change = Delta { delta: Some(operation) };
-            if bootstrap && matches!(change.delta, Some(delta::Delta::DeleteKey(_) | delta::Delta::DeleteValue(_))) {
-                boot_deletes.push(change.clone());
-            }
             if !present {
                 continue;
             }
@@ -210,55 +138,51 @@ impl RegistryStore {
                 .map_err(|message| error(RegistryErrorKind::EncodingFailed).with_context(message))?;
             changes.push(change);
         }
-        let changed = !changes.is_empty();
-        if !changed && boot_deletes.is_empty() {
+        if changes.is_empty() {
             return Ok(false);
         }
-        let sequence = sequence.checked_add(u64::from(changed))
+        let sequence = sequence.checked_add(1)
             .ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?;
-        let record = if bootstrap {
-            None
-        } else {
+        if !io.read_only {
             let batch = Delta {
-                delta: Some(delta::Delta::Batch(RegistryBatch { changes, boot_ownership: None })),
+                delta: Some(delta::Delta::Batch(RegistryBatch { changes })),
             };
-            Some(encode_frame(WAL_VERSION, sequence, &batch)
-                .map_err(|_| error(RegistryErrorKind::EncodingFailed))?)
-        };
-        let prepared = PreparedBatch { registry, sequence, record, boot_deletes, changed };
-        if let Some(bytes) = &prepared.record {
-            append_wal(&mut io, bytes).await?;
+            let record = encode_frame(WAL_VERSION, sequence, &batch)
+                .map_err(|_| error(RegistryErrorKind::EncodingFailed))?;
+            if io.initial.is_some() {
+                io.pending.extend_from_slice(&record);
+            } else {
+                append_wal(&mut io, &record).await?;
+            }
         }
         let previous = {
             let mut state = self.state.write();
-            state.boot_deletes.extend(prepared.boot_deletes);
-            state.wal_seq = prepared.sequence;
-            state.deltas_since_snapshot += u64::from(prepared.changed);
-            if !state.bootstrap {
-                state.wal_bytes = io.wal.as_ref().unwrap().size;
+            state.wal_seq = sequence;
+            if let Some(file) = &io.wal {
+                state.wal_bytes = file.size;
             }
-            replace(&mut state.registry, prepared.registry)
+            replace(&mut state.registry, registry)
         };
         drop(previous);
         self.checkpoint_if_needed(&mut io).await;
-        Ok(prepared.changed)
+        Ok(true)
     }
 
     async fn checkpoint_if_needed(&self, io: &mut RegistryIo) {
         let (bytes, slot) = {
             let state = self.state.read();
-            if state.bootstrap || state.wal_bytes < MIN_CHECKPOINT_BYTES {
+            if io.initial.is_some() || io.read_only || state.wal_bytes < MIN_CHECKPOINT_BYTES {
                 return;
             }
-            let Ok(bytes) = encode_owned_snapshot(&state) else {
+            let Ok(bytes) = encode_snapshot(&state) else {
                 return;
             };
             if state.wal_bytes <= (bytes.len() as u64).max(MIN_CHECKPOINT_BYTES) {
                 return;
             }
-            (bytes, state.snapshot_slot.map_or(0, |slot| 1 - slot))
+            (bytes, 1 - state.snapshot_slot)
         };
-        if persist_snapshot_at(SNAPSHOT_PATHS[slot], &bytes)
+        if persist_snapshot_at(SNAPSHOTS[slot], &bytes)
             .await
             .is_err()
         {
@@ -266,14 +190,13 @@ impl RegistryStore {
         }
         // Publish the new slot before clearing the log. Either log state can
         // be replayed with this durable snapshot after an interrupted clear.
-        self.state.write().snapshot_slot = Some(slot);
+        self.state.write().snapshot_slot = slot;
         io.truncate_before_append = Some(0);
         if io.repair_wal().await.is_err() {
             return;
         }
         let mut state = self.state.write();
         state.wal_bytes = 0;
-        state.deltas_since_snapshot = 0;
     }
 }
 
@@ -293,80 +216,20 @@ fn walk<'a>(registry: &'a Registry, path: &str) -> Option<&'a Key> {
     Some(key)
 }
 
-fn get_or_create_key_mut<'a>(registry: &'a mut Registry, path: &str) -> Option<&'a mut Key> {
-    let mut parts = path_parts(path);
-    let mut key = registry.root.entry(parts.next()?.to_string()).or_default();
-
-    for part in parts {
-        key = key.sub_keys.entry(part.to_string()).or_default();
-    }
-
-    Some(key)
-}
-
-fn fresh_registry() -> Registry {
-    let mut registry = Registry {
-        schema_version: REGISTRY_SCHEMA_VERSION,
-        ..Registry::default()
-    };
-
-    get_or_create_key_mut(&mut registry, "SYSTEM/SETUP")
-        .unwrap()
-        .values
-        .insert("FirstBoot".to_string(), value_from_data(Data::Bool(true)));
-
-    for (class, description) in CLASS_LIST {
-        let path = format!("SYSTEM/CurrentControlSet/Class/{class}");
-        let key = get_or_create_key_mut(&mut registry, &path).unwrap();
-
-        key.values.insert(
-            "Class".to_string(),
-            value_from_data(Data::Str(String::new())),
-        );
-
-        key.values.insert(
-            "Description".to_string(),
-            value_from_data(Data::Str((*description).to_string())),
-        );
-
-        key.values
-            .insert("Version".to_string(), value_from_data(Data::U32(1)));
-
-        key.sub_keys.entry("UpperFilters".to_string()).or_default();
-
-        key.sub_keys.entry("LowerFilters".to_string()).or_default();
-
-        key.sub_keys.entry("Members".to_string()).or_default();
-    }
-
-    registry
-}
-
-fn decode_snapshot(bytes: &[u8]) -> Result<(Registry, u64), KernelError> {
-    let (last_wal_seq, payload, frame_len) = decode_frame(bytes, SNAPSHOT_VERSION)
-        .map_err(|_| error(RegistryErrorKind::EncodingFailed))?;
-
-    if frame_len != bytes.len() {
-        return Err(error(RegistryErrorKind::EncodingFailed));
-    }
-
-    let registry =
-        Registry::decode(payload).map_err(|_| error(RegistryErrorKind::EncodingFailed))?;
-    if registry.schema_version != REGISTRY_SCHEMA_VERSION {
-        return Err(error(RegistryErrorKind::EncodingFailed));
-    }
-
-    Ok((registry, last_wal_seq))
-}
-
 async fn read_file(path: &str) -> Result<Vec<u8>, KernelError> {
-    let file = File::open_on(
-        Provider::Vfs,
+    let file = File::open(
         &Path::from_string(path)?,
         &[OpenFlags::Open, OpenFlags::ReadOnly],
     )
     .await?;
 
+    if file.size > 256 * 1024 * 1024 {
+        return Err(close_preserving_error(
+            file,
+            error(RegistryErrorKind::EncodingFailed),
+            "registry file exceeds the boot limit",
+        ).await);
+    }
     let mut bytes = vec![0; file.size as usize];
 
     let mut offset = 0;
@@ -401,14 +264,8 @@ async fn close_preserving_error(file: File, error: KernelError, context: &str) -
     }
 }
 
-async fn load_legacy_snapshot() -> Result<(Registry, u64), KernelError> {
-    let bytes = read_file(REG_PATH).await?;
-    decode_snapshot(&bytes)
-}
-
 async fn persist_snapshot_at(path: &str, bytes: &[u8]) -> Result<(), KernelError> {
-    let mut file = match File::open_on(
-        Provider::Vfs,
+    let mut file = match File::open(
         &Path::from_string(path)?,
         &[OpenFlags::Create, OpenFlags::WriteThrough],
     )
@@ -422,8 +279,7 @@ async fn persist_snapshot_at(path: &str, bytes: &[u8]) -> Result<(), KernelError
                     FileErrorKind::AlreadyExists,
                 ) =>
         {
-            File::open_on(
-                Provider::Vfs,
+            File::open(
                 &Path::from_string(path)?,
                 &[
                     OpenFlags::Open,
@@ -476,8 +332,7 @@ fn missing(error: &KernelError) -> bool {
 
 async fn open_wal() -> Result<File, KernelError> {
     let path = Path::from_string(WAL_PATH)?;
-    match File::open_on(
-        Provider::Vfs,
+    match File::open(
         &path,
         &[
             OpenFlags::Open,
@@ -489,8 +344,7 @@ async fn open_wal() -> Result<File, KernelError> {
     {
         Ok(file) => Ok(file),
         Err(error) if missing(&error) => {
-            File::open_on(
-                Provider::Vfs,
+            File::open(
                 &path,
                 &[OpenFlags::Create, OpenFlags::WriteThrough],
             )
@@ -534,106 +388,36 @@ async fn append_wal(io: &mut RegistryIo, record: &[u8]) -> Result<(), KernelErro
     Ok(())
 }
 
-fn encode_owned_snapshot(state: &RegistryState) -> Result<Vec<u8>, KernelError> {
+fn encode_snapshot(state: &RegistryState) -> Result<Vec<u8>, KernelError> {
     encode_frame(
-        OWNED_SNAPSHOT_VERSION,
+        SNAPSHOT_VERSION,
         state.wal_seq,
         &RegistrySnapshot {
             registry: Some((*state.registry).clone()),
-            boot_ownership: Some(state.ownership.clone()),
         },
     )
     .map_err(|_| error(RegistryErrorKind::EncodingFailed))
 }
 
-fn empty_state(registry: Registry, bootstrap: bool) -> RegistryState {
-    RegistryState {
-        registry: Arc::new(registry),
-        wal_seq: 0,
-        deltas_since_snapshot: 0,
-        bootstrap,
-        ownership: BootOwnership::default(),
-        boot_deletes: Vec::new(),
-        wal_bytes: 0,
-        snapshot_slot: None,
-    }
-}
-
-struct LoadedRegistry {
-    state: RegistryState,
-    wal_len: u64,
-    needs_snapshot: bool,
-}
-
-async fn load_registry_state() -> Result<LoadedRegistry, KernelError> {
-    let mut best: Option<RegistryState> = None;
-    let mut corrupt = false;
-    for (slot, path) in SNAPSHOT_PATHS.iter().enumerate() {
-        let bytes = match read_file(path).await {
-            Ok(bytes) => bytes,
-            Err(error) if missing(&error) => continue,
-            Err(error) => return Err(error),
-        };
-        let decoded = (|| {
-            let (seq, registry, ownership) =
-                decode_owned_snapshot(&bytes, REGISTRY_SCHEMA_VERSION)
-                    .ok()?;
-            let mut state = empty_state(registry, false);
-            state.wal_seq = seq;
-            state.ownership = ownership;
-            state.snapshot_slot = Some(slot);
-            Some(state)
-        })();
-        match decoded {
-            Some(state) if best.as_ref().is_none_or(|old| state.wal_seq > old.wal_seq) => {
-                best = Some(state)
-            }
-            Some(_) => {}
-            None => corrupt = true,
-        }
-    }
-    if best.is_none() {
-        match load_legacy_snapshot().await {
-            Ok((registry, seq)) => {
-                let mut state = empty_state(registry, false);
-                state.wal_seq = seq;
-                best = Some(state);
-            }
-            Err(error) if missing(&error) && !corrupt => {}
-            Err(error) => return Err(error.with_context("no valid registry snapshot")),
-        }
-        if best.is_none() && corrupt {
-            return Err(error(RegistryErrorKind::EncodingFailed));
-        }
-    }
-    let is_new = best.is_none();
-    let mut state = best.unwrap_or_else(|| empty_state(fresh_registry(), false));
-    let bytes = match read_file(WAL_PATH).await {
-        Ok(bytes) => bytes,
-        Err(error) if missing(&error) => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    if is_new && !bytes.is_empty() {
-        return Err(error(RegistryErrorKind::EncodingFailed)
-            .with_context("WAL exists without a registry snapshot"));
-    }
-    let replay = reconcile::replay(
-        Arc::make_mut(&mut state.registry),
-        &mut state.ownership,
-        state.wal_seq,
-        &bytes,
-    )
-    .map_err(|message| error(RegistryErrorKind::EncodingFailed).with_context(message))?;
-    state.wal_seq = replay.sequence;
-    state.deltas_since_snapshot = replay.applied;
-    state.wal_bytes = replay.valid_len as u64;
-    Ok(LoadedRegistry { state, wal_len: bytes.len() as u64, needs_snapshot: is_new })
-}
-
-pub async fn init() -> Result<(), KernelError> {
+pub fn init(snapshots: [&[u8]; 2], wal: &[u8], read_only: bool) -> Result<(), KernelError> {
+    let recovered = recover(snapshots, wal)
+        .map_err(|message| error(RegistryErrorKind::EncodingFailed).with_context(message))?;
+    let registry = Arc::new(recovered.registry);
+    let replay = recovered.replay;
     REGISTRY.call_once(|| RegistryStore {
-        state: RwLock::new(empty_state(fresh_registry(), true)),
-        io: AsyncMutex::new(RegistryIo::default()),
+        state: RwLock::new(RegistryState {
+            registry: registry.clone(),
+            wal_seq: replay.sequence,
+            wal_bytes: replay.valid_len as u64,
+            snapshot_slot: recovered.slot,
+        }),
+        io: AsyncMutex::new(RegistryIo {
+            initial: Some((registry, replay.sequence)),
+            pending: Vec::new(),
+            read_only,
+            wal: None,
+            truncate_before_append: None,
+        }),
     });
     Ok(())
 }
@@ -757,92 +541,58 @@ pub mod reg {
     }
 }
 
-/// Returns true only for the caller that completes the transition.
-pub async fn rebind_and_persist_after_provider_switch() -> Result<bool, KernelError> {
-    match spawn::<KernelExecutorPlatform, _, _>(async {
-        let store = REGISTRY
-            .get()
-            .ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?;
+pub async fn attach_volume(read_only: bool) -> Result<bool, KernelError> {
+    match spawn::<KernelExecutorPlatform, _, _>(async move {
+        let store = REGISTRY.get().ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?;
         let mut io = store.io.lock().await;
-        if !store.state.read().bootstrap {
-            return Ok(false);
+        let Some((initial, sequence)) = &io.initial else { return Ok(false) };
+        #[cfg(feature = "kernel-bench")]
+        let reads = bench_span_guard("registry.read-files");
+        let mut files = [Vec::new(), Vec::new(), Vec::new()];
+        for (buf, path) in files.iter_mut().zip([SNAPSHOTS[0], SNAPSHOTS[1], WAL_PATH]) {
+            match read_file(path).await {
+                Ok(bytes) => *buf = bytes,
+                Err(err) if missing(&err) => {}
+                Err(err) => return Err(err),
+            }
         }
-        #[cfg(feature = "boot-timings")]
-        let timing = Stopwatch::start();
-        io.repair_wal().await?;
-        let LoadedRegistry {
-            state: mut runtime,
-            wal_len: file_len,
-            needs_snapshot: is_new,
-        } = load_registry_state().await?;
-        #[cfg(feature = "boot-timings")]
-        let load_ms = timing.elapsed_millis();
-        let mut before = runtime.registry.clone();
-        let previous = runtime.ownership.clone();
-        let ownership = {
-            let boot = store.state.read();
-            merge(
-                Arc::make_mut(&mut runtime.registry),
-                &previous,
-                &boot.registry,
-                &boot.boot_deletes,
-            )
-            .map_err(|message| error(RegistryErrorKind::EncodingFailed).with_context(message))?
-        };
-        let changes = reconcile::diff_registry(&before, &runtime.registry);
-        #[cfg(feature = "boot-timings")]
-        let merge_ms = timing.elapsed_millis();
-        #[cfg(feature = "boot-timings")]
-        let change_count = changes.len();
-        #[cfg(feature = "boot-timings")]
-        let writes_batch = !is_new && (!changes.is_empty() || previous != ownership);
-        if runtime.wal_bytes < file_len {
-            if io.wal.is_none() {
+        #[cfg(feature = "kernel-bench")]
+        drop(reads);
+        #[cfg(feature = "kernel-bench")]
+        let recovery = bench_span_guard("registry.recover");
+        let current = recover([&files[0], &files[1]], &files[2])
+            .map_err(|message| error(RegistryErrorKind::EncodingFailed).with_context(message))?;
+        if current.registry != **initial || current.replay.sequence != *sequence {
+            return Err(error(RegistryErrorKind::PersistenceFailed).with_context("registry changed during boot"));
+        }
+        #[cfg(feature = "kernel-bench")]
+        drop(recovery);
+        #[cfg(feature = "kernel-bench")]
+        let _commit = bench_span_guard("registry.commit");
+        io.read_only |= read_only;
+        if io.read_only {
+            io.pending = Vec::new();
+        } else {
+            if current.replay.valid_len < files[2].len() {
                 io.wal = Some(open_wal().await?);
+                io.truncate_before_append = Some(current.replay.valid_len as u64);
+                io.repair_wal().await?;
             }
-            io.truncate_before_append = Some(runtime.wal_bytes);
-            io.repair_wal().await?;
-        }
-        if is_new {
-            runtime.ownership = ownership;
-            let bytes = encode_owned_snapshot(&runtime)?;
-            persist_snapshot_at(SNAPSHOT_PATHS[0], &bytes).await?;
-            runtime.snapshot_slot = Some(0);
-        } else if !changes.is_empty() || previous != ownership {
-            let seq = runtime
-                .wal_seq
-                .checked_add(1)
-                .ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?;
-            let changes = RegistryBatch { changes, boot_ownership: Some(ownership) };
-            reconcile::apply_batch(Arc::make_mut(&mut before), &mut runtime.ownership, &changes)
-                .map_err(|message| error(RegistryErrorKind::EncodingFailed).with_context(message))?;
-            if before != runtime.registry {
-                return Err(error(RegistryErrorKind::EncodingFailed));
+            if !io.pending.is_empty() {
+                let pending = replace(&mut io.pending, Vec::new());
+                if let Err(err) = append_wal(&mut io, &pending).await {
+                    io.pending = pending;
+                    return Err(err);
+                }
             }
-            runtime.registry = before;
-            let batch = Delta { delta: Some(delta::Delta::Batch(changes)) };
-            let record = encode_frame(WAL_VERSION, seq, &batch)
-                .map_err(|_| error(RegistryErrorKind::EncodingFailed))?;
-            append_wal(&mut io, &record).await?;
-            runtime.wal_seq = seq;
-            runtime.wal_bytes = io.wal.as_ref().unwrap().size;
-            runtime.deltas_since_snapshot += 1;
         }
         {
             let mut state = store.state.write();
-            *state = runtime;
-            install_file_provider(ProviderKind::Vfs);
+            state.snapshot_slot = current.slot;
+            state.wal_bytes = io.wal.as_ref().map_or(current.replay.valid_len as u64, |f| f.size);
         }
-        #[cfg(feature = "boot-timings")]
-        println!(
-            "registry handoff: load={}ms merge={}ms persist={}ms changes={} batch={} snapshot={}",
-            load_ms,
-            merge_ms - load_ms,
-            timing.elapsed_millis() - merge_ms,
-            change_count,
-            writes_batch,
-            is_new
-        );
+        io.initial = None;
+        store.checkpoint_if_needed(&mut io).await;
         Ok(true)
     }).await {
         TaskOutcome::Completed(result) => result,

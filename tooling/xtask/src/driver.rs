@@ -7,7 +7,7 @@ use serde_json::from_slice;
 use std::{io, thread};
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
-use std::env::var_os;
+use std::env::{VarError, var, var_os};
 use std::ffi::{OsStr, OsString};
 use std::fs::{create_dir_all, read_to_string};
 use std::hash::{Hash, Hasher};
@@ -84,6 +84,43 @@ impl ResolvedComponent {
         command
     }
 
+    pub fn configure_simd(&self, command: &mut Command) -> Result<(), String> {
+        let Some(target @ ("x86_64-rustos-kernel" | "x86_64-rustos-driver")) =
+            Path::new(&self.target).file_stem().and_then(OsStr::to_str)
+        else {
+            return Ok(());
+        };
+        let flags: &[&str] = match var("RUSTOS_X86_SIMD").as_deref() {
+            Err(VarError::NotPresent) => return Ok(()),
+            Err(error) => return Err(format!("Invalid RUSTOS_X86_SIMD: {error}")),
+            Ok("x86-64-v2") => &["-Ctarget-cpu=x86-64-v2"],
+            Ok("x86-64-v3") => &["-Ctarget-cpu=x86-64-v3"],
+            Ok("x86-64-v4") => &["-Ctarget-cpu=x86-64-v4"],
+            Ok("sse3") => &["-Ctarget-cpu=x86-64"],
+            Ok("avx2") => &["-Ctarget-cpu=x86-64", "-Ctarget-feature=+avx2,+fma,+f16c,+popcnt"],
+            Ok("avx512") => &[
+                "-Ctarget-cpu=x86-64",
+                "-Ctarget-feature=+avx2,+fma,+f16c,+popcnt,+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl",
+            ],
+            Ok(value) => return Err(format!("Invalid RUSTOS_X86_SIMD={value}. Select x86-64-v2, x86-64-v3, x86-64-v4, sse3, avx2 or avx512.")),
+        };
+        let encoded = command.get_envs()
+            .find(|(key, _)| *key == "CARGO_ENCODED_RUSTFLAGS")
+            .and_then(|(_, value)| value.map(OsStr::to_owned))
+            .or_else(|| var_os("CARGO_ENCODED_RUSTFLAGS"));
+        if let Some(mut existing) = encoded {
+            if !existing.is_empty() { existing.push("\x1f"); }
+            existing.push(flags.join("\x1f"));
+            command.env("CARGO_ENCODED_RUSTFLAGS", existing);
+        } else if let Some(mut existing) = var_os("RUSTFLAGS") {
+            if !existing.is_empty() { existing.push(" "); }
+            existing.push(flags.join(" "));
+            command.env("RUSTFLAGS", existing);
+        } else {
+            command.arg("--config").arg(format!("target.{target}.rustflags={flags:?}"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,9 +155,9 @@ pub fn resolve_all(
     ide_output: &Mutex<Vec<CargoOutput>>,
 ) -> Result<Vec<DriverPackageArtifact>, String> {
     let cpu_count = available_parallelism().map_or(1, usize::from);
-    let worker_count = cpu_count.min(plan.drivers.boot_packages.len());
+    let worker_count = cpu_count.min(plan.drivers.packages.len());
     let jobs = cpu_count / worker_count.max(1);
-    let sources = Mutex::new(plan.drivers.boot_packages.iter().enumerate());
+    let sources = Mutex::new(plan.drivers.packages.iter().enumerate());
     let checkouts = Mutex::new(());
     let results = thread::scope(|scope| {
         let mut workers = Vec::with_capacity(worker_count);
@@ -262,6 +299,7 @@ fn build_cargo_driver(
     command.arg("--jobs").arg(jobs.to_string())
         .args(["--message-format", "json-render-diagnostics", "--color", "always"]);
     configure(&mut command, &context.pgo, &component.target_name, &plan.drivers.target)?;
+    component.configure_simd(&mut command)?;
     let (binary, reported) = cargo_artifact(
         command,
         &component,

@@ -167,7 +167,7 @@ const SYSCALL_TABLE: &[Handler] = &[
     wrap_service_connect,
 ];
 
-#[cfg_attr(target_arch = "aarch64", unsafe(export_name = "aarch64_syscall_dispatch"))]
+#[unsafe(export_name = "kernel_syscall_dispatch")]
 pub(crate) extern "C" fn dispatch(num: usize, args: &[u64; 4]) -> u64 {
     let task = scheduler().get_local_current_task().expect("syscall without a running task");
     if task.syscall_state.compare_exchange(0, SYSCALL_ACTIVE, Ordering::AcqRel, Ordering::Acquire).is_ok() {

@@ -14,12 +14,13 @@ pub mod layout;
 
 pub const RUSTOS_BOOT_INFO_MAGIC: u64 = 0x5255_5354_4F53_5045;
 
-pub const MAX_BOOT_MEMORY_REGIONS: usize = 256;
+pub const MAX_BOOT_MEMORY_REGIONS: usize = 512;
+pub const BOOT_ABI_VERSION: u32 = 2;
 pub const MAX_KERNEL_SECTIONS: usize = 96;
 pub const MAX_KERNEL_IMPORT_SYMBOLS: usize = 512;
 pub const MAX_KERNEL_EXPORT_SYMBOLS: usize = 1024;
 pub const MAX_KERNEL_SYMBOL_STRING_BYTES: usize = 128 * 1024;
-pub const MAX_BOOT_PACKAGES: usize = 256;
+pub const MAX_BOOT_DRIVERS: usize = 256;
 
 pub trait BootArchInfo: Copy + Debug {
     const EMPTY: Self;
@@ -39,6 +40,7 @@ impl BootArchInfo for EmptyArchInfo {
 #[repr(C)]
 pub struct BootInfo<A: BootArchInfo = EmptyArchInfo> {
     pub magic: u64,
+    pub version: u32,
     pub flags: u32,
     pub rsdp_addr: Optional<u64>,
     pub arch_info: A,
@@ -47,8 +49,9 @@ pub struct BootInfo<A: BootArchInfo = EmptyArchInfo> {
     pub fdt_header: Optional<*const FdtHeader>,
     pub kernel_imports: KernelSymbols,
     pub kernel_exports: KernelSymbols,
-    pub ramdisk_addr: Optional<u64>,
-    pub ramdisk_len: u64,
+    pub system_partition: [u8; 16],
+    pub read_only: bool,
+    pub payload: BootPayload,
     pub kernel_addr: u64,
     pub kernel_len: u64,
     pub kernel_image_offset: u64,
@@ -57,16 +60,13 @@ pub struct BootInfo<A: BootArchInfo = EmptyArchInfo> {
     pub kernel_entry: u64,
     pub kernel_text: Optional<KernelTextSection>,
     pub kernel_sections: KernelSections,
-    pub boot_packages: BootPackages,
-    pub stub_base: u64,
-    pub stub_size: u64,
-    pub stub_sections: KernelSections,
 }
 
 impl<A: BootArchInfo> BootInfo<A> {
     pub const fn empty() -> Self {
         Self {
             magic: RUSTOS_BOOT_INFO_MAGIC,
+            version: BOOT_ABI_VERSION,
             flags: 0,
             rsdp_addr: Optional::None,
             arch_info: A::EMPTY,
@@ -84,8 +84,9 @@ impl<A: BootArchInfo> BootInfo<A> {
                 ptr: null(),
                 len: 0,
             },
-            ramdisk_addr: Optional::None,
-            ramdisk_len: 0,
+            system_partition: [0; 16],
+            read_only: false,
+            payload: BootPayload::empty(),
             kernel_addr: 0,
             kernel_len: 0,
             kernel_image_offset: 0,
@@ -94,13 +95,6 @@ impl<A: BootArchInfo> BootInfo<A> {
             kernel_entry: 0,
             kernel_text: Optional::None,
             kernel_sections: KernelSections {
-                ptr: null(),
-                len: 0,
-            },
-            boot_packages: BootPackages::empty(),
-            stub_base: 0,
-            stub_size: 0,
-            stub_sections: KernelSections {
                 ptr: null(),
                 len: 0,
             },
@@ -147,27 +141,37 @@ pub type BootByteSlice = BootSlice<u8>;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct BootPackage {
-    pub name: BootByteSlice,
-    pub configuration: BootByteSlice,
+pub struct BootDriverInfo {
+    pub service_name: BootByteSlice,
+    pub image_path: BootByteSlice,
+    pub toml_path: BootByteSlice,
     pub image: BootByteSlice,
+    pub toml: BootByteSlice,
+    pub role: u32,
+    pub unload: u32,
 }
 
-impl BootPackage {
-    pub const fn from_static(
-        name: &'static [u8],
-        configuration: &'static [u8],
-        image: &'static [u8],
-    ) -> Self {
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct BootPayload {
+    pub physical_address: u64,
+    pub page_count: u64,
+    pub drivers: BootSlice<BootDriverInfo>,
+    pub snapshots: [BootByteSlice; 2],
+    pub wal: BootByteSlice,
+}
+
+impl BootPayload {
+    pub const fn empty() -> Self {
         Self {
-            name: BootByteSlice::from_static(name),
-            configuration: BootByteSlice::from_static(configuration),
-            image: BootByteSlice::from_static(image),
+            physical_address: 0,
+            page_count: 0,
+            drivers: BootSlice::empty(),
+            snapshots: [BootByteSlice::empty(); 2],
+            wal: BootByteSlice::empty(),
         }
     }
 }
-
-pub type BootPackages = BootSlice<BootPackage>;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

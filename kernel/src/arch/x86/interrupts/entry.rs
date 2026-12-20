@@ -25,6 +25,21 @@ pub struct EntryOptions {
     pub(crate) before_dispatch: Option<unsafe extern "C" fn(*mut State)>,
 }
 
+#[repr(C)]
+pub struct DispatchHook {
+    #[cfg(feature = "kernel-bench")]
+    before_dispatch: Option<unsafe extern "C" fn(*mut State)>,
+}
+
+impl From<EntryOptions> for DispatchHook {
+    fn from(_options: EntryOptions) -> Self {
+        Self {
+            #[cfg(feature = "kernel-bench")]
+            before_dispatch: _options.before_dispatch,
+        }
+    }
+}
+
 #[macro_export]
 macro_rules! x86_entry_push_registers {
     () => {
@@ -38,15 +53,46 @@ macro_rules! x86_entry_push_registers {
     };
 }
 
-pub(crate) const FPU_STATE_OFFSET: usize = 32;
+pub(crate) const FPU_ALIGNMENT: usize = align_of::<FpuState>();
+pub(crate) const FPU_STATE_OFFSET: usize = 32usize.next_multiple_of(FPU_ALIGNMENT);
 pub(crate) const PREVIOUS_FPU_FRAME_OFFSET: usize = FPU_STATE_OFFSET + size_of::<FpuState>();
-pub(crate) const ENTRY_FRAME_SIZE: usize = PREVIOUS_FPU_FRAME_OFFSET + 16;
+pub(crate) const ENTRY_FRAME_SIZE: usize = (PREVIOUS_FPU_FRAME_OFFSET + 8).next_multiple_of(FPU_ALIGNMENT);
 
-const _: () = {
-    assert!(size_of::<FpuState>() == 512);
-    assert!(align_of::<FpuState>() == 16);
-    assert!(ENTRY_FRAME_SIZE % 16 == 0);
-};
+#[macro_export]
+macro_rules! x86_stack_fpu_save {
+    () => {
+        r#"
+        and rsp, -{fpu_alignment}
+        sub rsp, {entry_frame_size}
+        .if {xstate_mask}
+        xor edx, edx
+        .irp offset, 512, 520, 528, 536, 544, 552, 560, 568
+        mov [rsp + {fpu_state_offset} + \offset], rdx
+        .endr
+        mov eax, {xstate_mask}
+        xsave64 [rsp + {fpu_state_offset}]
+        .else
+        fxsave64 [rsp + {fpu_state_offset}]
+        .endif
+        "#
+    };
+}
+
+#[macro_export]
+macro_rules! x86_stack_fpu_restore {
+    () => {
+        r#"
+        .if {xstate_mask}
+        xor edx, edx
+        mov eax, {xstate_mask}
+        xrstor64 [rsp + {fpu_state_offset}]
+        .else
+        fxrstor64 [rsp + {fpu_state_offset}]
+        .endif
+        mov rsp, rbx
+        "#
+    };
+}
 
 #[macro_export]
 macro_rules! x86_entry_fpu_save {
@@ -55,9 +101,9 @@ macro_rules! x86_entry_fpu_save {
             r#"
             mov rbx, rsp
             cld
-            and rsp, -16
-            sub rsp, {entry_frame_size}
-            fxsave64 [rsp + {fpu_state_offset}]
+            "#,
+            $crate::x86_stack_fpu_save!(),
+            r#"
             xor r12d, r12d
             "#,
             ".if ", stringify!($publish), "\n",
@@ -105,15 +151,16 @@ macro_rules! x86_entry_fpu_save {
 #[macro_export]
 macro_rules! x86_entry_fpu_restore {
     () => {
-        r#"
-        test r12, r12
-        jz 3f
-        mov rax, [rsp + {previous_fpu_frame_offset}]
-        mov [r12 + {active_fpu_offset}], rax
-        3:
-        fxrstor64 [rsp + {fpu_state_offset}]
-        mov rsp, rbx
-        "#
+        concat!(
+            r#"
+            test r12, r12
+            jz 3f
+            mov rax, [rsp + {previous_fpu_frame_offset}]
+            mov [r12 + {active_fpu_offset}], rax
+            3:
+            "#,
+            $crate::x86_stack_fpu_restore!()
+        )
     };
 }
 
@@ -220,7 +267,7 @@ macro_rules! x86_interrupt_entry {
                 vector_local_offset = const $crate::idt::interrupt_impl::IRQ_VECTOR_LOCAL_OFF,
                 entry_access_offset = const $crate::idt::interrupt_impl::IRQ_ACCESS_OFF,
                 entry_vector_offset = const $crate::idt::interrupt_impl::IRQ_VECTOR_OFF,
-                entry_hook_offset = const $crate::idt::interrupt_impl::IRQ_BEFORE_DISPATCH_OFF,
+                entry_hook_offset = const $crate::idt::interrupt_impl::IRQ_DISPATCH_HOOK_OFF,
                 entry_kind_offset = const $crate::idt::interrupt_impl::IRQ_KIND_OFF,
                 entry_hard_offset = const $crate::idt::interrupt_impl::IRQ_HARD_OFF,
                 entry_top_offset = const $crate::idt::interrupt_impl::IRQ_TOP_OFF,
@@ -312,7 +359,7 @@ macro_rules! x86_interrupt_entry {
                     sub rdx, rsp
                     lea rcx, [rdx + {state_size}]
                     sub rdi, rcx
-                    and rdi, -16
+                    and rdi, -{fpu_alignment}
                     mov rsi, rsp
                     mov rsp, rdi
                     lea rbx, [rdi + rdx]
@@ -342,6 +389,8 @@ macro_rules! x86_interrupt_entry {
                 "iretq",
                 cs_offset = const core::mem::offset_of!($crate::arch::x86::scheduling::state::State, cs),
                 entry_frame_size = const $crate::arch::x86::interrupts::entry::ENTRY_FRAME_SIZE,
+                fpu_alignment = const $crate::arch::x86::interrupts::entry::FPU_ALIGNMENT,
+                xstate_mask = const $crate::arch::x86::scheduling::state::XSTATE_MASK,
                 fpu_state_offset = const $crate::arch::x86::interrupts::entry::FPU_STATE_OFFSET,
                 previous_fpu_frame_offset = const $crate::arch::x86::interrupts::entry::PREVIOUS_FPU_FRAME_OFFSET,
                 percpu_self_offset = const $crate::structs::per_cpu::PERCPU_SELF_POINTER_OFF,

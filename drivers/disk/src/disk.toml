@@ -1,5 +1,5 @@
 image = "disk.dll"
-start = "demand"
+start = "boot"
 role = "function"
 class = "disk"
 hwids = ["GenDisk"]

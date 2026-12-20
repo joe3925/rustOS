@@ -1,6 +1,7 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::str::from_utf8;
+use kernel_abi::arch::PE_MACHINE;
 use kernel_types::arch::VirtAddr;
 use kernel_types::memory::{PeInfo, PeSectionInfo};
 use crate::util::boot_info;
@@ -35,7 +36,7 @@ pub(crate) fn kernel_pe_info() -> PeInfo {
     PeInfo {
         is_64: true,
         is_dll: false,
-        machine: if cfg!(target_arch = "aarch64") { 0xaa64 } else { 0x8664 },
+        machine: PE_MACHINE,
         characteristics: 0,
         time_date_stamp: 0,
         optional_magic: 0x20b,

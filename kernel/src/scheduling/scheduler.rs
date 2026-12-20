@@ -1,11 +1,5 @@
-#[cfg(target_arch = "aarch64")]
-use crate::arch::aarch64::timer;
-#[cfg(target_arch = "aarch64")]
-use crate::arch::aarch64::timer::PER_CORE_SWITCHES;
-#[cfg(target_arch = "x86_64")]
-use crate::arch::x86::drivers::timer_driver::TIMER_TIME_SCHED;
-#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-use crate::benchmarking::scheduler_wake::{ORDER_SELECTED, ORDER_TASK};
+#[cfg(feature = "kernel-bench")]
+use crate::platform::BenchmarkPlatform;
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::idt::interrupt_impl::{InterruptGuard, drain_softirqs};
 use crate::memory::heap::heap::mimalloc_thread_done;
@@ -719,7 +713,6 @@ impl Scheduler {
             unsafe { switch_address_space_root(root) };
         }
         if let TaskStack::User(stack) = &next.stack {
-            #[cfg(target_arch = "x86_64")]
             unsafe { ActivePlatform::activate_user_tls(stack.tls.thread_pointer) };
             ActivePlatform::current_percpu()
                 .exception_stack_top
@@ -737,10 +730,8 @@ impl Scheduler {
         );
         core.current_task_id
             .store(next.task_id(), Ordering::Release);
-        #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-        if ORDER_TASK.load(Ordering::Acquire) == next.task_id() {
-            ORDER_SELECTED.store(true, Ordering::Release);
-        }
+        #[cfg(feature = "kernel-bench")]
+        ActivePlatform::record_task_selection(next.task_id());
         local.current = Some(next);
         if let Some(prev) = previous.as_ref() {
             if prev.sched_state() == SchedState::Terminated {
@@ -927,21 +918,8 @@ pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'st
     let stopwatch = timer_pending.then(Stopwatch::start);
     let previous = unsafe { scheduler.schedule_next(&mut local, state) };
     if let Some(stopwatch) = stopwatch {
-        let elapsed = stopwatch.elapsed_nanos() as usize;
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            TIMER_TIME_SCHED.get().fetch_add(elapsed, Ordering::Relaxed);
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            let cpu = ActivePlatform::current_cpu_id();
-            timer::TIMER_TIME_SCHED[cpu].fetch_add(elapsed, Ordering::Relaxed);
-            if previous.is_some() {
-                PER_CORE_SWITCHES[cpu].fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        ActivePlatform::record_timer_schedule(stopwatch.elapsed_nanos() as usize, previous.is_some());
     }
-    let _ = previous;
     drop(local);
     if timer_pending {
         if current.cpu_id == 0 && timer_due() {

@@ -41,7 +41,7 @@ pub enum DriverProvenance {
 }
 
 #[derive(Debug)]
-pub struct StubArtifact {
+pub struct LoaderArtifact {
     pub executable: PathBuf,
 }
 
@@ -58,7 +58,8 @@ pub struct ArtifactManifest {
     pub profile: String,
     pub kernel: PublishedKernel,
     pub sdk: KernelSdkArtifact,
-    pub stub: PathBuf,
+    #[serde(alias = "stub")]
+    pub loader: PathBuf,
     pub boot_image: PathBuf,
     pub boot_packages: Vec<DriverPackageArtifact>,
     pub debug_search_paths: Vec<PathBuf>,

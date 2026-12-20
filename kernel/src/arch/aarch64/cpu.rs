@@ -311,6 +311,8 @@ impl CpuPlatform for Aarch64Platform {
         Ok(())
     }
 
+    unsafe fn activate_user_tls(_thread_pointer: u64) {}
+
     fn halt() -> ! {
         init_debug_metadata_transport();
         #[cfg_attr(irq_check, irq::trusted(unsafe))]

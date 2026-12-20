@@ -1,5 +1,4 @@
 use dunce::canonicalize;
-use rustos_boot_image::BootloaderSpec;
 use serde::Deserialize;
 use std::fs::read_to_string;
 use std::collections::BTreeMap;
@@ -12,7 +11,6 @@ pub struct PlatformFile {
     pub id: String,
     pub kernel: KernelSpec,
     pub drivers: DriversFile,
-    pub stub: StubSpec,
     pub bootloader: BootloaderConfig,
 }
 
@@ -32,11 +30,11 @@ pub struct KernelSpec {
 #[derive(Debug, Deserialize)]
 pub struct DriversFile {
     pub target: PathBuf,
-    #[serde(default)]
-    pub boot_packages: Vec<BootPackageFile>,
+    #[serde(default, alias = "boot_packages")]
+    pub packages: Vec<BootPackageFile>,
     pub package_catalog: Option<PathBuf>,
-    #[serde(default)]
-    pub boot_package_selection: Vec<String>,
+    #[serde(default, alias = "boot_package_selection")]
+    pub package_selection: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,19 +60,12 @@ pub enum BootPackageSourceFile {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct StubSpec {
+pub struct BootloaderConfig {
     pub manifest: PathBuf,
     pub package: String,
     pub binary: String,
     pub target: String,
-    pub rustflags: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct BootloaderConfig {
     pub output: PathBuf,
-    #[serde(flatten)]
-    pub spec: BootloaderSpec,
 }
 
 #[derive(Debug)]
@@ -82,14 +73,13 @@ pub struct BuildPlan {
     pub id: String,
     pub kernel: KernelSpec,
     pub drivers: DriversPlan,
-    pub stub: StubSpec,
     pub bootloader: BootloaderConfig,
 }
 
 #[derive(Debug)]
 pub struct DriversPlan {
     pub target: PathBuf,
-    pub boot_packages: Vec<BootPackageSource>,
+    pub packages: Vec<BootPackageSource>,
 }
 
 #[derive(Debug)]
@@ -188,22 +178,22 @@ pub fn load_platform(root: &Path, selector: &str) -> Result<BuildPlan, String> {
     parsed.kernel.manifest = canonical_file(&base.join(&parsed.kernel.manifest), "kernel manifest")?;
     parsed.kernel.target = canonical_file(&base.join(&parsed.kernel.target), "kernel target")?;
     let driver_target = canonical_file(&base.join(&parsed.drivers.target), "driver target")?;
-    parsed.stub.manifest = canonical_file(&base.join(&parsed.stub.manifest), "stub manifest")?;
+    parsed.bootloader.manifest = canonical_file(&base.join(&parsed.bootloader.manifest), "bootloader manifest")?;
     let catalog = if let Some(path) = &parsed.drivers.package_catalog {
         let path = canonical_file(&base.join(path), "boot package catalog")?;
         let entries: BTreeMap<String, BootPackageFile> = parse_manifest(&path)?;
         Some((path, entries))
     } else { None };
     let mut sources = Vec::new();
-    for name in &parsed.drivers.boot_package_selection {
-        let (path, entries) = catalog.as_ref().ok_or("boot_package_selection requires package_catalog")?;
+    for name in &parsed.drivers.package_selection {
+        let (path, entries) = catalog.as_ref().ok_or("package_selection requires package_catalog")?;
         let package = entries.get(name).ok_or_else(|| format!("Unknown boot package `{name}`"))?;
         sources.push((manifest_parent(path)?, &package.source));
     }
-    sources.extend(parsed.drivers.boot_packages.iter().map(|package| (base, &package.source)));
-    let mut boot_packages = Vec::with_capacity(parsed.drivers.boot_packages.len());
+    sources.extend(parsed.drivers.packages.iter().map(|package| (base, &package.source)));
+    let mut packages = Vec::with_capacity(sources.len());
     for (base, source) in sources {
-        boot_packages.push(match source {
+        packages.push(match source {
             BootPackageSourceFile::LocalCargo { manifest } => BootPackageSource::LocalCargo {
                 manifest: canonical_file(&base.join(manifest), "driver Cargo manifest")?,
             },
@@ -244,9 +234,8 @@ pub fn load_platform(root: &Path, selector: &str) -> Result<BuildPlan, String> {
         kernel: parsed.kernel,
         drivers: DriversPlan {
             target: driver_target,
-            boot_packages,
+            packages,
         },
-        stub: parsed.stub,
         bootloader: parsed.bootloader,
     })
 }

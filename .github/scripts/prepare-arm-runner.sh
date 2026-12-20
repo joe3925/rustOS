@@ -2,7 +2,7 @@ set -euo pipefail
 
 sudo apt-get update
 sudo apt-get install --no-install-recommends -y qemu-system-arm qemu-efi-aarch64 ipxe-qemu gdisk dosfstools
-rustup target add aarch64-unknown-none aarch64-unknown-uefi
+rustup target add aarch64-unknown-uefi
 qemu-system-aarch64 --version
 test -f /usr/share/AAVMF/AAVMF_CODE.fd
 printf 'quit\n' | timeout 30s qemu-system-aarch64 \

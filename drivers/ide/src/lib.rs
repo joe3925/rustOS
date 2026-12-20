@@ -36,7 +36,7 @@ use kernel_api::protocol::pci::{PciClient, PciProtocol};
 use kernel_api::pnp::pnp::send_next_lower;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations, QueryId,
-    QueryIdType, QueryResources, ResourceKind, ResourceSet, StartDevice, create_child_with_init,
+    QueryIdType, QueryResources, RegisterDmaBacking, ResourceKind, ResourceSet, StartDevice, create_child_with_init,
 };
 use kernel_api::request::{Flush, Read, Write};
 use kernel_api::request_handler;
@@ -545,6 +545,9 @@ impl DeviceFlush for IdePdoIo {
         let irq = dx.irq();
         let mut ctrl = dx.controller.lock().await;
         let dh = cdx.dh.load(Ordering::Acquire);
+        if !wait_status_async(&mut ctrl.ports, irq, AtaCondition::Selectable).await {
+            return Err(error(DriverErrorKind::DeviceError));
+        }
         unsafe { ctrl.ports.drive_head.write(dh) };
         io_wait_400ns(&mut ctrl.ports.alternative_command);
         if !wait_status_async(&mut ctrl.ports, irq, AtaCondition::Ready).await {
@@ -754,6 +757,7 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, wo
             pvt.force_remove = Some(ide_force_remove);
             pvt.query_id = Some(ide_pdo_query_id);
             pvt.start_device = Some(ide_pdo_start);
+            pvt.register_dma_backing = Some(ide_pdo_register_dma_backing);
 
             let mut child_init = DeviceInit::with_pnp(Some(pvt));
 
@@ -771,6 +775,20 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, wo
         },
     ).await?;
     Ok(())
+}
+
+#[request_handler]
+async fn ide_pdo_register_dma_backing<'req, 'data, 'b>(
+    dev: &Arc<DeviceObject>,
+    req: &'b mut RegisterDmaBacking<'data>,
+) -> Result<DriverStep, KernelError> {
+    let child = dev.try_devext::<ChildExt>().map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
+    if !child.present.load(Ordering::Acquire) {
+        return Err(error(DriverErrorKind::NoSuchDevice));
+    }
+    req.backing.ensure_available()
+        .map_err(|_| error(DriverErrorKind::InvalidParameter))?;
+    Ok(DriverStep::Complete)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -854,7 +872,7 @@ fn id_string(words: &[u16]) -> String {
 }
 
 fn ata_identify_words_sync(ports: &mut Ports, dh: u8) -> Option<[u16; 256]> {
-    if !wait_status_sync(ports, AtaCondition::NotBusy, TIMEOUT_MS) {
+    if !wait_status_sync(ports, AtaCondition::Selectable, TIMEOUT_MS) {
         return None;
     }
 
@@ -868,17 +886,9 @@ fn ata_identify_words_sync(ports: &mut Ports, dh: u8) -> Option<[u16; 256]> {
         ports.command.write(ATA_CMD_IDENTIFY);
     }
 
-    if !wait_status_sync(ports, AtaCondition::Ready, TIMEOUT_MS) {
-        return None;
-    }
-
-    let st = unsafe { ports.command.read() };
-
-    if st == 0 || (st & ATA_SR_ERR) != 0 {
-        return None;
-    }
-
-    if (st & ATA_SR_DRQ) == 0 {
+    if matches!(unsafe { ports.command.read() }, 0 | 0xff)
+        || !wait_status_sync(ports, AtaCondition::Data, TIMEOUT_MS)
+    {
         return None;
     }
 
@@ -995,7 +1005,7 @@ async fn ata_issue_pio(
     command: u8,
 ) -> Option<u32> {
     let chunk = min(sectors, 256);
-    if !wait_status_async(ports, irq, AtaCondition::Ready).await {
+    if !wait_status_async(ports, irq, AtaCondition::Selectable).await {
         return None;
     }
     unsafe {
@@ -1035,6 +1045,7 @@ fn disk_info_from_identify(words: &[u16; 256]) -> DiskInfo {
         total_logical_blocks: total_lbas,
         total_bytes_low: total_bytes,
         total_bytes_high: 0,
+        read_only: false,
     }
 }
 
@@ -1049,6 +1060,7 @@ fn io_wait_400ns(alt: &mut Port<u8>) {
 
 #[derive(Clone, Copy)]
 enum AtaCondition {
+    Selectable,
     NotBusy,
     Ready,
     Data,
@@ -1056,10 +1068,14 @@ enum AtaCondition {
 
 impl AtaCondition {
     fn evaluate(self, status: u8) -> Option<bool> {
+        if status == 0xff {
+            return Some(matches!(self, Self::Selectable));
+        }
         if status & ATA_SR_BSY != 0 {
             return None;
         }
         match self {
+            Self::Selectable => (status & ATA_SR_DRQ == 0).then_some(true),
             Self::NotBusy => Some(true),
             Self::Ready => (status & ATA_SR_DRDY != 0).then_some(true),
             Self::Data if status & ATA_SR_ERR != 0 => Some(false),

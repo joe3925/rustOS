@@ -7,33 +7,30 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use core::marker::PhantomData;
 use core::ops::Index;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{
-    DriverErrorKind, ErrorKind, FileErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
+    DriverErrorKind, ErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
     error_with_message,
 };
 use kernel_api::fs::{
-    FsCloseParams, FsOpenParams, notify_label_published, notify_label_unpublished,
+    notify_label_published, notify_label_unpublished,
 };
 use kernel_api::kernel_types::device::DevNodeState;
-use kernel_api::kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
 use kernel_api::kernel_types::device::DeviceAccess;
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
 use kernel_api::kernel_types::pnp::{DeviceEvent, PnpOps, RemovalCause, RemovalError};
 use kernel_api::protocol::volmgr::{VolumeClient, VolumeProtocol};
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::lifecycle_handler;
-use kernel_api::pnp::io::{resolve_target, send_down_stack};
 use kernel_api::pnp::{
     DriverStep, add_class_listener, create_control_device_and_link, create_device_symlink_top,
     create_symlink, remove_symlink, set_preferred_function_driver,
 };
-use kernel_api::reg::{create_key, delete_value, get_value, set_value, switch_to_vfs_async};
-use kernel_api::request::{DeviceControl, Fs, FsClose, FsOpen, FsPayload};
+use kernel_api::reg::{create_key, delete_value, get_system_partition, get_value, set_value, attach_system_volume_async};
+use kernel_api::request::DeviceControl;
 use kernel_api::runtime::spawn_owned;
 use kernel_api::status::Data;
 use kernel_api::util::panic_common;
@@ -73,6 +70,7 @@ struct MountedVolume {
     node: Arc<DevNode>,
     generation: u64,
     stable_id: String,
+    read_only: bool,
     stable_link: String,
     filesystem_driver_name: String,
     label: Option<LabelReservation>,
@@ -214,19 +212,11 @@ extern "C" fn volume_event(node: Arc<DevNode>, event: DeviceEvent, _listener: &A
                     .assign_label(&node.instance_path, ticket.generation, false)
                     .await;
             }
-            let link = manager.volumes.index(&node.instance_path).stable_link.clone();
-            drop(manager);
-            if fs_check_open(&link, "system/mod").await?
-                && fs_check_open(&link, "system/toml").await?
-                && fs_check_open(&link, "system/registry").await?
+            if manager.vfs == VfsState::Inactive
+                && manager.volumes.index(&node.instance_path).stable_id == guid_id(unsafe { get_system_partition() })
             {
-                let mut manager = MANAGER.lock().await;
-                if manager.vfs == VfsState::Inactive {
-                    manager
-                        .assign_label(&node.instance_path, ticket.generation, true)
-                        .await?;
-                    manager.assign_all_labels().await?;
-                }
+                manager.assign_label(&node.instance_path, ticket.generation, true).await?;
+                manager.assign_all_labels().await?;
             }
             Ok(())
         }
@@ -329,6 +319,7 @@ async fn prepare_volume(
         node: Arc::clone(node),
         generation: event.generation,
         stable_id,
+        read_only: info.disk.read_only,
         stable_link,
         filesystem_driver_name: driver_name,
         label: None,
@@ -344,60 +335,6 @@ fn guid_id(guid: &[u8; 16]) -> String {
         id.push(HEX[(byte & 0x0f) as usize] as char);
     }
     id
-}
-
-async fn fs_check_open(volume_link: &str, path: &str) -> Result<bool, KernelError> {
-    let mut request = Fs::<FsOpen> {
-        payload: FsPayload {
-            params: FsOpenParams {
-                flags: OpenFlagsMask::from(OpenFlags::Open).validate()?,
-                path: Path::from_string(path)?,
-            },
-            result: None,
-            _marker: PhantomData,
-        },
-    };
-    let Some(target) = resolve_target(volume_link) else {
-        return Err(error_with_message(
-            DriverErrorKind::NoSuchDevice,
-            format_args!("volume target `{volume_link}` could not be resolved"),
-        ));
-    };
-    send_down_stack(target.clone(), &mut request)
-        .await
-        .with_context(|| format!("probing `{path}` on `{volume_link}`"))?;
-    let result = request.payload.result.ok_or_else(|| {
-        error_with_message(
-            DriverErrorKind::DeviceError,
-            format_args!("filesystem probe for `{path}` completed without a result"),
-        )
-    })?;
-    match result {
-        Ok(result) => {
-            let mut close = Fs::<FsClose> {
-                payload: FsPayload {
-                    params: FsCloseParams {
-                        fs_file_id: result.fs_file_id,
-                    },
-                    result: None,
-                    _marker: PhantomData,
-                },
-            };
-            send_down_stack(target, &mut close).await?;
-            let result = close.payload.result.ok_or_else(|| {
-                error_with_message(
-                    DriverErrorKind::DeviceError,
-                    format_args!("filesystem probe close returned no result"),
-                )
-            })?;
-            result?;
-            Ok(true)
-        }
-        Err(error) if matches!(error.kind(), ErrorKind::File(FileErrorKind::PathNotFound)) => {
-            Ok(false)
-        }
-        Err(error) => Err(error.with_context(format!("probing `{path}` on `{volume_link}`"))),
-    }
 }
 
 impl LabelReservation {
@@ -588,7 +525,7 @@ impl MountManager {
             notify_label_published(&name, &change.volume.stable_link);
             label.published = true;
             if boot {
-                unsafe { switch_to_vfs_async().await? };
+                unsafe { attach_system_volume_async(change.volume.read_only).await? };
                 *change.vfs = VfsState::Active(change.volume.stable_id.clone());
             }
             let events = EVENTS.lock();

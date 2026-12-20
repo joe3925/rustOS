@@ -107,7 +107,7 @@ impl<const N: usize, T: Copy> StealQueue<N, T> {
         &self,
         task: T,
         overflow: impl FnOnce(&mut OverflowTasks<'_, N, T>),
-    ) {
+    ) -> Option<usize> {
         loop {
             let head = self.head.load(Ordering::Acquire);
             let (steal, real) = unpack(head);
@@ -115,11 +115,11 @@ impl<const N: usize, T: Copy> StealQueue<N, T> {
             if (tail.wrapping_sub(steal) as usize) < N {
                 unsafe { self.write(tail, task) };
                 self.tail.store(tail.wrapping_add(1), Ordering::Release);
-                return;
+                return Some(tail.wrapping_sub(real) as usize + 1);
             }
             if steal != real {
                 overflow(&mut OverflowTasks { queue: self, cursor: 0, remaining: 0, last: Some(task) });
-                return;
+                return None;
             }
             if self.head.compare_exchange_weak(
                 head, pack(tail, tail), Ordering::Release, Ordering::Relaxed,
@@ -134,7 +134,7 @@ impl<const N: usize, T: Copy> StealQueue<N, T> {
                 last: Some(task),
             };
             overflow(&mut tasks);
-            return;
+            return None;
         }
     }
 

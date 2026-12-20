@@ -11,6 +11,7 @@ macro_rules! kernel_exports {
     fn panic_common(mod_name: &'static str, info: &::core::panic::PanicInfo) -> !;
     fn random_number() -> u64;
     fn wait_duration(time: ::core::time::Duration) -> ();
+    fn get_system_partition() -> &'static [u8; 16];
     fn get_rsdp() -> u64;
     fn get_boot_framebuffer() -> Option<(u64, ::kernel_types::protocol::display::DisplayMode)>;
     fn release_boot_framebuffer() -> Option<u64>;
@@ -118,7 +119,7 @@ macro_rules! kernel_exports {
     fn reg_delete_value(key_path: &str, name: &str) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
     fn reg_list_keys(base_path: &str) -> Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>;
     fn reg_list_values(base_path: &str) -> Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>;
-    fn switch_to_vfs_async() -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+    fn attach_system_volume_async(read_only: bool) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
 
     fn file_open(path: &::kernel_types::fs::Path, flags: ::kernel_types::fs::OpenFlagsMask) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::kernel_types::fs::File, ::kernel_types::error::KernelError>>;
     fn fs_list_dir(path: &::kernel_types::fs::Path) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>>;

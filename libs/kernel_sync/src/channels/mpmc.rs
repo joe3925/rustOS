@@ -300,29 +300,17 @@ impl<P: Platform, T, const GROWABLE: bool> Sender<P, T, GROWABLE> {
         T: Copy,
     {
         let mut sent = 0;
-        'values: for &value in values {
-            let mut value = value;
-            loop {
-                if self.inner.closed.load(Ordering::Acquire) {
-                    break 'values;
+        while let Some((&value, rest)) = values[sent..].split_first() {
+            if self.inner.closed.load(Ordering::Acquire) {
+                break;
+            }
+            match self.inner.queue.try_push_batch(value, rest.iter().copied()) {
+                Ok(count) => sent += count,
+                Err(BoundedMpmcPushError::Full(_)) if GROWABLE => {
+                    self.inner.queue.grow();
                 }
-                match self.inner.queue.try_push_wait_free(value) {
-                    Ok(()) => {
-                        sent += 1;
-                        break;
-                    }
-                    Err(BoundedMpmcPushError::Full(next)) => {
-                        if !GROWABLE {
-                            break 'values;
-                        }
-                        value = next;
-                        self.inner.queue.grow();
-                    }
-                    Err(BoundedMpmcPushError::Contended(next)) => {
-                        value = next;
-                        P::spin_loop();
-                    }
-                }
+                Err(BoundedMpmcPushError::Full(_)) => break,
+                Err(BoundedMpmcPushError::Contended(_)) => P::spin_loop(),
             }
         }
         self.inner.wake_receivers(sent);

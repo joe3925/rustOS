@@ -1,6 +1,5 @@
 use alloc::boxed::Box;
 use core::ptr::null;
-use crate::benchmarking::BENCH_ENABLED;
 use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
 use crate::structs::per_cpu_vec::PerCpuVec;
 use lazy_static::lazy_static;
@@ -48,7 +47,7 @@ impl GDTTracker {
 
         // This needs to be done because interrupt stacks aren't allowed to grow and the bench submit puts a bunch on the stack to prevent alloc in interrupts.
         // TODO: consider allowing interrupt stacks to grow or reducing bench submits footprint.
-        let timer_stack_size = if BENCH_ENABLED {
+        let timer_stack_size = if cfg!(feature = "kernel-bench") {
             StackSize::Huge
         } else {
             StackSize::Medium

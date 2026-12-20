@@ -2,11 +2,9 @@ use crate::{BootArchInfo, Optional, PeTlsDirectory64};
 
 use crate::layout::x86_64::BOOT_VIRTUAL_LAYOUT;
 
+pub const PE_MACHINE: u16 = 0x8664;
+pub const INSTRUCTION_ALIGNMENT: u64 = 1;
 pub const KERNEL_PE_BASE: u64 = BOOT_VIRTUAL_LAYOUT.kernel_image_base;
-pub const STUB_IMAGE_BASE: u64 = BOOT_VIRTUAL_LAYOUT.stub_image_base;
-
-pub const STUB_DYNAMIC_RANGE_START: u64 = BOOT_VIRTUAL_LAYOUT.stub_dynamic_range_start;
-pub const STUB_DYNAMIC_RANGE_END: u64 = BOOT_VIRTUAL_LAYOUT.stub_dynamic_range_end;
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]

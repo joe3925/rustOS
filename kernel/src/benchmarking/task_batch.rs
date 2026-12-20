@@ -25,7 +25,7 @@ impl Future for YieldOnce {
     }
 }
 
-pub(super) async fn yield_once() {
+pub(crate) async fn yield_once() {
     YieldOnce(false).await
 }
 

@@ -14,7 +14,7 @@ use crate::virtqueue::Virtqueue;
 use kernel_api::request_handler;
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{
-    DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
+    DriverErrorKind, FileErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, IoBufferDmaSegment, ToDevice};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceFlush, DeviceRead, DeviceWrite};
@@ -534,6 +534,9 @@ async fn transfer_block_ops<'request, 'data: 'request, D: BlockDirection>(
     let (parent, inner) = get_parent_inner(pdo).map_err(error)
         .with_context(|| format!("locating the virtio block device for {operation}"))?;
     let _permit = inner.admit()?;
+    if D::IS_WRITE && inner.read_only {
+        return Err(error(FileErrorKind::AccessDenied));
+    }
     let qs = inner.get_queue(inner.select_queue());
     let pool = D::pool(qs);
     let mut pending = SlotBatch::new(pool);

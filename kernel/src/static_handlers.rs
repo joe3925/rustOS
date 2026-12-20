@@ -14,7 +14,7 @@ use crate::memory::section::{register_region, revoke_region};
 use kernel_abi::PixelFormat;
 use kernel_types::protocol::display::{BOOT_DISPLAY, DisplayMode};
 use crate::executable::program::PROGRAM_MANAGER;
-use crate::file_system::file::{File, switch_to_vfs};
+use crate::file_system::file::{File, attach_system_volume};
 use crate::file_system::file_provider::VFS_PROVIDER;
 use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
 use crate::machine::machine_info;
@@ -532,6 +532,10 @@ pub extern "C" fn revoke_device_memory(id: u64) {
     revoke_region(id);
 }
 
+pub extern "C" fn get_system_partition() -> &'static [u8; 16] {
+    &boot_info().system_partition
+}
+
 pub extern "C" fn get_rsdp() -> u64 {
     boot_info().rsdp_addr.into_option().unwrap_or(0)
 }
@@ -623,8 +627,8 @@ pub extern "C" fn pnp_add_class_listener(
     PNP_MANAGER.add_class_listener(class, dev_obj.clone(), callback);
 }
 
-pub unsafe extern "C" fn switch_to_vfs_async() -> AbiFuture<'static, Result<(), KernelError>> {
-    switch_to_vfs().into_abi()
+pub unsafe extern "C" fn attach_system_volume_async(read_only: bool) -> AbiFuture<'static, Result<(), KernelError>> {
+    attach_system_volume(read_only).into_abi()
 }
 
 /// Notify VFS that a drive label has been published.

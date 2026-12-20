@@ -1,6 +1,6 @@
-use super::boot_state::current_repetition;
-use super::task_batch::yield_once;
-use super::{bench_case_end, bench_case_start, bench_measure, bench_region};
+use crate::benchmarking::boot_state::current_repetition;
+use crate::benchmarking::task_batch::yield_once;
+use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure, bench_region, nearest_rank};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
 use crate::memory::paging::stack::StackSize;
 use crate::platform::{ActivePlatform, CpuPlatform, InterruptPlatform, MAX_CPUS, TimerPlatform};
@@ -321,8 +321,8 @@ pub(super) extern "C" fn suite(handle: BenchRunHandle) -> AbiFuture<'static, Ben
                     values.sort_unstable();
                     for (name, value) in [
                         ("p50", values[values.len() / 2]),
-                        ("p95", crate::benchmarking::nearest_rank(&values, 95)),
-                        ("p99", crate::benchmarking::nearest_rank(&values, 99)),
+                        ("p95", nearest_rank(&values, 95)),
+                        ("p99", nearest_rank(&values, 99)),
                     ] {
                         bench_measure(handle, format!("{group}_{metric}_{name}_ns"), value as f64, BenchMetricUnit::Nanoseconds, BenchMetricDirection::LowerIsBetter);
                     }

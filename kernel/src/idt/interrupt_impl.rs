@@ -18,8 +18,6 @@ use crate::platform::{
 };
 use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::scheduler;
-#[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
-use crate::scheduling::state::State;
 use crate::structs::per_cpu::percpu_by_id;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -433,8 +431,7 @@ struct IrqReg {
     modules: Vec<ModuleHandle>,
     device: Once<Weak<DeviceObject>>,
     fault_reported: AtomicBool,
-    #[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
-    before_dispatch: Option<unsafe extern "C" fn(*mut State)>,
+    dispatch_hook: <ActivePlatform as InterruptPlatform>::DispatchHook,
 }
 
 extern "C" fn dummy_isr(_: u32, _: u32, _: &mut IrqFrame, _: IrqHandleRef<'_>, _: usize) -> bool {
@@ -508,11 +505,8 @@ pub(crate) const IRQ_HARD_OFF: usize = IRQ_DESCRIPTOR_OFF + offset_of!(IrqHandle
 pub(crate) const IRQ_TOP_OFF: usize = IRQ_DESCRIPTOR_OFF + offset_of!(IrqHandlerDescriptor, top);
 pub(crate) const IRQ_CONTEXT_OFF: usize = IRQ_REGISTRATION_OFF + offset_of!(IrqReg, ctx);
 pub(crate) const IRQ_INNER_OFF: usize = IRQ_REGISTRATION_OFF + offset_of!(IrqReg, inner);
-#[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
-pub(crate) const IRQ_BEFORE_DISPATCH_OFF: usize =
-    IRQ_REGISTRATION_OFF + offset_of!(IrqReg, before_dispatch);
-#[cfg(not(all(target_arch = "x86_64", feature = "kernel-bench")))]
-pub(crate) const IRQ_BEFORE_DISPATCH_OFF: usize = 0;
+pub(crate) const IRQ_DISPATCH_HOOK_OFF: usize =
+    IRQ_REGISTRATION_OFF + offset_of!(IrqReg, dispatch_hook);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SoftState {
@@ -622,7 +616,7 @@ impl IrqManager {
             handler,
             context: ctx,
             exclusive,
-            entry_options: _entry_options,
+            entry_options,
         } = request;
         let (vector, source, mut owner_cpu, cpu_local) = match route {
             IrqRoute::Detached => (NO_VECTOR, NO_SOURCE, usize::MAX, false),
@@ -765,8 +759,7 @@ impl IrqManager {
                 modules,
                 device: Once::new(),
                 fault_reported: AtomicBool::new(false),
-                #[cfg(all(target_arch = "x86_64", feature = "kernel-bench"))]
-                before_dispatch: _entry_options.before_dispatch,
+                dispatch_hook: entry_options.into(),
             });
             *entry.soft_pending.get() = SoftPending {
                 state: SoftState::Idle,
@@ -1004,10 +997,7 @@ pub fn bind_wired_interrupt(
     let Some(owner) = percpu_by_id(owner_cpu) else {
         return null_handle();
     };
-    #[cfg(target_arch = "x86_64")]
-    if !matches!(handler, IrqHandler::Hard(_))
-        && owner.soft_irq_stack_top.load(Ordering::Acquire) == 0
-    {
+    if !matches!(handler, IrqHandler::Hard(_)) && !ActivePlatform::soft_irq_ready(owner) {
         return null_handle();
     }
     let target = *owner.platform_cpu_id.get().unwrap();
@@ -1064,10 +1054,7 @@ pub fn bind_msi_interrupt(
         .filter_map(percpu_by_id)
         .find(|cpu| cpu.platform_cpu_id.get().copied() == Some(target))
         .ok_or(MsiBindError::UnknownCpu)?;
-    #[cfg(target_arch = "x86_64")]
-    if !matches!(handler, IrqHandler::Hard(_))
-        && owner.soft_irq_stack_top.load(Ordering::Acquire) == 0
-    {
+    if !matches!(handler, IrqHandler::Hard(_)) && !ActivePlatform::soft_irq_ready(owner) {
         return Err(MsiBindError::SoftIrqStackUnavailable);
     }
     let request = MsiBindingRequest {

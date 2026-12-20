@@ -7,6 +7,8 @@ use spin::Once;
 
 include!("tls_constants.rs");
 
+pub(crate) const USER_TLS_ENTRY_BYTES: usize = 96;
+
 #[repr(C)]
 struct KernelThreadSlots {
     pe_tls_block: *mut u8,

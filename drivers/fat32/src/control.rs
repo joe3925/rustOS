@@ -34,7 +34,7 @@ pub fn ext_mut<'a, T: 'static>(dev: &'a Arc<DeviceObject>) -> &'a T {
         .expect("failed to get FAT32 device extension")
 }
 
-fn volume_geometry(protocol: &VolumeClient) -> Result<(u16, u64), KernelError> {
+fn volume_geometry(protocol: &VolumeClient) -> Result<(u16, u64, bool), KernelError> {
     let info = protocol.partition_info()
         .with_context(|| "querying FAT32 volume partition information")?;
     let entry = info.gpt_entry.ok_or_else(|| {
@@ -57,7 +57,7 @@ fn volume_geometry(protocol: &VolumeClient) -> Result<(u16, u64), KernelError> {
     )
     .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?
     .blocks();
-    Ok((sector_size, sectors))
+    Ok((sector_size, sectors, info.disk.read_only))
 }
 
 extern "C" fn fat32_probe<'a>(
@@ -73,7 +73,7 @@ extern "C" fn fat32_probe<'a>(
                 );
             }
         };
-        let (sector_size, sectors) = match volume_geometry(&protocol) {
+        let (sector_size, sectors, _) = match volume_geometry(&protocol) {
             Ok(geometry) => geometry,
             Err(err) => return ProbeOutcome::Error(err),
         };
@@ -163,7 +163,7 @@ async fn fat32_start(
                 .with_context(|| "opening the lower volume protocol while starting FAT32");
         }
     };
-    let (sector_size, sectors) = volume_geometry(&protocol)?;
+    let (sector_size, sectors, read_only) = volume_geometry(&protocol)?;
     let volume_target = IoTarget::below(device);
 
     let block = BlockDev::new(
@@ -186,7 +186,9 @@ async fn fat32_start(
         }
     };
 
-    filesystem.set_dirty_flag(true).await.map_err(|err| err.0)?;
+    if !read_only {
+        filesystem.set_dirty_flag(true).await.map_err(|err| err.0)?;
+    }
 
     let readers = ReaderPool::default();
     readers.put(Box::new(BlockDev::new(
@@ -196,6 +198,7 @@ async fn fat32_start(
         METADATA_OWNER_ID,
     )?));
     let mounted = MountedFat32 {
+        read_only,
         fs: Arc::new(filesystem),
         metadata: AsyncRwLock::new(()),
         readers,
@@ -220,6 +223,9 @@ async fn fat32_remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
         let vdx = ext_mut::<VolCtrlDevExt>(device);
         if !vdx.handles.lock().is_empty() {
             return Err(RemovalError::Refused(error(DriverErrorKind::DeviceNotReady)));
+        }
+        if vdx.read_only {
+            return Ok(());
         }
         vdx.fs.flush_metadata().await.map_err(|_| RemovalError::Incomplete(error(DriverErrorKind::DeviceError)))?;
         let mut request = Flush { should_block: true };

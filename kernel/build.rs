@@ -11,26 +11,15 @@ use std::process::{Command, ExitStatus};
 #[path = "src/arch/tls_constants.rs"]
 mod tls_constants;
 
-struct MimallocTarget {
-    clang_target: String,
-    flags: &'static [&'static str],
-}
-
-fn mimalloc_target(arch: &str) -> Result<MimallocTarget, Box<dyn Error>> {
-    let flags: &'static [&'static str] = match arch {
-        "x86_64" => &["-mno-red-zone"],
-        "aarch64" => &[],
-        _ => return Err(format!("unsupported mimalloc target architecture: {arch}").into()),
-    };
-    Ok(MimallocTarget {
-        clang_target: format!("{arch}-pc-windows-msvc"),
-        flags,
-    })
+struct KernelTarget {
+    arch: String,
+    fixed_image: bool,
+    flags: Vec<String>,
 }
 
 fn compile_mimalloc(
     manifest_dir: &Path,
-    arch: &str,
+    target: &KernelTarget,
     out_dir: &Path,
 ) -> Result<(), Box<dyn Error>> {
     let workspace_dir = manifest_dir
@@ -65,14 +54,13 @@ fn compile_mimalloc(
     println!("cargo:rerun-if-changed={}", include_dir.display());
     println!("cargo:rerun-if-changed={}", src_dir.display());
 
-    let mimalloc_target = mimalloc_target(arch)?;
-
     let mut build = Build::new();
-    let clang_target_flag = format!("--target={}", mimalloc_target.clang_target);
+    let clang_target_flag = format!("--target={}-pc-windows-msvc", target.arch);
 
     build
         .compiler("clang")
         .include(&shim_include_dir)
+        .include(manifest_dir.join("c/arch").join(&target.arch))
         .include(out_dir)
         .include(&include_dir)
         .include(&src_dir)
@@ -101,7 +89,7 @@ fn compile_mimalloc(
         .define("NDEBUG", "1")
         .define("MI_USE_BUILTIN_THREAD_POINTER", "0");
 
-    for flag in mimalloc_target.flags {
+    for flag in &target.flags {
         build.flag(flag);
     }
 
@@ -180,8 +168,31 @@ fn main() {
     let target_arch = var("CARGO_CFG_TARGET_ARCH").unwrap();
     let target_os = var("CARGO_CFG_TARGET_OS").unwrap();
 
-    emit_kernel_pe_link_args(&target_os, &target_arch);
-    compile_mimalloc(&manifest_dir, &target_arch, &out_dir)
+    let mut flags = Vec::new();
+    let (entry, fixed_image) = match target_arch.as_str() {
+        "x86_64" => {
+            flags.push("-mno-red-zone".to_string());
+            for feature in var("CARGO_CFG_TARGET_FEATURE").unwrap().split(',') {
+                let option = match feature {
+                    "bmi1" => "bmi",
+                    "cmpxchg16b" => "cx16",
+                    "lahfsahf" => "sahf",
+                    "sse3" | "ssse3" | "sse4.1" | "sse4.2" | "popcnt" | "avx" | "avx2"
+                    | "bmi2" | "f16c" | "fma" | "lzcnt" | "movbe" | "xsave"
+                    | "avx512f" | "avx512bw" | "avx512cd" | "avx512dq" | "avx512vl" => feature,
+                    _ => continue,
+                };
+                flags.push(format!("-m{option}"));
+            }
+            ("kernel_simd_main", true)
+        }
+        "aarch64" => ("kernel_pe_entry", false),
+        _ => panic!("unsupported kernel target architecture: {target_arch}"),
+    };
+    let target = KernelTarget { arch: target_arch, fixed_image, flags };
+    println!("cargo:rustc-env=RUSTOS_KERNEL_ENTRY={entry}");
+    emit_kernel_pe_link_args(&target_os, &target);
+    compile_mimalloc(&manifest_dir, &target, &out_dir)
         .expect("Failed to compile mimalloc");
 
     println!("cargo:rerun-if-changed=build.rs");
@@ -193,13 +204,13 @@ fn tool_command(name: &str) -> Command {
         .unwrap_or_else(|| Command::new(name))
 }
 
-fn emit_kernel_pe_link_args(target_os: &str, target_arch: &str) {
+fn emit_kernel_pe_link_args(target_os: &str, target: &KernelTarget) {
     if target_os != "windows" {
         return;
     }
 
-    let layout = boot_virtual_layout(target_arch).unwrap_or_else(|| {
-        panic!("no kernel image layout for target architecture `{target_arch}`")
+    let layout = boot_virtual_layout(&target.arch).unwrap_or_else(|| {
+        panic!("no kernel image layout for target architecture `{}`", target.arch)
     });
     let image_base = format!("/BASE:{:#X}", layout.kernel_image_base);
     for arg in [
@@ -211,7 +222,7 @@ fn emit_kernel_pe_link_args(target_os: &str, target_arch: &str) {
     ] {
         println!("cargo:rustc-link-arg-bin=kernel={arg}");
     }
-    if target_arch == "x86_64" {
+    if target.fixed_image {
         println!("cargo:rustc-link-arg-bin=kernel=/FIXED");
     }
     println!("cargo:rustc-link-arg-bin=kernel={image_base}");

@@ -1,11 +1,14 @@
 use crate::{
     BuildContext, DEFAULT_GDB_PORT, QemuOptions, SystemDisk, assert_exists, build_platform, find_firmware,
-    benchpack, find_qemu, find_tool_in_augmented_path, profile, qemu_args, symbols, system_disk,
+    benchpack, find_qemu, find_tool_in_augmented_path, profile, qemu_args, symbols,
 };
 use crate::config::{LaunchPlan, load_host, load_launch, load_platform};
 use crate::pgo::{self, check_merge_tool, collect, default_output, PgoMode};
 use crate::symbols::SymbolSet;
-use fatfs::{FileSystem, FsOptions};
+use fatfs::{Dir, FatType, FileSystem, FormatVolumeOptions, FsOptions, ReadWriteSeek, format_volume};
+use gpt::mbr::ProtectiveMBR;
+use gpt::partition_types::{BASIC, EFI};
+use std::error::Error;
 use fs2::available_space;
 use fscommon::StreamSlice;
 use gpt::GptConfig;
@@ -27,6 +30,7 @@ use std::fs::{
     remove_file, write,
 };
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -451,9 +455,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     };
     let qemu = find_qemu(&launch, &host)?;
     let firmware = find_firmware(&launch, &host, &qemu)?;
-    let seed_disk = system_disk(root)?;
     assert_exists(&boot_image, "boot image")?;
-    assert_exists(&seed_disk.path, "system disk")?;
 
     if let Some(export) = &export {
         if let Some(parent) = export.parent() {
@@ -478,7 +480,13 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         &platform.id, profile(options.release),
     )).transpose()?;
     let boot_image = symbols.as_ref().map_or(&boot_image, |set| &set.image);
-    let image_tool = if options.correctness {
+    let unified = disk_partitions(boot_image)?.len() == 2;
+    let seed_disk = if unified {
+        SystemDisk { path: boot_image.clone(), format: "raw".to_string() }
+    } else {
+        SystemDisk::configured()?.ok_or("A legacy boot image requires RUSTOS_DISK")?
+    };
+    let image_tool = if options.correctness || unified {
         None
     } else {
         let sibling = qemu.with_file_name(format!("qemu-img{}", EXE_SUFFIX));
@@ -503,7 +511,10 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
                 break;
             }
             if repetition == 1 || symbols.is_some() {
-                if let Some(tool) = &image_tool {
+                if unified && !options.correctness {
+                    create_benchmark_disk(boot_image, &disk.path)
+                        .map_err(|error| format!("cannot create benchmark disk: {error}"))?;
+                } else if let Some(tool) = &image_tool {
                     if symbols.is_some() && disk.path.try_exists().map_err(|e| e.to_string())? {
                         return Err(format!("Cannot replace a capture disk at {}", disk.path.display()));
                     }
@@ -583,7 +594,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             let topology = run_topology(
                 root,
                 RunInputs { launch: &launch, qemu: &qemu,
-                    firmware: &firmware, boot_image, disk: &disk },
+                    firmware: &firmware, legacy_image: (!unified).then_some(boot_image), disk: &disk },
                 RunSelection { cpus, repetition, suite_names: &options.suites,
                     tags: &options.tags, pgo: options.pgo, symbols: symbols.as_ref() },
                 RunLimits { boot_timeout: options.boot_timeout, timeout: options.timeout },
@@ -677,7 +688,7 @@ struct RunInputs<'a> {
     launch: &'a LaunchPlan,
     qemu: &'a Path,
     firmware: &'a Path,
-    boot_image: &'a Path,
+    legacy_image: Option<&'a Path>,
     disk: &'a SystemDisk,
 }
 
@@ -703,7 +714,7 @@ fn run_topology(
     serial_log: PathBuf,
     protocol_prefix: &str,
 ) -> Result<TopologyRun, String> {
-    let RunInputs { launch, qemu, firmware, boot_image, disk } = inputs;
+    let RunInputs { launch, qemu, firmware, legacy_image, disk } = inputs;
     let RunSelection { cpus, repetition, suite_names, tags, pgo, symbols } = selection;
     let RunLimits { boot_timeout, timeout } = limits;
     let qemu_options = QemuOptions {
@@ -716,8 +727,12 @@ fn run_topology(
         lldb_meta: false,
         host: None,
     };
-    let mut args = qemu_args(root, launch, firmware, boot_image, disk, &qemu_options,
+    let mut args = qemu_args(root, launch, firmware, disk, &qemu_options,
         None, Some(cpus), Some("stdio"))?;
+    if let Some(path) = legacy_image {
+        args.push("-drive".into());
+        args.push(format!("file={},format=raw", path.display()).into());
+    }
     let output_id = format!("run-{:x}-{}-{cpus}-{repetition}",
         SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos(),
         process::id());
@@ -748,9 +763,23 @@ fn run_topology(
         }
     }
 
+    let qmp = if protocol_prefix == "RUSTOS_BENCH\t" && suite_names == ["boot"] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("Cannot bind QMP listener: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let address = listener.local_addr().map_err(|e| e.to_string())?;
+        args.push("-S".into());
+        args.push("-qmp".into());
+        args.push(format!("tcp:{address}").into());
+        Some(listener)
+    } else {
+        None
+    };
+
     // Write each serial line as it arrives rather than waiting for QEMU to exit.
     let mut serial_output = File::create(&serial_log)
         .map_err(|err| format!("failed to create {}: {err}", serial_log.display()))?;
+    let launched = Instant::now();
     let mut child = Command::new(qemu)
         .args(args)
         .current_dir(root)
@@ -765,8 +794,17 @@ fn run_topology(
     };
     let (sender, receiver) = channel();
     let reader_thread = spawn(move || {
+        let mut bds_start = None;
+        let mut mounted = None;
         for line in BufReader::new(stdout).lines() {
             let line = line.and_then(|line| {
+                if mounted.is_none() {
+                    if line.starts_with("boot time:") {
+                        mounted = Some(Instant::now());
+                    } else if line.contains("BdsDxe: starting Boot") {
+                        bds_start = Some(Instant::now());
+                    }
+                }
                 writeln!(serial_output, "{line}")?;
                 Ok(line)
             });
@@ -775,13 +813,60 @@ fn run_topology(
                 break;
             }
         }
+        (bds_start, mounted)
     });
 
     let started = Instant::now();
     let mut capture = RunCapture { status: "incomplete".to_string(), ..RunCapture::default() };
     let mut selection_error = None;
+    let mut resumed = None;
 
     let outcome = (|| -> Result<(), String> {
+        if let Some(listener) = qmp {
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(format!("Cannot accept QMP connection: {e}")),
+                }
+                if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                    return Err("QEMU exited before the QMP handshake".into());
+                }
+                if started.elapsed() >= boot_timeout.min(timeout) {
+                    return Err("QMP connection timed out".into());
+                }
+                sleep(Duration::from_millis(1));
+            };
+            stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+            stream.set_nodelay(true).map_err(|e| e.to_string())?;
+            let mut monitor = BufReader::new(stream);
+            for command in [None, Some("qmp_capabilities"), Some("cont")] {
+                if let Some(command) = command {
+                    let message = format!("{{\"execute\":\"{command}\"}}\n");
+                    if command == "cont" {
+                        resumed = Some(Instant::now());
+                    }
+                    monitor.get_mut().write_all(message.as_bytes())
+                        .map_err(|e| format!("Sending QMP {command}: {e}"))?;
+                }
+                let key = if command.is_some() { "return" } else { "QMP" };
+                loop {
+                    let remaining = boot_timeout.min(timeout).checked_sub(started.elapsed())
+                        .ok_or("QMP handshake timed out")?;
+                    monitor.get_mut().set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+                    let mut line = String::new();
+                    monitor.read_line(&mut line).map_err(|e| format!("Reading QMP: {e}"))?;
+                    let reply: Value = from_str(&line).map_err(|e| format!("Invalid QMP reply: {e}"))?;
+                    if reply.get("event").is_some() {
+                        continue;
+                    }
+                    if reply.get(key).is_none() {
+                        return Err(format!("Unexpected QMP response: {reply}"));
+                    }
+                    break;
+                }
+            }
+        }
         loop {
             while let Ok(line) = receiver.try_recv() {
                 let line = line.map_err(|err| format!("failed reading QEMU serial output: {err}"))?;
@@ -860,7 +945,7 @@ fn run_topology(
         .map_err(|_| "QEMU serial reader thread panicked".to_string());
     outcome.map_err(|e| format!("{e}\nBoot {output_id}, serial log {}", serial_log.display()))?;
     waited?;
-    joined?;
+    let (bds_start, mounted) = joined?;
     while let Ok(line) = receiver.try_recv() {
         let line = line.map_err(|err| format!("failed reading QEMU serial output: {err}"))?;
         capture.record(&line, protocol_prefix, request.as_ref())
@@ -929,6 +1014,28 @@ fn run_topology(
         return Err("The benchmark did not finish collecting the kernel PGO profile".to_string());
     }
 
+    if let Some(resume) = resumed && capture.complete && capture.status == "passed" {
+        let end = mounted.ok_or("Boot suite completed without a boot time message")?;
+        let index = capture.events.iter().position(|event| event.kind == "case_end"
+            && event.payload["suite"] == "boot" && event.payload["case"] == "system-volume")
+            .ok_or("Missing system-volume case in the boot report")?;
+        let mut intervals = vec![
+            ("host.launch-to-resume", resume.duration_since(launched)),
+            ("host.resume-to-message", end.duration_since(resume)),
+            ("host.launch-to-message", end.duration_since(launched)),
+        ];
+        if let Some(bds) = bds_start {
+            intervals.push(("host.resume-to-bds", bds.duration_since(resume)));
+            intervals.push(("host.bds-to-message", end.duration_since(bds)));
+        }
+        capture.events.splice(index..index, intervals.into_iter().map(|(metric, duration)| ProtocolEvent {
+            kind: "measurement".into(),
+            payload: json!({
+                "suite": "boot", "case": "system-volume", "metric": metric, "sample": 0,
+                "value": duration.as_nanos() as u64, "unit": 0, "direction": 1, "tolerance_percent": null,
+            }),
+        }));
+    }
     Ok(TopologyRun {
         cpus,
         status: capture.status,
@@ -938,6 +1045,61 @@ fn run_topology(
         panic,
         benchpack,
     })
+}
+
+fn copy_directory<S: ReadWriteSeek, T: ReadWriteSeek>(
+    src: &Dir<'_, S>, dst: &Dir<'_, T>,
+) -> Result<(), Box<dyn Error>> {
+    for entry in src.iter() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "." || name == ".." {
+            continue;
+        }
+        if entry.is_dir() {
+            copy_directory(&entry.to_dir(), &dst.create_dir(&name)?)?;
+        } else {
+            io::copy(&mut entry.to_file(), &mut dst.create_file(&name)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn create_benchmark_disk(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+    let block = LogicalBlockSize::Lb512;
+    let original = GptConfig::new().writable(false).logical_block_size(block).open(source)?;
+    let mut partitions = original.partitions().clone();
+    let esp = partitions.get(&1).filter(|p| p.part_type_guid == EFI).ok_or("missing EFI partition")?;
+    let esp_start = esp.bytes_start(block)?;
+    let esp_end = esp_start + esp.bytes_len(block)?;
+    let os = partitions.get_mut(&2).filter(|p| p.part_type_guid == BASIC).ok_or("missing system partition")?;
+    let start = os.bytes_start(block)?;
+    let original_end = start + os.bytes_len(block)?;
+    if esp_start < 34 * 512 || esp_end > start || original_end > metadata(source)?.len() {
+        return Err("invalid GPT layout".into());
+    }
+    let end = start + 5 * 1024 * 1024 * 1024;
+    os.last_lba = end / 512 - 1;
+    let mut tmp = NamedTempFile::new_in(destination.parent().ok_or("missing benchmark directory")?)?;
+    let disk = tmp.as_file_mut();
+    let size = end + 1024 * 1024;
+    disk.set_len(size)?;
+    ProtectiveMBR::with_lb_size((size / 512 - 1) as u32).overwrite_lba0(disk)?;
+    let mut table = GptConfig::new().writable(true).initialized(false)
+        .logical_block_size(block).create_from_device(Box::new(&mut *disk), Some(*original.guid()))?;
+    table.update_partitions(partitions)?;
+    table.write()?;
+    io::copy(&mut StreamSlice::new(File::open(source)?, esp_start, esp_end)?,
+        &mut StreamSlice::new(&mut *disk, esp_start, esp_end)?)?;
+    let src = FileSystem::new(StreamSlice::new(File::open(source)?, start, original_end)?, FsOptions::new())?;
+    format_volume(StreamSlice::new(&mut *disk, start, end)?,
+        FormatVolumeOptions::new().fat_type(FatType::Fat32).bytes_per_cluster(65536))?;
+    let dst = FileSystem::new(StreamSlice::new(&mut *disk, start, end)?, FsOptions::new())?;
+    copy_directory(&src.root_dir(), &dst.root_dir())?;
+    dst.unmount()?;
+    disk.sync_all()?;
+    tmp.persist_noclobber(destination)?;
+    Ok(())
 }
 
 fn disk_partitions(disk_path: &Path) -> Result<Vec<StreamSlice<File>>, String> {
@@ -1198,6 +1360,7 @@ impl RunCapture {
 
 fn is_panic_start(line: &str) -> bool {
     line.contains("=== KERNEL PANIC [")
+        || line.contains("rustOS boot error:")
         || line.contains("kernel_stub panic:")
         || line.contains("panicked at ")
 }

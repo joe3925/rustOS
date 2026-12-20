@@ -94,6 +94,7 @@ pub struct DevExtInner {
     pub rr_counter: AtomicUsize,
     pub capacity: u64,
     pub flush_supported: bool,
+    pub read_only: bool,
 }
 
 impl DevExtInner {

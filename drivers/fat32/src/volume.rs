@@ -46,6 +46,7 @@ pub struct VolCtrlDevExt {
 }
 
 pub struct MountedFat32 {
+    pub(crate) read_only: bool,
     pub fs: Arc<Fs>,
     pub(crate) metadata: AsyncRwLock<()>,
     pub(crate) namespace: AsyncRwLock<()>,
@@ -264,6 +265,13 @@ impl FileHandleTable {
 }
 
 impl MountedFat32 {
+    fn ensure_writable(&self) -> Result<(), KernelError> {
+        if self.read_only {
+            return Err(error(FileErrorKind::AccessDenied));
+        }
+        Ok(())
+    }
+
     async fn resolve_file(&self, path: &str) -> Result<Arc<FileNode>, FsError> {
         let _metadata = self.metadata.write().await;
         let cached = self
@@ -631,6 +639,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsWrite>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let params = &mut req.payload.params;
         let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
         let outcome = write_cached_file(
@@ -715,6 +724,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsCreate>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let result = async {
             {
                 let _namespace = vdx.namespace.write().await;
@@ -749,6 +759,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsRemoveDir>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let result = async {
             {
                 let _namespace = vdx.namespace.write().await;
@@ -778,6 +789,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsDelete>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let result = async {
             {
                 let _namespace = vdx.namespace.write().await;
@@ -810,6 +822,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsRename>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let result = async {
             {
                 let _namespace = vdx.namespace.write().await;
@@ -935,6 +948,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsSetLen>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let params = &req.payload.params;
         let result = async {
             let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
@@ -983,6 +997,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsAppend>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let params = &mut req.payload.params;
         let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
         let outcome = write_cached_file(
@@ -1004,6 +1019,7 @@ impl FileSystem for Fat32Fs {
         req: &'b mut kernel_api::request::Fs<'data, FsZeroRange>,
     ) -> Result<DriverStep, KernelError> {
         let vdx = ext_mut::<VolCtrlDevExt>(dev);
+        vdx.ensure_writable()?;
         let params = &req.payload.params;
         let result = async {
             let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };

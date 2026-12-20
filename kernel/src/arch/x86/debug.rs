@@ -5,6 +5,8 @@ use crate::platform::{DebugPlatform, DebugTransportPlatform};
 use super::platform::X86Platform;
 use super::serial::{init_once, try_read_byte};
 use x86_64::structures::idt::InterruptDescriptorTable;
+#[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+use kernel_types::port::Port;
 
 pub(crate) fn poll_rx_once() {
     debug_transport::poll_rx_once(try_read_byte);
@@ -29,6 +31,16 @@ impl DebugPlatform for X86Platform {
         unsafe {
             asm!("int 3");
         }
+    }
+
+    #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+    fn signal_benchmark_exit(success: bool) {
+        unsafe { Port::<u32>::new(0xf4).write(if success { 0x10 } else { 0x11 }) };
+    }
+
+    fn panic_barrier() {
+        #[cfg_attr(irq_check, irq::trusted(unsafe))]
+        unsafe { asm!("mfence", options(nostack, preserves_flags)) };
     }
 
     fn fatal_reset() -> ! {

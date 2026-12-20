@@ -1,6 +1,7 @@
 mod cpu;
-pub(crate) use cpu::psci_call;
 mod debug;
+#[cfg(feature = "kernel-bench")]
+mod benchmarking;
 pub(crate) mod exception_handlers;
 mod interrupts;
 mod machine;

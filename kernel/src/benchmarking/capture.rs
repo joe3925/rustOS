@@ -4,7 +4,7 @@ use crate::executable::program::PROGRAM_MANAGER;
 use crate::file_system::file::File;
 use crate::memory::heap::heap::heap_capacity_bytes;
 use crate::memory::paging::frame_alloc::{total_usable_bytes, used_bytes};
-use crate::platform::{ActivePlatform, CpuPlatform, TimerPlatform};
+use crate::platform::{ActivePlatform, BenchmarkPlatform, CpuPlatform, TimerPlatform};
 use crate::profiling::backtrace::{Backtrace, BacktraceStatus, MAX_BACKTRACE_DEPTH};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::State;
@@ -25,7 +25,7 @@ use kernel_abi::bench_archive::{
 };
 use kernel_types::Message;
 use kernel_types::benchmark::{
-    BENCH_FRAME_KIND_PE_ARM64, BENCH_FRAME_KIND_PE_X64, BENCH_FRAME_KIND_UNKNOWN,
+    BENCH_FRAME_KIND_UNKNOWN,
     BENCH_SAMPLE_PROTO_SCHEMA_VERSION, BENCH_UNWIND_STATUS_BAD_STACK_READ,
     BENCH_UNWIND_STATUS_BAD_UNWIND_INFO, BENCH_UNWIND_STATUS_LEAF_FALLBACK,
     BENCH_UNWIND_STATUS_MODULE_LOOKUP_UNAVAILABLE, BENCH_UNWIND_STATUS_NO_UNWIND_INFO,
@@ -269,16 +269,19 @@ fn reserve<T>(count: usize) -> Result<Vec<T>, String> {
     Ok(values)
 }
 
-pub(super) fn prepare_trace(handle: BenchRunHandle, suite: &str) -> Result<(), String> {
+pub(super) fn allocate_trace(handle: BenchRunHandle, suite: &str) -> Result<(), String> {
     let ncores = ActivePlatform::processor_count().max(1);
+    let region_count = if suite == "boot" { 1 } else { MAX_TRACE_REGIONS };
     let budget = (total_usable_bytes() as usize / 6).min(256 * 1024 * 1024);
-    let fixed = MAX_TRACE_REGIONS * size_of::<Region>()
-        + ncores * (MAX_TAGS * size_of::<Label>() + MAX_TRACE_REGIONS * size_of::<Boundary>());
+    let fixed = region_count * size_of::<Region>()
+        + ncores * (MAX_TAGS * size_of::<Label>() + region_count * size_of::<Boundary>());
     let available = budget
         .checked_sub(fixed)
         .ok_or("Insufficient memory for trace metadata")?
         / ncores;
+    let available = if suite == "boot" { available.min(1024 * 1024) } else { available };
     let sample_bytes = match suite {
+        "boot" => available * 3 / 4,
         "io.multi-file" => available / 4,
         "io.c-drive" => available / 3,
         _ if suite.starts_with("scheduler.") || suite == "irq.wake" => available * 7 / 8,
@@ -317,6 +320,28 @@ pub(super) fn prepare_trace(handle: BenchRunHandle, suite: &str) -> Result<(), S
             spans_dropped: AtomicU64::new(0),
         });
     }
+    let trace = Trace {
+        handle,
+        base,
+        cores,
+        regions: reserve(region_count)?,
+        boundaries: reserve(region_count * ncores)?,
+        modules: Vec::new(),
+        ranges: Vec::new(),
+        single_region: matches!(suite, "io.multi-file" | "boot"),
+    };
+    let mut slot = TRACE.write();
+    if slot.is_some() {
+        return Err("Another suite is capturing".into());
+    }
+    *slot = Some(trace);
+    Ok(())
+}
+
+pub(super) fn prepare_trace(handle: BenchRunHandle, suite: &str) -> Result<bool, String> {
+    if suite != "boot" {
+        allocate_trace(handle, suite)?;
+    }
     let mut modules = Vec::new();
     let mut ranges = Vec::new();
     let program = PROGRAM_MANAGER.get(0).ok_or("No kernel program")?;
@@ -347,22 +372,19 @@ pub(super) fn prepare_trace(handle: BenchRunHandle, suite: &str) -> Result<(), S
         ranges.push((address, module.image_size));
     }
 
-    let trace = Trace {
-        handle,
-        base,
-        cores,
-        regions: reserve(MAX_TRACE_REGIONS)?,
-        boundaries: reserve(MAX_TRACE_REGIONS * ncores)?,
-        modules,
-        ranges,
-        single_region: suite == "io.multi-file",
-    };
     let mut slot = TRACE.write();
-    if slot.is_some() {
-        return Err("Another suite is capturing".into());
+    let trace = slot.as_mut().ok_or("Missing boot capture")?;
+    if suite == "boot" {
+        if trace.handle.0 != 0 || trace.regions.len() != 1 || trace.boundaries.len() != trace.cores.len() {
+            return Err("Incomplete boot capture".into());
+        }
+        trace.handle = handle;
+    } else if trace.handle != handle {
+        return Err("Mismatched capture handle".into());
     }
-    *slot = Some(trace);
-    Ok(())
+    trace.modules = modules;
+    trace.ranges = ranges;
+    Ok(!trace.regions.is_empty())
 }
 
 pub(super) fn begin_region(
@@ -528,12 +550,10 @@ pub fn bench_submit_interrupt_sample_current_core(state: &State) {
     let core = ActivePlatform::current_cpu_id();
     let task = scheduler().try_get_current_task(core);
     let task_id = task.as_ref().map(|t| t.task_id()).unwrap_or(0);
-    let stack = Backtrace::from_state_limited(state, task.as_deref(), MAX_CALLCHAIN_DEPTH).into();
-    #[cfg(target_arch = "x86_64")]
-    let rip = state.rip;
-    #[cfg(target_arch = "aarch64")]
-    let rip = state.elr;
-    record_sample(token, core, rip, task_id, stack);
+    let stack = BenchCallchain::from(Backtrace::from_state_limited(
+        state, task.as_deref(), MAX_CALLCHAIN_DEPTH,
+    ));
+    record_sample(token, core, stack.frames[0], task_id, stack);
 }
 
 pub fn bench_span_begin(tag: &'static str) -> Option<u32> {
@@ -860,7 +880,7 @@ pub(super) async fn stage_trace(
                         let frames = &sample.stack.frames[..sample.stack.depth as usize];
                         let frame_kinds = frames.iter().map(|&ip| {
                             if trace.ranges.iter().any(|&(start,size)| ip >= start && ip - start < size) {
-                                if cfg!(target_arch = "aarch64") { BENCH_FRAME_KIND_PE_ARM64 } else { BENCH_FRAME_KIND_PE_X64 }
+                                ActivePlatform::PE_FRAME_KIND
                             } else {
                                 BENCH_FRAME_KIND_UNKNOWN
                             }

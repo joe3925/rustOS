@@ -6,9 +6,6 @@ bindeps = true
 json-target-spec = true
 profile-rustflags = true
 
-[target.x86_64-unknown-none]
-rustflags = ["-C", "code-model=large"]
-
 [target.x86_64-rustos-kernel]
 linker = "rust-lld"
 rustflags = ["-Clinker-plugin-lto", "-Clto=fat", "-Clink-arg=/opt:lldlto=3"]

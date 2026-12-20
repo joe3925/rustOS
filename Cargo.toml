@@ -2,8 +2,9 @@ cargo-features = ["profile-rustflags"]
 
 
 [workspace]
-members = ["boot/os", "boot/kernel_stub", "tooling/xtask", "tooling/build_support"]
-exclude = ["kernel", "drivers", "libs", "third_party", "target/bootloader-sources"]
+members = ["boot/os", "boot/bootloader", "tooling/xtask", "tooling/build_support"]
+default-members = ["boot/os", "tooling/xtask", "tooling/build_support"]
+exclude = ["kernel", "drivers", "libs", "third_party"]
 resolver = "2"
 
 [profile.dev]

@@ -11,6 +11,7 @@ use core::task::Poll;
 use alloc::{format, vec};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use kernel_api::benchmark::span;
 use blk::{
     BlkIoSlots, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK, VIRTIO_BLK_S_UNSUPP, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FAILED, VIRTIO_STATUS_DEVICE_NEEDS_RESET, init_device, reset_device, set_driver_ok,
@@ -486,10 +487,13 @@ async fn virtio_init_complete(
         rr_counter: AtomicUsize::new(0),
         capacity: init_result.capacity,
         flush_supported: init_result.flush_supported,
+        read_only: init_result.read_only,
     };
     let completion_poll = Arc::new(CompletionPollPolicy::default());
     let prepared = (|| -> Result<(), KernelError> {
+        let queues = span("virtio.prepare-queues");
         for index in 0..target_queue_count {
+            let _queue = span("virtio.queue");
             let vq = match unsafe {
                 Virtqueue::new(index as u16, common, &init.caps.notify, init.caps.notify_off_multiplier, dev)
             } {
@@ -520,6 +524,7 @@ async fn virtio_init_complete(
             });
         }
 
+        drop(queues);
         let vectors: Vec<_> = (0..init.queues.len()).map(|index| PciVector {
             target: cpu_ids.get(index).copied().map_or_else(MsiTarget::any, MsiTarget::platform_cpu),
             handler: IrqHandler::Soft(virtio_signal_interrupt).descriptor(),
@@ -704,6 +709,7 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError>
                 total_logical_blocks: capacity,
                 total_bytes_low: total_bytes,
                 total_bytes_high: 0,
+                read_only: inner.read_only,
             };
 
             let mut child_init = DeviceInit::with_pnp(Some(pnp_vt));

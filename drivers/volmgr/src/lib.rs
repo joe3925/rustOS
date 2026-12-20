@@ -18,7 +18,7 @@ use core::panic::PanicInfo;
 use core::slice;
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
 use kernel_api::error::{
-    DriverErrorKind, KernelError, ResultErrorContext, error, error_with_message,
+    DriverErrorKind, FileErrorKind, KernelError, ResultErrorContext, error, error_with_message,
 };
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, IoBufferBacking};
 use kernel_api::kernel_types::guid_to_string;
@@ -104,6 +104,9 @@ impl DeviceWrite for VolPdoIo {
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<VolPdoExt>(dev);
 
+        if dx.part.disk.read_only {
+            return Err(error(FileErrorKind::AccessDenied));
+        }
         let vol_len = dx.len_bytes;
 
         for write in req.iter_mut() {

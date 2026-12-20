@@ -1,6 +1,6 @@
-use super::boot_state::current_repetition;
-use super::task_batch::yield_once;
-use super::{bench_case_end, bench_case_start, bench_measure, bench_region};
+use crate::benchmarking::boot_state::current_repetition;
+use crate::benchmarking::task_batch::yield_once;
+use crate::benchmarking::{bench_case_end, bench_case_start, bench_measure, bench_region};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, irq_handle_unregister, irq_wait_future};
 use crate::platform::{ActivePlatform, CpuPlatform, InterruptPlatform, TimerPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;

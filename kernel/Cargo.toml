@@ -15,7 +15,6 @@ kernel-bench = []
 kernel-pgo = ["kernel-bench", "dep:minicov"]
 kernel-correctness = ["kernel-self-tests"]
 kernel-self-tests = []
-boot-timings = []
 
 [dependencies]
 minicov = { version = "=0.3.9", optional = true }
@@ -41,7 +40,6 @@ serde_json = { version = "1.0.140", default-features = false, features = [
     "alloc",
 ] }
 buddy_system_allocator = "0.11.0"
-toml = { version = "0.9.5", default-features = false, features = ["parse"] }
 libm = { version = "0.2", default-features = false }
 kernel_types = { path = "../libs/kernel_types", default-features = false }
 kernel_abi = { path = "../libs/kernel_abi" }
@@ -53,7 +51,6 @@ kernel_executor = { path = "../libs/kernel_executor" }
 kernel_macros = { path = "../libs/kernel_macros" }
 kernel_sync = { path = "../libs/kernel_sync", default-features = false }
 cfg-if = "1.0.4"
-prost = { version = "0.14.3", default-features = false, features = ["derive"] }
 registry_format = { path = "../libs/registry_format" }
 
 
@@ -64,7 +61,6 @@ raw-cpuid = "11.5.0"
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 aarch64-cpu = "11.2.0"
-bootloader-api = { git = "https://github.com/joe3925/aarch64-bootloader.git" }
 aarch64-vmsa = { git = "https://github.com/joe3925/aarch64-vmsa.git" }
 
 [dependencies.lazy_static]

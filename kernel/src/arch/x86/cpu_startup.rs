@@ -14,12 +14,13 @@ use crate::memory::paging::map::{
 use crate::memory::paging::stack::{StackSize, allocate_kernel_stack};
 use crate::scheduling::scheduler::scheduler;
 use crate::util::{CORE_LOCK, CPU_ID, INIT_LOCK, boot_info};
-use super::cpu::{current_cpu_id, enable_sse, get_cycles, init_percpu_gs, platform_cpu_id};
+use super::cpu::{current_cpu_id, get_cycles, init_percpu_gs, platform_cpu_id};
 use super::drivers::timer_driver::set_num_cores;
 use super::gdt::PER_CPU_GDT;
 use super::idt::table::load_idt;
 use super::interrupts::apic::controller::ApicImpl;
 use super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC};
+use super::scheduling::state::{FPU_BYTES, XSTATE_MASK};
 use super::syscalls::syscall::syscall_init;
 use super::timer::{
     APIC_START_PERIOD, apic_calibrate_ticks_per_ns_via_wait, apic_program_period_ns,
@@ -67,6 +68,32 @@ const PAGEMAP_OFF: usize = 0x08;
 const TRAMPOLINE_DATA_END: usize = 0x38;
 global_asm!(include_str!("ap_startup.s"));
 
+global_asm!(
+    include_str!("simd_startup.s"),
+    bsp = sym crate::kernel_pe_entry,
+    ap = sym ap_startup,
+    required_ecx = const (1 << 0) | (1 << 13)
+        | ((cfg!(target_feature = "ssse3") as u32) << 9)
+        | ((cfg!(target_feature = "fma") as u32) << 12)
+        | ((cfg!(target_feature = "sse4.1") as u32) << 19)
+        | ((cfg!(target_feature = "sse4.2") as u32) << 20)
+        | ((cfg!(target_feature = "movbe") as u32) << 22)
+        | ((cfg!(target_feature = "popcnt") as u32) << 23)
+        | ((cfg!(target_feature = "avx") as u32) * ((1 << 26) | (1 << 28)))
+        | ((cfg!(target_feature = "f16c") as u32) << 29),
+    required_ext_ecx = const 1 | ((cfg!(target_feature = "lzcnt") as u32) << 5),
+    required_ebx = const ((cfg!(target_feature = "bmi1") as u32) << 3)
+        | ((cfg!(target_feature = "avx2") as u32) << 5)
+        | ((cfg!(target_feature = "bmi2") as u32) << 8)
+        | ((cfg!(target_feature = "avx512f") as u32) << 16)
+        | ((cfg!(target_feature = "avx512dq") as u32) << 17)
+        | ((cfg!(target_feature = "avx512cd") as u32) << 28)
+        | ((cfg!(target_feature = "avx512bw") as u32) << 30)
+        | ((cfg!(target_feature = "avx512vl") as u32) << 31),
+    xstate_mask = const XSTATE_MASK,
+    fpu_bytes = const FPU_BYTES,
+);
+
 fn virt_to_phys(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
     kernel_virt_to_phys(addr.into())
         .map(|(size, phys)| (size, phys.into()))
@@ -75,6 +102,7 @@ fn virt_to_phys(addr: VirtAddr) -> Option<(u64, PhysAddr)> {
 unsafe extern "C" {
     static trampoline: u8;
     static trampoline_end: u8;
+    fn ap_simd_entry() -> !;
 }
 
 pub fn trampoline_blob() -> &'static [u8] {
@@ -270,7 +298,7 @@ impl ApicImpl {
                     "AP stack is not mapped in the AP page table"
                 );
 
-                let start_address = ap_startup as *const () as u64;
+                let start_address = ap_simd_entry as *const () as u64;
                 assert!(
                     virt_to_phys(VirtAddr::new(start_address)).is_some(),
                     "AP entry address is not mapped in the AP page table"
@@ -337,8 +365,8 @@ impl ApicImpl {
     }
 }
 
+#[unsafe(no_mangle)]
 extern "C" fn ap_startup() -> ! {
-    enable_sse();
     CORE_LOCK.fetch_add(1, Ordering::SeqCst);
     // Signal that this AP is past the trampoline and safe to reuse it.
     // CORE_LOCK is already raised so the BSP cannot miss this AP before it

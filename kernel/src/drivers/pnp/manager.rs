@@ -5,11 +5,15 @@ pub(crate) mod unload;
 use errors::ErrorIncident;
 #[path = "removal.rs"]
 mod removal;
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::{bench_span_guard, boot::Phase};
 use super::driver_index::{
-    FilterPosition, HwIndex, build_hw_index, class_key, escape_key, filter_key, read_driver_package,
+    FilterPosition, HwIndex, build_hw_index, class_key, escape_key, filter_key,
 };
 use crate::drivers::pnp::device::DevNodeExt;
 use crate::error::error_with_message;
+use crate::executable::boot_packages::BootstrappedDriver;
+use crate::executable::pe_loadable::{ImageSource, PELoader};
 use crate::executable::program::{PROGRAM_MANAGER, Program};
 use crate::object_manager::manager::{OBJECT_MANAGER, ObjRef, Object, ObjectPayload};
 use crate::println;
@@ -27,14 +31,14 @@ use core::future::poll_fn;
 use core::mem::transmute;
 use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering};
-use kernel_executor::runtime::spawn_detached;
+use kernel_executor::runtime::{JoinAll, TaskOutcome, spawn_blocking_many, spawn_detached};
 use kernel_routing::pnp::{send_down_stack, send_to_device};
 use kernel_sync::queues::waiter_queue::WaiterQueue;
 use kernel_types::ClassEventCallback;
 use kernel_types::async_ffi::AbiFuture;
 use kernel_types::device::{
     AttachedLayer, DevNode, DevNodeState, DeviceInit, DeviceObject, DriverObject, DriverPackage,
-    DriverRuntime, DriverState, ProtocolDependency, StackLayer,
+    DriverRuntime, DriverState, ModuleHandle, ProtocolDependency, StackLayer,
     StackRole,
 };
 use kernel_types::error::{DriverErrorKind, KernelError, ResultErrorContext};
@@ -402,14 +406,85 @@ impl PnpManager {
         self.dev_root.clone()
     }
 
-    pub async fn init_from_registry(&self) -> Result<(), KernelError> {
-        self.rebuild_index()?;
-        let boot_packages = self.collect_boot_packages();
-
-        for pkg in boot_packages {
-            self.ensure_loaded(&pkg).await?;
+    pub async fn init_from_bootstrapped(&self, drivers: Vec<BootstrappedDriver>) -> Result<(), KernelError> {
+        #[cfg(feature = "kernel-bench")]
+        let parse = bench_span_guard("boot.driver-parse");
+        let jobs = drivers.into_iter().map(|driver| move || {
+            let pkg = driver.package;
+            let loader = PELoader::from_source(&pkg.image_path, ImageSource::Boot(driver.image))
+                .map_err(|error| error_with_message(DriverErrorKind::DeviceError,
+                    format_args!("parsing boot driver {}: {error:?}", pkg.name)))?;
+            Ok::<_, KernelError>((pkg, loader))
+        }).collect();
+        let mut hw = HwIndex::new();
+        let mut loaders = Vec::new();
+        let mut names = BTreeSet::new();
+        for result in JoinAll::new(spawn_blocking_many::<KernelExecutorPlatform, _, _>(jobs)).await {
+            let TaskOutcome::Completed(result) = result else {
+                return Err(error_with_message(DriverErrorKind::DeviceError, format_args!("boot PE load cancelled")));
+            };
+            let (pkg, loader) = result?;
+            if !names.insert(loader.file_name().to_ascii_lowercase()) {
+                return Err(error_with_message(DriverErrorKind::DeviceError, format_args!("duplicate image {}", loader.file_name())));
+            }
+            hw.insert(pkg);
+            loaders.push(loader);
         }
+        #[cfg(feature = "kernel-bench")]
+        {
+            drop(parse);
+            Phase::MapDrivers.mark();
+        }
+        let mut pending = {
+            let kernel = PROGRAM_MANAGER.get(0).expect("kernel program missing");
+            let mut program = kernel.write();
+            let root_name = loaders.first().ok_or_else(|| error_with_message(
+                DriverErrorKind::DeviceError, format_args!("empty boot driver list")))?.file_name().to_string();
+            program.commit_module_load(&root_name, loaders)
+                .map_err(|err| error_with_message(DriverErrorKind::DeviceError, format_args!("mapping boot drivers: {err:?}")))?;
+            let modules = program.modules.read();
+            let mut pending = BTreeMap::new();
+            for pkg in hw.by_driver.values().cloned() {
+                let module = modules.iter().find(|m| m.read().image_path == pkg.image_path).cloned()
+                    .ok_or_else(|| error_with_message(DriverErrorKind::DeviceError, format_args!("missing module {}", pkg.name)))?;
+                let title = module.read().title.to_ascii_lowercase();
+                let dependencies = module.read().pe_info.as_ref().expect("mapped boot module without PE metadata")
+                    .imports.iter().map(|import| import.dll.to_ascii_lowercase())
+                    .filter(|name| name != &title && names.contains(name)).collect::<BTreeSet<_>>();
+                pending.insert(title, (pkg, module, dependencies));
+            }
+            pending
+        };
+        #[cfg(feature = "kernel-bench")]
+        Phase::DriverEntry.mark();
+        #[cfg(feature = "kernel-bench")]
+        let entries = bench_span_guard("boot.driver-entry");
+        while !pending.is_empty() {
+            let ready: Vec<_> = pending.iter()
+                .filter(|(_, (_, _, deps))| deps.iter().all(|name| !pending.contains_key(name)))
+                .map(|(name, _)| name.clone()).collect();
+            if ready.is_empty() {
+                return Err(error_with_message(DriverErrorKind::DeviceError,
+                    format_args!("cyclic boot driver imports: {:?}", pending.keys())));
+            }
+            let jobs = ready.into_iter().map(|name| {
+                let (pkg, module, _) = pending.remove(&name).unwrap();
+                move || Self::initialize_driver(pkg, module)
+            }).collect();
+            for result in JoinAll::new(spawn_blocking_many::<KernelExecutorPlatform, _, _>(jobs)).await {
+                let TaskOutcome::Completed(result) = result else {
+                    return Err(error_with_message(DriverErrorKind::DeviceError, format_args!("DriverEntry cancelled")));
+                };
+                result?;
+            }
+        }
+        *self.hw.write() = Arc::new(hw);
 
+        #[cfg(feature = "kernel-bench")]
+        {
+            drop(entries);
+            Phase::Root.mark();
+        }
         let root = self.root();
         if root.get_pdo().is_none() {
             let pdo = DeviceObject::new(DeviceInit::new());
@@ -420,15 +495,6 @@ impl PnpManager {
             root.set_pdo(pdo);
         }
         self.bind_and_start(&root).await
-    }
-
-    fn collect_boot_packages(&self) -> Vec<Arc<DriverPackage>> {
-        let hw = self.hw.read();
-        hw.by_driver
-            .values()
-            .filter(|p| p.start == BootType::Boot && p.role == DriverRole::Service)
-            .cloned()
-            .collect()
     }
 
     pub fn rebuild_index(&self) -> Result<(), KernelError> {
@@ -484,7 +550,6 @@ impl PnpManager {
         }
         let root = self.root();
         self.rebind_tree(&root).await;
-        self.rescan_buses_started(&root);
     }
 
     pub async fn rebind_faulted_and_unbound(&self) {
@@ -704,6 +769,7 @@ impl PnpManager {
             let (lower, upper) = self.resolve_filters(
                 &Self::hardware_ids(dn), dn.class.as_deref(), &function.driver_name,
             );
+            let mut filters_added = false;
             for (role, packages) in [(StackRole::LowerFilter, lower), (StackRole::UpperFilter, upper)] {
                 for (rank, package) in packages.iter().enumerate() {
                     let (layers, published) = {
@@ -760,7 +826,11 @@ impl PnpManager {
                         }
                         return Err(error);
                     }
+                    filters_added = true;
                 }
+            }
+            if filters_added {
+                self.invalidate_device_relations_for_node(dn, DeviceRelationType::BusRelations).await?;
             }
             return Ok(());
         }
@@ -802,6 +872,10 @@ impl PnpManager {
             dn.set_state(DevNodeState::Initialized).expect("invalid device state transition");
             return Ok(());
         };
+        #[cfg(feature = "kernel-bench")]
+        if function.driver_name.eq_ignore_ascii_case("virtio") {
+            Phase::Virtio.mark();
+        }
         let (lower, upper) = self.resolve_filters(
             &Self::hardware_ids(dn),
             dn.class.as_deref(),
@@ -1078,14 +1152,14 @@ impl PnpManager {
 
         let mut lower_rts = Vec::new();
         for svc in lower_svcs {
-            if let Some(rt) = self.pkg_by_service(&svc) {
+            if let Some(rt) = self.pkg_by_service(&svc).filter(|pkg| pkg.role == DriverRole::Filter) {
                 lower_rts.push(rt);
             }
         }
 
         let mut upper_rts = Vec::new();
         for svc in upper_svcs {
-            if let Some(rt) = self.pkg_by_service(&svc) {
+            if let Some(rt) = self.pkg_by_service(&svc).filter(|pkg| pkg.role == DriverRole::Filter) {
                 upper_rts.push(rt);
             }
         }
@@ -1094,11 +1168,7 @@ impl PnpManager {
     }
 
     fn pkg_by_service(&self, svc: &str) -> Option<Arc<DriverPackage>> {
-        if let Some(p) = self.hw.read().by_driver.get(svc) {
-            return Some(p.clone());
-        }
-
-        read_driver_package(svc)
+        self.hw.read().by_driver.get(svc).filter(|pkg| pkg.start != BootType::Disabled).cloned()
     }
     #[inline]
     fn attach_layer(
@@ -1249,6 +1319,24 @@ impl PnpManager {
             dev_node
                 .set_state(DevNodeState::Started)
                 .expect("invalid device state transition");
+            #[cfg(feature = "kernel-bench")]
+            let enumeration = dev_node.stack.read().as_ref()
+                .and_then(|stack| stack.function.as_ref())
+                .and_then(|layer| {
+                    let name = &layer.driver.driver_name;
+                    if name.eq_ignore_ascii_case("pci") {
+                        Phase::Pci.mark();
+                        Some((Phase::PciDone, bench_span_guard("boot.pci-enumeration")))
+                    } else if name.eq_ignore_ascii_case("volmgr") {
+                        Phase::Volume.mark();
+                        Some((Phase::VolumeDone, bench_span_guard("boot.volume-enumeration")))
+                    } else {
+                        if name.eq_ignore_ascii_case("virtio") {
+                            Phase::VirtioStarted.mark();
+                        }
+                        None
+                    }
+                });
             PNP_MANAGER.notify_class_listeners(&dev_node, DeviceEvent::Started);
 
             let mut bus_enum_request = QueryDeviceRelations {
@@ -1256,6 +1344,11 @@ impl PnpManager {
                 devices: Vec::new(),
             };
             let result = send_down_stack(IoTarget::top(&dev_node), &mut bus_enum_request).await;
+            #[cfg(feature = "kernel-bench")]
+            if let Some((end, span)) = enumeration {
+                drop(span);
+                end.mark();
+            }
             Self::process_enumerated_children(&dev_node, result);
         } else {
             if let Err(error) = result {
@@ -1304,6 +1397,82 @@ impl PnpManager {
         }
     }
 
+    fn initialize_driver(
+        pkg: Arc<DriverPackage>,
+        module: ModuleHandle,
+    ) -> Result<Arc<DriverObject>, KernelError> {
+        let key = pkg.name.to_ascii_lowercase();
+        let runtime = Arc::new(DriverRuntime::new(pkg.clone(), module.clone(), 0));
+        let driver = DriverObject::allocate(runtime, pkg.name.clone());
+        let any: ObjRef = driver.clone();
+        let driver_object = Object::new(ObjectPayload::Generic(any));
+        let module_object = Object::new(ObjectPayload::Module(module.clone()));
+        let initialized = (|| {
+            let vaddr = module.read().exports.iter()
+                .find(|export| export.name == "DriverEntry")
+                .map(|export| export.vaddr)
+                .ok_or_else(|| error_with_message(
+                    DriverErrorKind::DeviceError,
+                    format_args!("driver {} does not export DriverEntry", pkg.name),
+                ))?;
+            OBJECT_MANAGER.link_many([
+                (format!("\\Modules\\{}", pkg.name), module_object.clone()),
+                (format!("\\Drivers\\{}", pkg.name), driver_object.clone()),
+            ]).map_err(namespace_error)?;
+            let entry: unsafe extern "C" fn(&Arc<DriverObject>) -> Result<(), KernelError> =
+                unsafe { transmute(vaddr as *const ()) };
+            IN_DRIVER_ENTRY.set(true);
+            let result = unsafe { entry(&driver) };
+            IN_DRIVER_ENTRY.set(false);
+            result.with_context(|| format!("initializing driver {}", pkg.name))
+        })();
+        if let Err(mut error) = initialized {
+            unsafe { driver.runtime.close_bindings() };
+            driver.runtime.set_state(DriverState::Failed).expect("driver initialization state");
+            for object in [&driver_object, &module_object] {
+                if object.canonical_path().is_some() {
+                    if let Err(failure) = OBJECT_MANAGER.unlink_object(object) {
+                        error = error.with_related_error("driver publication rollback", namespace_error(failure));
+                    }
+                }
+            }
+            PNP_MANAGER.class_listeners.lock().retain(|_, listener| {
+                !listener.dev.owner().is_some_and(|owner| Arc::ptr_eq(owner, &driver))
+            });
+            let mut removals = Vec::new();
+            for node in Self::collect_children(&PNP_MANAGER.dev_root) {
+                if let Some(pdo) = node.get_pdo()
+                    && pdo.owner().is_some_and(|owner| Arc::ptr_eq(owner, &driver))
+                {
+                    unsafe { pdo.close_dispatch() };
+                    removals.push(PNP_MANAGER.request_removal(&node, None));
+                }
+            }
+            PNP_MANAGER.drivers.lock().insert(key.clone(), driver);
+            drop(driver_object);
+            drop(module_object);
+            drop(module);
+            spawn_detached::<KernelExecutorPlatform, _>(async move {
+                for removal in removals {
+                    match removal.await {
+                        Ok(report) if report.retained.is_empty() => {}
+                        result => {
+                            println!("[MANAGER] Retained control device for {key}: {result:?}");
+                        }
+                    }
+                }
+                match PNP_MANAGER.request_driver_unload(key.clone()).await {
+                    Ok(DriverUnloadResult::Unloaded | DriverUnloadResult::NotLoaded) => {}
+                    result => println!("[MANAGER] Retained failed initialization for {key}: {result:?}"),
+                }
+            });
+            return Err(error);
+        }
+        driver.runtime.set_state(DriverState::Started).expect("driver initialization state");
+        PNP_MANAGER.drivers.lock().insert(key, driver.clone());
+        Ok(driver)
+    }
+
     async fn ensure_loaded(
         &self,
         pkg: &Arc<DriverPackage>,
@@ -1345,75 +1514,7 @@ impl PnpManager {
                             format_args!("loading driver {} from {:?}: {error:?}", pkg.name, pkg.image_path),
                         )
                     })?;
-                let runtime = Arc::new(DriverRuntime::new(pkg.clone(), module.clone(), 0));
-                let driver = DriverObject::allocate(runtime, pkg.name.clone());
-                let any: ObjRef = driver.clone();
-                let driver_object = Object::new(ObjectPayload::Generic(any));
-                let module_object = Object::new(ObjectPayload::Module(module.clone()));
-                let initialized = (|| {
-                    let vaddr = module.read().exports.iter()
-                        .find(|export| export.name == "DriverEntry")
-                        .map(|export| export.vaddr)
-                        .ok_or_else(|| error_with_message(
-                            DriverErrorKind::DeviceError,
-                            format_args!("driver {} does not export DriverEntry", pkg.name),
-                        ))?;
-                    OBJECT_MANAGER.link_many([
-                        (format!("\\Modules\\{}", pkg.name), module_object.clone()),
-                        (format!("\\Drivers\\{}", pkg.name), driver_object.clone()),
-                    ]).map_err(namespace_error)?;
-                    let entry: unsafe extern "C" fn(&Arc<DriverObject>) -> Result<(), KernelError> =
-                        unsafe { transmute(vaddr as *const ()) };
-                    IN_DRIVER_ENTRY.set(true);
-                    let result = unsafe { entry(&driver) };
-                    IN_DRIVER_ENTRY.set(false);
-                    result.with_context(|| format!("initializing driver {}", pkg.name))
-                })();
-                if let Err(mut error) = initialized {
-                    unsafe { driver.runtime.close_bindings() };
-                    driver.runtime.set_state(DriverState::Failed).expect("driver initialization state");
-                    for object in [&driver_object, &module_object] {
-                        if object.canonical_path().is_some() {
-                            if let Err(failure) = OBJECT_MANAGER.unlink_object(object) {
-                                error = error.with_related_error("driver publication rollback", namespace_error(failure));
-                            }
-                        }
-                    }
-                    PNP_MANAGER.class_listeners.lock().retain(|_, listener| {
-                        !listener.dev.owner().is_some_and(|owner| Arc::ptr_eq(owner, &driver))
-                    });
-                    let mut removals = Vec::new();
-                    for node in Self::collect_children(&PNP_MANAGER.dev_root) {
-                        if let Some(pdo) = node.get_pdo()
-                            && pdo.owner().is_some_and(|owner| Arc::ptr_eq(owner, &driver))
-                        {
-                            unsafe { pdo.close_dispatch() };
-                            removals.push(PNP_MANAGER.request_removal(&node, None));
-                        }
-                    }
-                    PNP_MANAGER.drivers.lock().insert(key.clone(), driver);
-                    drop(driver_object);
-                    drop(module_object);
-                    drop(module);
-                    spawn_detached::<KernelExecutorPlatform, _>(async move {
-                        for removal in removals {
-                            match removal.await {
-                                Ok(report) if report.retained.is_empty() => {}
-                                result => {
-                                    println!("[MANAGER] Retained control device for {key}: {result:?}");
-                                }
-                            }
-                        }
-                        match PNP_MANAGER.request_driver_unload(key.clone()).await {
-                            Ok(DriverUnloadResult::Unloaded | DriverUnloadResult::NotLoaded) => {}
-                            result => println!("[MANAGER] Retained failed initialization for {key}: {result:?}"),
-                        }
-                    });
-                    return Err(error);
-                }
-                driver.runtime.set_state(DriverState::Started).expect("driver initialization state");
-                PNP_MANAGER.drivers.lock().insert(key, driver.clone());
-                Ok(driver)
+                Self::initialize_driver(pkg, module)
             }.await;
             *reservation.completion.result.lock() = Some(result);
         });

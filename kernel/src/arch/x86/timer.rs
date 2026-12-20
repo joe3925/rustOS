@@ -158,6 +158,10 @@ impl TimerPlatform for X86Platform {
         TIMER.load(Ordering::Relaxed)
     }
 
+    fn record_timer_schedule(elapsed_ns: usize, _switched: bool) {
+        unsafe { TIMER_TIME_SCHED.get().fetch_add(elapsed_ns, Ordering::Relaxed) };
+    }
+
     fn scheduler_time_ns(cpu_id: usize) -> u64 {
         unsafe { TIMER_TIME_SCHED.iter() }
             .nth(cpu_id)

@@ -5,6 +5,7 @@ use crate::memory::user_pins::MappedImage;
 use alloc::vec::Vec;
 use core::ptr::copy_nonoverlapping;
 use goblin::pe::section_table::IMAGE_SCN_MEM_EXECUTE;
+use kernel_abi::arch::INSTRUCTION_ALIGNMENT;
 use kernel_types::arch::VirtAddr;
 use kernel_types::status::{LoadError, PageMapError};
 use spin::Mutex;
@@ -162,7 +163,7 @@ impl Program {
             for &callback in &loader.tls_callbacks {
                 let address = image_address(callback, 1)?.as_u64();
                 let rva = address - image_base.as_u64();
-                if (cfg!(target_arch = "aarch64") && !address.is_multiple_of(4))
+                if !address.is_multiple_of(INSTRUCTION_ALIGNMENT)
                     || !pe.sections.iter().any(|section| {
                         section.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
                             && rva.checked_sub(section.virtual_address as u64).is_some_and(

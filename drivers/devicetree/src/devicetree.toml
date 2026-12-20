@@ -1,4 +1,4 @@
 image = "devicetree.dll"
-start = "demand"
+start = "boot"
 role = "function"
 hwids = ["FDT\\ROOT", "FDT\\BUS"]

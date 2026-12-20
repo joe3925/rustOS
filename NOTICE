@@ -4,6 +4,9 @@ Copyright 2024-2026 Boden
 Original project code and original changes owned by Boden are licensed under
 the Apache License, Version 2.0. See LICENSE.
 
+boot/bootloader includes code from aarch64-bootloader, Copyright 2026 Boden,
+under the Apache License, Version 2.0.
+
 Third-party code keeps its existing copyright and license terms.
 
 third_party/mimalloc-v2 uses the MIT license. See its LICENSE file.

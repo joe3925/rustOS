@@ -15,10 +15,8 @@ use kernel_executor::global_async::{ExecutorDomain, ExecutorDomainConfig};
 use kernel_executor::platform::{ExecutorPlatform, ExecutorThreadLocal, Job};
 use kernel_executor::worker_pool::{RuntimePool, WorkerPlatform};
 use spin::Once;
-#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-use core::sync::atomic::Ordering;
-#[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-use crate::benchmarking::scheduler_wake::ACTIVE_SIGNAL;
+#[cfg(feature = "kernel-bench")]
+use crate::platform::BenchmarkPlatform;
 
 static RUNTIME_POOL: Once<RuntimePool<KernelExecutorPlatform>> = Once::new();
 static KERNEL_NORMAL: Once<Arc<ExecutorDomain<KernelExecutorPlatform>>> = Once::new();
@@ -62,17 +60,8 @@ impl WorkerPlatform for KernelExecutorPlatform {
 
     fn signal(wait_handle: &Self::WaitHandle) {
         let task = wait_handle.get().expect("runtime worker not initialized");
-        #[cfg(all(feature = "kernel-bench", target_arch = "x86_64"))]
-        if current_is_in_interrupt() {
-            let pointer = ACTIVE_SIGNAL[ActivePlatform::current_cpu_id()]
-                .load(Ordering::Relaxed);
-            if let Some(sample) = unsafe { pointer.as_ref() } {
-                sample.signal_calls.fetch_add(1, Ordering::Relaxed);
-                sample.signal_task.store(task.task_id(), Ordering::Relaxed);
-                sample.signal_cpu.store(task.target_cpu(), Ordering::Relaxed);
-                sample.signal_state.store(task.sched_state() as usize, Ordering::Relaxed);
-            }
-        }
+        #[cfg(feature = "kernel-bench")]
+        ActivePlatform::record_worker_signal(task);
         scheduler().unpark(task);
     }
 

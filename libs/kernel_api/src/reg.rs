@@ -1,3 +1,4 @@
+pub use kernel_sys::get_system_partition;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kernel_sys::{
@@ -35,6 +36,6 @@ pub fn list_values(base_path: &str) -> Result<Vec<String>, KernelError> {
     unsafe { reg_list_values(base_path) }
 }
 
-pub async unsafe fn switch_to_vfs_async() -> Result<(), KernelError> { unsafe {
-    kernel_sys::switch_to_vfs_async().await
+pub async unsafe fn attach_system_volume_async(read_only: bool) -> Result<(), KernelError> { unsafe {
+    kernel_sys::attach_system_volume_async(read_only).await
 }}

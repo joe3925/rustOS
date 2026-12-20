@@ -1,3 +1,5 @@
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::{bench_span_guard, boot::Phase};
 use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
 use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
 use crate::println;
@@ -478,6 +480,7 @@ impl Program {
     fn module_search_state(&self, mut search_dirs: Vec<Path>) -> (Vec<Path>, BTreeSet<String>) {
         search_dirs.extend([
             self.image_path.parent().unwrap_or(self.working_dir.clone()),
+            Path::from_string(r"C:\system\mod").expect("valid built-in path"),
             Path::from_string(r"C:\bin\mod").expect("valid built-in path"),
             Path::from_string(r"C:\system").expect("valid built-in path"),
         ]);
@@ -531,7 +534,7 @@ impl Program {
         Ok(loaders)
     }
 
-    fn commit_module_load(
+    pub(crate) fn commit_module_load(
         &mut self,
         root_name: &str,
         loaders: Vec<PELoader>,
@@ -542,11 +545,18 @@ impl Program {
         let original_len = self.modules.read().len();
         let mut mapped = Vec::with_capacity(loaders.len());
         let result = (|| {
+            #[cfg(feature = "kernel-bench")]
+            let mapping = bench_span_guard("module.map");
             for mut loader in loaders {
                 if !self.has_module(loader.file_name()) {
                     let (image, handle) = loader.map_dll_unpatched(self)?;
                     mapped.push((loader, image, handle));
                 }
+            }
+            #[cfg(feature = "kernel-bench")]
+            {
+                drop(mapping);
+                Phase::PatchImports.mark();
             }
             for (loader, _, _) in &mut mapped {
                 loader.patch_imports(self)?;
@@ -566,6 +576,10 @@ impl Program {
                 .ok_or(LoadError::NotDLL)
         })();
         if result.is_ok() {
+            #[cfg(feature = "kernel-bench")]
+            Phase::PublishDrivers.mark();
+            #[cfg(feature = "kernel-bench")]
+            let _publish = bench_span_guard("module.publish");
             for (loader, mut image, handle) in mapped {
                 image.range.take().unwrap().into_allocated_range();
                 let info = loader.pe;

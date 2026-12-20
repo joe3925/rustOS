@@ -252,12 +252,18 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 };
                 queued_slot = displaced;
             }
-            unsafe {
+            let queued = unsafe {
                 owned
                     .spawned
-                    .push_or_overflow(queued_slot, |tasks| self.inject_tasks(domain, tasks));
-            }
-            Some(self.worker_count() > 1)
+                    .push_or_overflow(queued_slot, |tasks| self.inject_tasks(domain, tasks))
+            };
+            let workers = self.worker_count();
+            Some(
+                workers > 1
+                    && (!P::SPAWN
+                        || !E::PERSISTENT_RUNTIME_WORKERS
+                        || queued.is_none_or(|count| count < workers)),
+            )
         } else {
             None
         };

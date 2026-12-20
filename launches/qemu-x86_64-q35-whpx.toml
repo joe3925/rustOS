@@ -11,7 +11,7 @@ firmware_files = [
 ]
 args = [
     "-m", "{memory}",
-    "-cpu", "qemu64,+apic,+acpi",
+    "-cpu", "qemu64,+apic,+acpi,+cx16,+lahf-lm,+ssse3,+sse4.1,+sse4.2,+popcnt,+xsave,+avx,+avx2,+fma,+f16c,+bmi1,+bmi2,+abm,+movbe",
     "-machine", "q35",
     "-accel", "whpx",
     "-smp", "{cpus}",
@@ -22,7 +22,6 @@ args = [
     "-bios", "{firmware}",
     "-serial", "{primary_serial}",
     "-vga", "std",
-    "-drive", "file={boot_image},format=raw",
     "-drive", "file={system_disk},if=none,format={system_disk_format},id=sysdisk",
     "-object", "iothread,id=blockio",
     "-device", "virtio-blk-pci,drive=sysdisk,disable-legacy=on,disable-modern=off,iommu_platform=on,request-merging=off",

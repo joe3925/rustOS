@@ -33,9 +33,7 @@ use kernel_api::task::get_current_task_id;
 use kernel_api::util::wait_duration;
 use core::time::Duration;
 use spin::Mutex;
-#[cfg(target_arch = "x86_64")]
 use kernel_api::kernel_types::port::Port;
-use kernel_api::kernel_types::port::PortValue;
 
 pub const PAGE_SIZE: usize = 4096;
 
@@ -55,29 +53,6 @@ pub struct KernelAmlHandler {
 }
 pub type AmlContext = Interpreter<KernelAmlHandler>;
 
-
-#[inline]
-fn read_io_port<T: PortValue>(port: u16) -> T {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        Port::<T>::new(port).read()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    panic!("ACPI: I/O-port read is unsupported on this platform: port={port:#x}")
-}
-
-#[inline]
-fn write_io_port<T: PortValue>(port: u16, value: T) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        Port::<T>::new(port).write(value);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = value;
-        panic!("ACPI: I/O-port write is unsupported on this platform: port={port:#x}")
-    }
-}
 
 /// Volatile read/write helper that tolerates unaligned MMIO addresses.
 #[repr(C, packed)]
@@ -217,28 +192,28 @@ impl Handler for KernelAmlHandler {
 
     #[inline]
     fn read_io_u8(&self, port: u16) -> u8 {
-        read_io_port(port)
+        unsafe { Port::<u8>::new(port).read() }
     }
     #[inline]
     fn read_io_u16(&self, port: u16) -> u16 {
-        read_io_port(port)
+        unsafe { Port::<u16>::new(port).read() }
     }
     #[inline]
     fn read_io_u32(&self, port: u16) -> u32 {
-        read_io_port(port)
+        unsafe { Port::<u32>::new(port).read() }
     }
 
     #[inline]
     fn write_io_u8(&self, port: u16, value: u8) {
-        write_io_port(port, value);
+        unsafe { Port::<u8>::new(port).write(value) }
     }
     #[inline]
     fn write_io_u16(&self, port: u16, value: u16) {
-        write_io_port(port, value);
+        unsafe { Port::<u16>::new(port).write(value) }
     }
     #[inline]
     fn write_io_u32(&self, port: u16, value: u32) {
-        write_io_port(port, value);
+        unsafe { Port::<u32>::new(port).write(value) }
     }
 
     fn read_pci_u32(&self, address: PciAddress, off: u16) -> u32 {

@@ -10,12 +10,13 @@
   "lld-flavor": "link",
   "is-like-msvc": true,
   "is-like-windows": true,
-  "cpu": "x86-64",
+  "cpu": "x86-64-v3",
   "data-layout": "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
   "target-pointer-width": 64,
   "target-endian": "little",
   "target-family": ["windows"],
-  "features": "+cmpxchg16b,+sse3,+lahfsahf",
+  "features": "+cmpxchg16b,+sse3,+lahfsahf,+slow-unaligned-mem-32,+ermsb,+fsrm",
+  "llvm-args": ["-x86-use-fsrm-for-memcpy"],
   "has-thread-local": false,
   "max-atomic-width": 128,
   "dynamic-linking": true,
@@ -36,6 +37,7 @@
   "pre-link-args": {
     "msvc": [
       "/NOLOGO",
+      "/mllvm:-x86-use-fsrm-for-memcpy",
       "/NODEFAULTLIB",
       "/SUBSYSTEM:NATIVE",
       "/ENTRY:DriverEntry",
@@ -45,6 +47,7 @@
     ],
     "msvc-lld": [
       "/NOLOGO",
+      "/mllvm:-x86-use-fsrm-for-memcpy",
       "/NODEFAULTLIB",
       "/SUBSYSTEM:NATIVE",
       "/ENTRY:DriverEntry",

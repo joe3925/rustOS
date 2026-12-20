@@ -8,9 +8,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::state_map::AtomicStateMap;
 use portable_atomic::AtomicU128;
 
-#[cfg(not(target_pointer_width = "64"))]
-compile_error!("SparseRangeRadix requires 64-bit pointers");
-
 const RADIX_BITS: usize = 4;
 const RADIX: usize = 1 << RADIX_BITS;
 

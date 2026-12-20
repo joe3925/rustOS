@@ -28,7 +28,7 @@ use kernel_types::fs::{OpenFlags, Path};
 #[cfg(feature = "kernel-bench")]
 use serde_json::to_vec;
 #[cfg(feature = "kernel-bench")]
-use super::boot_state::{host_repetition, persist_next_repetition};
+use super::boot_state::{host_benchpack, host_repetition, host_suites, persist_next_repetition};
 #[cfg(feature = "kernel-bench")]
 use super::capture;
 #[cfg(feature = "kernel-bench")]
@@ -624,19 +624,28 @@ async fn run_selected_suites_for_repetition(
         };
         let handle = BenchRunHandle(id);
         #[cfg(feature = "kernel-bench")]
-        if trace_selected {
-            if let Err(reason) = capture::prepare_trace(handle, &suite.name) {
-                capture::abort_trace(handle);
-                emit("trace_error", json!({ "reason": reason }));
-                passed = false;
-                break;
+        let has_regions = if trace_selected {
+            match capture::prepare_trace(handle, &suite.name) {
+                Ok(recorded) => {
+                    TRACE_HANDLE.store(handle.0, Ordering::Release);
+                    recorded
+                }
+                Err(reason) => {
+                    capture::abort_trace(handle);
+                    emit("trace_error", json!({ "reason": reason }));
+                    passed = false;
+                    break;
+                }
             }
-            TRACE_HANDLE.store(handle.0, Ordering::Release);
-        }
+        } else {
+            false
+        };
         runs().lock().insert(
             handle.0,
             RunState {
                 suite: suite.name.clone(),
+                #[cfg(feature = "kernel-bench")]
+                has_regions,
                 ..RunState::default()
             },
         );
@@ -775,10 +784,9 @@ pub async fn run_configured_suites() -> bool {
     }
     #[cfg(not(feature = "kernel-correctness"))]
     {
-        let benchpack = host_file(b"opt/rustos/bench-pack", 2)
-            .is_some_and(|value| value == b"1\0" || value == b"1");
-        if let Some(bytes) = host_file(b"opt/rustos/bench-suites", 4096) {
-            let Ok(selection) = str::from_utf8(&bytes) else {
+        let benchpack = host_benchpack();
+        if let Some(bytes) = host_suites() {
+            let Ok(selection) = str::from_utf8(bytes) else {
                 emit("run_end", json!({ "status": "failed" }));
                 return false;
             };

@@ -38,6 +38,18 @@ impl DebugPlatform for Aarch64Platform {
         }
     }
 
+    #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+    fn signal_benchmark_exit(_success: bool) {
+        if let Some(conduit) = machine_info().cpu_topology().psci_conduit {
+            psci_call(conduit, 0x8400_0008, 0, 0, 0);
+        }
+    }
+
+    fn panic_barrier() {
+        #[cfg_attr(irq_check, irq::trusted(unsafe))]
+        unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+    }
+
     fn fatal_reset() -> ! {
         if let Some(conduit) = machine_info().cpu_topology().psci_conduit {
             psci_call(conduit, PSCI_SYSTEM_RESET, 0, 0, 0);

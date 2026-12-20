@@ -12,21 +12,12 @@ no_default_features = true
 [drivers]
 target = "../drivers/aarch64-rustos-driver.json"
 
-package_catalog = "common/boot-packages.toml"
-boot_package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "virtio"]
-
-[stub]
-manifest = "../boot/kernel_stub/Cargo.toml"
-package = "kernel_stub"
-binary = "kernel_stub"
-target = "aarch64-unknown-none"
-rustflags = "-C link-arg=-no-pie -C relocation-model=static -C code-model=large"
+package_catalog = "common/drivers.toml"
+package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "virtio"]
 
 [bootloader]
-provider = "rustos-aarch64"
-firmware = "uefi"
+manifest = "../boot/bootloader/Cargo.toml"
+package = "rustos-bootloader"
+binary = "rustos-bootloader"
+target = "aarch64-unknown-uefi"
 output = "boot.img"
-config_path = "/EFI/BOOT/boot.cfg"
-payload_path = "/kernel_stub"
-framebuffer_width = "1280"
-framebuffer_height = "720"

@@ -2,6 +2,8 @@ pub mod control;
 pub mod cpu;
 mod cpu_startup;
 pub(crate) mod debug;
+#[cfg(feature = "kernel-bench")]
+mod benchmarking;
 pub mod drivers;
 pub mod exception_handlers;
 pub mod exports;

@@ -1,5 +1,5 @@
 image = "partmgr.dll"
-start = "demand"
+start = "boot"
 
 [filter]
 position = "upper"

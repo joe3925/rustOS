@@ -18,8 +18,7 @@ use kernel_types::arch::PhysAddr;
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::pci::PciConfigAddress;
 use spin::Mutex;
-#[cfg(target_arch = "x86_64")]
-use x86_64::instructions::port::Port;
+use kernel_types::port::Port;
 
 unsafe impl Send for AcpiFirmware {}
 unsafe impl Sync for AcpiFirmware {}
@@ -166,70 +165,22 @@ impl Handler for ACPIImpl {
         })
     }
     fn read_io_u8(&self, port: u16) -> u8 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Port::new(port).read()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = port;
-            panic!("AML port I/O is not supported on this platform")
-        }
+        unsafe { Port::<u8>::new(port).read() }
     }
     fn read_io_u16(&self, port: u16) -> u16 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Port::new(port).read()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = port;
-            panic!("AML port I/O is not supported on this platform")
-        }
+        unsafe { Port::<u16>::new(port).read() }
     }
     fn read_io_u32(&self, port: u16) -> u32 {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Port::new(port).read()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = port;
-            panic!("AML port I/O is not supported on this platform")
-        }
+        unsafe { Port::<u32>::new(port).read() }
     }
     fn write_io_u8(&self, port: u16, value: u8) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Port::new(port).write(value)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (port, value);
-            panic!("AML port I/O is not supported on this platform")
-        }
+        unsafe { Port::<u8>::new(port).write(value) }
     }
     fn write_io_u16(&self, port: u16, value: u16) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Port::new(port).write(value)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (port, value);
-            panic!("AML port I/O is not supported on this platform")
-        }
+        unsafe { Port::<u16>::new(port).write(value) }
     }
     fn write_io_u32(&self, port: u16, value: u32) {
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Port::new(port).write(value)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (port, value);
-            panic!("AML port I/O is not supported on this platform")
-        }
+        unsafe { Port::<u32>::new(port).write(value) }
     }
     fn read_pci_u8(&self, address: PciAddress, offset: u16) -> u8 {
         <ActivePlatform as PciConfigPlatform>::read_pci_config_u8(pci_config_address(

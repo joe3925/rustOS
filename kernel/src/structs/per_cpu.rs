@@ -5,14 +5,9 @@ use core::ptr::from_ref;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use crate::arch::tls::{PERCPU_MIMALLOC_HEAP_OFFSET, PERCPU_TLS_ARRAY_POINTER_OFFSET};
 use crate::idt::interrupt_impl::{SOFT_IRQ_QUEUE_HEAD_OFF, SoftIrqQueue};
+use crate::platform::{ActivePlatform, InterruptPlatform};
 use kernel_types::irq::PlatformCpuId;
 use spin::{Mutex, Once};
-#[cfg(target_arch = "x86_64")]
-use core::ptr::null_mut;
-#[cfg(target_arch = "x86_64")]
-use core::sync::atomic::AtomicPtr;
-#[cfg(target_arch = "x86_64")]
-use x86_64::structures::idt::InterruptDescriptorTable;
 
 #[repr(C, align(64))]
 pub struct PerCpu {
@@ -38,10 +33,7 @@ pub struct PerCpu {
     pub active_exception_fpu: AtomicU64,
 
     pub platform_cpu_id: Once<PlatformCpuId>,
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) interrupt_table: AtomicPtr<
-        InterruptDescriptorTable,
-    >,
+    pub(crate) local_interrupts: <ActivePlatform as InterruptPlatform>::LocalInterruptState,
 }
 
 pub const PERCPU_IS_IN_INTERRUPT_OFF: usize = offset_of!(PerCpu, is_in_interrupt);
@@ -105,8 +97,7 @@ pub fn alloc_or_get_percpu(cpu_id: usize, platform_cpu_id: PlatformCpuId) -> &'s
         active_exception_fpu: AtomicU64::new(0),
 
         platform_cpu_id: Once::new(),
-        #[cfg(target_arch = "x86_64")]
-        interrupt_table: AtomicPtr::new(null_mut()),
+        local_interrupts: Default::default(),
     }));
 
     percpu.self_pointer = from_ref(&*percpu).expose_provenance();

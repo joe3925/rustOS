@@ -1,5 +1,3 @@
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::env::{join_paths, split_paths, var_os};
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
@@ -58,34 +56,4 @@ pub fn find_tool_in_augmented_path(name: &str) -> Option<PathBuf> {
     split_paths(&var_os("PATH").unwrap_or_default()).flat_map(|directory| {
         [directory.join(name), directory.join(format!("{name}{}", EXE_SUFFIX))]
     }).find(|path| path.is_file()).or_else(|| CompilerInfo::read().ok()?.tool(name))
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct BootPackageManifest {
-    pub schema: u32,
-    pub packages: Vec<BootPackageEntry>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub struct BootPackageEntry {
-    pub name: String,
-    pub configuration: PathBuf,
-    pub binary: PathBuf,
-}
-
-impl BootPackageManifest {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.schema != 1 {
-            return Err(format!("Unsupported boot package schema {}; expected 1", self.schema));
-        }
-        let mut names = BTreeSet::new();
-        for package in &self.packages {
-            if package.name.is_empty()
-                || !package.name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                || !names.insert(package.name.to_ascii_lowercase()) {
-                return Err(format!("Invalid or duplicate boot package name: {}", package.name));
-            }
-        }
-        Ok(())
-    }
 }

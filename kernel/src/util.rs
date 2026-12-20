@@ -1,13 +1,12 @@
 use crate::arch::debug_transport::RX_CONTEXT_READY;
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::boot::Phase;
 use crate::console::{Screen, panic_println};
-use crate::drivers::driver_install::install_prepacked_drivers;
+use crate::executable::boot_packages::take_boot_drivers;
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::executable::kernel_metadata::kernel_pe_info;
 use crate::executable::program::{PROGRAM_MANAGER, Program};
 use crate::exports::EXPORTS;
-use crate::file_system::file_provider::{
-    ProviderKind, initialize_bootstrap_provider, install_file_provider,
-};
 use crate::idt::interrupt_impl::start_fault_worker;
 use crate::machine::{MACHINE_INFO, MachineInfo, machine_info};
 use crate::memory::dma::{self, init_dma_manager};
@@ -18,12 +17,11 @@ use crate::memory::paging::address_space::{
 use crate::memory::paging::frame_alloc::{
     KernelFrameAllocator, boot_usable_bytes, resize_bitmap_for_ram,
 };
-use crate::memory::paging::map::unmap_kernel_reserved_range_unchecked;
 use crate::memory::paging::stack::StackSize;
 use crate::memory::paging::virt_tracker::KERNEL_RANGE_MANAGER;
 use crate::memory::paging::zero::start_zero_page_worker;
 use crate::platform::{
-    ActivePlatform, ConsolePlatform, CpuPlatform, InterruptPlatform, Platform, TimerPlatform,
+    ActivePlatform, ConsolePlatform, CpuPlatform, DebugPlatform, InterruptPlatform, Platform, TimerPlatform,
     current_is_in_interrupt,
 };
 use crate::profiling::backtrace::Backtrace;
@@ -34,7 +32,7 @@ use crate::scheduling::task::Task;
 #[cfg(feature = "kernel-self-tests")]
 use crate::self_checks::test_kernel_tls_runtime;
 use crate::structs::stopwatch::Stopwatch;
-use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println, registry};
+use crate::{ActiveBootInfo, BOOT_FRAMEBUFFER, BOOT_INFO, println};
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::{format, vec};
@@ -67,7 +65,6 @@ static PANIC_CPUS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
 static PANIC_CPUS_STOPPED: [AtomicU64; ActivePlatform::MAX_CPUS.div_ceil(64)] =
     [const { AtomicU64::new(0) }; ActivePlatform::MAX_CPUS.div_ceil(64)];
 pub static PANIC_STATE: Once<State> = Once::new();
-static KERNEL_STUB_RECLAIMED: AtomicBool = AtomicBool::new(false);
 pub unsafe fn init() {
     let memory_map = &boot_info().memory_regions;
     KernelFrameAllocator::init_from_boot_memory_map();
@@ -78,30 +75,48 @@ pub unsafe fn init() {
         ActivePlatform::init_early_serial_mapping()
             .expect("failed to map the early serial device");
         MACHINE_INFO.call_once(MachineInfo::discover);
+        #[cfg(feature = "kernel-bench")]
+        Phase::Framebuffer.mark();
         Screen::clear_framebuffer();
+        #[cfg(feature = "kernel-bench")]
+        Phase::BootProcessor.mark();
         ActivePlatform::init_boot_processor();
 
         // DMA discovery binds interrupts and queries the current CPU's interrupt state.
         ActivePlatform::init_current_cpu_local_state(CPU_ID.fetch_add(1, Ordering::Acquire));
+        #[cfg(feature = "kernel-bench")]
+        Phase::Dma.mark();
         init_dma_manager();
+        #[cfg(feature = "kernel-bench")]
+        Phase::Calibration.mark();
         ActivePlatform::calibrate_boot_timer();
         TOTAL_TIME.call_once(Stopwatch::start);
+        #[cfg(feature = "kernel-bench")]
+        Phase::Stopwatch.mark();
         let cpu_count = machine_info().cpu_topology().processors.len();
         SCHEDULER.call_once(|| Scheduler::new(cpu_count));
         // The BSP owns CPU 0. Register it before APs can register their cores,
         // since scheduler core registration requires contiguous CPU IDs.
         scheduler().init_core(ActivePlatform::current_cpu_id());
         PANIC_CPUS_EXPECTED.store(cpu_count.saturating_sub(1), Ordering::Relaxed);
+        #[cfg(feature = "kernel-bench")]
+        Phase::SecondaryCpus.mark();
         ActivePlatform::start_secondary_cpus()
             .unwrap_or_else(|error| panic!("secondary CPU startup failed: {:?}", error));
     }
 
+    #[cfg(feature = "kernel-bench")]
+    Phase::WaitForCpus.mark();
     while CORE_LOCK.load(Ordering::SeqCst) != 0 {
         spin_loop();
     }
     RX_CONTEXT_READY.store(true, Ordering::Release);
 
+    #[cfg(feature = "kernel-bench")]
+    Phase::PeriodicTimer.mark();
     ActivePlatform::init_periodic_timer();
+    #[cfg(feature = "kernel-bench")]
+    Phase::FirstTask.mark();
     PANIC_RUNTIME_READY.store(true, Ordering::Release);
     scheduler().add_task(Task::new_kernel_mode(
         kernel_main,
@@ -118,9 +133,9 @@ pub unsafe fn init() {
     }
 }
 pub extern "C" fn kernel_main(ctx: usize) {
+    #[cfg(feature = "kernel-bench")]
+    Phase::Runtime.mark();
     enable_mimalloc();
-    initialize_bootstrap_provider();
-    reclaim_kernel_stub();
     start_reaper();
     resize_bitmap_for_ram(boot_usable_bytes()).expect(&format!(
         "Failed to resize phys frame bitmap to capacity {}",
@@ -129,7 +144,6 @@ pub extern "C" fn kernel_main(ctx: usize) {
     start_zero_page_worker();
     GlobalAsyncExecutor::<KernelExecutorPlatform>::global()
         .init(ActivePlatform::processor_count(), 1024);
-    install_file_provider(ProviderKind::Bootstrap);
     #[cfg(feature = "kernel-self-tests")]
     test_kernel_tls_runtime();
     let kernel_image_base = boot_info().kernel_image_base;
@@ -149,14 +163,14 @@ pub extern "C" fn kernel_main(ctx: usize) {
     spawn_detached::<KernelExecutorPlatform, _>(async move {
         dma::faults::start_worker();
         start_fault_worker();
-        registry::init().await.expect("Failed to init registry");
-        install_prepacked_drivers()
-            .await
-            .expect("failed to install prepacked drivers");
-        PNP_MANAGER
-            .init_from_registry()
-            .await
-            .expect("failed to initialize PnP from the registry");
+        #[cfg(feature = "kernel-bench")]
+        {
+            Phase::CaptureSetup.mark();
+            Phase::Drivers.mark();
+        }
+        let drivers = take_boot_drivers();
+        PNP_MANAGER.init_from_bootstrapped(drivers).await
+            .expect("failed to initialize boot drivers");
     });
     println!("");
 }
@@ -192,20 +206,7 @@ pub extern "C" fn panic_common(mod_name: &'static str, info: &PanicInfo) -> ! {
         }
 
         let owns_panic = current_cpu_owns_panic();
-        #[cfg(target_arch = "x86_64")]
-        {
-            #[cfg_attr(irq_check, irq::trusted(unsafe))]
-            unsafe {
-                core::arch::asm!("mfence", options(nostack, preserves_flags));
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            #[cfg_attr(irq_check, irq::trusted(unsafe))]
-            unsafe {
-                core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-            }
-        }
+        ActivePlatform::panic_barrier();
 
         if !owns_panic {
             let cpu = ActivePlatform::current_cpu_id();
@@ -283,26 +284,6 @@ pub(crate) fn take_framebuffer() -> Option<FrameBuffer> {
     BOOT_FRAMEBUFFER.lock().take()
 }
 
-fn reclaim_kernel_stub() {
-    if KERNEL_STUB_RECLAIMED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-
-    let boot = boot_info();
-
-    for section in boot.stub_sections.as_slice() {
-        if section.virtual_size == 0 {
-            continue;
-        }
-
-        unsafe {
-            unmap_kernel_reserved_range_unchecked(
-                VirtAddr::new(section.loaded_address),
-                section.virtual_size as u64,
-            );
-        }
-    }
-}
 pub fn generate_guid() -> [u8; 16] {
     let start: [u8; 8] = random_number().to_le_bytes();
     let end: [u8; 8] = random_number().to_le_bytes();

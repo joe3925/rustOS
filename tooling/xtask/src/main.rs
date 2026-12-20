@@ -1,6 +1,6 @@
 use artifacts::{
     ArtifactManifest, BootArtifact, DriverPackageArtifact, KernelArtifact, KernelSdkArtifact,
-    PublishedKernel, StubArtifact, find_pdb,
+    PublishedKernel, LoaderArtifact, find_pdb,
 };
 use bench::BenchCommand;
 use cargo_data::{CargoMessage, CargoOutput};
@@ -8,10 +8,12 @@ use config::{
     BuildPlan, HostPlan, LaunchPlan, load_host, load_launch, load_platform,
 };
 use driver::{cargo_artifact, cargo_manifest, resolve_all, ResolvedComponent, TargetKind};
+use disk::SystemDisk;
+use dunce::canonicalize;
 use pgo::{configure, execute, PgoMode};
 use std::collections::BTreeMap;
 use rustos_boot_image::{ImageRequest, create_uefi_image};
-use rustos_build_support::{BootPackageEntry, BootPackageManifest, path_with_rust_linkers, find_tool_in_augmented_path};
+use rustos_build_support::{path_with_rust_linkers, find_tool_in_augmented_path};
 use serde_json::{from_str, json, to_vec_pretty};
 use std::{env, fs};
 use std::env::{split_paths, var, var_os};
@@ -25,7 +27,6 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant};
-use toml::to_string_pretty;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
@@ -36,6 +37,7 @@ mod bench;
 mod benchpack;
 mod cargo_data;
 mod config;
+mod disk;
 mod driver;
 mod ide;
 mod pgo;
@@ -47,6 +49,7 @@ struct BuildContext {
     artifact_base: Option<PathBuf>,
     kernel_environment: BTreeMap<String, String>,
     release_symbols: bool,
+    reuse_boot_image: bool,
 }
 
 const DEFAULT_GDB_PORT: u16 = 1234;
@@ -61,7 +64,7 @@ fn main() {
 
 fn try_main() -> Result<(), String> {
     let root = workspace_root();
-    let context = BuildContext::default();
+    let mut context = BuildContext::default();
     let command = CliCommand::parse(env::args_os().skip(1))?;
 
     match command {
@@ -69,19 +72,34 @@ fn try_main() -> Result<(), String> {
         CliCommand::Build(options) => {
             let platform = &options.platform;
             let plan = load_platform(&root, platform)?;
-            if options.pgo {
-                return execute(&root, &plan, options.release, options.offline,
-                    &options.kernel_features, options.pgo_profile.as_deref()).map(|_| ());
+            let disk = SystemDisk::configured()?;
+            if let Some(disk) = &disk {
+                let output = artifact_root(&root, &plan, options.release, &context);
+                let image = output.join("image").join(&plan.bootloader.output);
+                context.reuse_boot_image = canonicalize(&image).is_ok_and(|path| path == disk.path);
+                if options.pgo && canonicalize(&output).is_ok_and(|dir| disk.path.starts_with(dir)) {
+                    return Err("RUSTOS_DISK is inside the directory that the PGO build replaces".into());
+                }
             }
-
-            build_platform(
-                &root,
-                &plan,
-                &context,
-                options.release,
-                options.offline,
-                &options.kernel_features,
-            )?;
+            if options.pgo {
+                execute(&root, &plan, options.release, options.offline,
+                    &options.kernel_features, options.pgo_profile.as_deref())?;
+            } else {
+                build_platform(
+                    &root,
+                    &plan,
+                    &context,
+                    options.release,
+                    options.offline,
+                    &options.kernel_features,
+                )?;
+            }
+            if let Some(disk) = disk {
+                let artifacts = load_artifact_manifest(&root, &plan, options.release)?;
+                println!("==> replacing the entire EFI filesystem on {}", disk.path.display());
+                disk.replace_efi(&root, &plan.bootloader.target, &artifacts.loader)
+                    .map_err(|err| format!("cannot replace EFI filesystem on {}: {err}", disk.path.display()))?;
+            }
             Ok(())
         }
         CliCommand::IrqCheck { options, build_output } => {
@@ -99,11 +117,12 @@ fn try_main() -> Result<(), String> {
             configure_irq_check(&mut kernel, &root, &plan, "kernel", &checker)?;
             let mut checks = vec![("kernel".to_string(), plan.kernel.target.clone(), kernel)];
             let sdk = create_kernel_sdk(&root, &plan, &context, options.release)?;
-            for source in &plan.drivers.boot_packages {
+            for source in &plan.drivers.packages {
                 let Some(manifest) = cargo_manifest(&root, source, options.offline)? else { continue };
                 let component = ResolvedComponent::resolve(&manifest, None, plan.drivers.target.as_os_str(),
                     driver::cargo_target_dir(&root, &plan.id, &manifest), TargetKind::Driver, options.offline)?;
                 let mut command = component.command(&root, "check", options.release, options.offline);
+                component.configure_simd(&mut command)?;
                 command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                 configure_irq_check(&mut command, &root, &plan, "drivers", &checker)?;
                 checks.push((component.package.info.name.clone(), plan.drivers.target.clone(), command));
@@ -209,12 +228,13 @@ fn try_main() -> Result<(), String> {
                 CargoComponent::Drivers => {
                     let sdk = create_kernel_sdk(&root, &plan, &context, release)?;
                     let mut found = false;
-                    for source in &plan.drivers.boot_packages {
+                    for source in &plan.drivers.packages {
                         let Some(manifest) = cargo_manifest(&root, source, offline)? else { continue };
                         found = true;
                         let component = ResolvedComponent::resolve(&manifest, None, plan.drivers.target.as_os_str(),
                             driver::cargo_target_dir(&root, &plan.id, &manifest), TargetKind::Driver, offline)?;
                         let mut command = component.command(&root, &options.args[0], release, offline);
+                        component.configure_simd(&mut command)?;
                         command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                         command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
                         run(
@@ -228,16 +248,13 @@ fn try_main() -> Result<(), String> {
                         Err("platform has no Cargo drivers".to_string())
                     }
                 }
-                CargoComponent::Stub => {
+                CargoComponent::Loader => {
                     let observations = Mutex::new(Vec::new());
-                    let (kernel, _, _, package_manifest) = prepare_stub_inputs(
-                        &root, &plan, &context, release, offline, &[], &observations,
-                    )?;
-                    let (mut command, _) = stub_command(
-                        &root, &plan, release, offline, &options.args[0], &kernel.pe, &package_manifest,
+                    let (mut command, _) = loader_command(
+                        &root, &plan, release, offline, &options.args[0],
                     )?;
                     command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
-                    let result = run(command, "running Cargo for kernel stub");
+                    let result = run(command, "running Cargo for UEFI bootloader");
                     if let Err(error) = ide::refresh(&root, offline, &observations.into_inner().unwrap_or_default()) {
                         eprintln!("warning: cannot update rust-analyzer project: {error}");
                     }
@@ -271,7 +288,7 @@ struct CargoOptions {
     args: Vec<OsString>,
 }
 
-enum CargoComponent { Kernel, Drivers, Stub }
+enum CargoComponent { Kernel, Drivers, Loader }
 
 struct BuildOptions {
     release: bool,
@@ -311,8 +328,8 @@ impl CliCommand {
                 let component = match arg.to_str() {
                     Some("kernel") => CargoComponent::Kernel,
                     Some("drivers") => CargoComponent::Drivers,
-                    Some("stub") => CargoComponent::Stub,
-                    _ => return Err("Expected cargo component kernel, drivers, or stub".into()),
+                    Some("loader") => CargoComponent::Loader,
+                    _ => return Err("Expected cargo component kernel, drivers, or loader".into()),
                 };
                 if raw.next().as_deref() != Some(OsStr::new("--")) {
                     return Err("Cargo component must be followed by --".into());
@@ -483,7 +500,7 @@ fn usage() -> String {
         "  cargo run -p xtask -- train-and-build --platform NAME --launch NAME [BENCH_OPTIONS...]",
         "  cargo run -p xtask -- bench compare --base FILE --head FILE [--output FILE]",
         "  cargo run -p xtask -- correctness [--cpus 1,2,4] [--suite NAME] [--tag TAG] [--output FILE]",
-        "  cargo run -p xtask -- cargo --platform NAME|FILE kernel|drivers|stub -- CARGO_ARGS...",
+        "  cargo run -p xtask -- cargo --platform NAME|FILE kernel|drivers|loader -- CARGO_ARGS...",
         "  irq-check shows component names and errors by default; --build-output shows full build output",
         "  bench builds the selected platform/profile image before running; --boot-image skips building",
         "  bench --benchpack requires one explicit --suite and writes one pack per boot in a fresh output directory",
@@ -497,13 +514,16 @@ fn usage() -> String {
         "  bench --pgo builds an instrumented image and writes raw profiles; add --merge to merge them",
         "  PGO defaults to one boot with 4 CPUs; --cpus and --max-repetitions override this",
         "environment:",
+        "  RUSTOS_X86_SIMD   x86 kernel and drivers. Select x86-64-v2, x86-64-v3 (default), x86-64-v4, sse3, avx2 or avx512.",
+        "                    ARM64 uses NEON and ignores this variable.",
         "  RUSTOS_QEMU       QEMU executable name or path; overrides launch and host discovery",
         "  RUSTOS_FIRMWARE   direct firmware path; bypasses candidate discovery",
         "  RUSTOS_FIRMWARE_CANDIDATES path-list prepended to host firmware discovery",
         "  RUSTOS_FIRMWARE_FILES_FROM_QEMU path-list overriding launch firmware filenames",
-        "  RUSTOS_DISK       path to an existing system disk image",
+        "  RUSTOS_DISK       build reformats the entire EFI partition of this GPT image",
+        "                    and erases all EFI files. The OS partition is unchanged.",
+        "                    qemu boots this disk instead of the generated image.",
         "  RUSTOS_DISK_FORMAT disk format for RUSTOS_DISK, e.g. raw or vhdx",
-        "                    defaults to rustOS.vhdx on Windows, rustOS.dmg elsewhere",
         "  RUSTOS_QEMU_MEMORY QEMU memory size, overrides launch defaults",
         "  RUSTOS_QEMU_SMP   QEMU CPU count",
         "  RUSTOS_QEMU_SERIAL QEMU serial backend override used unless --console-serial is passed",
@@ -534,12 +554,14 @@ fn run_qemu(
     let boot_image = artifacts.boot_image.clone();
     let qemu = find_qemu(launch, host)?;
     let firmware = find_firmware(launch, host, &qemu)?;
-    let system_disk = system_disk(root)?;
+    let system_disk = SystemDisk::configured()?.unwrap_or_else(|| SystemDisk {
+        path: boot_image.clone(),
+        format: "raw".into(),
+    });
     let args = qemu_args(
         root,
         launch,
         &firmware,
-        &boot_image,
         &system_disk,
         &options,
         file_serial.as_deref(),
@@ -581,7 +603,7 @@ fn run_qemu(
     }
 }
 
-fn prepare_stub_inputs(
+fn build_kernel_and_drivers(
     root: &Path,
     plan: &BuildPlan,
     context: &BuildContext,
@@ -589,7 +611,7 @@ fn prepare_stub_inputs(
     offline: bool,
     kernel_features: &[String],
     ide_output: &Mutex<Vec<CargoOutput>>,
-) -> Result<(KernelArtifact, KernelSdkArtifact, Vec<DriverPackageArtifact>, PathBuf), String> {
+) -> Result<(KernelArtifact, KernelSdkArtifact, Vec<DriverPackageArtifact>), String> {
     let output = artifact_root(root, plan, release, context);
     create_dir_all(&output).map_err(|error| error.to_string())?;
     println!("==> building kernel");
@@ -604,10 +626,7 @@ fn prepare_stub_inputs(
     println!("==> publishing drivers");
     publish_drivers(&output, &mut drivers)?;
 
-    println!("==> writing boot package manifest");
-    let package_manifest = write_boot_package_manifest(&output, &drivers)?;
-
-    Ok((kernel_artifact, sdk, drivers, package_manifest))
+    Ok((kernel_artifact, sdk, drivers))
 }
 
 fn build_platform(
@@ -624,24 +643,24 @@ fn build_platform(
         create_dir_all(&output)
             .map_err(|err| format!("failed to create {}: {err}", output.display()))?;
 
-        let (kernel_artifact, sdk, drivers, package_manifest) =
-            prepare_stub_inputs(root, plan, context, release, offline, kernel_features, &ide_output)?;
+        let (kernel_artifact, sdk, drivers) =
+            build_kernel_and_drivers(root, plan, context, release, offline, kernel_features, &ide_output)?;
         let debug_search_paths = vec![output.join("drivers")];
 
-        println!("==> building bootloader-visible kernel stub");
-        let stub = build_stub(root, plan, context, release, offline, &kernel_artifact, &package_manifest, &ide_output)?;
+        println!("==> building UEFI bootloader");
+        let loader = build_loader(root, plan, context, release, offline, &ide_output)?;
 
-        println!("==> creating UEFI boot image");
-        let image_path = output.join("image").join(&plan.bootloader.output);
-        let image = create_uefi_image(ImageRequest {
-            workspace_root: root,
-            platform_id: &plan.id,
-            stub: &stub.executable,
-            output: &image_path,
-            release,
-            offline,
-            bootloader: &plan.bootloader.spec,
-        })?;
+        let image = output.join("image").join(&plan.bootloader.output);
+        if !context.reuse_boot_image {
+            println!("==> creating UEFI boot image");
+            create_uefi_image(ImageRequest {
+                kernel: &kernel_artifact.pe,
+                loader: &loader.executable,
+                target: &plan.bootloader.target,
+                output: &image,
+                drivers: drivers.iter().map(|pkg| (pkg.name.as_str(), pkg.configuration.as_path(), pkg.binary.as_path())).collect(),
+            }).map_err(|error| error.to_string())?;
+        }
 
         let boot = BootArtifact { image, manifest: output.join("artifacts.json") };
 
@@ -653,7 +672,7 @@ fn build_platform(
             &kernel_artifact,
             &sdk,
             &drivers,
-            &stub,
+            &loader,
             &boot,
             &debug_search_paths,
         )?;
@@ -711,6 +730,7 @@ fn kernel_command(
     if !features.is_empty() {
         kernel.arg("--features").arg(features.join(","));
     }
+    component.configure_simd(&mut kernel)?;
     Ok((kernel, component))
 }
 
@@ -749,49 +769,41 @@ fn build_kernel(
     })
 }
 
-fn stub_command(
+fn loader_command(
     root: &Path,
     plan: &BuildPlan,
     release: bool,
     offline: bool,
     action: impl AsRef<OsStr>,
-    kernel: &Path,
-    boot_packages: &Path,
 ) -> Result<(Command, ResolvedComponent), String> {
-    let component = ResolvedComponent::resolve(&plan.stub.manifest, Some(&plan.stub.package),
-        OsStr::new(&plan.stub.target), root.join("target/cargo").join(&plan.id).join("stub"),
-        TargetKind::Binary { name: plan.stub.binary.clone(), extension: "" }, offline)?;
-    let mut stub = component.command(root, action, release, offline);
-    stub        .env(stub_rustflags_env(&plan.stub.target), &plan.stub.rustflags)
-        .env("KERNEL_PE_PATH", kernel)
-        .env("RUSTOS_BOOT_PACKAGES_MANIFEST", boot_packages);
-
-    Ok((stub, component))
+    let component = ResolvedComponent::resolve(&plan.bootloader.manifest, Some(&plan.bootloader.package),
+        OsStr::new(&plan.bootloader.target), root.join("target/cargo").join(&plan.id).join("loader"),
+        TargetKind::Binary { name: plan.bootloader.binary.clone(), extension: "efi" }, offline)?;
+    let loader = component.command(root, action, release, offline);
+    Ok((loader, component))
 }
 
-fn build_stub(
+fn build_loader(
     root: &Path,
     plan: &BuildPlan,
     context: &BuildContext,
     release: bool,
     offline: bool,
-    kernel: &KernelArtifact,
-    boot_packages: &Path,
     ide_output: &Mutex<Vec<CargoOutput>>,
-) -> Result<StubArtifact, String> {
-    let (mut stub, component) = stub_command(root, plan, release, offline, "build", &kernel.pe, boot_packages)?;
-    stub.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
+) -> Result<LoaderArtifact, String> {
+    let (mut loader, component) = loader_command(root, plan, release, offline, "build")?;
+    loader.args(["--message-format", "json-render-diagnostics", "--color", "always"]);
     let (executable, _) = cargo_artifact(
-        stub,
+        loader,
         &component,
-        "building bootloader-visible kernel stub",
+        "building UEFI bootloader",
         ide_output,
     )?;
     let published = artifact_root(root, plan, release, context)
-        .join("stub")
-        .join(&plan.stub.binary);
-    copy_artifact(&executable, &published, "kernel stub")?;
-    Ok(StubArtifact {
+        .join("loader")
+        .join(&plan.bootloader.binary).with_extension("efi");
+    copy_artifact(&executable, &published, "UEFI bootloader")?;
+    Ok(LoaderArtifact {
         executable: published,
     })
 }
@@ -854,30 +866,6 @@ fn create_kernel_sdk(
     Ok(KernelSdkArtifact { definition_file: def_path, import_library: kernel_lib })
 }
 
-fn write_boot_package_manifest(
-    output: &Path,
-    packages: &[DriverPackageArtifact],
-) -> Result<PathBuf, String> {
-    let generated = output.join("generated");
-    create_dir_all(&generated)
-        .map_err(|err| format!("failed to create {}: {err}", generated.display()))?;
-    let path = generated.join("boot-packages.toml");
-    let manifest = BootPackageManifest {
-        schema: 1,
-        packages: packages.iter().map(|package| BootPackageEntry {
-            name: package.name.clone(),
-            configuration: package.configuration.clone(),
-            binary: package.binary.clone(),
-        }).collect(),
-    };
-    manifest.validate()?;
-    let encoded = to_string_pretty(&manifest)
-    .map_err(|err| format!("failed to encode boot package manifest: {err}"))?;
-    write(&path, encoded)
-        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
-    Ok(path)
-}
-
 fn publish_drivers(
     output: &Path,
     packages: &mut [DriverPackageArtifact],
@@ -919,7 +907,7 @@ fn publish_artifact_manifest(
     kernel: &KernelArtifact,
     sdk: &KernelSdkArtifact,
     drivers: &[DriverPackageArtifact],
-    stub: &StubArtifact,
+    loader: &LoaderArtifact,
     boot: &BootArtifact,
     debug_search_paths: &[PathBuf],
 ) -> Result<(), String> {
@@ -939,7 +927,7 @@ fn publish_artifact_manifest(
             definition_file: relative(&sdk.definition_file)?,
             import_library: relative(&sdk.import_library)?,
         },
-        stub: relative(&stub.executable)?,
+        loader: relative(&loader.executable)?,
         boot_image: relative(&boot.image)?,
         boot_packages: drivers
             .iter()
@@ -957,20 +945,6 @@ fn publish_artifact_manifest(
         .map_err(|err| format!("failed to encode artifact manifest: {err}"))?;
     let path = &boot.manifest;
     write(path, encoded).map_err(|err| format!("failed to write {}: {err}", path.display()))
-}
-
-fn stub_rustflags_env(target: &str) -> String {
-    format!(
-        "CARGO_TARGET_{}_RUSTFLAGS",
-        target
-            .chars()
-            .map(|ch| if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_uppercase()
-            } else {
-                '_'
-            })
-            .collect::<String>()
-    )
 }
 
 fn workspace_root() -> PathBuf {
@@ -1133,6 +1107,7 @@ fn copy_artifact(source: &Path, destination: &Path, what: &str) -> Result<(), St
 
 struct ResolvedArtifacts {
     kernel: PathBuf,
+    loader: PathBuf,
     kernel_debug: Option<PathBuf>,
     drivers: Vec<(PathBuf, Option<PathBuf>)>,
     boot_image: PathBuf,
@@ -1251,6 +1226,7 @@ fn resolve_artifact_manifest(
     let kernel = resolve(&manifest.kernel.image)?;
     let kernel_debug = manifest.kernel.debug.as_ref().map(|debug| resolve(debug)).transpose()?;
     let boot_image = resolve(&manifest.boot_image)?;
+    let loader = resolve(&manifest.loader)?;
     let debug_search_paths: Vec<PathBuf> = manifest
         .debug_search_paths
         .iter()
@@ -1268,7 +1244,7 @@ fn resolve_artifact_manifest(
             "kernel import library",
             resolve(&manifest.sdk.import_library)?,
         ),
-        ("kernel stub", resolve(&manifest.stub)?),
+        ("UEFI bootloader", loader.clone()),
     ];
     if let Some(debug) = &kernel_debug {
         required.push(("kernel debug information", debug.clone()));
@@ -1298,6 +1274,7 @@ fn resolve_artifact_manifest(
 
     Ok(ResolvedArtifacts {
         kernel,
+        loader,
         kernel_debug,
         drivers,
         boot_image,
@@ -1398,52 +1375,6 @@ fn qemu_prefixes(qemu: &Path) -> Vec<PathBuf> {
     prefixes
 }
 
-struct SystemDisk {
-    path: PathBuf,
-    format: String,
-}
-
-fn system_disk(root: &Path) -> Result<SystemDisk, String> {
-    if let Some(path) = env_path("RUSTOS_DISK") {
-        assert_exists(&path, "system disk from RUSTOS_DISK")?;
-        return Ok(SystemDisk {
-            format: disk_format(&path),
-            path,
-        });
-    }
-
-    let default_disk = default_system_disk(root);
-    assert_exists(&default_disk.path, "default system disk")?;
-    Ok(default_disk)
-}
-
-fn default_system_disk(root: &Path) -> SystemDisk {
-    if cfg!(windows) {
-        SystemDisk {
-            path: root.join("rustOS.vhdx"),
-            format: "vhdx".to_string(),
-        }
-    } else {
-        SystemDisk {
-            path: root.join("rustOS.dmg"),
-            format: "raw".to_string(),
-        }
-    }
-}
-
-fn disk_format(path: &Path) -> String {
-    if let Ok(format) = var("RUSTOS_DISK_FORMAT") {
-        return format;
-    }
-
-    match path.extension().and_then(|extension| extension.to_str()) {
-        Some("vhdx") => "vhdx".to_string(),
-        Some("qcow2") => "qcow2".to_string(),
-        Some("dmg") => "raw".to_string(),
-        _ => "raw".to_string(),
-    }
-}
-
 struct QemuSerialConfig {
     primary: String,
     prefix_args: Vec<String>,
@@ -1453,7 +1384,6 @@ fn qemu_args(
     root: &Path,
     launch: &LaunchPlan,
     firmware: &Path,
-    boot_image: &Path,
     system_disk: &SystemDisk,
     options: &QemuOptions,
     file_serial: Option<&Path>,
@@ -1471,8 +1401,7 @@ fn qemu_args(
         ("memory", memory),
         ("cpus", cpus),
         ("firmware", portable_path(firmware)?),
-        ("boot_image", portable_path(boot_image)?),
-        ("system_disk", portable_path(&system_disk.path)?),
+        ("system_disk", portable_path(&system_disk.path)?.replace(',', ",,")),
         ("system_disk_format", system_disk.format.clone()),
         ("primary_serial", serial.primary),
         ("gdb_port", options.gdb_port.to_string()),

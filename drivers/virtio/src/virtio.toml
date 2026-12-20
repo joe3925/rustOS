@@ -1,4 +1,4 @@
 image = "virtio.dll"
-start = "demand"
+start = "boot"
 role = "function"
 hwids = ["PCI\\VEN_1AF4&DEV_1042"]

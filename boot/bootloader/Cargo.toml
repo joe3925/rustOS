@@ -1,0 +1,24 @@
+[package]
+name = "rustos-bootloader"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "rustos-bootloader"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+kernel_abi = { path = "../../libs/kernel_abi" }
+registry_format = { path = "../../libs/registry_format" }
+uefi = { version = "0.37.0", features = ["global_allocator", "alloc", "panic_handler"] }
+goblin = { version = "0.10.7", default-features = false, features = ["pe64", "pe32"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+aarch64-vmsa = { git = "https://github.com/joe3925/aarch64-vmsa.git" }
+aarch64-cpu = "11.2.0"
+tock-registers = "0.10.1"

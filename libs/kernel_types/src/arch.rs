@@ -1,6 +1,9 @@
 use bitflags::bitflags;
 use core::ops::{Add, AddAssign, Sub};
 
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("SparseRangeRadix requires 64-bit pointers");
+
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64.rs"]
 pub mod x86;
@@ -8,11 +11,19 @@ pub mod x86;
 #[cfg(target_arch = "x86_64")]
 pub use x86::Platform;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "arch/coherent.rs"]
+pub(crate) mod dma;
+
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64.rs"]
 pub mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::Platform;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "arch/aarch64/dma.rs"]
+pub(crate) mod dma;
 
 #[cfg(all(
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -20,8 +31,20 @@ pub use aarch64::Platform;
 ))]
 pub struct Platform;
 
+#[cfg(all(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    any(test, feature = "hosted-tests")
+))]
+#[path = "arch/coherent.rs"]
+pub(crate) mod dma;
+
 pub trait PlatformInfo {
     const NAME: &'static str;
+    const SIMD_BYTES: usize;
+    const HAS_PORT_IO: bool;
+    const HAS_I8042: bool;
+
+    fn capture_instruction_pointer() -> usize;
     fn cycle_counter() -> u64;
 }
 
@@ -29,6 +52,11 @@ pub trait PlatformInfo {
 pub struct TranslatedBlock {
     pub phys_addr: PhysAddr,
     pub block_size: u64,
+}
+
+pub trait MmioPlatform: PlatformInfo {
+    unsafe fn read_mmio_u32(address: VirtAddr) -> u32;
+    unsafe fn write_mmio_u32(address: VirtAddr, value: u32);
 }
 
 pub trait PagingPlatform: PlatformInfo {
@@ -139,6 +167,13 @@ bitflags! {
 ))]
 impl PlatformInfo for Platform {
     const NAME: &'static str = "generic";
+    const SIMD_BYTES: usize = 16;
+    const HAS_PORT_IO: bool = false;
+    const HAS_I8042: bool = false;
+
+    fn capture_instruction_pointer() -> usize {
+        0
+    }
 
     fn cycle_counter() -> u64 {
         0

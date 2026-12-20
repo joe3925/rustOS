@@ -1,4 +1,8 @@
 use alloc::vec::Vec;
+#[cfg(feature = "kernel-bench")]
+use crate::scheduling::task::TaskHandle;
+#[cfg(feature = "kernel-bench")]
+use kernel_types::benchmark::BenchSuiteDescriptor;
 use core::fmt::Debug;
 use core::ops::RangeInclusive;
 use core::time::Duration;
@@ -58,6 +62,7 @@ pub trait CpuPlatform: Platform {
     fn init_current_cpu_local_state(cpu_id: usize);
     fn current_percpu() -> &'static Self::PerCpuState;
     fn start_secondary_cpus() -> Result<(), CpuStartupError>;
+    unsafe fn activate_user_tls(thread_pointer: u64);
     fn halt() -> !;
 }
 
@@ -77,9 +82,12 @@ pub trait DebugTransportPlatform: Platform {
 }
 
 pub trait InterruptPlatform: CpuPlatform {
+    type LocalInterruptState: Default + Send + Sync;
+    type DispatchHook: From<Self::InterruptEntryOptions>;
     type InterruptFrame;
     type InterruptEntryOptions: Default;
 
+    fn soft_irq_ready(cpu: &Self::PerCpuState) -> bool;
     fn configure_local_interrupt_entry(interrupt_id: u32, options: &Self::InterruptEntryOptions);
 
     const DYNAMIC_VECTOR_START: u8;
@@ -127,6 +135,7 @@ pub trait TimerPlatform: Platform {
     fn ordered_cycle_counter() -> u64;
     fn cycle_counter_frequency_hz() -> u64;
     fn timer_tick_count() -> usize;
+    fn record_timer_schedule(elapsed_ns: usize, switched: bool);
     fn scheduler_time_ns(cpu_id: usize) -> u64;
     fn context_switch_count(cpu_id: usize) -> u64;
 }
@@ -257,7 +266,23 @@ pub trait UnwindPlatform: TaskPlatform {
     ) -> UnwindStep;
 }
 
+#[cfg(feature = "kernel-bench")]
+pub trait BenchmarkPlatform: Platform {
+    type FwCfg;
+    const PE_FRAME_KIND: u32;
+
+    fn open_fw_cfg() -> Option<Self::FwCfg>;
+    fn select_fw_cfg(config: &Self::FwCfg, key: u16);
+    fn read_fw_cfg(config: &Self::FwCfg) -> u8;
+    fn add_benchmark_suites(_suites: &mut Vec<BenchSuiteDescriptor>) {}
+    fn record_task_selection(_task_id: u64) {}
+    fn record_worker_signal(_task: &TaskHandle) {}
+}
+
 pub trait DebugPlatform: Platform {
+    #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
+    fn signal_benchmark_exit(success: bool);
+    fn panic_barrier();
     fn breakpoint();
     fn fatal_reset() -> !;
 }

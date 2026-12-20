@@ -51,6 +51,10 @@ pub struct RadixMap {
     levels: Box<[RadixLevel]>,
 }
 
+const fn level_bits(level: usize) -> u32 {
+    if level == 1 { 2 * RADIX_BITS } else { RADIX_BITS }
+}
+
 pub fn required_storage(
     byte_len: usize,
     granularity: usize,
@@ -70,7 +74,7 @@ pub fn required_storage(
     let mut internal_entries = 0;
     let mut levels = 0;
     while entries > 1 {
-        entries = entries.div_ceil(1 << RADIX_BITS);
+        entries = entries.div_ceil(1 << level_bits(levels));
         internal_entries += entries;
         levels += 1;
     }
@@ -109,8 +113,9 @@ impl RadixMap {
                 break;
             }
             word_offset += entries;
-            shift += RADIX_BITS;
-            entries = entries.div_ceil(1 << RADIX_BITS);
+            let bits = level_bits(levels.len() - 1);
+            shift += bits;
+            entries = entries.div_ceil(1 << bits);
         }
         Ok(Self {
             byte_len,
@@ -334,7 +339,7 @@ impl RadixMap {
     fn is_partial_branch_run(&self, first: usize, end: usize) -> bool {
         const BRANCH_BITS: u32 = LEAF_BITS + RADIX_BITS;
         const BRANCH_SPAN: usize = 1usize << BRANCH_BITS;
-        const PARENT_BITS: u32 = BRANCH_BITS + RADIX_BITS;
+        const PARENT_BITS: u32 = BRANCH_BITS + level_bits(1);
         const PARENT_SPAN: usize = 1usize << PARENT_BITS;
         if (first | end) & (BRANCH_SPAN - 1) != 0 || self.levels.len() < 3 {
             return false;
@@ -491,10 +496,9 @@ impl RadixMap {
 
     fn claim_single_leaf(&self, first: usize, end: usize) -> Result<(), RadixMapError> {
         let count = (end - first) as u64;
-        if self.levels.len() == 4 {
+        if self.levels.len() == 3 {
             // Resolve all immutable metadata and addresses before the first RMW.
-            let root = self.ancestor_word(3, first);
-            let parent = self.ancestor_word(2, first);
+            let root = self.ancestor_word(2, first);
             let branch = self.ancestor_word(1, first);
             let node = self.single_leaf_node(first);
             let leaf = &self.words[node.word];
@@ -502,12 +506,7 @@ impl RadixMap {
             let whole_leaf = first == node.start && end == node.end;
             let reserve = |word: &AtomicU64| Self::reserve_ancestor(word, count);
             reserve(root)?;
-            if reserve(parent).is_err() {
-                root.fetch_sub(count, Ordering::Release);
-                return Err(RadixMapError::Conflict);
-            }
             if reserve(branch).is_err() {
-                parent.fetch_sub(count, Ordering::Release);
                 root.fetch_sub(count, Ordering::Release);
                 return Err(RadixMapError::Conflict);
             }
@@ -520,7 +519,6 @@ impl RadixMap {
             }.map(|_| ()).map_err(|_| RadixMapError::Conflict);
             if result.is_err() {
                 branch.fetch_sub(count, Ordering::Release);
-                parent.fetch_sub(count, Ordering::Release);
                 root.fetch_sub(count, Ordering::Release);
             }
             return result;
@@ -547,10 +545,9 @@ impl RadixMap {
     }
 
     fn release_single_leaf(&self, first: usize, end: usize) {
-        if self.levels.len() == 4 {
+        if self.levels.len() == 3 {
             // Resolve every address before clearing the bitmap or counters.
-            let root = self.ancestor_word(3, first);
-            let parent = self.ancestor_word(2, first);
+            let root = self.ancestor_word(2, first);
             let branch = self.ancestor_word(1, first);
             let node = self.single_leaf_node(first);
             let leaf = &self.words[node.word];
@@ -559,7 +556,6 @@ impl RadixMap {
             let count = (end - first) as u64;
             if end == self.chunks
                 && (root.load(Ordering::Relaxed) == WHOLE_CLAIM
-                    || parent.load(Ordering::Relaxed) == WHOLE_CLAIM
                     || branch.load(Ordering::Relaxed) == WHOLE_CLAIM)
             {
                 self.release(self.root(), first, end);
@@ -573,8 +569,6 @@ impl RadixMap {
                 debug_assert_eq!(previous & mask, mask);
             }
             let previous = branch.fetch_sub(count, Ordering::Release);
-            debug_assert!(previous != WHOLE_CLAIM && previous >= count);
-            let previous = parent.fetch_sub(count, Ordering::Release);
             debug_assert!(previous != WHOLE_CLAIM && previous >= count);
             let previous = root.fetch_sub(count, Ordering::Release);
             debug_assert!(previous != WHOLE_CLAIM && previous >= count);

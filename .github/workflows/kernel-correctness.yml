@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y qemu-system-x86 ovmf ipxe-qemu gdisk dosfstools
-          rustup target add x86_64-unknown-none x86_64-unknown-uefi
+          rustup target add x86_64-unknown-uefi
           qemu-system-x86_64 --version
           test -f /usr/share/OVMF/OVMF_CODE_4M.fd
           printf 'quit\n' | timeout 30s qemu-system-x86_64 \
@@ -62,14 +62,7 @@ jobs:
         shell: bash
         run: bash .github/scripts/prepare-arm-runner.sh
 
-      - name: Create C drive seed image
-        shell: bash
-        run: bash .github/scripts/create-ci-disk.sh
-
       - name: Run correctness at 1, 2, and 4 vCPUs
-        env:
-          RUSTOS_DISK: ${{ runner.temp }}/rustos-ci-seed.img
-          RUSTOS_DISK_FORMAT: raw
         run: |
           cargo run --release -p xtask -- correctness \
             --platform "${{ matrix.platform }}" \

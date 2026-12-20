@@ -34,6 +34,7 @@ use crate::structs::io_request::request::{
 };
 use crate::util::generate_guid;
 use kernel_executor::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
+use kernel_abi::arch::INSTRUCTION_ALIGNMENT;
 use kernel_types::guid_to_string;
 use kernel_types::arch::VirtAddr;
 use kernel_types::dma::IoBufferError;
@@ -851,8 +852,7 @@ pub(crate) fn sys_create_task(entry: usize) -> Result<u64, SyscallError> {
         return Err(SyscallError::Common(CommonErr::Closed, 0));
     }
     let entry = read_wire(&program.user_memory, entry as *const usize)?;
-    #[cfg(target_arch = "aarch64")]
-    if !entry.is_multiple_of(4) {
+    if !(entry as u64).is_multiple_of(INSTRUCTION_ALIGNMENT) {
         return Err(INVALID_POINTER);
     }
     let layout = ActivePlatform::user_virtual_layout();

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "rustos_platform.h"
 
 _Thread_local int errno;
 
@@ -184,16 +185,6 @@ int pthread_mutex_trylock(pthread_mutex_t* mutex) {
     memory_order_acquire,
     memory_order_relaxed
   ) ? 0 : EAGAIN;
-}
-
-static inline void rustos_cpu_relax(void) {
-#if defined(__x86_64__) || defined(_M_X64)
-  __asm__ volatile("pause" ::: "memory");
-#elif defined(__aarch64__) || defined(_M_ARM64)
-  __asm__ volatile("yield" ::: "memory");
-#else
-  atomic_signal_fence(memory_order_seq_cst);
-#endif
 }
 
 int pthread_mutex_lock(pthread_mutex_t* mutex) {

@@ -3,7 +3,7 @@ use crate::cargo_data::{
     CompilerArtifact, PackageInfo,
 };
 use crate::config::{BootPackageSource, load_platform};
-use crate::{build_std_args, cargo, stub_rustflags_env};
+use crate::{build_std_args, cargo};
 use dunce::canonicalize;
 use serde::{Deserialize, Serialize};
 use serde_json::{from_slice, to_vec, to_vec_pretty};
@@ -642,6 +642,8 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 key.as_str(),
                 "RUSTOS_PGO_ARTIFACT_ROOT"
                     | "RUSTOS_BENCH_AUTORUN"
+                    | "RUSTOS_DISK"
+                    | "RUSTOS_DISK_FORMAT"
                     | "CARGO_MAKEFLAGS"
                     | "CARGO_MANIFEST_DIR"
                     | "CARGO_MANIFEST_PATH"
@@ -709,7 +711,7 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
             .collect::<Result<Vec<_>, _>>()?;
         let mut driver_platforms: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for plan in &plans {
-            for source in &plan.drivers.boot_packages {
+            for source in &plan.drivers.packages {
                 if let BootPackageSource::LocalCargo { manifest } = source {
                     driver_platforms
                         .entry(path_string(manifest))
@@ -767,7 +769,7 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                     host: false,
                 });
             }
-            for source in plan.drivers.boot_packages {
+            for source in plan.drivers.packages {
                 if let BootPackageSource::LocalCargo { manifest } = source {
                     if !contexts.iter().any(|context| {
                         context.manifest == manifest
@@ -787,13 +789,13 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
                 }
             }
             contexts.push(Context {
-                manifest: plan.stub.manifest,
-                packages: vec![plan.stub.package],
-                target: plan.stub.target.clone(),
-                binary: Some(plan.stub.binary),
+                manifest: plan.bootloader.manifest,
+                packages: vec![plan.bootloader.package],
+                target: plan.bootloader.target.clone(),
+                binary: Some(plan.bootloader.binary),
                 no_default_features: false,
                 features: Vec::new(),
-                env: BTreeMap::from([(stub_rustflags_env(&plan.stub.target), plan.stub.rustflags)]),
+                env: BTreeMap::new(),
                 host: false,
             });
         }

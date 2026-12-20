@@ -4,8 +4,9 @@ use crate::structs::per_cpu::{PERCPU_EXCEPTION_STACK_TOP_OFF, PERCPU_SYSCALL_USE
 use crate::syscalls::dispatch;
 use super::super::cpu::platform_cpu_id;
 use super::super::gdt::PER_CPU_GDT;
-use super::super::interrupts::entry::FPU_STATE_OFFSET;
-use super::super::scheduling::state::FpuState;
+use super::super::interrupts::entry::{FPU_ALIGNMENT, FPU_STATE_OFFSET};
+use super::super::scheduling::state::{FpuState, XSTATE_MASK};
+use crate::{x86_stack_fpu_restore, x86_stack_fpu_save};
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::registers::model_specific::{LStar, SFMask, Star};
@@ -55,13 +56,10 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         "push r11",
         "mov rbx, rsp",
         "cld",
-        "and rsp, -16",
-        "sub rsp, {entry_frame_size}",
-        "fxsave64 [rsp + {fpu_state_offset}]",
+        x86_stack_fpu_save!(),
         "mov  rcx, rbx",
         "call {handler}",
-        "fxrstor64 [rsp + {fpu_state_offset}]",
-        "mov rsp, rbx",
+        x86_stack_fpu_restore!(),
         "pop  r11",
         "pop  r10",
         "pop  r9",
@@ -80,6 +78,8 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         entry_frame_size = const FPU_STATE_OFFSET
             + size_of::<FpuState>(),
         fpu_state_offset = const FPU_STATE_OFFSET,
+        fpu_alignment = const FPU_ALIGNMENT,
+        xstate_mask = const XSTATE_MASK,
         handler = sym syscall_handler,
     );
 }

@@ -10,10 +10,7 @@ use kernel_api::error::KernelError;
 use kernel_api::status::PageMapError;
 use spin::{Mutex, Once};
 use crate::interrupts::InterruptAllocation;
-#[cfg(not(target_arch = "aarch64"))]
-use core::ptr::{read_volatile, write_volatile};
-#[cfg(target_arch = "aarch64")]
-use core::arch::asm;
+use kernel_api::kernel_types::arch::{MmioPlatform, Platform};
 
 #[repr(C)]
 pub struct DevExt {
@@ -74,12 +71,12 @@ struct MappedConfig {
 impl ConfigAccess for MappedConfig {
     #[inline]
     fn read32(&self, offset: u16) -> Option<u32> {
-        Some(unsafe { cfg_read32(self.base, offset) })
+        Some(unsafe { Platform::read_mmio_u32(self.base + u64::from(offset)) })
     }
 
     #[inline]
     fn write32(&self, offset: u16, value: u32) -> Option<()> {
-        unsafe { cfg_write32(self.base, offset, value) };
+        unsafe { Platform::write_mmio_u32(self.base + u64::from(offset), value) };
         Some(())
     }
 }
@@ -129,56 +126,6 @@ fn probe_interrupts(config: &impl ConfigAccess) -> Option<(Option<MsixInfo>, Opt
 #[inline]
 fn function_base(bus_base: VirtAddr, dev: u8, func: u8) -> VirtAddr {
     VirtAddr::new(bus_base.as_u64() + ((dev as u64) << 15) + ((func as u64) << 12))
-}
-
-#[inline(always)]
-unsafe fn cfg_read32(base: VirtAddr, off: u16) -> u32 {
-    let address = base.as_u64() + off as u64;
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        let value: u32;
-
-        unsafe {
-            asm!(
-                "ldr {value:w}, [{address}]",
-                value = lateout(reg) value,
-                address = in(reg) address,
-                options(nostack),
-            );
-        }
-
-        value
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        unsafe { read_volatile(address as *const u32) }
-    }
-}
-
-#[inline(always)]
-unsafe fn cfg_write32(base: VirtAddr, off: u16, value: u32) {
-    let address = base.as_u64() + off as u64;
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        unsafe {
-            asm!(
-                "str {value:w}, [{address}]",
-                value = in(reg) value,
-                address = in(reg) address,
-                options(nostack),
-            );
-        }
-    }
-
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        unsafe {
-            write_volatile(address as *mut u32, value);
-        }
-    }
 }
 
 #[inline]

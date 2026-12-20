@@ -6,8 +6,7 @@ use core::fmt::{Arguments, Debug, Display, Error, Formatter, Write};
 use core::panic::Location;
 use crate::dma::IoBufferError;
 use crate::irq::MsiBindError;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use core::arch::asm;
+use crate::arch::{Platform, PlatformInfo};
 
 pub const MAX_ERROR_BACKTRACE_DEPTH: usize = 64;
 
@@ -714,7 +713,7 @@ fn write_error_location(
 fn try_capture_error_location(
     location: &'static Location<'static>,
 ) -> Option<ErrorLocation> {
-    let instruction_pointer = capture_instruction_pointer();
+    let instruction_pointer = Platform::capture_instruction_pointer();
     Some(ErrorLocation {
         module: try_resolve_context_module(instruction_pointer),
         file: try_clone_str(location.file())?,
@@ -735,40 +734,6 @@ fn try_clone_error_location(location: &ErrorLocation) -> Option<ErrorLocation> {
         column: location.column,
         instruction_pointer: location.instruction_pointer,
     })
-}
-
-#[inline(always)]
-fn capture_instruction_pointer() -> usize {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let instruction_pointer: usize;
-        unsafe {
-            asm!(
-                "lea {}, [rip]",
-                out(reg) instruction_pointer,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        instruction_pointer
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        let instruction_pointer: usize;
-        unsafe {
-            asm!(
-                "adr {}, .",
-                out(reg) instruction_pointer,
-                options(nomem, nostack, preserves_flags),
-            );
-        }
-        instruction_pointer
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        0
-    }
 }
 
 #[cfg(not(test))]

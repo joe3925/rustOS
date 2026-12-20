@@ -12,13 +12,15 @@
 #![feature(specialization)]
 #![allow(improper_ctypes, improper_ctypes_definitions)]
 
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::boot::Phase;
 use crate::platform::{ActivePlatform, Platform};
 use crate::util::{KERNEL_INITIALIZED, panic_common};
 use alloc::{format, vec};
 use core::panic::PanicInfo;
 use core::ptr::{addr_of_mut, copy_nonoverlapping};
 use kernel_abi::{
-    BootInfo, FrameBuffer, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
+    BOOT_ABI_VERSION, BootInfo, BootPayload, FrameBuffer, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
     KernelSymbols, MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS, MAX_KERNEL_IMPORT_SYMBOLS,
     MAX_KERNEL_SECTIONS, MAX_KERNEL_SYMBOL_STRING_BYTES, MemoryRegion, MemoryRegions, Optional,
     RUSTOS_BOOT_INFO_MAGIC,
@@ -77,22 +79,25 @@ static mut BOOT_KERNEL_SYMBOL_STRING_BYTES: [u8; MAX_KERNEL_SYMBOL_STRING_BYTES]
     [0; MAX_KERNEL_SYMBOL_STRING_BYTES];
 static mut BOOT_KERNEL_SYMBOL_STRING_LEN: usize = 0;
 static MOD_NAME: &str = option_env!("CARGO_PKG_NAME").unwrap_or(module_path!());
-static mut BOOT_STUB_SECTIONS: [KernelSection; MAX_KERNEL_SECTIONS] =
-    [KernelSection::empty(); MAX_KERNEL_SECTIONS];
+struct PendingBootPayload(BootPayload);
+unsafe impl Send for PendingBootPayload {}
+static BOOT_PAYLOAD: Mutex<Option<PendingBootPayload>> = Mutex::new(None);
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     panic_common(MOD_NAME, info)
 }
-#[unsafe(no_mangle)]
+#[unsafe(export_name = env!("RUSTOS_KERNEL_ENTRY"))]
 pub extern "C" fn kernel_pe_entry(boot_info: *const ActiveBootInfo) -> ! {
+    #[cfg(feature = "kernel-bench")]
+    Phase::Entry.mark();
     ActivePlatform::init_early_kernel();
     if boot_info.is_null() {
         panic!("kernel_pe_entry received a null boot info pointer");
     }
 
     let boot_info = unsafe { &*boot_info };
-    if boot_info.magic != RUSTOS_BOOT_INFO_MAGIC {
+    if boot_info.magic != RUSTOS_BOOT_INFO_MAGIC || boot_info.version != BOOT_ABI_VERSION {
         panic!("kernel_pe_entry received an invalid boot info block");
     }
     unsafe {
@@ -123,11 +128,7 @@ unsafe fn copy_boot_info(src: &ActiveBootInfo) -> ActiveBootInfo {
             MAX_KERNEL_SECTIONS,
         );
 
-        let stub_sections = copy_kernel_sections_into(
-            &src.stub_sections,
-            addr_of_mut!(BOOT_STUB_SECTIONS).cast::<KernelSection>(),
-            MAX_KERNEL_SECTIONS,
-        );
+        *BOOT_PAYLOAD.lock() = Some(PendingBootPayload(src.payload));
         let framebuffer = copy_framebuffer(&src.framebuffer);
         if let Optional::Some(framebuffer) = framebuffer {
             *BOOT_FRAMEBUFFER.lock() = Some(framebuffer);
@@ -135,6 +136,7 @@ unsafe fn copy_boot_info(src: &ActiveBootInfo) -> ActiveBootInfo {
 
         ActiveBootInfo {
             magic: src.magic,
+            version: src.version,
             flags: src.flags,
             rsdp_addr: src.rsdp_addr,
             arch_info: src.arch_info,
@@ -143,8 +145,9 @@ unsafe fn copy_boot_info(src: &ActiveBootInfo) -> ActiveBootInfo {
             fdt_header: src.fdt_header,
             kernel_imports,
             kernel_exports,
-            ramdisk_addr: src.ramdisk_addr,
-            ramdisk_len: src.ramdisk_len,
+            system_partition: src.system_partition,
+            read_only: src.read_only,
+            payload: BootPayload::empty(),
             kernel_addr: src.kernel_addr,
             kernel_len: src.kernel_len,
             kernel_image_offset: src.kernel_image_offset,
@@ -153,10 +156,6 @@ unsafe fn copy_boot_info(src: &ActiveBootInfo) -> ActiveBootInfo {
             kernel_entry: src.kernel_entry,
             kernel_text: src.kernel_text,
             kernel_sections,
-            boot_packages: src.boot_packages,
-            stub_base: src.stub_base,
-            stub_size: src.stub_size,
-            stub_sections,
         }
     }
 }

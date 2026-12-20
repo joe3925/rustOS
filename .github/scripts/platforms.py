@@ -11,7 +11,4 @@ if len(sys.argv) == 1:
 else:
     with Path(sys.argv[1]).open("rb") as source:
         platform = tomllib.load(source)
-    target = platform["stub"]["target"]
-    print(target)
-    if platform["bootloader"]["firmware"] == "uefi":
-        print(target.removesuffix("-unknown-none") + "-unknown-uefi")
+    print(platform["bootloader"]["target"])

@@ -39,6 +39,7 @@ pub const VIRTIO_BLK_S_OK: u8 = 0;
 pub const VIRTIO_BLK_S_IOERR: u8 = 1;
 pub const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
+const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 pub const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 /// Mandatory for modern virtio-pci devices.
 pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
@@ -62,6 +63,7 @@ pub struct DeviceInitResult {
     /// Number of request queues supported by device (1 if MQ not supported).
     pub num_queues: u16,
     pub flush_supported: bool,
+    pub read_only: bool,
 }
 
 /// Negotiate features and read device configuration.
@@ -124,7 +126,7 @@ pub(crate) unsafe fn init_device(
     }
 
     // Negotiate VERSION_1 and other supported features
-    let mut supported_features = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM;
+    let mut supported_features = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_BLK_F_RO;
     if mq_supported {
         supported_features |= VIRTIO_BLK_F_MQ;
     }
@@ -192,6 +194,7 @@ pub(crate) unsafe fn init_device(
         capacity,
         num_queues,
         flush_supported,
+        read_only: driver_features & VIRTIO_BLK_F_RO != 0,
     })
 }
 

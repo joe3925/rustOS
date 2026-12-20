@@ -1,3 +1,4 @@
+use super::boot_packages::BootImage;
 use super::program::{PROGRAM_MANAGER, Program, ProgramHandle};
 use super::security::Security;
 use crate::object_manager::behavior::{CONSUME_BIT, OBSERVE_BIT};
@@ -19,13 +20,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::convert::TryFrom;
 use core::iter::from_fn;
-use core::ops::Range;
+use core::ops::{Deref, Range};
 use core::ptr::copy_nonoverlapping;
 use core::str::from_utf8;
 use goblin::pe::PE;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
-use goblin::pe::header::{COFF_MACHINE_ARM64, COFF_MACHINE_X86_64};
 use goblin::pe::tls::ImageTlsDirectory;
+use kernel_abi::arch::{INSTRUCTION_ALIGNMENT, PE_MACHINE};
 use kernel_types::arch::VirtAddr;
 use kernel_types::device::ModuleHandle;
 use kernel_types::error::{ErrorKind, FileErrorKind};
@@ -37,8 +38,24 @@ use kernel_types::memory::{
 use kernel_types::status::LoadError;
 use spin::rwlock::RwLock;
 
+pub(crate) enum ImageSource {
+    File(Box<[u8]>),
+    Boot(BootImage),
+}
+
+impl Deref for ImageSource {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::File(bytes) => bytes,
+            Self::Boot(image) => image,
+        }
+    }
+}
+
 pub struct PELoader {
-    buffer: Box<[u8]>,
+    buffer: ImageSource,
     pub(super) pe: PeInfo,
     pub(super) tls: Option<ImageTlsDirectory>,
     pub(super) tls_callbacks: Vec<u64>,
@@ -90,16 +107,15 @@ impl PELoader {
         read.map_err(|failure| LoadError::Io(failure.error))?;
         close.map_err(LoadError::Io)?;
 
+        Self::from_source(path, ImageSource::File(buffer))
+    }
+
+    pub(crate) fn from_source(path: &Path, buffer: ImageSource) -> Result<Self, LoadError> {
         let pe = PE::parse(&buffer).map_err(|error| LoadError::Parse(error.to_string()))?;
         if !pe.is_64 {
             return Err(LoadError::Not64Bit);
         }
-        let machine = if cfg!(target_arch = "aarch64") {
-            COFF_MACHINE_ARM64
-        } else {
-            COFF_MACHINE_X86_64
-        };
-        if pe.header.coff_header.machine != machine {
+        if pe.header.coff_header.machine != PE_MACHINE {
             return Err(LoadError::IsNotExecutable);
         }
         let opt_hdr = pe.header.optional_header.as_ref().ok_or(LoadError::MissingSections)?;
@@ -343,7 +359,7 @@ impl PELoader {
 
         let entry = self.pe.entry_rva;
         if entry == 0 || entry >= self.pe.size_of_image
-            || (cfg!(target_arch = "aarch64") && !entry.is_multiple_of(4))
+            || !u64::from(entry).is_multiple_of(INSTRUCTION_ALIGNMENT)
         {
             return Err(LoadError::NoEntryPoint);
         }

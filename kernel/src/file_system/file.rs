@@ -2,17 +2,25 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use crate::{error, println};
 use crate::benchmarking::used_memory;
-use crate::file_system::file_provider;
-use crate::file_system::file_provider::{BOOTSTRAP_PROVIDER, FileHandle, Provider, VFS_PROVIDER};
+#[cfg(feature = "kernel-bench")]
+use crate::benchmarking::boot::Phase;
+use crate::drivers::drive::vfs::VfsHandle;
+use crate::drivers::pnp::manager::PNP_MANAGER;
+use crate::file_system::file_provider::VFS_PROVIDER;
 use crate::memory::paging::frame_alloc::used_bytes;
-use crate::registry::rebind_and_persist_after_provider_switch;
+use crate::registry::attach_volume;
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::util::TOTAL_TIME;
 use kernel_executor::runtime::{spawn, spawn_detached};
 use kernel_executor::runtime::TaskOutcome;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{ErrorKind, FileErrorKind, KernelError};
-use kernel_types::fs::{FsSeekWhence, OpenFlags, OpenFlagsMask, Path, TransferOutcome};
+use kernel_types::fs::{
+    FsAppendParams, FsCreateParams, FsDeleteParams, FsListDirParams, FsOpenParams, FsReadParams,
+    FsRemoveDirParams, FsRenameParams, FsSeekWhence, FsWriteParams, OpenFlags, OpenFlagsMask, Path,
+    TransferOutcome,
+};
+use kernel_types::request::{FsAppend, FsRead, FsWrite};
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
 
@@ -50,8 +58,7 @@ impl FileTransferError {
 
 #[derive(Debug)]
 pub struct File {
-    provider: Provider,
-    handle: Option<FileHandle>,
+    handle: Option<VfsHandle>,
     path: Path,
     pub(crate) size: u64,
     is_dir: bool,
@@ -59,7 +66,7 @@ pub struct File {
 }
 
 impl File {
-    fn handle(&self) -> &FileHandle {
+    fn handle(&self) -> &VfsHandle {
         self.handle.as_ref().expect("open file has no handle")
     }
 
@@ -120,19 +127,10 @@ impl File {
     }
 
     pub async fn open(path: &Path, flags: impl Into<OpenFlagsMask>) -> Result<Self, KernelError> {
-        Self::open_on(file_provider::provider(), path, flags).await
-    }
-
-    pub(crate) async fn open_on(
-        provider: Provider,
-        path: &Path,
-        flags: impl Into<OpenFlagsMask>,
-    ) -> Result<Self, KernelError> {
         let flags = flags.into().validate()?;
         let write_through = flags.contains(OpenFlags::WriteThrough);
-        let (handle, res) = provider.open_path(path, flags).await?;
+        let (handle, res) = VFS_PROVIDER.open(FsOpenParams { flags, path: path.clone() }).await?;
         Ok(Self {
-            provider,
             handle: Some(handle),
             path: path.clone(),
             size: res.size,
@@ -142,15 +140,15 @@ impl File {
     }
 
     pub async fn delete(&mut self) -> Result<(), KernelError> {
-        self.provider.delete_path(&self.path).await
+        VFS_PROVIDER.delete(FsDeleteParams { path: self.path.clone() }).await
     }
 
     pub async fn list_dir(path: &Path) -> Result<Vec<String>, KernelError> {
-        file_provider::provider().list_dir_path(path).await
+        VFS_PROVIDER.list_dir(FsListDirParams { path: path.clone() }).await
     }
 
     pub async fn remove_dir(path: &Path) -> Result<(), KernelError> {
-        file_provider::provider().remove_dir_path(path).await
+        VFS_PROVIDER.remove_dir(FsRemoveDirParams { path: path.clone() }).await
     }
 
     pub async fn make_dir(path: &Path) -> Result<(), KernelError> {
@@ -170,7 +168,7 @@ impl File {
             let comp = &raw[sp.start..sp.end];
             cur_path.push(comp)?;
 
-            if let Err(e) = file_provider::provider().make_dir_path(&cur_path).await {
+            if let Err(e) = VFS_PROVIDER.create(FsCreateParams { path: cur_path.clone(), dir: true, flags: OpenFlags::Create }).await {
                 if e.kind() != ErrorKind::File(FileErrorKind::AlreadyExists) {
                     return Err(e);
                 }
@@ -203,8 +201,16 @@ impl File {
             return Ok(0);
         }
 
-        let result = self.handle()
-            .read_iobuffer_at(offset, buffer)
+        let handle = self.handle();
+        if !buffer.is_cpu_accessible() {
+            return Err(error::error(FileErrorKind::NoBuffer).into());
+        }
+        let result = VFS_PROVIDER
+            .call_handle::<FsRead>(handle, |fs_file_id| FsReadParams {
+                fs_file_id,
+                offset,
+                buffer: Some(buffer),
+            })
             .await?;
         FileTransferError::finish(result)
     }
@@ -229,8 +235,17 @@ impl File {
             return Ok(0);
         }
 
-        let result = self.handle()
-            .write_iobuffer_at(offset, buffer, self.write_through)
+        let handle = self.handle();
+        if !buffer.is_cpu_accessible() {
+            return Err(error::error(FileErrorKind::NoBuffer).into());
+        }
+        let result = VFS_PROVIDER
+            .call_handle::<FsWrite>(handle, |fs_file_id| FsWriteParams {
+                write_through: self.write_through,
+                fs_file_id,
+                offset,
+                buffer: Some(buffer),
+            })
             .await?;
         if result.bytes_transferred != 0 {
             self.size = self.size.max(offset.saturating_add(result.bytes_transferred as u64));
@@ -275,19 +290,9 @@ impl File {
     }
 
     pub async fn rename(&mut self, dst: &Path) -> Result<(), KernelError> {
-        self.provider.rename_path(&self.path, dst).await?;
+        VFS_PROVIDER.rename(FsRenameParams { src: self.path.clone(), dst: dst.clone() }).await?;
         self.path = dst.clone();
         Ok(())
-    }
-
-    pub fn link_boot_image(&self, dst: &Path) -> Result<bool, KernelError> {
-        match self.provider {
-            Provider::Bootstrap => {
-                BOOTSTRAP_PROVIDER.link_boot_image(self.path.as_str(), dst.as_str())?;
-                Ok(true)
-            }
-            Provider::Vfs => Ok(false),
-        }
     }
 
     pub async fn seek(
@@ -304,14 +309,11 @@ impl File {
 
     pub async fn close(mut self) -> Result<(), KernelError> {
         let Some(handle) = self.handle.take() else { return Ok(()); };
-        match handle {
-            FileHandle::Bootstrap(id) => BOOTSTRAP_PROVIDER.close_handle_sync(id),
-            FileHandle::Vfs(handle) => match spawn::<KernelExecutorPlatform, _, _>(async move {
-                VFS_PROVIDER.close(handle).await
-            }).await {
-                TaskOutcome::Completed(result) => result,
-                _ => Err(error::error(FileErrorKind::FilesystemError)),
-            },
+        match spawn::<KernelExecutorPlatform, _, _>(async move {
+            VFS_PROVIDER.close(handle).await
+        }).await {
+            TaskOutcome::Completed(result) => result,
+            _ => Err(error::error(FileErrorKind::FilesystemError)),
         }
     }
 
@@ -346,9 +348,16 @@ impl File {
             return Ok(0);
         }
 
-        let res = self
-            .handle()
-            .append_iobuffer(buffer, self.write_through)
+        let handle = self.handle();
+        if !buffer.is_cpu_accessible() {
+            return Err(error::error(FileErrorKind::NoBuffer).into());
+        }
+        let res = VFS_PROVIDER
+            .call_handle::<FsAppend>(handle, |fs_file_id| FsAppendParams {
+                write_through: self.write_through,
+                fs_file_id,
+                buffer: Some(buffer),
+            })
             .await?;
         self.size = res.new_size;
         FileTransferError::finish(res.transfer)
@@ -363,32 +372,27 @@ impl File {
 }
 impl Drop for File {
     fn drop(&mut self) {
-        match self.handle.take() {
-            Some(FileHandle::Bootstrap(id)) => {
-                if let Err(error) = BOOTSTRAP_PROVIDER.close_handle_sync(id) {
-                    println!("failed to close dropped file handle {id}: {error}");
+        if let Some(handle) = self.handle.take() {
+            spawn_detached::<KernelExecutorPlatform, _>(async move {
+                if let Err(error) = VFS_PROVIDER.close(handle).await {
+                    println!("failed to close dropped file: {error}");
                 }
-            }
-            Some(FileHandle::Vfs(handle)) => {
-                spawn_detached::<KernelExecutorPlatform, _>(async move {
-                    if let Err(error) = VFS_PROVIDER.close(handle).await {
-                        println!("failed to close dropped file: {error}");
-                    }
-                });
-            }
-            None => {}
+            });
         }
     }
 }
 
-pub async fn switch_to_vfs() -> Result<(), KernelError> {
-    // The mount manager has already validated the boot volume directories.
-    // The registry transition publishes VFS only after its durable merge.
-    if !rebind_and_persist_after_provider_switch().await? {
+pub async fn attach_system_volume(read_only: bool) -> Result<(), KernelError> {
+    #[cfg(feature = "kernel-bench")]
+    Phase::Registry.mark();
+    if !attach_volume(read_only).await? {
         return Ok(());
     }
 
+    spawn_detached::<KernelExecutorPlatform, _>(async { PNP_MANAGER.recheck_all_devices().await });
     let boot_ms = TOTAL_TIME.get().unwrap().elapsed_millis();
+    #[cfg(feature = "kernel-bench")]
+    Phase::Mounted.mark();
     let secs = boot_ms as f64 / 1000 as f64;
     let used_bytes = used_bytes();
     let used_mib = used_bytes as f64 / (1024 * 1024) as f64;

@@ -241,6 +241,7 @@ pub struct DiskInfo {
     pub total_logical_blocks: u64,
     pub total_bytes_low: u64,
     pub total_bytes_high: u64,
+    pub read_only: bool,
 }
 
 #[repr(C)]

@@ -7,49 +7,51 @@ use x86_64::registers::rflags::RFlags;
 use x86_64::structures::gdt::SegmentSelector;
 use x86_64::structures::idt::InterruptStackFrame;
 
-#[repr(C, align(16))]
+pub(crate) const XSTATE_MASK: u32 = if cfg!(target_feature = "avx512f") {
+    0xe7
+} else if cfg!(target_feature = "avx") {
+    0x07
+} else {
+    0
+};
+
+pub(crate) const FPU_BYTES: usize = match XSTATE_MASK {
+    0xe7 => 2688,
+    0x07 => 832,
+    _ => 512,
+};
+
+#[repr(C)]
+#[cfg_attr(target_feature = "avx", repr(align(64)))]
+#[cfg_attr(not(target_feature = "avx"), repr(align(16)))]
 #[derive(Debug, Clone)]
 pub struct FpuState {
-    area: MaybeUninit<[u8; 512]>,
+    area: MaybeUninit<[u8; FPU_BYTES]>,
 }
 
 impl FpuState {
-    /// Capture the default FX state while preserving the current CPU state.
     pub fn new() -> Self {
-        let mut current = FpuState { area: MaybeUninit::zeroed() };
-        let mut init = FpuState { area: MaybeUninit::zeroed() };
-
-        unsafe {
-            asm!(
-                "fxsave64 [{}]",
-                in(reg) current.area.as_mut_ptr(),
-                options(nostack, preserves_flags)
-            );
-            asm!("fninit", options(nostack, preserves_flags));
-            asm!(
-                "fxsave64 [{}]",
-                in(reg) init.area.as_mut_ptr(),
-                options(nostack, preserves_flags)
-            );
-            asm!(
-                "fxrstor64 [{}]",
-                in(reg) current.area.as_ptr(),
-                options(nostack, preserves_flags)
-            );
-        }
-
-        init
+        let mut area = [0; FPU_BYTES];
+        area[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        area[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        Self { area: MaybeUninit::new(area) }
     }
 
     #[inline(always)]
     pub fn save(&mut self) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
-            asm!(
-                "fxsave64 [{}]",
-                in(reg) self.area.as_mut_ptr(),
-                options(nostack, preserves_flags)
-            );
+            if XSTATE_MASK == 0 {
+                asm!("fxsave64 [{}]", in(reg) self.area.as_mut_ptr(), options(nostack, preserves_flags));
+            } else {
+                asm!(
+                    "xsave64 [{}]",
+                    in(reg) self.area.as_mut_ptr(),
+                    in("eax") XSTATE_MASK,
+                    in("edx") 0u32,
+                    options(nostack, preserves_flags)
+                );
+            }
         }
     }
 
@@ -57,11 +59,17 @@ impl FpuState {
     pub fn restore(&self) {
         #[cfg_attr(irq_check, irq::trusted(unsafe))]
         unsafe {
-            asm!(
-                "fxrstor64 [{}]",
-                in(reg) self.area.as_ptr(),
-                options(nostack, preserves_flags)
-            );
+            if XSTATE_MASK == 0 {
+                asm!("fxrstor64 [{}]", in(reg) self.area.as_ptr(), options(nostack, preserves_flags));
+            } else {
+                asm!(
+                    "xrstor64 [{}]",
+                    in(reg) self.area.as_ptr(),
+                    in("eax") XSTATE_MASK,
+                    in("edx") 0u32,
+                    options(nostack, preserves_flags)
+                );
+            }
         }
     }
 }

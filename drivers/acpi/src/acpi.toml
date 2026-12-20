@@ -1,4 +1,4 @@
 image = "acpi.dll"
-start = "demand"
+start = "boot"
 role = "function"
 hwids = ["ACPI\\ROOT"]

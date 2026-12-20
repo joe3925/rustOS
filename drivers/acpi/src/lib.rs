@@ -4,9 +4,7 @@
 #![feature(const_trait_impl)]
 use ::aml::AcpiTables;
 use ::aml::sdt::mcfg::Mcfg;
-#[cfg(target_arch = "aarch64")]
 use ::aml::{Handler, aml::namespace::NameSeg, sdt::{SdtHeader, fadt::Fadt}};
-#[cfg(target_arch = "aarch64")]
 use core::{iter::once, mem::size_of, slice::from_raw_parts};
 use ::aml::aml::Interpreter;
 use ::aml::aml::namespace::{AmlName, NamespaceLevelKind};
@@ -22,15 +20,14 @@ use dev_ext::{AcpiContext, DevExt};
 use kernel_api::{println, request_handler};
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
+use kernel_api::kernel_types::arch::{Platform, PlatformInfo};
 use kernel_api::kernel_types::pci::EcamSegment;
-#[cfg(target_arch = "x86_64")]
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::kernel_types::pnp::{RemovalCause, RemovalError};
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
     DriverStep, PnpOps, QueryDeviceRelations, StartDevice, get_rsdp,
 };
-#[cfg(target_arch = "x86_64")]
 use kernel_api::pnp::create_child_with_init;
 use kernel_api::runtime::{TaskOutcome, cycle_counter_frequency_hz, spawn_blocking_owned};
 use kernel_api::task::get_current_task_id;
@@ -109,14 +106,13 @@ pub async fn bus_driver_prepare_hardware(
             }
         }
         let platform = AcpiPlatform::new(tables, handler).map_err(report)?;
-        #[cfg(target_arch = "x86_64")]
-        let aml_ctx = Interpreter::new_from_platform(&platform).map_err(report)?;
-        #[cfg(target_arch = "aarch64")]
-        let aml_ctx = {
+        let aml_ctx = if Platform::HAS_PORT_IO {
+            Interpreter::new_from_platform(&platform).map_err(report)?
+        } else {
             let fadt = platform.tables.find_table::<Fadt>().ok_or(DriverErrorKind::InvalidParameter)?;
             let flags = fadt.flags;
             if !flags.system_is_hw_reduced_acpi() || fadt.facs_address().is_ok() {
-                println!("[ACPI] AArch64 AML requires hardware-reduced ACPI without a firmware lock");
+                println!("[ACPI] AML without port I/O requires hardware-reduced ACPI without a firmware lock");
                 return Err(DriverErrorKind::NotImplemented);
             }
             let dsdt = platform.tables.dsdt().map_err(report)?;
@@ -151,7 +147,7 @@ pub async fn bus_driver_prepare_hardware(
                     if name.get(end) == Some(&1) && name[prefix..end].as_chunks::<4>().0
                         .iter().all(|segment| NameSeg::from_bytes(*segment).is_ok())
                     {
-                        println!("[ACPI] AArch64 cannot evaluate a SystemIO operation region");
+                        println!("[ACPI] This platform cannot evaluate a SystemIO operation region");
                         return Err(DriverErrorKind::NotImplemented);
                     }
                 }
@@ -222,12 +218,12 @@ pub async fn enumerate_bus(
     for dev_name in devices_to_report {
         create_pnp_bus_from_acpi(ctx, device, dev_name).await?;
     }
-    #[cfg(target_arch = "x86_64")]
-    create_synthetic_i8042_pdo(device).await?;
+    if Platform::HAS_I8042 {
+        create_synthetic_i8042_pdo(device).await?;
+    }
 
     Ok(DriverStep::Complete)
 }
-#[cfg(target_arch = "x86_64")]
 async fn create_synthetic_i8042_pdo(parent: &Arc<DeviceObject>) -> Result<(), KernelError> {
     let ids = DeviceIds {
         hardware: vec!["ACPI\\I8042".to_string()],

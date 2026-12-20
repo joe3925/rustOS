@@ -14,8 +14,14 @@ use super::entry::InterruptFrame;
 use super::init::controller;
 
 impl InterruptPlatform for Aarch64Platform {
+    type LocalInterruptState = ();
+    type DispatchHook = ();
     type InterruptFrame = InterruptFrame;
     type InterruptEntryOptions = ();
+
+    fn soft_irq_ready(_cpu: &Self::PerCpuState) -> bool {
+        true
+    }
 
     fn configure_local_interrupt_entry(_interrupt_id: u32, _options: &()) {}
 

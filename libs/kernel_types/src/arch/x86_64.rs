@@ -1,6 +1,6 @@
 use core::arch::asm;
 use crate::arch::{
-    PageFlags, PhysAddr, PlatformInfo, VirtAddr,
+    MmioPlatform, PageFlags, PhysAddr, PlatformInfo, VirtAddr,
 };
 use crate::port::PortAccess;
 use crate::status::{PageMapError, PageMapFailure};
@@ -15,6 +15,29 @@ pub type X86Platform = Platform;
 impl PlatformInfo for Platform {
     const NAME: &'static str = "x86_64";
 
+    const SIMD_BYTES: usize = if cfg!(target_feature = "avx512bw") {
+        64
+    } else if cfg!(target_feature = "avx2") {
+        32
+    } else {
+        16
+    };
+    const HAS_PORT_IO: bool = true;
+    const HAS_I8042: bool = true;
+
+    #[inline(always)]
+    fn capture_instruction_pointer() -> usize {
+        let instruction_pointer: usize;
+        unsafe {
+            asm!(
+                "lea {}, [rip]",
+                out(reg) instruction_pointer,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        instruction_pointer
+    }
+
     fn cycle_counter() -> u64 {
         let lo: u32;
         let hi: u32;
@@ -27,6 +50,34 @@ impl PlatformInfo for Platform {
             );
         }
         ((hi as u64) << 32) | (lo as u64)
+    }
+}
+
+impl MmioPlatform for Platform {
+    #[inline(always)]
+    unsafe fn read_mmio_u32(address: VirtAddr) -> u32 {
+        let value: u32;
+        unsafe {
+            asm!(
+                "mov {value:e}, dword ptr [{address}]",
+                value = lateout(reg) value,
+                address = in(reg) address.as_u64(),
+                options(nostack, preserves_flags),
+            );
+        }
+        value
+    }
+
+    #[inline(always)]
+    unsafe fn write_mmio_u32(address: VirtAddr, value: u32) {
+        unsafe {
+            asm!(
+                "mov dword ptr [{address}], {value:e}",
+                address = in(reg) address.as_u64(),
+                value = in(reg) value,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 }
 

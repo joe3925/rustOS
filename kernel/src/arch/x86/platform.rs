@@ -17,12 +17,12 @@ impl Platform for X86Platform {
     }
 
     fn init_boot_processor() {
-        load_idt();
+        Self::disable_interrupts();
         Self::init_kernel_root();
         unsafe {
             PER_CPU_GDT.lock().init_gdt();
         }
-        Self::disable_interrupts();
+        load_idt();
         syscall_init();
         <Self as DebugTransportPlatform>::init_debug_metadata_transport();
     }

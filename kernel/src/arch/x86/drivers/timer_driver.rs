@@ -13,7 +13,7 @@ use core::ptr::null_mut;
 #[cfg(feature = "kernel-bench")]
 use crate::benchmarking::bench_submit_interrupt_sample_current_core;
 #[cfg(feature = "kernel-bench")]
-use crate::benchmarking::scheduler_wake::TRIGGER;
+use super::super::benchmarking::scheduler_wake::TRIGGER;
 #[cfg(feature = "kernel-bench")]
 use crate::idt::interrupt_impl::InterruptGuard;
 #[cfg(feature = "kernel-bench")]

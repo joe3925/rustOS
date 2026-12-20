@@ -24,7 +24,7 @@ use super::interrupts::apic::controller::{APIC, ApicImpl};
 use super::interrupts::entry::{EntryOptions, EntryStack, InterruptCompletion};
 use super::interrupts::vectors::{SCHED_IPI_VECTOR, SYSCALL_VECTOR, TIMER_VECTOR, TLB_FLUSH_VECTOR};
 use super::platform::X86Platform;
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+use x86_64::registers::control::{Cr4, Cr4Flags};
 #[cfg(feature = "kernel-bench")]
 use super::drivers::timer_driver::sample_timer_interrupt;
 
@@ -81,13 +81,6 @@ pub(crate) unsafe fn set_gs_bases(percpu: *const PerCpu) {
     unsafe { Cr4::update(|flags| flags.remove(Cr4Flags::FSGSBASE)) };
     wrmsr(IA32_GS_BASE, percpu as u64);
     unsafe { X86Platform::activate_user_tls(0) };
-}
-
-impl X86Platform {
-    #[inline(always)]
-    pub(crate) unsafe fn activate_user_tls(thread_pointer: u64) {
-        wrmsr(IA32_KERNEL_GS_BASE, thread_pointer);
-    }
 }
 
 #[inline(always)]
@@ -195,22 +188,6 @@ pub fn init_percpu_gs(cpu_id: usize) -> &'static PerCpu {
     p
 }
 
-pub fn enable_sse() {
-    let mut flags = Cr0::read();
-    flags.remove(Cr0Flags::EMULATE_COPROCESSOR);
-    flags.insert(Cr0Flags::MONITOR_COPROCESSOR);
-    unsafe {
-        Cr0::write(flags);
-    }
-
-    let mut flags = Cr4::read();
-    flags.insert(Cr4Flags::OSFXSR);
-    flags.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
-    unsafe {
-        Cr4::write(flags);
-    }
-}
-
 impl CpuPlatform for X86Platform {
     type PerCpuState = PerCpu;
 
@@ -277,6 +254,11 @@ impl CpuPlatform for X86Platform {
                 status: -1,
             })
         }
+    }
+
+    #[inline(always)]
+    unsafe fn activate_user_tls(thread_pointer: u64) {
+        wrmsr(IA32_KERNEL_GS_BASE, thread_pointer);
     }
 
     fn halt() -> ! {

@@ -122,9 +122,6 @@ jobs:
           fi
 
       - name: Build PGO benchmark image for proposed commit
-        env:
-          RUSTOS_DISK: ${{ runner.temp }}/rustos-ci-seed.img
-          RUSTOS_DISK_FORMAT: raw
         run: |
           cargo run --release -p xtask -- bench \
             --platform x86_64-uefi --release \

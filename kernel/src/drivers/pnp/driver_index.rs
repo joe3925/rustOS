@@ -1,3 +1,4 @@
+pub use registry_format::{escape_key, SERVICES_ROOT};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -22,6 +23,13 @@ impl HwIndex {
             by_driver: BTreeMap::new(),
         }
     }
+    pub fn insert(&mut self, pkg: Arc<DriverPackage>) {
+        for raw in &pkg.hwids {
+            self.by_id.entry(canonicalize_id(raw)).or_default().push(pkg.clone());
+        }
+        self.by_driver.insert(pkg.name.clone(), pkg);
+    }
+
     pub fn matching(&self, ids: &[&str], role: DriverRole) -> Vec<Arc<DriverPackage>> {
         let mut seen = BTreeSet::new();
         let mut matches = Vec::new();
@@ -50,23 +58,6 @@ pub fn canonicalize_id(s: &str) -> String {
     }
     out
 }
-pub fn escape_key(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 15) as usize] as char);
-        }
-    }
-    out
-}
-
-pub const SERVICES_ROOT: &str = "SYSTEM/CurrentControlSet/Services";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterPosition {
     Upper,
@@ -74,14 +65,6 @@ pub enum FilterPosition {
 }
 
 impl FilterPosition {
-    pub fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "upper" => Some(Self::Upper),
-            "lower" => Some(Self::Lower),
-            _ => None,
-        }
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Upper => "upper",
@@ -168,11 +151,7 @@ pub fn build_hw_index() -> Result<HwIndex, KernelError> {
             continue;
         };
 
-        idx.by_driver.insert(drv_name, pkg.clone());
-        for raw in &pkg.hwids {
-            let id = canonicalize_id(raw);
-            idx.by_id.entry(id).or_default().push(pkg.clone());
-        }
+        idx.insert(pkg);
     }
     for packages in idx.by_id.values_mut() {
         packages.sort_by(|a, b| a.name.cmp(&b.name));

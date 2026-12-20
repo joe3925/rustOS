@@ -3,6 +3,7 @@ use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 use crate::sync::UnsafeCell;
 use crate::sync::spin_loop;
+use core::iter::empty;
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
 use crate::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -253,8 +254,16 @@ impl<T, const GROWABLE: bool> MpmcQueue<T, GROWABLE> {
     }
 
     pub fn try_push_wait_free(&self, value: T) -> Result<(), BoundedMpmcPushError<T>> {
+        self.try_push_batch(value, empty()).map(|_| ())
+    }
+
+    pub(crate) fn try_push_batch(
+        &self,
+        value: T,
+        rest: impl ExactSizeIterator<Item = T>,
+    ) -> Result<usize, BoundedMpmcPushError<T>> {
         if !GROWABLE {
-            return unsafe { &*self.first }.ring.try_push_wait_free(value);
+            return unsafe { &*self.first }.ring.try_push_wait_free(value).map(|_| 1);
         }
         let tail = self.tail.load(Ordering::Acquire);
         let segment = unsafe { &*tail };
@@ -277,10 +286,21 @@ impl<T, const GROWABLE: bool> MpmcQueue<T, GROWABLE> {
         {
             return Err(BoundedMpmcPushError::Contended(value));
         }
-        self.len.fetch_add(1, Ordering::AcqRel);
-        let result = segment.ring.try_push_wait_free(value);
-        if result.is_err() {
-            self.len.fetch_sub(1, Ordering::AcqRel);
+        let count = rest.len().saturating_add(1).min(segment.ring.capacity());
+        self.len.fetch_add(count, Ordering::AcqRel);
+        let result = segment.ring.try_push_wait_free(value).map(|()| {
+            let mut sent = 1;
+            for next in rest.take(count - 1) {
+                if segment.ring.try_push_wait_free(next).is_err() {
+                    break;
+                }
+                sent += 1;
+            }
+            sent
+        });
+        let unused = count - result.as_ref().copied().unwrap_or(0);
+        if unused != 0 {
+            self.len.fetch_sub(unused, Ordering::AcqRel);
         }
         segment.writers.fetch_sub(1, Ordering::Release);
         result
