@@ -1,6 +1,7 @@
 use alloc::string::String;
 use crate::error::KernelError;
 use crate::object_manager::OmError;
+use user_abi::status::{CommonErr, MemErr, SyscallError};
 
 #[derive(Debug)]
 #[repr(C)]
@@ -76,4 +77,24 @@ pub enum Data {
     Bool(bool),
     #[prost(string, tag = "6")]
     Str(String),
+}
+
+impl From<OmError> for SyscallError {
+    fn from(error: OmError) -> Self {
+        match error {
+            OmError::OutOfMemory => Self::Memory(MemErr::AllocFailed, 0),
+            OmError::NotFound => Self::Common(CommonErr::InvalidHandle, 0),
+            OmError::AccessDenied => Self::Common(CommonErr::AccessDenied, 0),
+            _ => Self::Common(CommonErr::PublicationFailed, 0),
+        }
+    }
+}
+
+impl From<PageMapError> for SyscallError {
+    fn from(error: PageMapError) -> Self {
+        match error {
+            PageMapError::NoMemory => Self::Memory(MemErr::AllocFailed, 0),
+            _ => Self::Memory(MemErr::MapFailed, 0),
+        }
+    }
 }

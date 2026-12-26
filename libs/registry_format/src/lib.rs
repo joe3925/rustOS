@@ -3,7 +3,7 @@
 use alloc::string::String;
 
 use alloc::vec::Vec;
-use embedded_crc32c::crc32c;
+use crc32c_hw::compute;
 use prost::{EncodeError, Message};
 use reconcile::{Replay, decode_snapshot, replay};
 
@@ -36,7 +36,7 @@ pub fn encode_frame(
     bytes.extend_from_slice(&seq.to_le_bytes());
     bytes.extend_from_slice(&(payload_len as u64).to_le_bytes());
     message.encode(&mut bytes)?;
-    bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
+    bytes.extend_from_slice(&compute(&bytes).to_le_bytes());
 
     Ok(bytes)
 }
@@ -66,7 +66,7 @@ pub fn decode_frame(
     let frame_end = payload_end + FRAME_CHECKSUM_LEN;
     let expected_crc = u32::from_le_bytes(bytes[payload_end..frame_end].try_into().unwrap());
 
-    if crc32c(&bytes[..payload_end]) != expected_crc {
+    if compute(&bytes[..payload_end]) != expected_crc {
         return Err(FrameError::ChecksumMismatch);
     }
 

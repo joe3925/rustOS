@@ -15,10 +15,6 @@ pub unsafe extern "C" fn RustosPgoCapture(profile: &mut Vec<u8>) -> bool {
 }
 
 pub use kernel_executor::async_ffi;
-pub use kernel_types::io::{
-    IOCTL_DRIVE_IDENTIFY, IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY,
-    IOCTL_MOUNTMGR_RESYNC, IOCTL_MOUNTMGR_UNMOUNT,
-};
 pub use kernel_types::{protocol, request, status};
 
 pub use kernel_routing;
@@ -43,7 +39,6 @@ pub mod util;
 pub use spin;
 
 pub const GLOBAL_NS: &str = "\\GLOBAL";
-pub const GLOBAL_CTRL_LINK: &str = "\\GLOBAL\\MountMgr";
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => ({

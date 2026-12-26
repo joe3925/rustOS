@@ -29,6 +29,8 @@ use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
 use crate::scheduling::scheduler::{SCHEDULER, Scheduler, scheduler, start_reaper};
 use crate::scheduling::state::State;
 use crate::scheduling::task::Task;
+use crate::security::Security;
+use kernel_types::fs::Path;
 #[cfg(feature = "kernel-self-tests")]
 use crate::self_checks::test_kernel_tls_runtime;
 use crate::structs::stopwatch::Stopwatch;
@@ -45,8 +47,10 @@ use kernel_abi::FrameBuffer;
 use kernel_executor::global_async::GlobalAsyncExecutor;
 use kernel_executor::runtime::spawn_detached;
 use kernel_types::arch::VirtAddr;
-use kernel_types::fs::Path;
 use kernel_types::memory::Module;
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+use memchr::arch::x86_64::avx2::memchr::One;
+use memchr::memchr;
 use rand_core::{RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use spin::rwlock::RwLock;
@@ -65,6 +69,19 @@ static PANIC_CPUS_EXPECTED: AtomicUsize = AtomicUsize::new(0);
 static PANIC_CPUS_STOPPED: [AtomicU64; ActivePlatform::MAX_CPUS.div_ceil(64)] =
     [const { AtomicU64::new(0) }; ActivePlatform::MAX_CPUS.div_ceil(64)];
 pub static PANIC_STATE: Once<State> = Once::new();
+
+#[inline]
+pub(crate) fn nul_position(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 16 {
+        return bytes.iter().position(|byte| *byte == 0);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    if let Some(searcher) = One::new(0) {
+        return searcher.find(bytes);
+    }
+    memchr(0, bytes)
+}
+
 pub unsafe fn init() {
     let memory_map = &boot_info().memory_regions;
     KernelFrameAllocator::init_from_boot_memory_map();
@@ -147,12 +164,14 @@ pub extern "C" fn kernel_main(ctx: usize) {
     #[cfg(feature = "kernel-self-tests")]
     test_kernel_tls_runtime();
     let kernel_image_base = boot_info().kernel_image_base;
+    let image = Path::from_string("").expect("kernel image path");
     let mut program = Program::new(
         "kernel".to_string(),
-        Path::from_string("").expect("valid built-in path"),
+        image,
         VirtAddr::new(kernel_image_base),
         kernel_address_space_root(),
         KERNEL_RANGE_MANAGER.clone(),
+        Arc::new(Security::default()),
     );
     program.exports = EXPORTS.to_vec();
     program.main_thread = None;

@@ -50,6 +50,7 @@ mod platform;
 mod profiling;
 mod registry;
 mod scheduling;
+mod security;
 #[cfg(feature = "kernel-self-tests")]
 mod self_checks;
 mod static_handlers;
@@ -156,6 +157,9 @@ unsafe fn copy_boot_info(src: &ActiveBootInfo) -> ActiveBootInfo {
             kernel_entry: src.kernel_entry,
             kernel_text: src.kernel_text,
             kernel_sections,
+            unix_seconds: src.unix_seconds,
+            nanoseconds: src.nanoseconds,
+            random_seed: src.random_seed,
         }
     }
 }

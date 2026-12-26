@@ -1,24 +1,23 @@
 use crate::error::KernelError;
 use alloc::vec::Vec;
-use kernel_macros::{ProtocolType, protocol};
+use core::mem::offset_of;
+use super::{ProtocolType, Schema, protocol};
+use user_abi::device::display::DisplayMode;
 
-pub const MONITOR_LINK: &str = "MonitorManager";
 pub const DISPLAY_CLASS: &str = "DisplayOutput";
 pub const BOOT_DISPLAY: &str = "PLATFORM\\BOOTFB\\0";
-pub const IOCTL_MONITOR_LIST: u32 = 0x4d00;
-pub const IOCTL_MONITOR_CONFIGURE: u32 = 0x4d01;
-pub const IOCTL_MONITOR_ACQUIRE: u32 = 0x4d02;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, ProtocolType)]
-pub struct DisplayMode {
-    pub width: u32,
-    pub height: u32,
-    pub pitch: u32,
-    pub bytes_per_pixel: u32,
-    pub format: u32,
-    pub refresh_millihertz: u32,
-    pub size: u64,
+unsafe impl ProtocolType for DisplayMode {
+    const SCHEMA: Schema = Schema::of::<Self>()
+        .name(stringify!(#[repr(C)]))
+        .number(7)
+        .name("width").field::<u32>().number(offset_of!(Self, width) as u128)
+        .name("height").field::<u32>().number(offset_of!(Self, height) as u128)
+        .name("pitch").field::<u32>().number(offset_of!(Self, pitch) as u128)
+        .name("bytes_per_pixel").field::<u32>().number(offset_of!(Self, bytes_per_pixel) as u128)
+        .name("format").field::<u32>().number(offset_of!(Self, format) as u128)
+        .name("refresh_millihertz").field::<u32>().number(offset_of!(Self, refresh_millihertz) as u128)
+        .name("size").field::<u64>().number(offset_of!(Self, size) as u128);
 }
 
 #[repr(C)]

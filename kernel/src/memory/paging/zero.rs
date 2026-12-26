@@ -16,7 +16,7 @@ static ZERO_PAGE_WORKER: Once<TaskHandle> = Once::new();
 const ZEROED_FRAME_TARGET: usize = 512;
 const ZERO_BATCH_FRAMES: usize = 32;
 
-pub(super) unsafe fn zero_physical_range(physical_address: PhysAddr, size: u64) -> Result<(), PageMapError> {
+pub(crate) unsafe fn zero_physical_range(physical_address: PhysAddr, size: u64) -> Result<(), PageMapError> {
     let page_size = base_page_size();
     if size == 0 || !size.is_multiple_of(page_size) || !physical_address.as_u64().is_multiple_of(page_size) {
         return Err(PageMapError::TranslationFailed);

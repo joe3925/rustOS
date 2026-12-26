@@ -1,4 +1,8 @@
 use cc::Build;
+use embedded_graphics::image::GetPixel;
+use embedded_graphics::mono_font::iso_8859_5::FONT_9X18;
+use embedded_graphics::pixelcolor::BinaryColor;
+use embedded_graphics::prelude::{OriginDimensions, Point};
 use kernel_abi::layout::boot_virtual_layout;
 use std::io;
 use std::env::{var, var_os};
@@ -165,6 +169,25 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RUSTOS_CORRECTNESS_TAGS");
     let manifest_dir = PathBuf::from(var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(var("OUT_DIR").unwrap());
+    let font = FONT_9X18;
+    let width = font.character_size.width;
+    let height = font.character_size.height;
+    let columns = font.image.size().width / width;
+    let mut rows = [[0u16; FONT_9X18.character_size.height as usize]; 95];
+    for (glyph, byte) in rows.iter_mut().zip(b' '..=b'~') {
+        let index = font.glyph_mapping.index(char::from(byte)) as u32;
+        let left = (index % columns) * width;
+        let top = (index / columns) * height;
+        for (y, row) in glyph.iter_mut().enumerate() {
+            for x in 0..width {
+                let point = Point::new((left + x) as i32, top as i32 + y as i32);
+                if font.image.pixel(point) == Some(BinaryColor::On) {
+                    *row |= 1 << x;
+                }
+            }
+        }
+    }
+    write(out_dir.join("console_rows.rs"), format!("{rows:?}")).expect("Cannot write console glyphs");
     let target_arch = var("CARGO_CFG_TARGET_ARCH").unwrap();
     let target_os = var("CARGO_CFG_TARGET_OS").unwrap();
 

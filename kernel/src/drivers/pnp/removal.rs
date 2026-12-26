@@ -1,6 +1,5 @@
 use core::sync::atomic::Ordering;
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,6 +14,7 @@ use kernel_types::pnp::{DeviceEvent, RemovalCause, RemovalError, RemovalReport, 
 use spin::Mutex;
 use crate::error::error_with_message;
 use crate::object_manager::manager::OBJECT_MANAGER;
+use crate::object_manager::namespace::{device_path, layer_path};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use super::{IN_DRIVER_ENTRY, PnpManager, PNP_MANAGER};
 use crate::memory::dma::{DmaQuiesced, quiesce_device, query_device_state, unregister_device};
@@ -338,10 +338,10 @@ impl PnpManager {
                             }
                         }
                         drop(topology);
-                        let _ = OBJECT_MANAGER.unlink(format!("\\Device\\{}\\Top", node.instance_path));
+                        let _ = OBJECT_MANAGER.retire_subtree(device_path(&node.instance_path, "Top"));
                         self.class_listeners.lock().retain(|_, listener| !Arc::ptr_eq(&listener.dev, device));
                         if let Some(driver) = &layer.driver {
-                            let _ = OBJECT_MANAGER.unlink(format!("\\Device\\{}\\Stack\\{}-{:x}", node.instance_path, driver.driver_name, key));
+                            let _ = OBJECT_MANAGER.retire_subtree(layer_path(&node.instance_path, &driver.driver_name, key));
                         }
                         report.completed.push(RemovedLayer { instance_path: node.instance_path.clone(), role: layer.role, generation });
                     }
@@ -377,9 +377,9 @@ impl PnpManager {
                     retained.remove(&node_key);
                 }
             } else {
-                let _ = OBJECT_MANAGER.unlink(format!("\\Device\\{}\\Top", node.instance_path));
-                let _ = OBJECT_MANAGER.unlink(format!("\\Device\\{}\\PDO", node.instance_path));
-                let _ = OBJECT_MANAGER.unlink(format!("\\Device\\{}\\Device", node.instance_path));
+                let _ = OBJECT_MANAGER.retire_subtree(device_path(&node.instance_path, "Top"));
+                let _ = OBJECT_MANAGER.retire_subtree(device_path(&node.instance_path, "PDO"));
+                let _ = OBJECT_MANAGER.retire_subtree(device_path(&node.instance_path, "Device"));
                 let _ = node.set_state(DevNodeState::Stopped);
                 let _ = node.set_state(DevNodeState::Deleted);
                 if let Some(parent) = node.parent.get().and_then(Weak::upgrade) {

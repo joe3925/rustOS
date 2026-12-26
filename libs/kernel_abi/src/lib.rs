@@ -8,14 +8,13 @@ use core::slice::from_raw_parts_mut;
 use core::str::from_utf8_unchecked;
 
 pub mod arch;
-pub mod bench_archive;
 mod exports;
 pub mod layout;
 
 pub const RUSTOS_BOOT_INFO_MAGIC: u64 = 0x5255_5354_4F53_5045;
 
 pub const MAX_BOOT_MEMORY_REGIONS: usize = 512;
-pub const BOOT_ABI_VERSION: u32 = 2;
+pub const BOOT_ABI_VERSION: u32 = 4;
 pub const MAX_KERNEL_SECTIONS: usize = 96;
 pub const MAX_KERNEL_IMPORT_SYMBOLS: usize = 512;
 pub const MAX_KERNEL_EXPORT_SYMBOLS: usize = 1024;
@@ -60,6 +59,9 @@ pub struct BootInfo<A: BootArchInfo = EmptyArchInfo> {
     pub kernel_entry: u64,
     pub kernel_text: Optional<KernelTextSection>,
     pub kernel_sections: KernelSections,
+    pub unix_seconds: Optional<i64>,
+    pub nanoseconds: u32,
+    pub random_seed: Optional<[u8; 32]>,
 }
 
 impl<A: BootArchInfo> BootInfo<A> {
@@ -94,6 +96,9 @@ impl<A: BootArchInfo> BootInfo<A> {
             kernel_image_size: 0,
             kernel_entry: 0,
             kernel_text: Optional::None,
+            unix_seconds: Optional::None,
+            nanoseconds: 0,
+            random_seed: Optional::None,
             kernel_sections: KernelSections {
                 ptr: null(),
                 len: 0,
@@ -159,6 +164,9 @@ pub struct BootPayload {
     pub drivers: BootSlice<BootDriverInfo>,
     pub snapshots: [BootByteSlice; 2],
     pub wal: BootByteSlice,
+    pub initial_path: BootByteSlice,
+    pub initial_image: BootByteSlice,
+    pub library_paths: BootByteSlice,
 }
 
 impl BootPayload {
@@ -169,6 +177,9 @@ impl BootPayload {
             drivers: BootSlice::empty(),
             snapshots: [BootByteSlice::empty(); 2],
             wal: BootByteSlice::empty(),
+            initial_path: BootByteSlice::empty(),
+            initial_image: BootByteSlice::empty(),
+            library_paths: BootByteSlice::empty(),
         }
     }
 }

@@ -7,7 +7,8 @@ use core::cmp::min;
 use core::hint::black_box;
 use kernel_types::benchmark::BenchRunHandle;
 use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
-use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::fs::Path;
+use user_abi::fs::OpenFlags;
 
 const DISK_BENCH_DIR: &str = "C:\\bench";
 const DISK_BENCH_FILE: &str = "io_bench.bin";

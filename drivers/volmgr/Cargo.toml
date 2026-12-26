@@ -16,6 +16,7 @@ test = false
 configuration = "src/volmgr.toml"
 
 [dependencies]
+user_abi = { workspace = true }
 kernel_api = { workspace = true }
 kernel_sync = { path = "../../libs/kernel_sync", default-features = false }
 spin = { version = "0.10", default-features = false}

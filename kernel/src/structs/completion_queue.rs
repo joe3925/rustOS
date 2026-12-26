@@ -5,7 +5,7 @@ use core::fmt::{Debug, Formatter};
 use core::future::Future;
 use core::hint::spin_loop;
 use core::num::NonZeroU64;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::platform::current_is_in_interrupt;
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::{Timer, TimerWake};
@@ -16,14 +16,16 @@ use kernel_executor::global_async::ExecutorDomainId;
 use kernel_executor::runtime::{SpawnToPortError, try_spawn_to_port_in_executor_domain};
 use kernel_sync::channels::mpmc::TryRecvError;
 use kernel_sync::completion::{CompletionPermit, PortReserveError, PortResizeError, TaskCompletion, TaskOutcome};
+use user_abi::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId, UserIoCompletion};
+use user_abi::status::IO_STATUS_CANCELLED;
 use super::io_request::request::{
-    IO_STATUS_CANCELLED, IoOpcode, IoRequestOutput,
-    IoRequestTable, KernelIoOp, ReapReason, RequestId, RequestTableError, SLOT_COUNT, UserIoCompletion,
+    IoRequestOutput, IoRequestTable, KernelIoOp, ReapReason, RequestTableError,
     run_file_read, run_file_write,
 };
 
 pub struct CompletionQueue<C: Send + 'static = u64> {
     pub owner_pid: u64,
+    pub(crate) user_handles: AtomicUsize,
     pub bound_executor_domain: ExecutorDomainId,
     pub request_capacity: usize,
     pub completion_capacity: usize,
@@ -137,8 +139,8 @@ impl<C: Send + 'static> CompletionQueue<C> {
         completion_capacity: usize,
         flags: u64,
     ) -> Result<Arc<Self>, CompletionQueueError> {
-        if !(1..=SLOT_COUNT).contains(&request_capacity)
-            || !(1..=SLOT_COUNT).contains(&completion_capacity)
+        if !(1..=MAX_QUEUE_CAPACITY).contains(&request_capacity)
+            || !(1..=MAX_QUEUE_CAPACITY).contains(&completion_capacity)
         {
             return Err(CompletionQueueError::InvalidCapacity);
         }
@@ -156,6 +158,7 @@ impl<C: Send + 'static> CompletionQueue<C> {
             .map_err(|_| CompletionQueueError::AllocationFailed)?;
         Arc::try_new(Self {
             owner_pid,
+            user_handles: AtomicUsize::new(0),
             bound_executor_domain,
             request_capacity,
             completion_capacity,

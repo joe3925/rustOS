@@ -11,13 +11,14 @@ use core::hint::cold_path;
 use core::num::NonZeroU32;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU32, Ordering};
-use kernel_api::kernel_types::device::DeviceAccess;
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::io::{
     DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushOp, DeviceRead, DeviceReadOp,
-    DeviceWrite, DeviceWriteOp, DiskInfo, IOCTL_DRIVE_IDENTIFY,
+    DeviceWrite, DeviceWriteOp, DiskInfo,
 };
+use user_abi::device::storage::{DriveIdentify, IOCTL_DRIVE_IDENTIFY};
+use user_abi::object::{DeviceInterfaceId, ObjectRights};
 use kernel_api::protocol::disk::{DiskInfoClient, DiskInfoProtocol};
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::send_next_lower;
@@ -134,13 +135,14 @@ impl DeviceControlHandler for DiskIo {
                     .with_context(|| "querying disk identification information")?;
 
                 if req.data.view::<Vec<u8>>().is_some() {
-                    let mut bytes = Vec::with_capacity(32);
-                    bytes.extend_from_slice(&info.logical_block_size.to_le_bytes());
-                    bytes.extend_from_slice(&info.physical_block_size.to_le_bytes());
-                    bytes.extend_from_slice(&info.total_logical_blocks.to_le_bytes());
-                    bytes.extend_from_slice(&info.total_bytes_low.to_le_bytes());
-                    bytes.extend_from_slice(&info.total_bytes_high.to_le_bytes());
-                    req.set_data_t(bytes);
+                    let record = DriveIdentify {
+                        logical_block_size: info.logical_block_size,
+                        physical_block_size: info.physical_block_size,
+                        total_logical_blocks: info.total_logical_blocks,
+                        total_bytes_low: info.total_bytes_low,
+                        total_bytes_high: info.total_bytes_high,
+                    };
+                    req.set_data_t(record.to_le_bytes().to_vec());
                 } else {
                     req.set_data_t(info);
                 }
@@ -201,7 +203,12 @@ pub extern "C" fn disk_device_add(
     dev_init.ops.register::<DeviceReadOp, DiskIo>();
     dev_init.ops.register::<DeviceWriteOp, DiskIo>();
     dev_init.ops.register::<DeviceControlOp, DiskIo>();
-    dev_init.user_ioctls = &[(IOCTL_DRIVE_IDENTIFY, DeviceAccess::Observe)];
+    dev_init
+        .publish_interface(
+            DeviceInterfaceId::Disk,
+            &[(IOCTL_DRIVE_IDENTIFY, ObjectRights::OBSERVE)],
+        )
+        .map_err(error)?;
     dev_init.ops.register::<DeviceFlushOp, DiskIo>();
 
     let mut pnp_vt = PnpOps::new();

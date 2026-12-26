@@ -12,8 +12,7 @@ use super::frame_bitmap::{
     BitmapResizeError, FrameBitmap, RuntimeFrameBitmap, align_frame_index, bit_is_set, div_ceil_u64,
     bitmap_layout_for_physical_coverage, build_memory_bitmap, clear_range, clear_unused_tail_bits,
     count_set_bits_up_to, first_set_bit_in_range, low_reserved_frames,
-    mark_unused_tail_bits_allocated, physical_coverage_for_ram,
-    preserve_reclaimed_free_bits_limited, preserve_set_bits_limited, set_range,
+    mark_unused_tail_bits_allocated, merge_boot_bitmap, physical_coverage_for_ram, set_range,
     set_range_count_new, usable_region_bytes_below,
 };
 use super::layout::base_page_size;
@@ -370,7 +369,7 @@ pub fn resize_bitmap_for_ram(total_ram_bytes: u64) -> Result<(), BitmapResizeErr
     }
 
     let mut new_bitmap = build_memory_bitmap(memory_regions, new_frames, new_words)?;
-    let new_reclaimed =
+    let mut new_reclaimed =
         AtomicStateMap::<1>::try_new(new_frames).map_err(|_| BitmapResizeError::AllocationFailed)?;
     let runtime_builder = RuntimeFrameBitmap::prepare(new_frames)?;
 
@@ -388,8 +387,7 @@ pub fn resize_bitmap_for_ram(total_ram_bytes: u64) -> Result<(), BitmapResizeErr
 
         let common_frames = min(bm.frame_capacity(), new_frames);
 
-        preserve_set_bits_limited(new_bitmap.as_mut_slice(), bm.as_slice(), common_frames);
-        preserve_reclaimed_free_bits_limited(
+        merge_boot_bitmap(
             new_bitmap.as_mut_slice(),
             bm.as_slice(),
             reclaimed.as_slice(),
@@ -398,22 +396,11 @@ pub fn resize_bitmap_for_ram(total_ram_bytes: u64) -> Result<(), BitmapResizeErr
         mark_unused_tail_bits_allocated(new_bitmap.as_mut_slice(), new_frames);
 
         let common_reclaimed_frames = min(reclaimed.frame_capacity(), new_frames);
-        for word_index in 0..common_reclaimed_frames.div_ceil(WORD_BITS) {
-            let remaining = common_reclaimed_frames - word_index * WORD_BITS;
-            let mask = if remaining >= WORD_BITS {
-                u64::MAX
-            } else {
-                (1u64 << remaining) - 1
-            };
-            new_reclaimed.fetch_or_word(
-                word_index,
-                reclaimed.as_slice()[word_index] & mask,
-                Ordering::Relaxed,
-            );
-        }
-
-        let reclaimed_frames =
-            count_set_bits_up_to(reclaimed.as_slice(), common_reclaimed_frames);
+        let words = common_reclaimed_frames.div_ceil(WORD_BITS);
+        let reclaimed_words = &mut new_reclaimed.words_mut()[..words];
+        reclaimed_words.copy_from_slice(&reclaimed.as_slice()[..words]);
+        clear_unused_tail_bits(reclaimed_words, common_reclaimed_frames);
+        let reclaimed_frames = count_set_bits_up_to(reclaimed_words, common_reclaimed_frames);
         let runtime_bitmap = runtime_builder.build(new_bitmap.as_slice())?;
 
         NEXT_WORD_BASE.store(0, Ordering::Relaxed);

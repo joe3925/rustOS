@@ -1,163 +1,69 @@
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::str;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::slice::from_raw_parts;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::copy_nonoverlapping;
 use crate::{format, print};
-use crate::executable::security::Security;
+use crate::security::{Launch, Principal, Security, SecurityContext};
 use crate::executable::program::{
-    HandleTable, HandleLookupError, HandleEntry, PROGRAM_MANAGER, ProgramHandle, UserHandle,
+    HandleTable, HandleLookupError, HandleEntry, PROGRAM_MANAGER, Program, ProgramHandle,
 };
-use crate::memory::io_buffer::{MappedIoBufferBacking, UserBufferAccess};
-use crate::memory::user_pins::{UserMemoryLock, UserMemoryPins, UserRangePin, UserView};
+use crate::memory::io_buffer::MappedIoBufferBacking;
+use crate::memory::user_pins::{MappedImage, PrivateMemory, UserMemoryLock, UserMemoryPins, UserRangePin, UserView};
 use crate::memory::section::MemorySection;
 use crate::memory::paging::layout::align_up_to_base_page;
 use crate::memory::paging::stack::StackSize;
-use crate::object_manager::behavior::{CONFIGURE_BIT, MAP_BIT, CONSUME_BIT, DESTROY_BIT, OBSERVE_BIT, SUBMIT_BIT, WAIT_BIT};
 use crate::object_manager::manager::{
-    AccessContext, InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload,
+    OBJECT_MANAGER, Object, ObjectBehavior, ObjectPayload,
     ObjectQueryBuffer, ObjectQueryContext, ObjectQueryError,
 };
+use crate::object_manager::namespace::resource_path;
 use crate::platform::{ActivePlatform, PagingPlatform, resolve_mapping_in_root};
-use crate::scheduling::runtime::KernelExecutorPlatform;
-use crate::scheduling::scheduler::scheduler;
+use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
+use crate::scheduling::scheduler::{Timer, TimerWake, scheduler};
 use crate::scheduling::task::{SYSCALL_EXIT_PENDING, Task, TaskHandle};
 use crate::structs::completion_queue::{CompletionQueue, CompletionQueueError};
 use crate::structs::executor_domain::{DEFAULT_PROCESS_IO_WEIGHT, UserExecutorDomain};
-use crate::structs::io_request::message::{Attachment, MessageDelivery, MessageQueue, MessageReceipt, MessageSend, Packet, QueueLayout};
-use crate::structs::io_request::request::{
-    FileObject, IoOpcode, IoRequestOutput, KernelIoOp, RequestId, UserIoCompletion, UserIoOp,
-    UserPathDescriptor,
-};
-use crate::util::generate_guid;
+use crate::structs::io_request::message::{MessageDelivery, MessageQueue, MessageReceipt, Packet};
+use crate::structs::io_request::request::{FileAction, FileObject, IoRequestOutput, KernelIoOp};
+use crate::util::{TOTAL_TIME, boot_info, nul_position};
+use kernel_abi::Optional;
+use rand_chacha::ChaCha20Rng;
+use rand_core::{RngCore, SeedableRng};
+use spin::{Mutex, Once};
 use kernel_executor::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
 use kernel_abi::arch::INSTRUCTION_ALIGNMENT;
-use kernel_types::guid_to_string;
 use kernel_types::arch::VirtAddr;
 use kernel_types::dma::IoBufferError;
-use kernel_types::executor::{
+use kernel_types::fs::Path;
+use kernel_types::object_manager::OmError;
+use kernel_types::status::PageMapError;
+use user_abi::executor::{
     USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
 };
-use kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
-use kernel_types::io::{IoRoute, IoTarget};
-use kernel_types::device::{DeviceAccess, DeviceObject};
-use kernel_types::object_manager::{ObjectInformationClass, ObjectTag, OmError, UserObjectBasicInfo};
-use kernel_types::status::PageMapError;
-
-const ERR_FLAG: u64 = 1u64 << 63;
-#[inline]
-pub fn is_err(v: u64) -> bool {
-    (v & ERR_FLAG) != 0
-}
-#[inline]
-pub fn err_class(v: u64) -> u16 {
-    ((v >> 48) & 0x7FFF) as u16
-}
-#[inline]
-pub fn err_code(v: u64) -> u16 {
-    ((v >> 32) & 0xFFFF) as u16
-}
-#[inline]
-pub fn err_arg(v: u64) -> u32 {
-    (v & 0xFFFF_FFFF) as u32
-}
-#[repr(u16)]
-pub enum ErrClass {
-    Common = 0x0001,
-    TaskClass = 0x0002,
-    File = 0x0003,
-    Message = 0x0004,
-    Program = 0x0005,
-    Memory = 0x0006,
-}
-#[repr(u16)]
-pub enum CommonErr {
-    InvalidPtr = 1,
-    InvalidHandle = 2,
-    BufferTooSmall = 3,
-    NotImplemented = 4,
-    AccessDenied = 5,
-    Closed = 6,
-    InterruptContext = 7,
-    AlreadyComplete = 8,
-    DomainUnavailable = 9,
-    ResourceExhausted = 10,
-    PublicationFailed = 11,
-}
-#[repr(u16)]
-pub enum TaskErr {
-    NotFound = 1,
-}
-#[repr(u16)]
-pub enum FileErr {
-    PathInvalid = 1,
-    Io = 2,
-    NotFound = 3,
-    ReadZeroLen = 4,
-    AllocFailed = 5,
-    MapFailed = 6,
-    WriteFailed = 7,
-    DeleteFailed = 8,
-}
-#[repr(u16)]
-pub enum MsgErr {
-    UnsupportedTargetType = 4,
-    NoMessageInQueue = 5,
-    DeliveryFailed = 6,
-}
-#[repr(u16)]
-pub enum ProgErr {
-    NotFound = 1,
-}
-#[repr(u16)]
-pub enum MemErr {
-    MapFailed = 1,
-    AllocFailed = 2,
-}
-pub(crate) enum SyscallError {
-    Common(CommonErr, u32),
-    TaskClass(TaskErr, u32),
-    File(FileErr, u32),
-    Message(MsgErr, u32),
-    Program(ProgErr, u32),
-    Memory(MemErr, u32),
-}
-
-impl SyscallError {
-    pub(crate) fn encode(self) -> u64 {
-        let (class, code, arg) = match self {
-            Self::Common(code, arg) => (ErrClass::Common, code as u16, arg),
-            Self::TaskClass(code, arg) => (ErrClass::TaskClass, code as u16, arg),
-            Self::File(code, arg) => (ErrClass::File, code as u16, arg),
-            Self::Message(code, arg) => (ErrClass::Message, code as u16, arg),
-            Self::Program(code, arg) => (ErrClass::Program, code as u16, arg),
-            Self::Memory(code, arg) => (ErrClass::Memory, code as u16, arg),
-        };
-        ERR_FLAG | ((class as u64) << 48) | ((code as u64) << 32) | arg as u64
-    }
-}
-
-impl From<OmError> for SyscallError {
-    fn from(error: OmError) -> Self {
-        match error {
-            OmError::OutOfMemory => Self::Memory(MemErr::AllocFailed, 0),
-            OmError::NotFound => Self::Common(CommonErr::InvalidHandle, 0),
-            _ => Self::Common(CommonErr::PublicationFailed, 0),
-        }
-    }
-}
-
-impl From<PageMapError> for SyscallError {
-    fn from(error: PageMapError) -> Self {
-        match error {
-            PageMapError::NoMemory => Self::Memory(MemErr::AllocFailed, 0),
-            _ => Self::Memory(MemErr::MapFailed, 0),
-        }
-    }
-}
+use user_abi::fs::{FILE_USE_CURSOR, OpenFlags, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
+use user_abi::io::{
+    IoOpcode, MAX_IOCTL_INPUT, RequestId, UserBufferAccess,
+    UserIoCompletion, UserIoOp, UserPathDescriptor,
+};
+use user_abi::memory::{SECTION_READ_ONLY, SECTION_READ_WRITE, SECTION_UNMAP};
+use user_abi::message::{
+    Attachment, MAX_ATTACHMENTS, MAX_CLAIM_HANDLES, MAX_MESSAGE_BYTES, MessageSend, QueueLayout,
+};
+use user_abi::object::{
+    DEVICE_RIGHTS, DIRECTORY_RIGHTS, MAX_EXPORT_NAME, MAX_OBJECT_NAME, DeviceInterfaceId,
+    ObjectInformationClass, ObjectRights, ObjectTag,
+    PRINCIPAL_EVERYONE, PRINCIPAL_GROUP, PRINCIPAL_IDENTITY, PRINCIPAL_PROCESS, UserHandle,
+    UserObjectBasicInfo, UserPrincipal,
+};
+use user_abi::security::{DeviceGrant, MAX_GROUPS, Privileges, SecurityContextCreate};
+use user_abi::startup::{ExitReason, MAX_STARTUP_BYTES, ProcessExitStatus, ProcessLaunch, STDIN, SystemInfo, WallTime};
+use user_abi::status::{WAIT_CHANGED, WAIT_TIMEOUT, WAIT_WOKEN};
+use user_abi::status::{CommonErr, FileErr, MemErr, MsgErr, ProgErr, SyscallError, TaskErr};
 
 impl From<CompletionQueueError> for SyscallError {
     fn from(error: CompletionQueueError) -> Self {
@@ -177,18 +83,24 @@ impl From<CompletionQueueError> for SyscallError {
 }
 
 const INVALID_POINTER: SyscallError = SyscallError::Common(CommonErr::InvalidPtr, 0);
+const ACCESS_DENIED: SyscallError = SyscallError::Common(CommonErr::AccessDenied, 0);
 const NO_MEMORY: SyscallError = SyscallError::Memory(MemErr::AllocFailed, 0);
 
 unsafe trait UserWire {}
 
 unsafe impl UserWire for Attachment {}
+unsafe impl UserWire for SecurityContextCreate {}
+unsafe impl UserWire for DeviceGrant {}
+unsafe impl UserWire for ProcessLaunch {}
 unsafe impl UserWire for UserExecutorDomainCreate {}
 unsafe impl UserWire for UserExecutorDomainUpdate {}
 unsafe impl UserWire for MessageSend {}
 unsafe impl UserWire for QueueLayout {}
 unsafe impl UserWire for UserIoOp {}
+unsafe impl UserWire for UserPrincipal {}
 unsafe impl UserWire for UserPathDescriptor {}
-unsafe impl UserWire for usize {}
+unsafe impl UserWire for SystemInfo {}
+unsafe impl UserWire for WallTime {}
 unsafe impl UserWire for u64 {}
 
 fn user_array_size<T>(ptr: *const T, count: usize) -> Result<usize, SyscallError> {
@@ -238,7 +150,7 @@ fn read_bytes(memory: &Arc<UserMemoryPins>, addr: u64, len: usize) -> Result<Vec
 
 fn copy_user_string(caller: &ProgramHandle, addr: u64, len: usize) -> Result<String, SyscallError> {
     let mut bytes = read_bytes(&caller.read().user_memory, addr, len)?;
-    if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
+    if let Some(end) = nul_position(&bytes) {
         bytes.truncate(end);
     }
     if bytes.is_empty() {
@@ -302,10 +214,10 @@ fn resolve_completion_queue(
     handle: UserHandle,
     caller_pid: u64,
     handles: &HandleTable,
-    operation: ObjectOperation,
+    required: ObjectRights,
 ) -> Result<Arc<CompletionQueue>, SyscallError> {
     let entry = handles
-        .resolve_for(handle, operation)
+        .resolve_for(handle, required)
         .map_err(|error| handle_lookup_error(error, handle))?;
 
     let queue = match &entry.object.payload {
@@ -322,15 +234,18 @@ fn resolve_completion_queue(
     Ok(queue)
 }
 
-fn resolve_file_object(handle: UserHandle, caller: &ProgramHandle) -> Result<Arc<FileObject>, SyscallError> {
+fn resolve_file_object(handle: UserHandle, caller: &ProgramHandle, write: bool) -> Result<Arc<FileObject>, SyscallError> {
     let program = caller.read();
     let handles = program.handle_table.read();
-    let entry = handles
-        .resolve_for(handle, ObjectOperation::Submit)
+    let required = if write {
+        ObjectRights::SUBMIT | ObjectRights::CONFIGURE | ObjectRights::WRITE_DATA
+    } else {
+        ObjectRights::SUBMIT
+    };
+    let entry = handles.resolve_for(handle, required)
         .map_err(|error| handle_lookup_error(error, handle))?;
-
     match &entry.object.payload {
-        ObjectPayload::File(file) if file.flags.contains(OpenFlags::ReadWrite) || file.flags.contains(OpenFlags::WriteOnly) => Ok(file.clone()),
+        ObjectPayload::File(file) => Ok(file.clone()),
         _ => Err(invalid_handle(handle)),
     }
 }
@@ -341,7 +256,7 @@ fn resolve_io_buffer_backing(
 ) -> Result<Arc<MappedIoBufferBacking>, SyscallError> {
     let program = caller.read();
     let handles = program.handle_table.read();
-    let entry = handles.resolve_for(handle, ObjectOperation::Submit)
+    let entry = handles.resolve_for(handle, ObjectRights::SUBMIT)
         .map_err(|error| handle_lookup_error(error, handle))?;
     match &entry.object.payload {
         ObjectPayload::IoBufferBacking(backing) => Ok(backing.clone()),
@@ -384,20 +299,19 @@ pub(crate) fn sys_io_buffer_register(user_address: u64, length: usize, access: u
         access == UserBufferAccess::ReadWrite,
     )?;
     let backing = unsafe { MappedIoBufferBacking::new(pin, length, access) }.map_err(map_io_buffer_error)?;
-    Ok(program.publish_resource(
-        "IoBufferBackings",
-        guid_to_string(&generate_guid()),
-        ObjectPayload::IoBufferBacking(Arc::new(backing)),
-    )?)
+    if program.terminating {
+        return Err(SyscallError::Common(CommonErr::Closed, 0));
+    }
+    checked_handle(program.create_private_handle(ObjectPayload::IoBufferBacking(Arc::new(backing))))
 }
 
 fn resolve_executor_domain(
     handle: UserHandle,
     caller_pid: u64,
     caller: &ProgramHandle,
-    operation: ObjectOperation,
+    required: ObjectRights,
 ) -> Result<Arc<UserExecutorDomain>, SyscallError> {
-    let entry = caller.read().resolve_handle_for(handle, operation)
+    let entry = caller.read().resolve_handle_for(handle, required)
         .map_err(|error| handle_lookup_error(error, handle))?;
     let domain = match &entry.object.payload {
         ObjectPayload::ExecutorDomain(domain) => domain.clone(),
@@ -414,14 +328,14 @@ fn resolve_executor_domain(
 fn resolve_message_queue(
     handle: UserHandle,
     caller: &ProgramHandle,
-    operation: ObjectOperation,
+    required: ObjectRights,
 ) -> Result<Arc<MessageQueue>, SyscallError> {
     let entry = caller
         .read()
-        .resolve_handle_for(handle, operation)
+        .resolve_handle_for(handle, required)
         .map_err(|error| handle_lookup_error(error, handle))?;
     match &entry.object.payload {
-        ObjectPayload::Queue(queue) if !queue.system || operation == ObjectOperation::Consume => {
+        ObjectPayload::Queue(queue) if !queue.system || required == ObjectRights::CONSUME => {
             Ok(queue.clone())
         }
         _ => Err(invalid_handle(handle)),
@@ -436,7 +350,7 @@ fn prepare_packet(
 ) -> Result<Packet, SyscallError> {
     let program = caller.read();
     let wire = read_wire(&program.user_memory, ptr)?;
-    if wire.length > 1048576 || wire.count > 16 || wire.reserved != 0 {
+    if wire.length > MAX_MESSAGE_BYTES || wire.count > MAX_ATTACHMENTS || wire.reserved != 0 {
         return Err(SyscallError::Common(CommonErr::ResourceExhausted, 0));
     }
     let data = if wire.length == 0 {
@@ -455,27 +369,25 @@ fn prepare_packet(
             .ok_or(INVALID_POINTER)?;
         let spec = read_wire(&program.user_memory, address as *const Attachment)?;
         let entry = program
-            .resolve_handle_for(spec.handle, ObjectOperation::Transfer)
+            .resolve_handle_for(spec.handle, ObjectRights::TRANSFER)
             .map_err(|error| handle_lookup_error(error, spec.handle))?;
-        let interface = InterfaceMask::new(entry.object.tag(), spec.rights);
+        let rights = ObjectRights::from_bits(spec.rights)
+            .ok_or(SyscallError::Common(CommonErr::AccessDenied, index))?;
         let allowed = match &entry.object.payload {
-            ObjectPayload::Queue(queue) => !queue.system && spec.rights == SUBMIT_BIT,
-            ObjectPayload::MappingTarget(view) => view.is_live() && spec.rights == MAP_BIT,
+            ObjectPayload::Queue(queue) => !queue.system && rights == ObjectRights::SUBMIT,
+            ObjectPayload::MappingTarget(view) => view.is_live() && rights == ObjectRights::MAP,
             _ => false,
         };
-        if !allowed || !entry.interface.contains(interface) || !entry.object.is_alive() {
+        if !allowed || !entry.rights.contains(rights) {
             return Err(SyscallError::Common(CommonErr::AccessDenied, index));
         }
-        handles.push(HandleEntry {
-            object: entry.object,
-            interface,
-        });
+        handles.push(HandleEntry { object: entry.object, rights });
     }
     let delivery = wait.then(MessageDelivery::new);
     if let Some(delivery) = &delivery {
         handles.push(HandleEntry {
             object: Object::new(ObjectPayload::Generic(Arc::new(MessageReceipt(delivery.clone())))),
-            interface: InterfaceMask::new(ObjectTag::Generic, CONFIGURE_BIT),
+            rights: ObjectRights::CONFIGURE,
         });
     }
     Ok(Packet {
@@ -495,60 +407,76 @@ fn build_file_io_op(
     let length = usize::try_from(op.length)
         .map_err(|_| INVALID_POINTER)?;
     let (file, backing) = {
-        let backing_entry = handles.resolve_for(op.buffer, ObjectOperation::Submit)
+        let backing_entry = handles.resolve_for(op.buffer, ObjectRights::SUBMIT)
             .map_err(|error| handle_lookup_error(error, op.buffer))?;
         let backing = match &backing_entry.object.payload {
             ObjectPayload::IoBufferBacking(backing) => backing.clone(),
             _ => return Err(invalid_handle(op.buffer)),
         };
+        let direction = if opcode == IoOpcode::FileRead {
+            ObjectRights::READ_DATA
+        } else {
+            ObjectRights::WRITE_DATA
+        };
         let file_entry = handles
-            .resolve_for(op.target_handle, ObjectOperation::Submit)
+            .resolve_for(op.target_handle, ObjectRights::SUBMIT | direction)
             .map_err(|error| handle_lookup_error(error, op.target_handle))?;
         let file = match &file_entry.object.payload {
             ObjectPayload::File(file) => file.clone(),
             _ => return Err(invalid_handle(op.target_handle)),
         };
-        if !file.flags.contains(OpenFlags::ReadWrite)
-            && !file.flags.contains(if opcode == IoOpcode::FileRead { OpenFlags::ReadOnly } else { OpenFlags::WriteOnly }) {
-            return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-        }
         (file, backing)
     };
+    if op.flags & !FILE_USE_CURSOR != 0 {
+        return Err(INVALID_POINTER);
+    }
+    let offset = (op.flags & FILE_USE_CURSOR == 0).then_some(op.offset);
     if opcode == IoOpcode::FileRead {
         Ok(KernelIoOp::FileRead {
             file,
             buffer: backing
                 .create_from_device(op.extra0 as usize, length)
                 .map_err(map_io_buffer_error)?,
-            offset: op.offset,
+            offset,
         })
     } else {
-        Ok(KernelIoOp::FileWrite {
-            file,
-            buffer: backing
-                .create_to_device(op.extra0 as usize, length)
-                .map_err(map_io_buffer_error)?,
-            offset: op.offset,
-        })
+        let buffer = backing.create_to_device(op.extra0 as usize, length).map_err(map_io_buffer_error)?;
+        if opcode == IoOpcode::FileAppend {
+            Ok(KernelIoOp::FileControl { file, action: FileAction::Append(buffer) })
+        } else {
+            Ok(KernelIoOp::FileWrite { file, buffer, offset })
+        }
     }
 }
 
-fn check_file_change(path: &Path) -> Result<(), SyscallError> {
+fn check_file_change(path: &Path, security: &Security) -> Result<(), SyscallError> {
     let raw = path.as_str();
-    let root = raw
-        .split('/')
-        .find(|component| !component.is_empty() && !component.ends_with(':'))
-        .unwrap_or("");
-    if raw
-        .split('/')
-        .any(|part| !part.is_empty() && part.trim_end_matches([' ', '.']).is_empty())
-        || root.is_empty()
-        || root.trim_end_matches([' ', '.']).eq_ignore_ascii_case("bin")
-        || root.trim_end_matches([' ', '.']).eq_ignore_ascii_case("system")
+    let root = raw.split('/').find(|part| !part.is_empty() && !part.ends_with(':'))
+        .unwrap_or("").trim_end_matches([' ', '.']);
+    if root.is_empty() || root.eq_ignore_ascii_case("system")
+        || raw.split('/').any(|part| !part.is_empty() && part.trim_end_matches([' ', '.']).is_empty())
+        || security.trusted_directory.iter().map(Arc::as_ref).chain(security.library_paths.iter())
+            .any(|dir| dir.as_str().split('/').nth(1).is_some_and(|name| root.eq_ignore_ascii_case(name)))
     {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
+        return Err(ACCESS_DENIED);
     }
     Ok(())
+}
+
+fn launch_image(program: &Program, descriptor: UserPathDescriptor) -> Result<Path, SyscallError> {
+    if !(1..=4096).contains(&descriptor.length) {
+        return Err(INVALID_POINTER);
+    }
+    let bytes = read_bytes(&program.user_memory, descriptor.address, descriptor.length as usize)?;
+    let raw = str::from_utf8(&bytes).map_err(|_| INVALID_POINTER)?;
+    let mut path = Path::parse(raw, Some(&program.working_dir)).map_err(|_| INVALID_POINTER)?;
+    path.normalize();
+    if path.symlink().is_none() || path.file_name().is_none()
+        || path.as_str().split('/').any(|part| part.ends_with([' ', '.']))
+    {
+        return Err(INVALID_POINTER);
+    }
+    Ok(path)
 }
 
 fn build_kernel_io_op(
@@ -565,11 +493,14 @@ fn build_kernel_io_op(
 
             let path = resolve_with_working_dir(caller, &path)?;
             let flags = OpenFlagsMask::from_bits(op.flags);
+            if flags.validate().is_err() {
+                return Err(INVALID_POINTER);
+            }
             if !flags.contains(OpenFlags::ReadOnly)
                 || flags.contains(OpenFlags::Create)
                 || flags.contains(OpenFlags::CreateNew)
             {
-                check_file_change(&path)?;
+                check_file_change(&path, &caller.read().security)?;
             }
             Ok(KernelIoOp::FileOpen {
                 owner_pid: caller_pid,
@@ -579,76 +510,98 @@ fn build_kernel_io_op(
             })
         }
         IoOpcode::Launch => {
-            let raw = copy_user_string(caller, op.buffer, op.length as usize)?;
+            if op.flags != 0 || op.target_handle != 0 || op.length != size_of::<ProcessLaunch>() as u64
+                || op.offset != 0 || op.extra0 != 0 || op.extra1 != 0
+            {
+                return Err(INVALID_POINTER);
+            }
             let program = caller.read();
-            let (path, service) = match op.flags {
-                0 => (
-                    Path::parse(&raw, Some(&program.working_dir)).map_err(|_| INVALID_POINTER)?,
-                    None,
-                ),
-                1 => {
-                    let (image, service) = program
-                        .security
-                        .begin_service(&raw.to_ascii_lowercase())
-                        .ok_or(SyscallError::Common(CommonErr::AccessDenied, 0))?;
-                    (image, Some(service))
+            if !program.security.privileges.contains(Privileges::LAUNCH) {
+                return Err(ACCESS_DENIED);
+            }
+            let memory = &program.user_memory;
+            let request = read_wire(memory, op.buffer as *const ProcessLaunch)?;
+            if request.arguments_length.checked_add(request.environment_length)
+                .is_none_or(|n| n > MAX_STARTUP_BYTES as u64)
+            {
+                return Err(INVALID_POINTER);
+            }
+            let (image, security) = if request.security_context == 0 {
+                let image = launch_image(&program, request.image)?;
+                let devices = program.security.devices.iter().filter_map(|(&id, rights)| {
+                    rights.contains(ObjectRights::OBSERVE).then_some((id, ObjectRights::OBSERVE))
+                }).collect();
+                let security = program.security.child(&image, Privileges::LAUNCH, Vec::new(), devices)?;
+                (image, security)
+            } else {
+                if request.image.address != 0 || request.image.length != 0 {
+                    return Err(ACCESS_DENIED);
                 }
-                _ => return Err(INVALID_POINTER),
+                let handle = request.security_context;
+                let entry = program.resolve_handle_for(handle, ObjectRights::LAUNCH)
+                    .map_err(|error| handle_lookup_error(error, handle))?;
+                let ObjectPayload::SecurityContext(context) = &entry.object.payload else {
+                    return Err(invalid_handle(handle));
+                };
+                (context.image.clone(), context.security.clone())
             };
-            let security = Security {
-                session: program.security.session.clone(),
-                supervisor: false,
-                service,
-                elevated: false,
-                parent: program
-                    .system_queue
-                    .lock()
-                    .as_ref()
-                    .map(Arc::downgrade)
-                    .unwrap_or_default(),
+            let bootstrap_queue = if request.bootstrap_queue == 0 {
+                None
+            } else {
+                Some(export_queue(&program, request.bootstrap_queue)?)
+            };
+            let working_directory = if request.working_directory.length == 0 {
+                program.working_dir.clone()
+            } else {
+                let descriptor = request.working_directory;
+                if descriptor.length > 4096 {
+                    return Err(INVALID_POINTER);
+                }
+                let bytes = read_bytes(memory, descriptor.address, descriptor.length as usize)?;
+                let raw = str::from_utf8(&bytes).map_err(|_| INVALID_POINTER)?;
+                let mut path = Path::parse(raw, Some(&program.working_dir)).map_err(|_| INVALID_POINTER)?;
+                path.normalize();
+                path
+            };
+            let mut stdio = [None, None, None];
+            for (index, handle) in request.stdio.into_iter().enumerate() {
+                if handle == 0 {
+                    continue;
+                }
+                let mut rights = ObjectRights::SUBMIT | ObjectRights::TRANSFER | ObjectRights::OBSERVE;
+                let entry = program.resolve_handle_for(handle, rights)
+                    .map_err(|error| handle_lookup_error(error, handle))?;
+                match &entry.object.payload {
+                    ObjectPayload::File(_) => {
+                        rights |= if index == STDIN { ObjectRights::READ_DATA } else { ObjectRights::WRITE_DATA };
+                    }
+                    ObjectPayload::Queue(queue) if !queue.system && !queue.is_closed() => {}
+                    _ => return Err(invalid_handle(handle)),
+                }
+                if !entry.rights.contains(rights) {
+                    return Err(ACCESS_DENIED);
+                }
+                stdio[index] = Some(HandleEntry { object: entry.object, rights });
+            }
+            let arguments = if request.arguments_length == 0 { Vec::new() } else {
+                read_bytes(memory, request.arguments, request.arguments_length as usize)?
+            };
+            let environment = if request.environment_length == 0 { Vec::new() } else {
+                read_bytes(memory, request.environment, request.environment_length as usize)?
             };
             Ok(KernelIoOp::Launch {
                 owner: caller.clone(),
-                path,
-                security,
+                launch: Launch {
+                    image,
+                    boot_image: None,
+                    security,
+                    bootstrap_queue,
+                    working_directory: Some(working_directory),
+                    stdio,
+                    arguments,
+                    environment,
+                },
             })
-        }
-        IoOpcode::SignalReady => {
-            let program = caller.read();
-            let ready = if program.security.supervisor {
-                program.security.session.ready.clone()
-            } else {
-                program
-                    .security
-                    .service
-                    .as_ref()
-                    .ok_or(SyscallError::Common(CommonErr::AccessDenied, 0))?
-                    .ready
-                    .clone()
-            };
-            Ok(KernelIoOp::SignalReady { ready })
-        }
-        IoOpcode::WaitReady => {
-            let ready = if op.target_handle == 0 {
-                caller.read().security.session.ready.clone()
-            } else {
-                let entry = caller
-                    .read()
-                    .resolve_handle_for(op.target_handle, ObjectOperation::Wait)
-                    .map_err(|error| handle_lookup_error(error, op.target_handle))?;
-                let ObjectPayload::Program(child) = &entry.object.payload else {
-                    return Err(invalid_handle(op.target_handle));
-                };
-                child
-                    .read()
-                    .security
-                    .service
-                    .as_ref()
-                    .ok_or_else(|| invalid_handle(op.target_handle))?
-                    .ready
-                    .clone()
-            };
-            Ok(KernelIoOp::WaitReady { ready })
         }
         IoOpcode::ModuleLoad => {
             if op.flags != 0 || op.target_handle != 0 {
@@ -663,31 +616,67 @@ fn build_kernel_io_op(
                 search_dirs,
             })
         }
-        IoOpcode::FileRead | IoOpcode::FileWrite => {
+        IoOpcode::FileRead | IoOpcode::FileWrite | IoOpcode::FileAppend => {
             let program = caller.read();
             let handles = program.handle_table.read();
             build_file_io_op(&handles, opcode, op)
         }
         IoOpcode::FileDelete => {
             if op.target_handle != 0 {
-                return Ok(KernelIoOp::FileDeleteHandle {
-                    file: resolve_file_object(op.target_handle, caller)?,
+                return Ok(KernelIoOp::FileControl {
+                    action: FileAction::Delete,
+                    file: resolve_file_object(op.target_handle, caller, true)?,
                 });
             }
 
             let path = copy_user_string(caller, op.buffer, op.length as usize)?;
 
             let path = resolve_with_working_dir(caller, &path)?;
-            check_file_change(&path)?;
+            check_file_change(&path, &caller.read().security)?;
             Ok(KernelIoOp::FileDeletePath { path })
         }
         IoOpcode::ListDir => {
             let path = copy_user_string(caller, op.buffer, op.length as usize)?;
-
-            Ok(KernelIoOp::ListDir {
-                owner: caller.clone(),
-                path: resolve_with_working_dir(caller, &path)?,
-            })
+            let output = if op.extra1 == 0 && op.target_handle == 0 {
+                None
+            } else {
+                let backing = resolve_io_buffer_backing(caller, op.target_handle)?;
+                Some(backing.create_from_device(op.extra0 as usize, op.extra1 as usize)
+                    .map_err(map_io_buffer_error)?)
+            };
+            Ok(KernelIoOp::ListDir { path: resolve_with_working_dir(caller, &path)?, output })
+        }
+        IoOpcode::CreateDir | IoOpcode::RemoveDir | IoOpcode::FileRename => {
+            let raw = copy_user_string(caller, op.buffer, op.length as usize)?;
+            let path = resolve_with_working_dir(caller, &raw)?;
+            check_file_change(&path, &caller.read().security)?;
+            match opcode {
+                IoOpcode::CreateDir => Ok(KernelIoOp::CreateDir { path }),
+                IoOpcode::RemoveDir => Ok(KernelIoOp::RemoveDir { path }),
+                _ => Ok(KernelIoOp::FileControl {
+                    file: resolve_file_object(op.target_handle, caller, true)?,
+                    action: FileAction::Rename(path),
+                }),
+            }
+        }
+        IoOpcode::FileFlush | IoOpcode::FileMetadata | IoOpcode::FileSetLen
+        | IoOpcode::FileZeroRange | IoOpcode::FileSeek => {
+            let write = matches!(opcode, IoOpcode::FileZeroRange | IoOpcode::FileSetLen);
+            let file = resolve_file_object(op.target_handle, caller, write)?;
+            let action = match opcode {
+                IoOpcode::FileFlush => FileAction::Flush,
+                IoOpcode::FileMetadata => FileAction::Metadata,
+                IoOpcode::FileSetLen => FileAction::SetLen(op.length),
+                IoOpcode::FileZeroRange => {
+                    op.offset.checked_add(op.length).ok_or(INVALID_POINTER)?;
+                    FileAction::ZeroRange { offset: op.offset, length: op.length }
+                }
+                IoOpcode::FileSeek if matches!(op.flags, SEEK_START | SEEK_CURRENT | SEEK_END) => {
+                    FileAction::Seek { origin: op.flags, offset: op.offset }
+                }
+                _ => return Err(INVALID_POINTER),
+            };
+            Ok(KernelIoOp::FileControl { file, action })
         }
         IoOpcode::ChangeDirectory => {
             let path = copy_user_string(caller, op.buffer, op.length as usize)?;
@@ -698,18 +687,18 @@ fn build_kernel_io_op(
             })
         }
         IoOpcode::MqWait => Ok(KernelIoOp::MqWait {
-            queue: resolve_message_queue(op.target_handle, caller, ObjectOperation::Consume)?,
+            queue: resolve_message_queue(op.target_handle, caller, ObjectRights::CONSUME)?,
             observed: op.offset,
         }),
         IoOpcode::ObjectDestroy => {
             let entry = caller
                 .read()
-                .resolve_handle_for(op.target_handle, ObjectOperation::Destroy)
+                .resolve_handle_for(op.target_handle, ObjectRights::DESTROY)
                 .map_err(|error| handle_lookup_error(error, op.target_handle))?;
             Ok(KernelIoOp::ObjectDestroy { object: entry.object })
         }
         IoOpcode::MessageSendAwait | IoOpcode::MessageSend => Ok(KernelIoOp::MessageSend {
-            queue: resolve_message_queue(op.target_handle, caller, ObjectOperation::Submit)?,
+            queue: resolve_message_queue(op.target_handle, caller, ObjectRights::SUBMIT)?,
             packet: prepare_packet(
                 caller_pid,
                 caller,
@@ -720,10 +709,18 @@ fn build_kernel_io_op(
         IoOpcode::TimerWait => Ok(KernelIoOp::TimerWait {
             timeout_ns: op.offset,
         }),
+        IoOpcode::ThreadWait => {
+            let entry = caller.read().resolve_handle_for(op.target_handle, ObjectRights::WAIT)
+                .map_err(|error| handle_lookup_error(error, op.target_handle))?;
+            let ObjectPayload::Thread(thread) = &entry.object.payload else {
+                return Err(invalid_handle(op.target_handle));
+            };
+            Ok(KernelIoOp::ThreadWait { thread: thread.clone() })
+        }
         IoOpcode::ProcessWait => {
             let entry = caller
                 .read()
-                .resolve_handle_for(op.target_handle, ObjectOperation::Wait)
+                .resolve_handle_for(op.target_handle, ObjectRights::WAIT)
                 .map_err(|error| handle_lookup_error(error, op.target_handle))?;
             let ObjectPayload::Program(program) = &entry.object.payload else {
                 return Err(invalid_handle(op.target_handle));
@@ -738,38 +735,19 @@ fn build_kernel_io_op(
                 .read()
                 .resolve_handle_entry(op.target_handle)
                 .ok_or_else(|| invalid_handle(op.target_handle))?;
-            let ObjectPayload::Device(target) = &entry.object.payload else {
+            let ObjectPayload::Device(binding) = &entry.object.payload else {
                 return Err(invalid_handle(op.target_handle));
             };
-            let declared = |device: &Arc<DeviceObject>| {
-                device
-                    .user_ioctls
-                    .iter()
-                    .find(|(id, _)| *id == code)
-                    .map(|(_, access)| (IoTarget::exact(device), *access))
-            };
-            let (target, access) = match target
-                .resolve_stack()
-                .map_err(|_| invalid_handle(op.target_handle))?
-            {
-                IoRoute::Single(device) => declared(&device),
-                IoRoute::Stack { layers, index } => layers[..=index]
-                    .iter()
-                    .rev()
-                    .find_map(|layer| declared(&layer.device)),
-            }
-            .ok_or(SyscallError::Common(CommonErr::NotImplemented, code))?;
-            let operation = match access {
-                DeviceAccess::Observe => ObjectOperation::Observe,
-                DeviceAccess::Submit => ObjectOperation::Submit,
-                DeviceAccess::Consume => ObjectOperation::Consume,
-                DeviceAccess::Configure => ObjectOperation::Configure,
-                DeviceAccess::AcquireMemory => ObjectOperation::AcquireMemory,
-            };
-            if !entry.object.is_alive() || !entry.object.behavior().matches(entry.interface, operation) {
+            let target = binding.user.clone().ok_or_else(|| invalid_handle(op.target_handle))?;
+            let device = target.resolve().map_err(|_| invalid_handle(op.target_handle))?;
+            let interface = device.user_interface.as_ref().ok_or_else(|| invalid_handle(op.target_handle))?;
+            let required = interface.ioctls.iter()
+                .find_map(|&(id, rights)| (id == code).then_some(rights))
+                .ok_or(SyscallError::Common(CommonErr::NotImplemented, code))?;
+            if !entry.rights.contains(required) {
                 return Err(SyscallError::Common(CommonErr::AccessDenied, code));
             }
-            if op.extra1 > 65536 {
+            if op.extra1 > MAX_IOCTL_INPUT {
                 return Err(INVALID_POINTER);
             }
             let input = if op.extra1 == 0 {
@@ -793,7 +771,7 @@ fn build_kernel_io_op(
                 input,
                 buffer,
                 owner: caller.clone(),
-                access,
+                required,
             })
         }
     }
@@ -810,48 +788,57 @@ pub(crate) fn sys_print(ptr: *const u8, length: usize) -> Result<u64, SyscallErr
 pub(crate) fn sys_destroy_task(task_handle: UserHandle) -> Result<u64, SyscallError> {
     let (caller_pid, caller) = current_process()?;
 
-    let obj = caller.read().resolve_handle_for(task_handle, ObjectOperation::Destroy)
+    let obj = caller.read().resolve_handle_for(task_handle, ObjectRights::DESTROY)
         .map_err(|error| handle_lookup_error(error, task_handle))?.object;
-    let th = match &obj.payload {
-        ObjectPayload::Thread(th) => th.clone(),
-        _ => {
-            return Err(SyscallError::Common(CommonErr::InvalidHandle, task_handle as u32));
-        }
+    let ObjectPayload::Thread(thread) = &obj.payload else {
+        return Err(invalid_handle(task_handle));
     };
-    if th.inner.read().parent_pid != caller_pid {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, task_handle as u32));
+    let tid = thread.id.load(Ordering::Acquire);
+    let task = scheduler().get_task_by_id(tid)
+        .ok_or(SyscallError::TaskClass(TaskErr::NotFound, tid as u32))?;
+    if task.inner.read().parent_pid != caller_pid {
+        return Err(ACCESS_DENIED);
     }
-    let tid = th.task_id();
-    let self_exit = scheduler().get_local_current_task().is_some_and(|task| TaskHandle::ptr_eq(&task, &th));
-    if self_exit {
-        let main = caller.read().main_thread.as_ref().is_some_and(|task| TaskHandle::ptr_eq(task, &th));
-        let _ = OBJECT_MANAGER.unlink_object(&obj);
-        obj.mark_dead();
-        drop(obj);
-        drop(caller);
-        if main {
-            drop(PROGRAM_MANAGER.kill_program(caller_pid));
-        }
-        th.terminate();
-        return Ok(0);
+    if thread.main {
+        let reason = if scheduler().get_local_current_task().is_some_and(|current| TaskHandle::ptr_eq(&current, &task)) {
+            ExitReason::Exited
+        } else {
+            ExitReason::Terminated
+        };
+        drop(PROGRAM_MANAGER.kill_program(caller_pid, ProcessExitStatus { code: 0, reason }));
     }
-    match scheduler().delete_task(tid) {
-        Ok(_) => {
-            let _ = OBJECT_MANAGER.unlink_object(&obj);
-            obj.mark_dead();
-            Ok(0)
-        }
-        Err(_) => Err(SyscallError::TaskClass(TaskErr::NotFound, tid as u32)),
-    }
+    task.terminate();
+    Ok(0)
 }
 
-pub(crate) fn sys_create_task(entry: usize) -> Result<u64, SyscallError> {
+pub(crate) fn sys_process_exit(code: u32) -> Result<u64, SyscallError> {
+    let (pid, _) = current_process()?;
+    let current = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
+    drop(PROGRAM_MANAGER.kill_program(pid, ProcessExitStatus { code, reason: ExitReason::Exited }));
+    current.terminate();
+    Ok(0)
+}
+
+pub(crate) fn sys_thread_exit() -> Result<u64, SyscallError> {
+    let current = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
+    if current.user_thread().is_some_and(|thread| thread.main) {
+        return sys_process_exit(0);
+    }
+    current.terminate();
+    Ok(0)
+}
+
+pub(crate) fn sys_create_task(
+    entry: usize,
+    context: usize,
+    stack_reserve: u64,
+    stack_commit: u64,
+) -> Result<u64, SyscallError> {
     let (caller_pid, caller) = current_process()?;
     let program = caller.read();
     if program.terminating {
         return Err(SyscallError::Common(CommonErr::Closed, 0));
     }
-    let entry = read_wire(&program.user_memory, entry as *const usize)?;
     if !(entry as u64).is_multiple_of(INSTRUCTION_ALIGNMENT) {
         return Err(INVALID_POINTER);
     }
@@ -867,31 +854,42 @@ pub(crate) fn sys_create_task(entry: usize) -> Result<u64, SyscallError> {
             return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
         }
     }
-    let mut managed = program.managed_threads.lock();
-    managed.try_reserve(1).map_err(|_| NO_MEMORY)?;
-    let commit = StackSize::Medium.as_bytes();
-    let reserve = program.pe_info.as_ref().map_or(commit, |pe| pe.stack_reserve.max(commit));
-    let size = reserve.checked_add(layout.base_page_size).ok_or(NO_MEMORY)?;
+    let commit = if stack_commit == 0 {
+        let default = StackSize::Medium.as_bytes();
+        if stack_reserve == 0 { default } else { default.min(stack_reserve) }
+    } else {
+        stack_commit
+    };
+    let reserve = if stack_reserve == 0 {
+        program.pe_info.as_ref().map_or(commit, |pe| pe.stack_reserve.max(commit))
+    } else {
+        stack_reserve
+    };
+    if commit > reserve {
+        return Err(SyscallError::Memory(MemErr::InvalidRange, 0));
+    }
+    let size = align_up_to_base_page(reserve).and_then(|n| n.checked_add(layout.base_page_size))
+        .ok_or(NO_MEMORY)?;
     let range = program.tracker.reserve_auto(size).map_err(|_| NO_MEMORY)?;
     let task = Task::new_user_mode(
         entry,
-        0,
+        context,
         range.start().as_u64() + layout.base_page_size..range.end().as_u64(),
         commit,
         &program,
-        format!("{} Worker {}", program.title, managed.len()),
+        format!("{} Worker", program.title),
         caller_pid,
     )?;
-    let base = range.into_allocated_range();
-    let result = scheduler().try_add_task_on(task.clone(), None, || NO_MEMORY, |id| {
-        let handle = program.publish_resource("Threads", id.to_string(), ObjectPayload::Thread(task.clone()))?;
+    let mapping = MappedImage { range: Some(range), memory: program.user_memory.clone() };
+    task.user_tls().ok_or(INVALID_POINTER)?.storage.lock().as_mut().ok_or(INVALID_POINTER)?.stack = Some(mapping);
+    scheduler().try_add_task_on(task.clone(), None, || NO_MEMORY, |id| {
+        let mut managed = program.managed_threads.lock();
+        managed.try_reserve(1).map_err(|_| NO_MEMORY)?;
+        let thread = task.user_thread().ok_or(INVALID_POINTER)?.clone();
+        let handle = program.publish_resource("Threads", id.to_string(), ObjectPayload::Thread(thread))?;
         managed.push(task);
         Ok(handle)
-    });
-    if result.is_err() {
-        program.unmap_user_vm(base, size as usize)?;
-    }
-    result
+    })
 }
 
 pub(crate) fn sys_executor_domain_create(
@@ -903,12 +901,11 @@ pub(crate) fn sys_executor_domain_create(
         weight: if config.weight == 0 {
             DEFAULT_PROCESS_IO_WEIGHT
         } else {
-            config.weight
+            config.weight as usize
         },
     });
     let user_domain = UserExecutorDomain::new(caller_pid, domain);
-    let object = Object::new(ObjectPayload::ExecutorDomain(user_domain));
-    checked_handle(caller.read().create_user_handle_for_object(object))
+    checked_handle(caller.read().create_private_handle(ObjectPayload::ExecutorDomain(user_domain)))
 }
 
 pub(crate) fn sys_executor_domain_configure(
@@ -920,12 +917,37 @@ pub(crate) fn sys_executor_domain_configure(
     if update.fields != USER_EXECUTOR_UPDATE_WEIGHT {
         return Err(SyscallError::Common(CommonErr::InvalidPtr, update.fields));
     }
-    let domain = resolve_executor_domain(handle, caller_pid, &caller, ObjectOperation::Configure)?;
+    let domain = resolve_executor_domain(handle, caller_pid, &caller, ObjectRights::CONFIGURE)?;
     if domain.is_draining() {
         return Err(SyscallError::Common(CommonErr::DomainUnavailable, 0));
     }
-    domain.update_config(if update.weight == 0 { DEFAULT_PROCESS_IO_WEIGHT } else { update.weight });
+    domain.update_config(if update.weight == 0 { DEFAULT_PROCESS_IO_WEIGHT } else { update.weight as usize });
     Ok(0)
+}
+
+pub(crate) fn sys_module_resolve(
+    handle: UserHandle,
+    name: *const u8,
+    length: usize,
+) -> Result<u64, SyscallError> {
+    if !(1..=MAX_EXPORT_NAME).contains(&length) {
+        return Err(INVALID_POINTER);
+    }
+    let (_, caller) = current_process()?;
+    let program = caller.read();
+    let entry = program.resolve_handle_for(handle, ObjectRights::OBSERVE)
+        .map_err(|error| handle_lookup_error(error, handle))?;
+    let ObjectPayload::Module(module) = &entry.object.payload else {
+        return Err(invalid_handle(handle));
+    };
+    if program.terminating || !program.modules.read().iter().any(|live| Arc::ptr_eq(live, module)) {
+        return Err(invalid_handle(handle));
+    }
+    let name = read_bytes(&program.user_memory, name as u64, length)?;
+    module.read().exports.iter()
+        .find(|export| export.name.as_bytes() == name)
+        .map(|export| export.vaddr as u64)
+        .ok_or(SyscallError::Program(ProgErr::NotFound, 0))
 }
 
 pub(crate) fn sys_object_query(
@@ -935,7 +957,7 @@ pub(crate) fn sys_object_query(
     output_len: usize,
 ) -> Result<u64, SyscallError> {
     let (caller_pid, caller) = current_process()?;
-    let entry = match caller.read().resolve_handle_for(handle, ObjectOperation::Observe) {
+    let entry = match caller.read().resolve_handle_for(handle, ObjectRights::OBSERVE) {
         Ok(entry) => entry,
         Err(error) => return Err(handle_lookup_error(error, handle)),
     };
@@ -945,8 +967,8 @@ pub(crate) fn sys_object_query(
         query.write(&UserObjectBasicInfo {
             object_type: entry.object.tag() as u32,
             reserved: 0,
-            granted_interfaces: entry.interface.bits(),
-            supported_interfaces: entry.object.behavior().supported_interfaces().bits(),
+            granted_rights: entry.rights.bits(),
+            supported_rights: entry.object.behavior().supported_rights().bits(),
         })
     } else {
         entry.object.behavior().query(
@@ -980,16 +1002,16 @@ pub(crate) fn sys_completion_queue_create(
     flags: u64,
 ) -> Result<u64, SyscallError> {
     let (caller_pid, caller) = current_process()?;
-    let domain = resolve_executor_domain(executor_domain_handle, caller_pid, &caller, ObjectOperation::Submit)?;
+    let domain = resolve_executor_domain(executor_domain_handle, caller_pid, &caller, ObjectRights::SUBMIT)?;
     if domain.is_draining() {
         return Err(SyscallError::Common(CommonErr::DomainUnavailable, 0));
     }
     let queue = CompletionQueue::new(caller_pid, domain, request_capacity, completion_capacity, flags)?;
-    Ok(caller.read().publish_resource(
-        "CompletionQueues",
-        guid_to_string(&generate_guid()),
-        ObjectPayload::CompletionQueue(queue),
-    )?)
+    let program = caller.read();
+    if program.terminating {
+        return Err(SyscallError::Common(CommonErr::Closed, 0));
+    }
+    checked_handle(program.create_private_handle(ObjectPayload::CompletionQueue(queue)))
 }
 
 pub(crate) fn sys_io_enqueue(
@@ -998,7 +1020,7 @@ pub(crate) fn sys_io_enqueue(
 ) -> Result<u64, SyscallError> {
     let (pid, caller) = current_process()?;
     let input = read_wire(&caller.read().user_memory, op_ptr)?;
-    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectOperation::Submit)?;
+    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectRights::SUBMIT)?;
     let op = build_kernel_io_op(pid, &caller, input)?;
     let cancellation = queue.submit(op, input.user_token).map_err(|error| error.cause)?;
     Ok(cancellation.into_wire())
@@ -1015,7 +1037,7 @@ pub(crate) fn sys_io_enqueue_many(
     }
     let (pid, caller) = current_process()?;
     let memory = caller.read().user_memory.clone();
-    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectOperation::Submit)?;
+    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectRights::SUBMIT)?;
     let input_size = user_array_size(ops_ptr, count)?;
     let output = {
         let mut guard = memory.lock();
@@ -1059,9 +1081,9 @@ pub(crate) fn sys_completion_wait(
     let queue = {
         let program = caller.read();
         let handles = program.handle_table.read();
-        let queue = resolve_completion_queue(handle, pid, &handles, ObjectOperation::Consume)?;
+        let queue = resolve_completion_queue(handle, pid, &handles, ObjectRights::CONSUME)?;
         if timeout_ns != 0 {
-            handles.resolve_for(handle, ObjectOperation::Wait).map_err(|error| handle_lookup_error(error, handle))?;
+            handles.resolve_for(handle, ObjectRights::WAIT).map_err(|error| handle_lookup_error(error, handle))?;
         }
         queue
     };
@@ -1091,7 +1113,7 @@ pub(crate) fn sys_completion_wait(
 
 pub(crate) fn sys_io_cancel(handle: UserHandle, cancellation: RequestId) -> Result<u64, SyscallError> {
     let (pid, caller) = current_process()?;
-    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectOperation::Submit)?;
+    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectRights::SUBMIT)?;
     queue.cancel_wire(cancellation)?;
     Ok(0)
 }
@@ -1099,11 +1121,8 @@ pub(crate) fn sys_io_cancel(handle: UserHandle, cancellation: RequestId) -> Resu
 pub(crate) fn sys_get_thread() -> Result<u64, SyscallError> {
     let (pid, caller) = current_process()?;
     let task = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
-    let object = OBJECT_MANAGER.process_resource(
-        &format!("\\Process\\{}\\Resources\\Threads\\{}", pid, task.task_id()),
-        ObjectPayload::Thread(task),
-    )?;
-    checked_handle(caller.read().create_user_handle_for_object(object))
+    let path = resource_path(pid, "Threads", task.task_id());
+    Ok(OBJECT_MANAGER.open_for(&caller.read(), &path, ObjectTag::Thread, task.user_thread().ok_or(INVALID_POINTER)?.supported_rights())?)
 }
 
 fn write_wire<T: UserWire>(pin: &UserRangePin, value: &T) -> Result<(), SyscallError> {
@@ -1113,7 +1132,7 @@ fn write_wire<T: UserWire>(pin: &UserRangePin, value: &T) -> Result<(), SyscallE
 
 pub(crate) fn sys_mq_request(target: UserHandle, ptr: *const MessageSend) -> Result<u64, SyscallError> {
     let (pid, caller) = current_process()?;
-    let queue = resolve_message_queue(target, &caller, ObjectOperation::Submit)?;
+    let queue = resolve_message_queue(target, &caller, ObjectRights::SUBMIT)?;
     let packet = prepare_packet(pid, &caller, ptr, false)?;
     queue.post(packet).map_err(|error| match error {
         PageMapError::NoMemory => NO_MEMORY,
@@ -1129,8 +1148,8 @@ pub(crate) fn sys_mq_claim(
     count: usize,
 ) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
-    let queue = resolve_message_queue(target, &caller, ObjectOperation::Consume)?;
-    if !(1..=17).contains(&count) {
+    let queue = resolve_message_queue(target, &caller, ObjectRights::CONSUME)?;
+    if !(1..=MAX_CLAIM_HANDLES).contains(&count) {
         return Err(INVALID_POINTER);
     }
     let program = caller.read();
@@ -1141,9 +1160,9 @@ pub(crate) fn sys_mq_claim(
             if count != entries.len() {
                 return Err(());
             }
-            let mut handles = [0u64; 17];
+            let mut handles = [0u64; MAX_CLAIM_HANDLES];
             for (index, entry) in entries.iter().enumerate() {
-                let Ok(handle) = table.insert(entry.object.clone(), entry.interface) else {
+                let Ok(handle) = table.insert(entry.object.clone(), entry.rights) else {
                     for &handle in &handles[..index] {
                         table.close(handle);
                     }
@@ -1165,7 +1184,7 @@ pub(crate) fn sys_mq_claim(
 
 pub(crate) fn sys_mq_notify(target: UserHandle, output: *mut QueueLayout) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
-    let queue = resolve_message_queue(target, &caller, ObjectOperation::Consume)?;
+    let queue = resolve_message_queue(target, &caller, ObjectRights::CONSUME)?;
     let program = caller.read();
     let pin = if output.is_null() {
         None
@@ -1190,9 +1209,9 @@ pub(crate) fn sys_system_mq(output: *mut QueueLayout) -> Result<u64, SyscallErro
         .as_ref()
         .ok_or(SyscallError::Common(CommonErr::Closed, 0))?;
     write_wire(&pin, &queue.layout().ok_or(INVALID_POINTER)?)?;
-    checked_handle(program.create_user_handle_with_interface(
+    checked_handle(program.create_user_handle(
         Object::new(ObjectPayload::Queue(queue.clone())),
-        InterfaceMask::new(ObjectTag::Queue, OBSERVE_BIT | CONSUME_BIT),
+        ObjectRights::OBSERVE | ObjectRights::CONSUME,
     ))
 }
 
@@ -1206,7 +1225,7 @@ pub(crate) fn sys_create_mq(slots: u32, bytes: u32, output: *mut QueueLayout) ->
     let queue = MessageQueue::create(&program.user_memory, &program.tracker, slots, bytes, false)?;
     write_wire(&pin, &queue.layout().ok_or(INVALID_POINTER)?)?;
     queues.push(Arc::downgrade(&queue));
-    checked_handle(program.create_user_handle_for_object(Object::new(ObjectPayload::Queue(queue))))
+    checked_handle(program.create_private_handle(ObjectPayload::Queue(queue)))
 }
 
 pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> Result<u64, SyscallError> {
@@ -1215,7 +1234,7 @@ pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> Result<u64, Syscal
     let target_arc = if target_prog == 0 {
         caller.clone()
     } else {
-        let entry = caller.read().resolve_handle_for(target_prog, ObjectOperation::Observe)
+        let entry = caller.read().resolve_handle_for(target_prog, ObjectRights::OBSERVE)
             .map_err(|error| handle_lookup_error(error, target_prog))?;
         let ObjectPayload::Program(program) = &entry.object.payload else {
             return Err(invalid_handle(target_prog));
@@ -1247,75 +1266,15 @@ pub(crate) fn sys_object_acquire(
     path_ptr: u64,
     path_len: usize,
     expected_tag: u32,
-    interface_bits: u64,
+    rights_bits: u64,
 ) -> Result<u64, SyscallError> {
-    let (caller_pid, caller) = current_process()?;
+    let (_, caller) = current_process()?;
     let path = copy_user_string(&caller, path_ptr, path_len)?;
-    let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    if !(normalized == "\\process"
-        || normalized.starts_with("\\process\\")
-        || normalized == "\\links"
-        || normalized.starts_with("\\links\\"))
-    {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-    }
-
-    let (object, available) = if normalized.starts_with("\\links\\") {
-        match OBJECT_MANAGER.namespace_entry(&path) {
-            Ok(entry) => match &entry.payload {
-                ObjectPayload::Symlink(link) => (link.target.clone(), link.exposed),
-                _ => {
-                    return Err(SyscallError::Common(CommonErr::InvalidHandle, 0));
-                }
-            },
-            Err(_) => {
-                return Err(SyscallError::Common(CommonErr::InvalidHandle, 0));
-            }
-        }
-    } else {
-        match OBJECT_MANAGER.open(&path) {
-            Ok(object) => {
-                let available = object.behavior().supported_interfaces();
-                (object, available)
-            }
-            Err(_) => {
-                return Err(SyscallError::Common(CommonErr::InvalidHandle, 0));
-            }
-        }
-    };
-    let Ok(tag) = ObjectTag::try_from(expected_tag) else {
-        return Err(SyscallError::Common(CommonErr::InvalidHandle, expected_tag));
-    };
-    if object.tag() != tag || !object.is_alive() {
-        return Err(SyscallError::Common(CommonErr::InvalidHandle, expected_tag));
-    }
-    if normalized.starts_with("\\process\\") {
-        let owner_prefix = format!("\\process\\{}\\", caller_pid);
-        if !normalized.starts_with(&owner_prefix) && (object.tag() != ObjectTag::Program || interface_bits & !(OBSERVE_BIT | WAIT_BIT) != 0) {
-            return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-        }
-    }
-
-    if tag == ObjectTag::Device {
-        let program = caller.read();
-        let allowed = program.security.device_access(&normalized);
-        if interface_bits & !allowed != 0 {
-            return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-        }
-    }
-    let requested = InterfaceMask::new(tag, interface_bits);
-    if interface_bits == 0 || !available.contains(requested) {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-    }
-    if OBJECT_MANAGER
-        .policy()
-        .authorize(AccessContext { caller_pid }, object.behavior(), requested)
-        .is_err()
-    {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-    }
-
-    checked_handle(caller.read().create_user_handle_with_interface(object, requested))
+    let tag = ObjectTag::try_from(expected_tag)
+        .map_err(|_| SyscallError::Common(CommonErr::InvalidHandle, expected_tag))?;
+    let requested = ObjectRights::from_bits(rights_bits)
+        .ok_or(SyscallError::Common(CommonErr::AccessDenied, 0))?;
+    Ok(OBJECT_MANAGER.open_for(&caller.read(), &path, tag, requested)?)
 }
 
 pub(crate) fn sys_object_close(handle: UserHandle) -> Result<u64, SyscallError> {
@@ -1324,76 +1283,20 @@ pub(crate) fn sys_object_close(handle: UserHandle) -> Result<u64, SyscallError> 
     Ok(0)
 }
 
-pub(crate) fn sys_object_duplicate(handle: UserHandle, interface_bits: u64) -> Result<u64, SyscallError> {
+pub(crate) fn sys_object_duplicate(handle: UserHandle, rights_bits: u64) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
     let program = caller.read();
     let mut table = program.handle_table.write();
-    let entry = table.resolve_entry(handle).ok_or_else(|| invalid_handle(handle))?;
-    let interface = InterfaceMask::new(entry.object.tag(), interface_bits);
-    if interface_bits == 0 || !entry.object.is_alive() || !entry.interface.contains(interface) {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, handle as u32));
-    }
-    let object = entry.object.clone();
-    table.insert(object, interface).map_err(|_| NO_MEMORY)
-}
-
-pub(crate) fn sys_symlink_create(
-    name_ptr: u64,
-    name_len: usize,
-    target_handle: UserHandle,
-    exposed_bits: u64,
-) -> Result<u64, SyscallError> {
-    let (_, caller) = current_process()?;
-    let relative = copy_user_string(&caller, name_ptr, name_len)?;
-    if relative.is_empty()
-        || relative.starts_with(['\\', '/'])
-        || relative
-            .split(['\\', '/'])
-            .any(|component| component == "..")
-    {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-    }
-
-    let entry = match caller.read().resolve_handle_entry(target_handle) {
-        Some(entry) => entry,
-        None => {
-            return Err(SyscallError::Common(CommonErr::InvalidHandle, target_handle as u32));
-        }
-    };
-    let exposed = InterfaceMask::new(entry.object.tag(), exposed_bits);
-    if !entry.object.behavior().matches(entry.interface, ObjectOperation::Transfer)
-        || exposed_bits != SUBMIT_BIT || !matches!(&entry.object.payload, ObjectPayload::Queue(queue) if !queue.system)
-        || !entry.interface.contains(exposed) {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
-    }
-
-    let path = format!("\\Links\\Applications\\{}", relative);
-    let control = OBJECT_MANAGER.symlink_object(&path, entry.object, exposed, true)?;
-    let interface = InterfaceMask::new(ObjectTag::Symlink, DESTROY_BIT);
-    let handle = caller.read().create_user_handle_with_interface(control.clone(), interface);
-    if handle == 0 {
-        OBJECT_MANAGER.unlink_object(&control)?;
-        return Err(NO_MEMORY);
-    }
-    Ok(handle)
-}
-
-pub(crate) fn sys_symlink_withdraw(control_handle: UserHandle) -> Result<u64, SyscallError> {
-    let (_, caller) = current_process()?;
-    let entry = caller.read().resolve_handle_entry(control_handle)
-        .ok_or_else(|| invalid_handle(control_handle))?;
-    if entry.object.tag() != ObjectTag::Symlink
-        || !entry.interface.contains(InterfaceMask::new(ObjectTag::Symlink, DESTROY_BIT))
-    {
-        return Err(invalid_handle(control_handle));
-    }
-    OBJECT_MANAGER.unlink_object(&entry.object)?;
-    Ok(0)
+    let rights = ObjectRights::from_bits(rights_bits)
+        .ok_or(SyscallError::Common(CommonErr::AccessDenied, handle as u32))?;
+    let object = table.resolve_for(handle, rights)
+        .map_err(|error| handle_lookup_error(error, handle))?.object.clone();
+    Ok(table.insert(object, rights)?)
 }
 
 pub(crate) fn sys_message_complete(delivery_handle: UserHandle, status: u64, result: u64) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
-    let entry = caller.read().resolve_handle_for(delivery_handle, ObjectOperation::Configure)
+    let entry = caller.read().resolve_handle_for(delivery_handle, ObjectRights::CONFIGURE)
         .map_err(|err| handle_lookup_error(err, delivery_handle))?;
     let delivery = entry.object.downcast_arc::<MessageReceipt>()
         .ok_or(SyscallError::Message(MsgErr::UnsupportedTargetType, 0))?;
@@ -1404,13 +1307,23 @@ pub(crate) fn sys_message_complete(delivery_handle: UserHandle, status: u64, res
     Ok(0)
 }
 
+pub(crate) fn sys_private_memory(operation: PrivateMemory) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let program = caller.read();
+    program.user_memory.lock().private_memory(&program.tracker, operation).map_err(|error| match error {
+        PageMapError::TranslationFailed => SyscallError::Memory(MemErr::InvalidRange, 0),
+        PageMapError::RangePinned => SyscallError::Memory(MemErr::RangePinned, 0),
+        other => other.into(),
+    })
+}
+
 pub(crate) fn sys_section_create(bytes: u64) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
     let section = MemorySection::allocate(bytes)?;
     checked_handle(
         caller
             .read()
-            .create_user_handle_for_object(Object::new(ObjectPayload::MemorySection(section))),
+            .create_private_handle(ObjectPayload::MemorySection(section)),
     )
 }
 
@@ -1425,7 +1338,7 @@ pub(crate) fn sys_view_reserve(bytes: u64, address: *mut u64) -> Result<u64, Sys
     )?;
     write_wire(&pin, &view.address.as_u64())?;
     checked_handle(
-        program.create_user_handle_for_object(Object::new(ObjectPayload::MappingTarget(Arc::new(view)))),
+        program.create_private_handle(ObjectPayload::MappingTarget(Arc::new(view))),
     )
 }
 
@@ -1433,10 +1346,10 @@ pub(crate) fn sys_section_map(section: UserHandle, view: UserHandle, mode: u32) 
     let (_, caller) = current_process()?;
     let program = caller.read();
     let source = program
-        .resolve_handle_for(section, ObjectOperation::Map)
+        .resolve_handle_for(section, ObjectRights::MAP)
         .map_err(|error| handle_lookup_error(error, section))?;
     let target = program
-        .resolve_handle_for(view, ObjectOperation::Map)
+        .resolve_handle_for(view, ObjectRights::MAP)
         .map_err(|error| handle_lookup_error(error, view))?;
     let ObjectPayload::MemorySection(section) = &source.object.payload else {
         return Err(invalid_handle(section));
@@ -1445,114 +1358,347 @@ pub(crate) fn sys_section_map(section: UserHandle, view: UserHandle, mode: u32) 
         return Err(invalid_handle(view));
     };
     match mode {
-        0 => {
+        SECTION_UNMAP => {
             section.unmap(view)?;
             Ok(0)
         }
-        1 | 2 => Ok(section.map(view.clone(), mode == 2)?),
+        SECTION_READ_ONLY | SECTION_READ_WRITE => Ok(section.map(view.clone(), mode == SECTION_READ_WRITE)?),
         _ => Err(INVALID_POINTER),
     }
 }
 
-pub(crate) fn sys_service_list(output: *mut u8, capacity: usize) -> Result<u64, SyscallError> {
+fn export_queue(program: &Program, handle: UserHandle) -> Result<Arc<Object>, SyscallError> {
+    let rights = ObjectRights::CONSUME | ObjectRights::TRANSFER | ObjectRights::SUBMIT;
+    let entry = program.resolve_handle_for(handle, rights)
+        .map_err(|error| handle_lookup_error(error, handle))?;
+    if !matches!(&entry.object.payload, ObjectPayload::Queue(queue) if !queue.system && !queue.is_closed()) {
+        return Err(invalid_handle(handle));
+    }
+    Ok(entry.object)
+}
+
+fn directory_child(
+    caller: &Program,
+    parent: UserHandle,
+    required: ObjectRights,
+    name: *const UserPathDescriptor,
+) -> Result<(Arc<Object>, String), SyscallError> {
+    let entry = caller.resolve_handle_for(parent, required)
+        .map_err(|error| handle_lookup_error(error, parent))?;
+    if entry.object.tag() != ObjectTag::Directory {
+        return Err(invalid_handle(parent));
+    }
+    let descriptor = read_wire(&caller.user_memory, name)?;
+    if !(1..=MAX_OBJECT_NAME as u64).contains(&descriptor.length) {
+        return Err(INVALID_POINTER);
+    }
+    let bytes = read_bytes(&caller.user_memory, descriptor.address, descriptor.length as usize)?;
+    if bytes == b"." || bytes == b".." || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) {
+        return Err(INVALID_POINTER);
+    }
+    Ok((entry.object, String::from_utf8(bytes).map_err(|_| INVALID_POINTER)?))
+}
+
+fn resolve_principal(program: &Program, ptr: *const UserPrincipal) -> Result<Principal, SyscallError> {
+    let UserPrincipal { kind, reserved, handle } = read_wire(&program.user_memory, ptr)?;
+    if reserved != 0 {
+        return Err(INVALID_POINTER);
+    }
+    if handle == 0 {
+        return match kind {
+            PRINCIPAL_EVERYONE => Ok(Principal::Everyone),
+            PRINCIPAL_PROCESS => Ok(Principal::Process(program.pid)),
+            PRINCIPAL_IDENTITY => Ok(Principal::Identity(program.security.identity)),
+            _ => Err(INVALID_POINTER),
+        };
+    }
+    let entry = program.resolve_handle_for(handle, ObjectRights::OBSERVE)
+        .map_err(|error| handle_lookup_error(error, handle))?;
+    match (kind, &entry.object.payload) {
+        (PRINCIPAL_PROCESS, ObjectPayload::Program(target)) => Ok(Principal::Process(target.read().pid)),
+        (PRINCIPAL_IDENTITY, ObjectPayload::SecurityContext(context)) => {
+            Ok(Principal::Identity(context.security.identity))
+        }
+        (PRINCIPAL_GROUP, ObjectPayload::SecurityContext(context)) => {
+            Ok(Principal::Group(context.security.identity))
+        }
+        _ => Err(invalid_handle(handle)),
+    }
+}
+
+pub(crate) fn sys_directory_create(
+    parent: UserHandle,
+    name: *const UserPathDescriptor,
+) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
     let program = caller.read();
-    if !program.security.supervisor {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
+    let (parent, name) = directory_child(&program, parent, ObjectRights::CREATE_CHILD, name)?;
+    let directory = Object::user_directory(program.security.identity);
+    let mut handles = program.handle_table.write();
+    let handle = handles.insert(directory.clone(), DIRECTORY_RIGHTS)?;
+    if let Err(error) = OBJECT_MANAGER.link_child(&parent, &name, directory) {
+        handles.close(handle);
+        return Err(error.into());
     }
-    let mut bytes = Vec::new();
-    for (name, config) in &program.security.session.services {
-        bytes.push(if config.boot { b'0' } else { b'1' });
-        bytes.push(b' ');
-        bytes.extend_from_slice(name.as_bytes());
-        for dep in &config.dependencies {
-            bytes.push(b' ');
-            bytes.extend_from_slice(dep.as_bytes());
+    Ok(handle)
+}
+
+pub(crate) fn sys_directory_set_access(
+    directory: UserHandle,
+    principal: *const UserPrincipal,
+    rights: u64,
+) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let program = caller.read();
+    let rights = ObjectRights::from_bits(rights).ok_or(ACCESS_DENIED)?;
+    let entry = program.resolve_handle_for(directory, ObjectRights::CONFIGURE | rights)
+        .map_err(|error| handle_lookup_error(error, directory))?;
+    if entry.object.tag() != ObjectTag::Directory {
+        return Err(invalid_handle(directory));
+    }
+    let principal = resolve_principal(&program, principal)?;
+    entry.object.set_access(principal, rights)?;
+    Ok(0)
+}
+
+pub(crate) fn sys_directory_publish(
+    parent: UserHandle,
+    name: *const UserPathDescriptor,
+    queue: UserHandle,
+    recipient: *const UserPrincipal,
+) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let program = caller.read();
+    let (parent, name) = directory_child(&program, parent, ObjectRights::CREATE_CHILD, name)?;
+    let target = export_queue(&program, queue)?;
+    let recipient = resolve_principal(&program, recipient)?;
+    let link = Object::symlink_to(target, ObjectRights::SUBMIT);
+    link.set_access(recipient, ObjectRights::SUBMIT)?;
+    OBJECT_MANAGER.link_child(&parent, &name, link)?;
+    Ok(0)
+}
+
+pub(crate) fn sys_directory_remove(
+    parent: UserHandle,
+    name: *const UserPathDescriptor,
+) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let (parent, name) = directory_child(&caller.read(), parent, ObjectRights::REMOVE_CHILD, name)?;
+    let path = parent.canonical_path().ok_or(OmError::NotFound)?;
+    OBJECT_MANAGER.remove_entry(&format!("{path}\\{name}"), None, Some(parent.id))?;
+    Ok(0)
+}
+
+pub(crate) fn sys_directory_list(
+    directory: UserHandle,
+    output: *mut u8,
+    capacity: usize,
+) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let program = caller.read();
+    let entry = program.resolve_handle_for(directory, ObjectRights::ENUMERATE)
+        .map_err(|error| handle_lookup_error(error, directory))?;
+    let ObjectPayload::Directory(body) = &entry.object.payload else {
+        return Err(invalid_handle(directory));
+    };
+    let names = body.names();
+    let size: usize = names.iter().map(|name| name.len() + 1).sum();
+    if size != 0 && capacity >= size {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| NO_MEMORY)?;
+        for name in names {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
         }
-        bytes.push(b'\n');
-    }
-    if capacity >= bytes.len() && !bytes.is_empty() {
-        let pin = pin_user_buffer(&mut program.user_memory.lock(), output, bytes.len(), true)?;
+        let pin = pin_user_buffer(&mut program.user_memory.lock(), output, size, true)?;
         pin.write(0, &bytes).map_err(|_| INVALID_POINTER)?;
+    }
+    Ok(size as u64)
+}
+
+pub(crate) fn sys_security_context_create(
+    request: *const SecurityContextCreate,
+) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let program = caller.read();
+    let memory = &program.user_memory;
+    let request = read_wire(memory, request)?;
+    if request.reserved != 0 || request.device_count as usize > DeviceInterfaceId::ALL.len()
+        || request.group_count as usize > MAX_GROUPS
+    {
+        return Err(INVALID_POINTER);
+    }
+    let image = launch_image(&program, request.image)?;
+    let privileges = Privileges::from_bits(request.privileges).ok_or(ACCESS_DENIED)?;
+    let mut devices = BTreeMap::new();
+    for i in 0..request.device_count as u64 {
+        let addr = request.devices.checked_add(i * size_of::<DeviceGrant>() as u64).ok_or(INVALID_POINTER)?;
+        let grant = read_wire(memory, addr as *const DeviceGrant)?;
+        let &interface = DeviceInterfaceId::ALL.iter()
+            .find(|&&id| id as u32 == grant.interface).ok_or(INVALID_POINTER)?;
+        let rights = ObjectRights::from_bits(grant.rights).ok_or(ACCESS_DENIED)?;
+        if grant.reserved != 0 || rights.is_empty() || !DEVICE_RIGHTS.contains(rights)
+            || devices.insert(interface, rights).is_some()
+        {
+            return Err(INVALID_POINTER);
+        }
+    }
+    let mut groups = Vec::new();
+    groups.try_reserve_exact(request.group_count as usize).map_err(|_| NO_MEMORY)?;
+    for i in 0..request.group_count as u64 {
+        let addr = request.groups.checked_add(i * size_of::<UserHandle>() as u64).ok_or(INVALID_POINTER)?;
+        let handle = read_wire(memory, addr as *const UserHandle)?;
+        let entry = program.resolve_handle_for(handle, ObjectRights::OBSERVE)
+            .map_err(|error| handle_lookup_error(error, handle))?;
+        let ObjectPayload::SecurityContext(context) = &entry.object.payload else {
+            return Err(invalid_handle(handle));
+        };
+        if groups.contains(&context.security.identity) {
+            return Err(INVALID_POINTER);
+        }
+        groups.push(context.security.identity);
+    }
+    let security = program.security.child(&image, privileges, groups, devices)?;
+    let context = SecurityContext { image, security };
+    checked_handle(program.create_private_handle(ObjectPayload::SecurityContext(context)))
+}
+
+pub(crate) fn sys_clock_monotonic() -> Result<u64, SyscallError> {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let now = TOTAL_TIME.wait().elapsed_nanos().min(i64::MAX as u64);
+    Ok(LATEST.fetch_max(now, Ordering::Relaxed).max(now))
+}
+
+pub(crate) fn sys_system_info(output: *mut SystemInfo) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let pin = pin_user_buffer(&mut caller.read().user_memory.lock(), output, 1, true)?;
+    write_wire(&pin, &SystemInfo {
+        page_size: ActivePlatform::user_virtual_layout().base_page_size,
+        processor_count: scheduler().num_cores() as u64,
+    })?;
+    Ok(0)
+}
+
+pub(crate) fn sys_process_id() -> Result<u64, SyscallError> {
+    Ok(current_process()?.0)
+}
+
+pub(crate) fn sys_image_path(output: *mut u8, capacity: usize) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let program = caller.read();
+    let bytes = program.image_path.as_str().as_bytes();
+    if capacity >= bytes.len() {
+        program.user_memory.lock().write_user(output as u64, bytes).map_err(|_| INVALID_POINTER)?;
     }
     Ok(bytes.len() as u64)
 }
 
-pub(crate) fn sys_service_publish(
-    name: u64,
-    length: usize,
-    queue: UserHandle,
-    private: u32,
-) -> Result<u64, SyscallError> {
-    let (_, caller) = current_process()?;
-    if length == 0 || length > 128 || private > 1 {
-        return Err(INVALID_POINTER);
-    }
-    let endpoint = copy_user_string(&caller, name, length)?.to_ascii_lowercase();
-    if !endpoint
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return Err(INVALID_POINTER);
-    }
-    let program = caller.read();
-    let service = program
-        .security
-        .service
-        .as_ref()
-        .ok_or(SyscallError::Common(CommonErr::AccessDenied, 0))?;
-    let mut endpoints = service.endpoints.lock();
-    if queue == 0 {
-        endpoints.remove(&endpoint);
-        return Ok(0);
-    }
-    let entry = program
-        .resolve_handle_for(queue, ObjectOperation::Consume)
-        .map_err(|error| handle_lookup_error(error, queue))?;
-    if !entry
-        .interface
-        .contains(InterfaceMask::new(ObjectTag::Queue, SUBMIT_BIT))
-        || !matches!(&entry.object.payload, ObjectPayload::Queue(q) if !q.system && !q.is_closed())
-    {
-        return Err(invalid_handle(queue));
-    }
-    endpoints.insert(endpoint, (Arc::downgrade(&entry.object), private == 1));
+pub(crate) fn sys_yield() -> Result<u64, SyscallError> {
+    yield_now();
     Ok(0)
 }
 
-pub(crate) fn sys_service_connect(name: u64, length: usize) -> Result<u64, SyscallError> {
+pub(crate) fn sys_wait_on_address(address: *const u32, expected: u32, timeout_ns: u64) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
-    if length > 257 {
+    let task = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
+    let (memory, waiters) = {
+        let program = caller.read();
+        (program.user_memory.clone(), program.address_waiters.clone())
+    };
+    let _pin = pin_user_buffer(&mut memory.lock(), address, 1, false)?;
+    let mut timer = (timeout_ns != u64::MAX).then(|| Timer::new(timeout_ns));
+    {
+        let mut queue = waiters.lock();
+        let mut value = None;
+        unsafe {
+            memory.lock().access_bytes(VirtAddr::from_ptr(address), size_of::<u32>(), false, true, |ptr, _, len| {
+                if len == size_of::<u32>() {
+                    value = Some(AtomicU32::from_ptr(ptr.cast()).load(Ordering::SeqCst));
+                }
+            }).map_err(|_| INVALID_POINTER)?;
+        }
+        if value.ok_or(INVALID_POINTER)? != expected {
+            return Ok(WAIT_CHANGED);
+        }
+        if timeout_ns == 0 {
+            return Ok(WAIT_TIMEOUT);
+        }
+        queue.try_reserve(1).map_err(|_| NO_MEMORY)?;
+        queue.push((address as u64, task.clone()));
+    }
+    if let Some(timer) = &mut timer {
+        timer.register(TimerWake::Task(task.clone()));
+    }
+    loop {
+        {
+            let mut queue = waiters.lock();
+            let Some(index) = queue.iter().position(|(_, waiter)| TaskHandle::ptr_eq(waiter, &task)) else {
+                return Ok(WAIT_WOKEN);
+            };
+            if task.syscall_state.load(Ordering::Acquire) & SYSCALL_EXIT_PENDING != 0
+                || timer.as_ref().is_some_and(Timer::expired)
+            {
+                queue.remove(index);
+                return Ok(WAIT_TIMEOUT);
+            }
+        }
+        scheduler().park_current();
+    }
+}
+
+pub(crate) fn sys_wake_by_address(address: *const u32, count: u32) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    if !address.is_aligned() || address.is_null() {
         return Err(INVALID_POINTER);
     }
-    let path = copy_user_string(&caller, name, length)?.to_ascii_lowercase();
-    let (service, endpoint) = path.split_once('/').ok_or(INVALID_POINTER)?;
-    let program = caller.read();
-    let service = program
-        .security
-        .session
-        .running
-        .lock()
-        .get(service)
-        .and_then(|weak| weak.upgrade())
-        .ok_or(SyscallError::Common(CommonErr::Closed, 0))?;
-    if service.ready.get() != Some(&true) {
-        return Err(SyscallError::Common(CommonErr::Closed, 0));
+    let waiters = caller.read().address_waiters.clone();
+    let mut queue = waiters.lock();
+    let mut woken = 0;
+    queue.retain(|(key, task)| {
+        if *key != address as u64 || woken == count {
+            return true;
+        }
+        woken += 1;
+        scheduler().unpark(task);
+        false
+    });
+    Ok(u64::from(woken))
+}
+
+pub(crate) fn sys_clock_realtime(output: *mut WallTime) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let info = boot_info();
+    let Optional::Some(seconds) = info.unix_seconds else {
+        return Err(SyscallError::Common(CommonErr::Unavailable, 0));
+    };
+    let elapsed = sys_clock_monotonic()? + u64::from(info.nanoseconds);
+    let pin = pin_user_buffer(&mut caller.read().user_memory.lock(), output, 1, true)?;
+    write_wire(&pin, &WallTime {
+        seconds: seconds + (elapsed / 1_000_000_000) as i64,
+        nanoseconds: (elapsed % 1_000_000_000) as u32,
+        reserved: 0,
+    })?;
+    Ok(0)
+}
+
+pub(crate) fn sys_random(output: *mut u8, length: usize) -> Result<u64, SyscallError> {
+    static RNG: Once<Mutex<ChaCha20Rng>> = Once::new();
+    if length == 0 {
+        return Ok(0);
     }
-    let endpoints = service.endpoints.lock();
-    let (weak, private) = endpoints
-        .get(endpoint)
-        .ok_or(SyscallError::Common(CommonErr::Closed, 0))?;
-    if *private && !program.security.supervisor {
-        return Err(SyscallError::Common(CommonErr::AccessDenied, 0));
+    let (_, caller) = current_process()?;
+    let Optional::Some(seed) = boot_info().random_seed else {
+        return Err(SyscallError::Common(CommonErr::Unavailable, 0));
+    };
+    let rng = RNG.call_once(|| Mutex::new(ChaCha20Rng::from_seed(seed)));
+    let pin = pin_user_buffer(&mut caller.read().user_memory.lock(), output, length, true)?;
+    let mut bytes = [0u8; 256];
+    let mut offset = 0;
+    while offset < length {
+        let count = (length - offset).min(bytes.len());
+        rng.lock().fill_bytes(&mut bytes[..count]);
+        pin.write(offset, &bytes[..count]).map_err(|_| INVALID_POINTER)?;
+        offset += count;
     }
-    let object = weak
-        .upgrade()
-        .filter(|object| {
-            object.is_alive() && matches!(&object.payload, ObjectPayload::Queue(queue) if !queue.is_closed())
-        })
-        .ok_or(SyscallError::Common(CommonErr::Closed, 0))?;
-    checked_handle(
-        program.create_user_handle_with_interface(object, InterfaceMask::new(ObjectTag::Queue, SUBMIT_BIT)),
-    )
+    Ok(length as u64)
 }

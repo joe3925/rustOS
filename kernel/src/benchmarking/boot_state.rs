@@ -3,7 +3,8 @@ use alloc::vec::Vec;
 use core::str;
 use core::array::from_fn;
 use crate::file_system::file::File;
-use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::fs::Path;
+use user_abi::fs::OpenFlags;
 use spin::{Mutex, Once};
 use crate::platform::{ActivePlatform, BenchmarkPlatform};
 

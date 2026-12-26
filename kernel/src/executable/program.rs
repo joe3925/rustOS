@@ -3,32 +3,31 @@ use crate::benchmarking::{bench_span_guard, boot::Phase};
 use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
 use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
 use crate::println;
+use crate::executable::boot_packages::{SYSTEM_LIBRARIES, SYSTEM_LIBRARY_DIRECTORY};
 use crate::executable::pe_loadable::PELoader;
 use crate::executable::tls::TlsTemplate;
 use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
 use crate::memory::user_pins::{MappedImage, UserMemoryPins};
-use crate::object_manager::manager::{
-    InterfaceMask, OBJECT_MANAGER, Object, ObjectOperation, ObjectPayload,
-};
+use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
+use crate::object_manager::namespace::{PROCESS_ROOT, resource_path};
 use crate::platform::{ActivePlatform, PagingPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::TaskHandle;
 use crate::util::generate_guid;
-use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use async_lock::OnceCell;
-use core::future::{Future, poll_fn};
+use core::future::Future;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::task::Poll;
+use user_abi::startup::ProcessExitStatus;
 use kernel_executor::runtime::{TaskOutcome, spawn};
 use crate::structs::io_request::message::{MessageQueue, Packet};
-use crate::executable::security::Security;
+use crate::security::Security;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::Path;
@@ -36,6 +35,8 @@ use kernel_types::guid_to_string;
 use kernel_types::memory::Export;
 use kernel_types::memory::{PeInfo, RangeManager};
 use kernel_types::object_manager::OmError;
+use user_abi::message::SYSTEM_PROCESS_EXIT;
+use user_abi::object::{ObjectRights, UserHandle};
 use kernel_types::status::LoadError::NoSuchSymbol;
 use kernel_types::status::{LoadError, PageMapError};
 use lazy_static::lazy_static;
@@ -43,7 +44,6 @@ use spin::{Mutex, RwLock};
 
 type ObjectRef = Arc<Object>;
 pub type ProgramHandle = Arc<RwLock<Program>>;
-pub type UserHandle = u64;
 
 const INITIAL_HANDLE_CAPACITY: usize = 128;
 const HANDLE_SLOT_MASK: u64 = u32::MAX as u64;
@@ -65,7 +65,7 @@ struct HandleSlot {
 impl HandleSlot {
     fn retire(&mut self) -> Option<ObjectRef> {
         let object = self.entry.take().map(|entry| {
-            entry.object.user_handle_closed(entry.interface);
+            entry.object.user_handle_closed(entry.rights);
             entry.object
         });
         if self.generation == i32::MAX as u32 {
@@ -80,7 +80,7 @@ impl HandleSlot {
 #[derive(Debug, Clone)]
 pub struct HandleEntry {
     pub object: ObjectRef,
-    pub interface: InterfaceMask,
+    pub rights: ObjectRights,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,17 +156,23 @@ impl HandleTable {
     pub fn insert(
         &mut self,
         object: ObjectRef,
-        interface: InterfaceMask,
-    ) -> Result<UserHandle, ()> {
+        rights: ObjectRights,
+    ) -> Result<UserHandle, OmError> {
+        if !object.is_alive() {
+            return Err(OmError::NotFound);
+        }
+        if rights.is_empty() || !object.behavior().supported_rights().contains(rights) {
+            return Err(OmError::AccessDenied);
+        }
         if self.free.is_empty() {
-            self.grow()?;
+            self.grow().map_err(|_| OmError::OutOfMemory)?;
         }
 
-        let slot_index = self.free.pop().ok_or(())?;
-        let slot = self.slots.get_mut(slot_index as usize).ok_or(())?;
+        let slot_index = self.free.pop().ok_or(OmError::OutOfMemory)?;
+        let slot = self.slots.get_mut(slot_index as usize).ok_or(OmError::OutOfMemory)?;
         debug_assert!(!slot.retired && slot.entry.is_none());
-        object.user_handle_opened(interface);
-        slot.entry = Some(HandleEntry { object, interface });
+        object.user_handle_opened(rights);
+        slot.entry = Some(HandleEntry { object, rights });
         Ok(Self::encode(slot_index, slot.generation))
     }
 
@@ -183,12 +189,12 @@ impl HandleTable {
     pub fn resolve_for(
         &self,
         handle: UserHandle,
-        operation: ObjectOperation,
+        required: ObjectRights,
     ) -> Result<&HandleEntry, HandleLookupError> {
         let entry = self
             .resolve_entry(handle)
             .ok_or(HandleLookupError::Invalid)?;
-        if !entry.object.behavior().matches(entry.interface, operation) {
+        if required.is_empty() || !entry.rights.contains(required) {
             return Err(HandleLookupError::AccessDenied);
         }
         Ok(entry)
@@ -207,18 +213,6 @@ impl HandleTable {
             self.free.push(slot_index as u32);
         }
         Some(object)
-    }
-
-    pub fn duplicate(
-        &mut self,
-        handle: UserHandle,
-        interface: InterfaceMask,
-    ) -> Result<UserHandle, ()> {
-        let entry = self.resolve_entry(handle).cloned().ok_or(())?;
-        if !entry.interface.contains(interface) {
-            return Err(());
-        }
-        self.insert(entry.object, interface)
     }
 
     pub fn handle_to_program(&self, target_pid: u64) -> Option<UserHandle> {
@@ -244,11 +238,6 @@ impl HandleTable {
     }
 }
 
-pub trait Exportable {
-    fn exports(&self) -> Vec<Export>;
-    fn name(&self) -> String;
-}
-
 #[derive(Debug)]
 pub struct Program {
     pub title: String,
@@ -257,11 +246,12 @@ pub struct Program {
     pub image_base: VirtAddr,
     pub pe_info: Option<PeInfo>,
     pub main_thread: Option<TaskHandle>,
-    pub managed_threads: Mutex<Vec<TaskHandle>>,
+    pub managed_threads: Arc<Mutex<Vec<TaskHandle>>>,
+    pub(crate) address_waiters: Arc<Mutex<Vec<(u64, TaskHandle)>>>,
     pub(super) tls_templates: Vec<Option<TlsTemplate>>,
     pub(crate) tls_entry: Option<usize>,
     pub terminating: bool,
-    pub(crate) exited: Arc<OnceCell<()>>,
+    pub(crate) exited: Arc<OnceCell<ProcessExitStatus>>,
     pub modules: RwLock<Vec<ModuleHandle>>,
     pub address_space_root: AddressSpaceRoot,
     pub tracker: Arc<RangeManager>,
@@ -270,39 +260,11 @@ pub struct Program {
     pub handle_table: RwLock<HandleTable>,
     pub working_dir: Path,
 
-    pub security: Security,
+    pub security: Arc<Security>,
+    pub parent: Weak<MessageQueue>,
     pub system_queue: Mutex<Option<Arc<MessageQueue>>>,
     pub queues: Mutex<Vec<Weak<MessageQueue>>>,
     pub user_memory: Arc<UserMemoryPins>,
-}
-impl Exportable for Program {
-    fn exports(&self) -> Vec<Export> {
-        self.exports.clone()
-    }
-
-    fn name(&self) -> String {
-        self.title.clone()
-    }
-}
-
-impl Exportable for ModuleHandle {
-    fn exports(&self) -> Vec<Export> {
-        self.read().exports.clone()
-    }
-
-    fn name(&self) -> String {
-        self.read().title.clone()
-    }
-}
-
-impl Exportable for &Program {
-    fn exports(&self) -> Vec<Export> {
-        (*self).exports.clone()
-    }
-
-    fn name(&self) -> String {
-        (*self).title.clone()
-    }
 }
 impl Program {
     pub fn new(
@@ -311,6 +273,7 @@ impl Program {
         image_base: VirtAddr,
         address_space_root: AddressSpaceRoot,
         tracker: Arc<RangeManager>,
+        security: Arc<Security>,
     ) -> Self {
         let working_dir = image_path.parent().unwrap_or(image_path.clone());
         Self {
@@ -320,7 +283,8 @@ impl Program {
             image_base,
             pe_info: None,
             main_thread: None,
-            managed_threads: Mutex::new(Vec::new()),
+            managed_threads: Arc::new(Mutex::new(Vec::new())),
+            address_waiters: Arc::new(Mutex::new(Vec::new())),
             tls_templates: Vec::new(),
             tls_entry: None,
             terminating: false,
@@ -333,21 +297,12 @@ impl Program {
             handle_table: RwLock::new(HandleTable::new()),
             working_dir,
             user_memory: Arc::new(UserMemoryPins::new(address_space_root)),
-            security: Security::default(),
+            security,
+            parent: Weak::new(),
             system_queue: Mutex::new(None),
             queues: Mutex::new(Vec::new()),
         }
     }
-    pub fn exportables(&self) -> impl Iterator<Item = Box<dyn Exportable + '_>> {
-        core::iter::once(Box::new(self) as Box<dyn Exportable>).chain(
-            self.modules
-                .read()
-                .clone()
-                .into_iter()
-                .map(|module| Box::new(module) as Box<dyn Exportable>),
-        )
-    }
-
     pub(crate) fn allocate_user_data(&self, size: u64, alignment: u64) -> Result<(u64, MappedImage), PageMapError> {
         let alignment = alignment.max(base_page_size());
         let padded = size.max(1).checked_add(alignment - base_page_size()).ok_or(PageMapError::NoMemory)?;
@@ -439,7 +394,7 @@ impl Program {
             return Err(PageMapError::NoMemory);
         }
 
-        let guard = self.user_memory.lock();
+        let mut guard = self.user_memory.lock();
         if guard.is_pinned(start, end) {
             return Err(PageMapError::RangePinned);
         }
@@ -451,58 +406,53 @@ impl Program {
 
         Ok(())
     }
-    pub async fn load_module(&mut self, root_path: Path) -> Result<ModuleHandle, LoadError> {
-        self.load_module_with_search_dirs(root_path, Vec::new())
-            .await
-    }
-
-    pub async fn load_module_with_search_dirs(
-        &mut self,
-        root_path: Path,
-        search_dirs: Vec<Path>,
-    ) -> Result<ModuleHandle, LoadError> {
-        let root_name = root_path.file_name().ok_or(LoadError::NoFile)?.to_string();
-        let (search_dirs, existing) = self.module_search_state(search_dirs);
-        let loaders = Self::prepare_module_load(root_path, search_dirs, existing).await?;
-        self.commit_module_load(&root_name, loaders)
-    }
-
     pub async fn load_module_for(
         program: &ProgramHandle,
         root_path: Path,
         search_dirs: Vec<Path>,
     ) -> Result<ModuleHandle, LoadError> {
         let root_name = root_path.file_name().ok_or(LoadError::NoFile)?.to_string();
-        let (search_dirs, existing) = program.read().module_search_state(search_dirs);
-        let loaders = Self::prepare_module_load(root_path, search_dirs, existing).await?;
+        let (search_dirs, existing, userspace) = program.read().module_search_state(search_dirs);
+        let root_path = if userspace && let Some(name) = system_library(&root_name) {
+            Path::from_string(SYSTEM_LIBRARY_DIRECTORY).and_then(|dir| dir.join(name))
+                .map_err(|_| LoadError::NoFile)?
+        } else {
+            root_path
+        };
+        let root = PELoader::new(&root_path).await?;
+        let loaders = Self::prepare_module_load(root, &search_dirs, existing, userspace).await?;
         program.write().commit_module_load(&root_name, loaders)
     }
-    fn module_search_state(&self, mut search_dirs: Vec<Path>) -> (Vec<Path>, BTreeSet<String>) {
-        search_dirs.extend([
-            self.image_path.parent().unwrap_or(self.working_dir.clone()),
-            Path::from_string(r"C:\system\mod").expect("valid built-in path"),
-            Path::from_string(r"C:\bin\mod").expect("valid built-in path"),
-            Path::from_string(r"C:\system").expect("valid built-in path"),
-        ]);
-        let existing = self
-            .exportables()
-            .map(|unit| module_name(&unit.name()).to_ascii_lowercase())
-            .collect();
+    pub(super) fn module_search_state(&self, mut search_dirs: Vec<Path>) -> (Vec<Path>, BTreeSet<String>, bool) {
+        let userspace = self.address_space_root != kernel_address_space_root();
+        if !userspace {
+            search_dirs.push(Path::from_string(r"C:\system\mod").expect("valid driver directory"));
+            search_dirs.push(Path::from_string(r"C:\system").expect("valid kernel directory"));
+        } else {
+            if let Some(directory) = self.image_path.parent() {
+                search_dirs.push(directory);
+            }
+            search_dirs.extend(self.security.library_paths.iter().cloned());
+        }
+        let mut existing = BTreeSet::new();
+        existing.insert(module_name(&self.title).to_ascii_lowercase());
+        for module in self.modules.read().iter() {
+            existing.insert(module_name(&module.read().title).to_ascii_lowercase());
+        }
 
-        (search_dirs, existing)
+        (search_dirs, existing, userspace)
     }
 
-    async fn prepare_module_load(
-        root_path: Path,
-        search_dirs: Vec<Path>,
+    pub(super) async fn prepare_module_load(
+        root: PELoader,
+        search_dirs: &[Path],
         mut seen: BTreeSet<String>,
+        userspace: bool,
     ) -> Result<Vec<PELoader>, LoadError> {
-        let root_name =
-            module_name(root_path.file_name().ok_or(LoadError::NoFile)?).to_ascii_lowercase();
+        let root_name = module_name(root.file_name()).to_ascii_lowercase();
         if seen.contains(&root_name) {
             return Ok(Vec::new());
         }
-        let root = PELoader::new(&root_path).await?;
         let mut pending = vec![(root.list_import_dlls(), root)];
         seen.insert(root_name);
         let mut loaders = Vec::new();
@@ -511,23 +461,12 @@ impl Program {
                 loaders.push(loader);
                 continue;
             };
+            let protected = userspace && in_system_directory(&loader.path);
             pending.push((imports, loader));
             if !seen.insert(module_name(&dll).to_ascii_lowercase()) {
                 continue;
             }
-            let mut dependency = None;
-            for directory in &search_dirs {
-                let candidate = directory.clone().join(&dll).map_err(|_| LoadError::NoFile)?;
-                match PELoader::new(&candidate).await {
-                    Ok(loader) => {
-                        dependency = Some(loader);
-                        break;
-                    }
-                    Err(LoadError::NoFile) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            let dependency = dependency.ok_or(LoadError::NoFile)?;
+            let dependency = PELoader::find_import(&dll, search_dirs, userspace, protected).await?;
             pending.push((dependency.list_import_dlls(), dependency));
         }
         loaders.reverse();
@@ -549,7 +488,7 @@ impl Program {
             let mapping = bench_span_guard("module.map");
             for mut loader in loaders {
                 if !self.has_module(loader.file_name()) {
-                    let (image, handle) = loader.map_dll_unpatched(self)?;
+                    let (image, handle) = loader.reserve_dll(self)?;
                     mapped.push((loader, image, handle));
                 }
             }
@@ -558,11 +497,16 @@ impl Program {
                 drop(mapping);
                 Phase::PatchImports.mark();
             }
-            for (loader, _, _) in &mut mapped {
-                loader.patch_imports(self)?;
-            }
-            if self.address_space_root != kernel_address_space_root() {
+            if self.address_space_root == kernel_address_space_root() {
+                for (loader, _, _) in &mut mapped {
+                    loader.patch_imports(self)?;
+                }
+            } else {
                 for (loader, _, _) in mapped.iter().rev() {
+                    let pages = loader.user_pages(self)?;
+                    self.user_memory.lock().map_image(
+                        loader.pe.loaded_image_base, &pages, Some(loader.path.as_str()),
+                    )?;
                     self.install_tls(loader)?;
                 }
             }
@@ -654,7 +598,7 @@ impl Program {
             let module = target.read();
             (module.image_base, module.image_size)
         };
-        let guard = self.user_memory.lock();
+        let mut guard = self.user_memory.lock();
         if guard.is_pinned(base.as_u64(), base.as_u64() + size) {
             return Err(LoadError::PageError(PageMapError::RangePinned));
         }
@@ -670,19 +614,25 @@ impl Program {
         Ok(())
     }
 
-    pub fn find_import(&self, dll_name: &str, symbol_name: &str) -> Result<VirtAddr, LoadError> {
+    pub(super) fn find_import(&self, dll_name: &str, symbol_name: &str, protected: bool) -> Result<VirtAddr, LoadError> {
         let want = module_name(dll_name);
-
-        for export_unit in self.exportables() {
-            if !module_name(&export_unit.name()).eq_ignore_ascii_case(want) {
+        let protected = protected || (self.security.identity != 0 && system_library(dll_name).is_some());
+        if !protected && module_name(&self.title).eq_ignore_ascii_case(want)
+            && let Some(export) = self.exports.iter().find(|e| e.name == symbol_name)
+        {
+            return Ok(VirtAddr::new(export.vaddr as u64));
+        }
+        for module in self.modules.read().iter() {
+            let module = module.read();
+            if !module_name(&module.title).eq_ignore_ascii_case(want)
+                || (protected && !in_system_directory(&module.image_path))
+            {
                 continue;
             }
-            // TODO: add a method to exportable so we can check if the unit is being unloaded
-            if let Some(export) = export_unit.exports().iter().find(|e| e.name == symbol_name) {
+            if let Some(export) = module.exports.iter().find(|e| e.name == symbol_name) {
                 return Ok(VirtAddr::new(export.vaddr as u64));
             }
         }
-
         Err(NoSuchSymbol(symbol_name.to_string()))
     }
 
@@ -751,11 +701,11 @@ impl Program {
     pub fn resolve_handle_for(
         &self,
         handle: UserHandle,
-        operation: ObjectOperation,
+        required: ObjectRights,
     ) -> Result<HandleEntry, HandleLookupError> {
         self.handle_table
             .read()
-            .resolve_for(handle, operation)
+            .resolve_for(handle, required)
             .cloned()
     }
 
@@ -763,35 +713,25 @@ impl Program {
         self.handle_table.read().resolve_entry(handle).cloned()
     }
 
-    pub fn create_user_handle_for_object(&self, obj: ObjectRef) -> UserHandle {
-        let interface = obj.behavior().supported_interfaces();
-        self.create_user_handle_with_interface(obj, interface)
+    pub fn create_private_handle(&self, payload: ObjectPayload) -> UserHandle {
+        let object = Object::new(payload);
+        let rights = object.behavior().supported_rights();
+        self.create_user_handle(object, rights)
     }
 
-    pub fn create_user_handle_with_interface(
+    pub fn create_user_handle(
         &self,
         obj: ObjectRef,
-        interface: InterfaceMask,
+        rights: ObjectRights,
     ) -> UserHandle {
         self.handle_table
             .write()
-            .insert(obj, interface)
+            .insert(obj, rights)
             .unwrap_or(0)
     }
 
     pub fn close_user_handle(&self, handle: UserHandle) -> Option<ObjectRef> {
         self.handle_table.write().close(handle)
-    }
-
-    pub fn duplicate_user_handle(
-        &self,
-        handle: UserHandle,
-        interface: InterfaceMask,
-    ) -> UserHandle {
-        self.handle_table
-            .write()
-            .duplicate(handle, interface)
-            .unwrap_or(0)
     }
 
     pub fn publish_resource(
@@ -803,11 +743,11 @@ impl Program {
         if self.terminating {
             return Err(OmError::NotFound);
         }
-        let path = format!("\\Process\\{}\\Resources\\{}\\{}", self.pid, directory, name);
-        let object = Object::with_name(name, payload);
-        let interface = object.behavior().supported_interfaces();
+        let path = resource_path(self.pid, directory, name);
+        let object = Object::owned(self.pid, payload);
+        let rights = object.behavior().supported_rights();
         let mut handles = self.handle_table.write();
-        let handle = handles.insert(object.clone(), interface).map_err(|_| OmError::OutOfMemory)?;
+        let handle = handles.insert(object.clone(), rights)?;
         if let Err(error) = OBJECT_MANAGER.link(path, &object) {
             handles.close(handle);
             return Err(error);
@@ -835,8 +775,10 @@ impl ProgramManager {
     }
 
     pub fn add_program(&self, mut prog: Program) -> Result<ProgramHandle, OmError> {
-        OBJECT_MANAGER.ensure_standard_roots()?;
         let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
+        if pid == 0 {
+            OBJECT_MANAGER.ensure_standard_roots()?;
+        }
         prog.pid = pid;
         let main = prog.main_thread.clone();
         if let Some(task) = &main {
@@ -844,14 +786,14 @@ impl ProgramManager {
         }
         let handle = Arc::new(RwLock::new(prog));
         let mut entries = vec![
-            (format!("\\Process\\{}\\Program", pid), Object::new(ObjectPayload::Program(handle.clone()))),
+            (format!(r"{PROCESS_ROOT}\{pid}\Program"), Object::owned(pid, ObjectPayload::Program(handle.clone()))),
         ];
         for module in handle.read().modules.read().iter() {
             module.write().parent_pid = pid;
             let name = guid_to_string(&generate_guid());
             entries.push((
-                format!("\\Process\\{}\\Resources\\Modules\\{}", pid, name),
-                Object::new(ObjectPayload::Module(module.clone())),
+                resource_path(pid, "Modules", name),
+                Object::owned(pid, ObjectPayload::Module(module.clone())),
             ));
         }
         let program = handle.read();
@@ -861,8 +803,8 @@ impl ProgramManager {
         let publish = |thread: Option<(u64, TaskHandle)>| {
             if let Some((id, task)) = thread {
                 entries.push((
-                    format!("\\Process\\{}\\Resources\\Threads\\{}", pid, id),
-                    Object::new(ObjectPayload::Thread(task)),
+                    resource_path(pid, "Threads", id),
+                    Object::owned(pid, ObjectPayload::Thread(task.user_thread().ok_or(OmError::NotFound)?.clone())),
                 ));
             }
             let mut programs = self.programs.write();
@@ -900,7 +842,7 @@ impl ProgramManager {
     }
 
     #[inline(never)]
-    pub fn kill_program(&'static self, pid: u64) -> impl Future<Output = Result<(), LoadError>> {
+    pub fn kill_program(&'static self, pid: u64, status: ProcessExitStatus) -> impl Future<Output = Result<(), LoadError>> {
         let supervisor = spawn::<KernelExecutorPlatform, _, _>(async move {
             if pid == 0 {
                 return Err(LoadError::BadPID);
@@ -921,17 +863,11 @@ impl ProgramManager {
                 task.terminate();
             }
             for task in &tasks {
-                poll_fn(|cx| {
-                    let mut exit = task.exit.lock();
-                    if exit.0 {
-                        return Poll::Ready(());
-                    }
-                    exit.1 = Some(cx.waker().clone());
-                    Poll::Pending
-                }).await;
+                task.user_thread().ok_or(LoadError::NoMainThread)?.wait().await;
             }
             {
-                let program = handle.read();
+                let mut program = handle.write();
+                program.main_thread.take();
                 if let Some(queue) = program.system_queue.lock().take() {
                     queue.shutdown();
                 }
@@ -941,25 +877,18 @@ impl ProgramManager {
                 program.handle_table.write().drain();
             }
             memory.teardown_or_defer(root, tracker);
-            let retired = OBJECT_MANAGER.retire_subtree(format!("\\Process\\{pid}"));
+            let retired = OBJECT_MANAGER.retire_subtree(format!(r"{PROCESS_ROOT}\{pid}"));
             self.programs.write().remove(&pid);
-            let (ready, parent, exited) = {
+            let (parent, exited) = {
                 let program = handle.read();
-                let security = &program.security;
-                let ready = if let Some(service) = &security.service {
-                    security.session.running.lock().remove(&service.name);
-                    service.endpoints.lock().clear();
-                    Some(service.ready.clone())
-                } else if security.supervisor { Some(security.session.ready.clone()) } else { None };
-                (ready, security.parent.upgrade(), program.exited.clone())
+                (program.parent.upgrade(), program.exited.clone())
             };
-            if let Some(ready) = ready { let _ = ready.set(false).await; }
+            let _ = exited.set(status).await;
             if let Some(queue) = parent {
                 let _ = queue.post(Packet {
-                    sender: 0, kind: 1, data: pid.to_le_bytes().to_vec(), handles: Vec::new(), delivery: None,
+                    sender: 0, kind: SYSTEM_PROCESS_EXIT, data: pid.to_le_bytes().to_vec(), handles: Vec::new(), delivery: None,
                 });
             }
-            let _ = exited.set(()).await;
             match retired {
                 Ok(()) | Err(OmError::NotFound) => Ok(()),
                 Err(error) => Err(LoadError::Publish(error)),
@@ -989,6 +918,15 @@ fn module_name(path: &str) -> &str {
         Some((stem, ext)) if ext.eq_ignore_ascii_case("dll") => stem,
         _ => name,
     }
+}
+
+pub(super) fn in_system_directory(path: &Path) -> bool {
+    path.as_str().rsplit_once('/').is_some_and(|(dir, _)| dir.eq_ignore_ascii_case(SYSTEM_LIBRARY_DIRECTORY))
+}
+
+pub(super) fn system_library(name: &str) -> Option<&'static str> {
+    SYSTEM_LIBRARIES.iter().copied()
+        .find(|path| module_name(path).eq_ignore_ascii_case(module_name(name)))
 }
 
 lazy_static! {

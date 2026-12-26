@@ -5,6 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+bench_format = { path = "../../libs/bench_format" }
 rustos_build_support = { path = "../../tooling/build_support" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

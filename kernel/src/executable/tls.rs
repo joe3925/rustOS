@@ -30,6 +30,7 @@ pub(crate) struct UserTls {
 #[derive(Debug)]
 pub(crate) struct ThreadStorage {
     _teb: MappedImage,
+    pub(crate) stack: Option<MappedImage>,
     pub(crate) working_dir: Option<MappedImage>,
     blocks: Vec<Option<MappedImage>>,
 }
@@ -69,6 +70,7 @@ impl UserTls {
             thread_pointer,
             storage: Mutex::new(Some(ThreadStorage {
                 _teb: teb,
+                stack: None,
                 working_dir: None,
                 blocks: Vec::new(),
             })),
@@ -113,6 +115,10 @@ impl UserTls {
 }
 
 impl Program {
+    pub(super) fn next_tls_index(&self) -> usize {
+        self.tls_templates.iter().position(Option::is_none).unwrap_or(self.tls_templates.len())
+    }
+
     pub(super) fn install_tls(&mut self, loader: &PELoader) -> Result<(), LoadError> {
         let Some(directory) = loader.tls else {
             return Ok(());
@@ -144,11 +150,7 @@ impl Program {
             code @ 1..=14 => 1u64 << (code - 1),
             _ => return Err(LoadError::MissingSections),
         };
-        let index = self
-            .tls_templates
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(self.tls_templates.len());
+        let index = self.next_tls_index();
         if TLS_VECTOR_OFFSET + (index as u64 + 1) * 8 > base_page_size() {
             return Err(LoadError::NoMemory);
         }
@@ -196,12 +198,6 @@ impl Program {
                     .map_err(|_| LoadError::MissingSections)?;
                 data.set_len(raw_size as usize);
             }
-        }
-        if directory.address_of_index != 0 || size != 0 {
-            let address = image_address(directory.address_of_index, 4)?;
-            memory
-                .write_user(address.as_u64(), &(index as u32).to_le_bytes())
-                .map_err(|_| LoadError::MissingSections)?;
         }
         drop(memory);
         let template = TlsTemplate {

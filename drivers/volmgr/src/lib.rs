@@ -25,7 +25,7 @@ use kernel_api::kernel_types::guid_to_string;
 use kernel_api::kernel_types::io::{
     DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushDirty, DeviceFlushDirtyOp,
     DeviceFlushOp, DeviceFlushOwner, DeviceFlushOwnerOp, DeviceRead, DeviceReadOp, DeviceWrite,
-    DeviceWriteOp, IOCTL_DRIVE_IDENTIFY, IoTarget, PartitionInfo,
+    DeviceWriteOp, IoTarget, PartitionInfo,
 };
 use kernel_api::kernel_types::pnp::DeviceIds;
 use kernel_api::protocol::disk::{PartitionInfoClient, PartitionInfoProtocol};
@@ -46,6 +46,7 @@ use spin::Once;
 extern crate alloc;
 use core::num::NonZeroU32;
 use kernel_api::kernel_types::storage::{BIOS_BOOT, EFI_SYSTEM, PartitionGeometry};
+use user_abi::device::storage::IOCTL_DRIVE_IDENTIFY;
 mod cache;
 mod cache_core;
 mod cache_traits;

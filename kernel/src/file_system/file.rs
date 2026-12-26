@@ -1,4 +1,5 @@
 use alloc::string::{String, ToString};
+use alloc::sync::Weak;
 use alloc::vec::Vec;
 use crate::{error, println};
 use crate::benchmarking::used_memory;
@@ -7,6 +8,8 @@ use crate::benchmarking::boot::Phase;
 use crate::drivers::drive::vfs::{VFS, VfsHandle};
 use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::memory::paging::frame_alloc::used_bytes;
+use crate::executable::boot_packages::INITIAL_PROCESS;
+use crate::executable::pe_loadable::PELoader;
 use crate::registry::attach_volume;
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::util::TOTAL_TIME;
@@ -15,13 +18,14 @@ use kernel_executor::runtime::TaskOutcome;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{ErrorKind, FileErrorKind, KernelError};
 use kernel_types::fs::{
-    FsAppendParams, FsCreateParams, FsDeleteParams, FsFlushParams, FsListDirParams, FsOpenParams,
+    FileInfo, FsGetInfoParams, FsAppendParams, FsCreateParams, FsDeleteParams, FsFlushParams, FsListDirParams, FsOpenParams,
     FsReadParams, FsRemoveDirParams, FsRenameParams, FsSeekParams, FsSeekWhence, FsSetLenParams,
-    FsWriteParams, FsZeroRangeParams, OpenFlags, OpenFlagsMask, Path, TransferOutcome,
+    FsWriteParams, FsZeroRangeParams, Path, TransferOutcome,
 };
-use kernel_types::request::{FsAppend, FsFlush, FsRead, FsSeek, FsSetLen, FsWrite, FsZeroRange};
+use kernel_types::request::{FsAppend, FsGetInfo, FsFlush, FsRead, FsSeek, FsSetLen, FsWrite, FsZeroRange};
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
+use user_abi::fs::{OpenFlags, OpenFlagsMask};
 
 #[derive(Debug)]
 pub struct FileTransferError {
@@ -306,6 +310,10 @@ impl File {
         }).await?
     }
 
+    pub async fn metadata(&self) -> Result<FileInfo, KernelError> {
+        VFS.call_handle::<FsGetInfo>(self.handle(), |fs_file_id| FsGetInfoParams { fs_file_id }).await?
+    }
+
     pub async fn flush(&self) -> Result<(), KernelError> {
         VFS.call_handle::<FsFlush>(self.handle(), |fs_file_id| FsFlushParams { fs_file_id }).await?
     }
@@ -419,5 +427,10 @@ pub async fn attach_system_volume(read_only: bool) -> Result<(), KernelError> {
         return Ok(());
     }
 
+    if let Some(launch) = INITIAL_PROCESS.lock().take() {
+        spawn_detached::<KernelExecutorPlatform, _>(async move {
+            PELoader::load(launch, Weak::new()).await.expect("initial process launch failed");
+        });
+    }
     Ok(())
 }

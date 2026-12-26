@@ -1,4 +1,9 @@
-use super::request::{IO_STATUS_CANCELLED, IoRequestOutput};
+use super::request::IoRequestOutput;
+use user_abi::message::{
+    DESCRIPTORS_OFFSET, Descriptor, FLAG_AWAIT_RECEIPT, MAX_QUEUE_BYTES, MAX_QUEUE_SLOTS,
+    MIN_QUEUE_SLOTS, NOTIFY_OFFSET, QueueLayout,
+};
+use user_abi::status::IO_STATUS_CANCELLED;
 use crate::executable::program::HandleEntry;
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
 use crate::memory::paging::map::{allocate_auto_kernel_mapping, kernel_virt_to_phys};
@@ -87,44 +92,6 @@ impl Drop for MessageReceipt {
     }
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct QueueLayout {
-    pub consumed: u64,
-    pub published: u64,
-    pub descriptors: u64,
-    pub payload: u64,
-    pub slots: u32,
-    pub bytes: u32,
-}
-
-#[repr(C)]
-pub struct MessageSend {
-    pub data: u64,
-    pub handles: u64,
-    pub kind: u32,
-    pub length: u32,
-    pub count: u32,
-    pub reserved: u32,
-}
-
-#[repr(C)]
-pub struct Attachment {
-    pub handle: u64,
-    pub rights: u64,
-}
-
-#[repr(C)]
-struct Descriptor {
-    sequence: u64,
-    sender: u64,
-    kind: u32,
-    offset: u32,
-    length: u32,
-    count: u16,
-    flags: u16,
-}
-
 #[derive(Debug)]
 pub struct Packet {
     pub sender: u64,
@@ -158,12 +125,12 @@ impl Ring {
         slots: u32,
         bytes: u32,
     ) -> Result<Self, PageMapError> {
-        if !(4..=4096).contains(&slots) || !(1..=4194304).contains(&bytes) {
+        if !(MIN_QUEUE_SLOTS..=MAX_QUEUE_SLOTS).contains(&slots) || !(1..=MAX_QUEUE_BYTES).contains(&bytes) {
             return Err(PageMapError::NoMemory);
         }
         let page = base_page_size();
         let payload =
-            align_up_to_base_page(page + 16 + slots as u64 * size_of::<Descriptor>() as u64)
+            align_up_to_base_page(page + DESCRIPTORS_OFFSET + slots as u64 * size_of::<Descriptor>() as u64)
                 .unwrap();
         let bytes = align_up_to_base_page(bytes as u64).unwrap();
         let mut outstanding = VecDeque::new();
@@ -195,7 +162,7 @@ impl Ring {
         let layout = QueueLayout {
             consumed: base,
             published: base + page,
-            descriptors: base + page + 16,
+            descriptors: base + page + DESCRIPTORS_OFFSET,
             payload: base + payload,
             slots,
             bytes: bytes as u32,
@@ -251,7 +218,7 @@ impl Ring {
             offset: self.cursor as u32,
             length: length as u32,
             count: packet.handles.len() as u16,
-            flags: u16::from(packet.delivery.is_some()),
+            flags: if packet.delivery.is_some() { FLAG_AWAIT_RECEIPT } else { 0 },
         };
         unsafe {
             let output = self.pointer::<u8>(self.layout.payload);
@@ -263,7 +230,7 @@ impl Ring {
         }
         if !packet.handles.is_empty() {
             self.unclaimed += 1;
-            self.counter(self.layout.published + 8)
+            self.counter(self.layout.published + NOTIFY_OFFSET)
                 .store(1, Ordering::SeqCst);
         }
         self.outstanding.push_back(Pending {
@@ -297,7 +264,7 @@ impl QueueState {
         if self.overflow.is_empty() && self.overflow.capacity() > self.ring.layout.slots as usize {
             self.overflow = VecDeque::new();
         }
-        self.ring.counter(self.ring.layout.published + 8).store(
+        self.ring.counter(self.ring.layout.published + NOTIFY_OFFSET).store(
             u64::from(!self.overflow.is_empty() || self.ring.unclaimed != 0),
             Ordering::SeqCst,
         );
@@ -367,8 +334,8 @@ impl MessageQueue {
         state.ring.collect()?;
         if grow && state.ring.outstanding.is_empty() && !state.overflow.is_empty() {
             let layout = state.ring.layout;
-            let slots = (layout.slots * 2).min(4096);
-            let bytes = (layout.bytes * 2).min(4194304);
+            let slots = (layout.slots * 2).min(MAX_QUEUE_SLOTS);
+            let bytes = (layout.bytes * 2).min(MAX_QUEUE_BYTES);
             if (slots, bytes) != (layout.slots, layout.bytes) {
                 if let Ok(mut ring) = Ring::allocate(&state.ring.view.memory, tracker, slots, bytes)
                 {
@@ -407,7 +374,7 @@ impl MessageQueue {
         slot.handles.clear();
         ring.unclaimed -= 1;
         if ring.unclaimed == 0 && state.overflow.is_empty() {
-            ring.counter(ring.layout.published + 8)
+            ring.counter(ring.layout.published + NOTIFY_OFFSET)
                 .store(0, Ordering::SeqCst);
         }
         Ok(result)
@@ -437,7 +404,7 @@ impl MessageQueue {
             state.overflow.push_back(packet);
             state
                 .ring
-                .counter(state.ring.layout.published + 8)
+                .counter(state.ring.layout.published + NOTIFY_OFFSET)
                 .store(1, Ordering::SeqCst);
             let _ = state.drain();
         }

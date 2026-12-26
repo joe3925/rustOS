@@ -15,7 +15,7 @@ use fatfs::{
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, FileErrorKind, KernelError, error};
 use kernel_api::fs::{
-    AppendOutcome, FileAttribute, FileInfo, FsSeekWhence, OpenFlags, OpenedFile, TransferOutcome,
+    AppendOutcome, FileAttribute, FileInfo, FsSeekWhence, OpenedFile, TransferOutcome,
 };
 use kernel_api::kernel_types::dma::{
     IoBuffer, IoBufferBacking, IoBufferBackingConfig, ToDevice,
@@ -30,6 +30,7 @@ use kernel_api::request::{
 use kernel_api::request_handler;
 use kernel_sync::locks::AsyncRwLock;
 use spin::{Mutex, Once};
+use user_abi::fs::OpenFlags;
 
 type Fs = fatfs::FileSystem<BlockDev, NullTimeProvider, LossyOemCpConverter>;
 type FatFile<'a> = File<'a, BlockDev, NullTimeProvider, LossyOemCpConverter>;
@@ -731,11 +732,15 @@ impl FileSystem for Fat32Fs {
                 let _metadata = vdx.metadata.write().await;
                 let params = &req.payload.params;
                 if params.dir {
-                    vdx.fs
-                        .root_dir()
-                        .create_dir(params.path.as_str())
-                        .await
-                        .map_err(map_fatfs_err)?;
+                    let root = vdx.fs.root_dir();
+                    if params.flags == OpenFlags::CreateNew {
+                        match root.open_dir(params.path.as_str()).await {
+                            Ok(_) => return Err(error(FileErrorKind::AlreadyExists)),
+                            Err(fatfs::Error::NotFound) => {}
+                            Err(err) => return Err(map_fatfs_err(err)),
+                        }
+                    }
+                    root.create_dir(params.path.as_str()).await.map_err(map_fatfs_err)?;
                 } else {
                     let mut file = vdx
                         .fs

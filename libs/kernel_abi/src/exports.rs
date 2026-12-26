@@ -13,7 +13,7 @@ macro_rules! kernel_exports {
     fn wait_duration(time: ::core::time::Duration) -> ();
     fn get_system_partition() -> &'static [u8; 16];
     fn get_rsdp() -> u64;
-    fn get_boot_framebuffer() -> Option<(u64, ::kernel_types::protocol::display::DisplayMode)>;
+    fn get_boot_framebuffer() -> Option<(u64, ::user_abi::device::display::DisplayMode)>;
     fn release_boot_framebuffer() -> Option<u64>;
     fn withdraw_boot_framebuffer() -> ();
     fn register_boot_display_adapter(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ();
@@ -121,7 +121,7 @@ macro_rules! kernel_exports {
     fn reg_list_values(base_path: &str) -> Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>;
     fn attach_system_volume_async(read_only: bool) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
 
-    fn file_open(path: &::kernel_types::fs::Path, flags: ::kernel_types::fs::OpenFlagsMask) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::kernel_types::fs::File, ::kernel_types::error::KernelError>>;
+    fn file_open(path: &::kernel_types::fs::Path, flags: ::user_abi::fs::OpenFlagsMask) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::kernel_types::fs::File, ::kernel_types::error::KernelError>>;
     fn fs_list_dir(path: &::kernel_types::fs::Path) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<::alloc::vec::Vec<::alloc::string::String>, ::kernel_types::error::KernelError>>;
     fn fs_remove_dir(path: &::kernel_types::fs::Path) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
     fn fs_make_dir(path: &::kernel_types::fs::Path) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;

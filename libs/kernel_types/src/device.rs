@@ -14,6 +14,7 @@ use crate::error::DriverErrorKind;
 use crate::fs::Path;
 use crate::io::DeviceOps;
 use crate::memory::Module;
+use user_abi::object::{DEVICE_RIGHTS, DeviceInterfaceId, ObjectRights};
 use crate::pnp::{BootType, DeviceIds, DriverRole, DriverUnloadPolicy, PnpOps};
 use kernel_sync::queues::waiter_queue::WaiterQueue;
 use spin::{Mutex, Once, RwLock};
@@ -419,7 +420,7 @@ impl DevNode {
 pub struct DeviceObject {
     dev_ext: DevExtBox,
     ops: DeviceOps,
-    pub user_ioctls: Box<[(u32, DeviceAccess)]>,
+    pub user_interface: Option<DeviceInterface>,
     pnp_ops: Option<PnpOps>,
     dev_node: Once<Weak<DevNode>>,
     started: AtomicBool,
@@ -456,7 +457,7 @@ impl DeviceObject {
         Arc::new(Self {
             dev_ext,
             ops: init.ops,
-            user_ioctls: init.user_ioctls.into(),
+            user_interface: init.user_interface,
             pnp_ops: init.pnp_ops,
             dev_node: Once::new(),
             started: AtomicBool::new(false),
@@ -689,20 +690,17 @@ impl DeviceObject {
 
 }
 
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceAccess {
-    Observe,
-    Submit,
-    Consume,
-    Configure,
-    AcquireMemory,
+#[derive(Debug)]
+pub struct DeviceInterface {
+    pub id: DeviceInterfaceId,
+    pub rights: ObjectRights,
+    pub ioctls: Box<[(u32, ObjectRights)]>,
 }
 
 #[repr(C)]
 #[derive(Debug)]
 pub struct DeviceInit {
-    pub user_ioctls: &'static [(u32, DeviceAccess)],
+    user_interface: Option<DeviceInterface>,
     pub ops: DeviceOps,
     pub pnp_ops: Option<PnpOps>,
     pub(crate) dev_ext_ready: Option<DevExtBox>,
@@ -742,10 +740,37 @@ impl DeviceInit {
     pub fn new() -> Self {
         Self {
             ops: DeviceOps::empty(),
-            user_ioctls: &[],
+            user_interface: None,
             pnp_ops: None,
             dev_ext_ready: None,
         }
+    }
+
+    pub fn publish_interface(
+        &mut self,
+        id: DeviceInterfaceId,
+        ioctls: &[(u32, ObjectRights)],
+    ) -> Result<(), DriverErrorKind> {
+        if self.user_interface.is_some() || ioctls.is_empty()
+            || self.ops.device_control.as_handler().is_none()
+        {
+            return Err(DriverErrorKind::InvalidParameter);
+        }
+        let mut rights = ObjectRights::empty();
+        for (index, &(code, required)) in ioctls.iter().enumerate() {
+            if required.is_empty() || !DEVICE_RIGHTS.contains(required)
+                || ioctls[..index].iter().any(|&(other, _)| code == other)
+            {
+                return Err(DriverErrorKind::InvalidParameter);
+            }
+            rights |= required;
+        }
+        self.user_interface = Some(DeviceInterface {
+            id,
+            rights,
+            ioctls: ioctls.into(),
+        });
+        Ok(())
     }
 
     pub fn with_pnp(pnp_ops: Option<PnpOps>) -> Self {

@@ -99,6 +99,7 @@ pub(crate) unsafe fn commit_heap_range(
             size,
             flags,
             ignore_already_mapped,
+            supported_mapping_sizes(),
         )
     }
 }
@@ -124,16 +125,6 @@ pub(crate) unsafe fn decommit_heap_range(
     }
 }
 
-pub(in crate::memory) unsafe fn map_user_range_locked(
-    root: AddressSpaceRoot,
-    addr: VirtAddr,
-    size: u64,
-    flags: PageFlags,
-    ignore_already_mapped: bool,
-) -> Result<(), PageMapError> {
-    unsafe { map_range_inner(root, addr, size, flags, ignore_already_mapped) }
-}
-
 pub(crate) unsafe fn map_kernel_range(
     addr: VirtAddr,
     size: u64,
@@ -147,6 +138,7 @@ pub(crate) unsafe fn map_kernel_range(
             size,
             flags,
             ignore_already_mapped,
+            supported_mapping_sizes(),
         )
     }
 }
@@ -157,12 +149,13 @@ struct MappingRuns {
     runs: [(u64, u64); 240],
 }
 
-unsafe fn map_range_inner(
+pub(in crate::memory) unsafe fn map_range_inner(
     root: AddressSpaceRoot,
     addr: VirtAddr,
     size: u64,
     flags: PageFlags,
     ignore_already_mapped: bool,
+    mapping_sizes: &[MappingSize],
 ) -> Result<(), PageMapError> {
     let mut virt = addr.as_u64();
     let mut remaining = align_up_to_base_page(size).ok_or(PageMapError::NoMemory)?;
@@ -203,7 +196,7 @@ unsafe fn map_range_inner(
                 }
             }
             let mut mapped_this_leaf = false;
-            for &mapping_size in supported_mapping_sizes() {
+            for &mapping_size in mapping_sizes {
                 if !legal_mapping_size_for_virtual(mapping_size, virt, remaining) {
                     continue;
                 }

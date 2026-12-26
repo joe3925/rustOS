@@ -16,6 +16,10 @@ use crate::executable::boot_packages::BootstrappedDriver;
 use crate::executable::pe_loadable::{ImageSource, PELoader};
 use crate::executable::program::{PROGRAM_MANAGER, Program};
 use crate::object_manager::manager::{OBJECT_MANAGER, ObjRef, Object, ObjectPayload};
+use crate::object_manager::namespace::{
+    DRIVER_ROOT, MODULE_ROOT, device_link_path, device_link_path_if_public,
+    device_path, interface_path, layer_path,
+};
 use crate::println;
 use crate::registry::Edit;
 use crate::registry::reg::{commit_batch, get_value, get_values, list_keys};
@@ -44,6 +48,7 @@ use kernel_types::device::{
 use kernel_types::error::{DriverErrorKind, KernelError, ResultErrorContext};
 use kernel_types::io::IoTarget;
 use kernel_types::object_manager::OmError;
+use user_abi::object::ObjectRights;
 use kernel_types::pnp::{
     BootType, DeviceEvent, DeviceIds, DeviceRelationType, DriverRole, DriverStep, InitComplete,
     DriverUnloadResult, ProbeContext, ProbeOutcome, QueryDeviceRelations, RemovalError, StartDevice,
@@ -174,37 +179,6 @@ fn ordered_services(mut items: Vec<FilterItem>) -> Vec<String> {
         .into_iter()
         .filter_map(|item| seen.insert(item.service.clone()).then_some(item.service))
         .collect()
-}
-
-fn device_link_path(path: &str) -> String {
-    let trimmed = path.trim_start_matches(['\\', '/']);
-    let relative = trimmed
-        .get(..7)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("GLOBAL\\"))
-        .map(|_| &trimmed[7..])
-        .or_else(|| {
-            trimmed
-                .get(..14)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("Links\\Devices\\"))
-                .map(|_| &trimmed[14..])
-        })
-        .unwrap_or(trimmed);
-    format!("\\Links\\Devices\\{}", relative)
-}
-
-fn device_link_path_if_public(path: &str) -> Cow<'_, str> {
-    let trimmed = path.trim_start_matches(['\\', '/']);
-    if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("GLOBAL\\"))
-        || trimmed
-            .get(..14)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Links\\Devices\\"))
-    {
-        Cow::Owned(device_link_path(path))
-    } else {
-        Cow::Borrowed(path)
-    }
 }
 
 #[repr(C)]
@@ -489,8 +463,8 @@ impl PnpManager {
         if root.get_pdo().is_none() {
             let pdo = DeviceObject::new(DeviceInit::new());
             pdo.attach_devnode(&root);
-            let object = Object::new(ObjectPayload::Device((&pdo).into()));
-            OBJECT_MANAGER.link(format!("\\Device\\{}\\PDO", root.instance_path), &object)
+            let object = Object::device((&pdo).into());
+            OBJECT_MANAGER.link(device_path(&root.instance_path, "PDO"), &object)
                 .map_err(namespace_error)?;
             root.set_pdo(pdo);
         }
@@ -705,12 +679,12 @@ impl PnpManager {
             pdo.attach_devnode(&dev_node);
             unsafe { pdo.attach_owner(owner) };
             dev_node.set_pdo(pdo.clone());
-            let object = Object::new(ObjectPayload::Device((&pdo).into()));
+            let object = Object::device((&pdo).into());
             let topology = self.topology.lock();
             check_parent(&topology)?;
             let mut children = parent.children.write();
             children.try_reserve(1).map_err(|_| namespace_error(OmError::OutOfMemory))?;
-            OBJECT_MANAGER.link(format!("\\Device\\{instance_path}\\PDO"), &object)
+            OBJECT_MANAGER.link(device_path(&instance_path, "PDO"), &object)
                 .map_err(namespace_error)?;
             children.push(dev_node.clone());
             created = true;
@@ -802,16 +776,15 @@ impl PnpManager {
                     };
                     let result = async {
                         Self::start_device_object(&device).await?;
-                        let path = format!("\\Device\\{}\\Stack\\{}-{:x}",
-                            dn.instance_path, driver.driver_name, Arc::as_ptr(&device) as usize);
-                        let object = Object::new(ObjectPayload::Device((&device).into()));
+                        let mut publication = Vec::new();
+                        Self::publish_layer(&mut publication, dn, &driver, &device);
                         unsafe {
                             dn.update_routes(&device, None, || {
                                 let topology = self.topology.lock();
                                 if topology.frozen.contains(&(Arc::as_ptr(dn) as usize)) {
                                     return Err(DriverErrorKind::DeviceRemoving);
                                 }
-                                OBJECT_MANAGER.link(path, &object).map_err(|error| match error {
+                                OBJECT_MANAGER.link_many(publication).map_err(|error| match error {
                                     OmError::OutOfMemory => DriverErrorKind::InsufficientResources,
                                     _ => DriverErrorKind::InvalidParameter,
                                 })?;
@@ -915,7 +888,6 @@ impl PnpManager {
         let result = async {
             let mut top = pdo;
             let mut publication = Vec::with_capacity(bindings.len() + 1);
-            let base = format!("\\Device\\{}", dn.instance_path);
             for (role, driver) in bindings {
                 if role != StackRole::Function {
                     match self.probe_driver(&driver, dn, &top).await {
@@ -933,10 +905,9 @@ impl PnpManager {
                     }
                     continue;
                 };
-                let path = format!("{base}\\Stack\\{}-{:x}", driver.driver_name, Arc::as_ptr(&device) as usize);
-                attached.push((driver, device.clone()));
+                attached.push((driver.clone(), device.clone()));
                 Self::start_device_object(&device).await?;
-                publication.push((path, Object::new(ObjectPayload::Device((&device).into()))));
+                Self::publish_layer(&mut publication, dn, &driver, &device);
                 top = device;
             }
             let topology = self.topology.lock();
@@ -946,7 +917,7 @@ impl PnpManager {
                     format_args!("stack closed before publication"),
                 ));
             }
-            publication.push((format!("{base}\\Top"), Object::new(ObjectPayload::Device(IoTarget::Top(dn.clone())))));
+            publication.push((device_path(&dn.instance_path, "Top"), Object::device(IoTarget::Top(dn.clone()))));
             OBJECT_MANAGER.link_many(publication).map_err(namespace_error)
         }.await;
         if let Err(error) = result {
@@ -967,6 +938,21 @@ impl PnpManager {
         }
         Self::finish_start(dn.clone(), Ok(())).await;
         Ok(())
+    }
+
+    fn publish_layer(
+        publication: &mut Vec<(String, Arc<Object>)>,
+        node: &DevNode,
+        driver: &DriverObject,
+        device: &Arc<DeviceObject>,
+    ) {
+        let path = layer_path(&node.instance_path, &driver.driver_name, Arc::as_ptr(device) as usize);
+        let object = Object::device(device.into());
+        if let Some(interface) = &device.user_interface {
+            let link = interface_path(interface.id, Some(&escape_key(&node.instance_path)));
+            publication.push((link, Object::symlink_to(object.clone(), interface.rights)));
+        }
+        publication.push((path, object));
     }
 
     async fn start_device_object(device: &Arc<DeviceObject>) -> Result<(), KernelError> {
@@ -1416,8 +1402,8 @@ impl PnpManager {
                     format_args!("driver {} does not export DriverEntry", pkg.name),
                 ))?;
             OBJECT_MANAGER.link_many([
-                (format!("\\Modules\\{}", pkg.name), module_object.clone()),
-                (format!("\\Drivers\\{}", pkg.name), driver_object.clone()),
+                (format!(r"{MODULE_ROOT}\{}", pkg.name), module_object.clone()),
+                (format!(r"{DRIVER_ROOT}\{}", pkg.name), driver_object.clone()),
             ]).map_err(namespace_error)?;
             let entry: unsafe extern "C" fn(&Arc<DriverObject>) -> Result<(), KernelError> =
                 unsafe { transmute(vaddr as *const ()) };
@@ -1560,7 +1546,7 @@ impl PnpManager {
         instance_path: String,
         link_path: String,
     ) -> Result<(), OmError> {
-        let target = format!("\\Device\\{}\\Top", instance_path);
+        let target = device_path(&instance_path, "Top");
         let link_path = device_link_path(&link_path);
         OBJECT_MANAGER.symlink(link_path, &target, false)
     }
@@ -1576,9 +1562,9 @@ impl PnpManager {
     pub fn resolve_targetio_from_symlink_ref(&self, p: &str) -> Option<IoTarget> {
         let mut p = device_link_path_if_public(p);
         for _ in 0..32 {
-            let o = OBJECT_MANAGER.open(p.as_ref()).ok()?;
+            let o = OBJECT_MANAGER.open_kernel(p.as_ref()).ok()?;
             match &o.payload {
-                ObjectPayload::Device(target) => return Some(target.downgrade()),
+                ObjectPayload::Device(binding) => return Some(binding.target.downgrade()),
                 ObjectPayload::Directory(_) => {
                     p = Cow::Owned(format!("{}\\Top", p.as_ref()));
                 }
@@ -1714,11 +1700,11 @@ impl PnpManager {
     }
 
     pub fn get_device_target(&self, instance_path: &str) -> Option<IoTarget> {
-        let om_path = format!("\\Device\\{}\\Top", instance_path);
-        if let Ok(object) = OBJECT_MANAGER.open(om_path)
-            && let ObjectPayload::Device(target) = &object.payload
+        let om_path = device_path(instance_path, "Top");
+        if let Ok(object) = OBJECT_MANAGER.open_kernel(om_path)
+            && let ObjectPayload::Device(binding) = &object.payload
         {
-            return Some(target.downgrade());
+            return Some(binding.target.downgrade());
         }
         self.dev_root
             .find_child_by_path(instance_path)
@@ -1762,10 +1748,13 @@ impl PnpManager {
                 format_args!("control device creation closed"),
             ));
         }
-        let object = Object::new(ObjectPayload::Device((&dev).into()));
-        let mut entries = vec![(format!("\\Device\\Control\\{name}\\Device"), object.clone())];
+        dev.set_started(true);
+        let object = Object::device((&dev).into());
+        let mut entries = vec![(device_path(&node.instance_path, "Device"), object.clone())];
         if let Some(link) = link {
-            entries.push((device_link_path(&link), Object::symlink_to(object)));
+            entries.push((device_link_path(&link), Object::symlink_to(object, ObjectRights::all())));
+        } else if let Some(interface) = &dev.user_interface {
+            entries.push((interface_path(interface.id, None), Object::symlink_to(object, interface.rights)));
         }
         let mut children = self.dev_root.children.write();
         children.try_reserve(1).map_err(|_| namespace_error(OmError::OutOfMemory))?;

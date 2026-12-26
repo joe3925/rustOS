@@ -13,7 +13,7 @@ use kernel_types::dma::{
 };
 use super::{
     bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_measure_with_tolerance,
-    bench_region, boot, heap, spawn,
+    bench_region, boot, heap, memory, spawn,
 };
 use super::boot_state::current_repetition;
 use super::c_drive::bench_c_drive_io;
@@ -89,6 +89,13 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
             heap::suite,
         )
         .with_independent_boots(heap_boots),
+        BenchSuiteDescriptor::new(
+            "memory.simd",
+            "Memory primitives, frame bitmaps, registry checksums and console drawing",
+            vec!["memory".to_string()],
+            memory::suite,
+        )
+        .with_independent_boots(INDEPENDENT_BOOTS),
         BenchSuiteDescriptor::new(
             "executor.runtime",
             "Executor queue-pressure performance",

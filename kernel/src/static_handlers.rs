@@ -13,7 +13,8 @@ use crate::error::error;
 use crate::console::{CONSOLE, FIRMWARE_DISPLAY};
 use crate::memory::section::{register_region, revoke_region};
 use kernel_abi::PixelFormat;
-use kernel_types::protocol::display::{BOOT_DISPLAY, DisplayMode};
+use kernel_types::protocol::display::BOOT_DISPLAY;
+use user_abi::device::display::{DisplayMode, FORMAT_BGR, FORMAT_CUSTOM, FORMAT_RGB, FORMAT_U8};
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::file_system::file::{File, attach_system_volume};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
@@ -68,7 +69,8 @@ use kernel_types::dma::{
 };
 use kernel_types::error::{DriverErrorKind, KernelError};
 use kernel_types::fdt::DeviceTree;
-use kernel_types::fs::{OpenFlagsMask, Path};
+use kernel_types::fs::Path;
+use user_abi::fs::OpenFlagsMask;
 use kernel_types::io::IoTarget;
 use kernel_types::irq::{
     HardwareInterruptId, InterruptTrigger, IrqHandle, IrqHandlerDescriptor, MsiBindError, MsiBinding, MsiBindingRequest,
@@ -442,15 +444,15 @@ pub extern "C" fn get_boot_framebuffer() -> Option<(u64, DisplayMode)> {
         size,
         refresh_millihertz: 0,
         format: match screen.pixel_format {
-            PixelFormat::Rgb => 1,
-            PixelFormat::Bgr => 2,
-            PixelFormat::U8 => 3,
+            PixelFormat::Rgb => FORMAT_RGB,
+            PixelFormat::Bgr => FORMAT_BGR,
+            PixelFormat::U8 => FORMAT_U8,
             PixelFormat::Unknown {
                 red_position,
                 green_position,
                 blue_position,
             } => {
-                0x80000000 | (red_position as u32) << 16 | (green_position as u32) << 8 | blue_position as u32
+                FORMAT_CUSTOM | (red_position as u32) << 16 | (green_position as u32) << 8 | blue_position as u32
             }
         },
     };

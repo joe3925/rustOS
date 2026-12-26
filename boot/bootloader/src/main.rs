@@ -18,6 +18,7 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
+use core::iter::once;
 use core::mem::{forget, size_of};
 use core::ptr::addr_of_mut;
 use core::slice::from_raw_parts_mut;
@@ -37,6 +38,10 @@ use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMod
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::proto::media::partition::PartitionInfo;
 use uefi::system::with_config_table;
+use uefi::proto::rng::Rng;
+use uefi::runtime::get_time;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{__cpuid, _rdrand64_step};
 use uefi::table::cfg::ConfigTableEntry;
 use uefi::{CString16, Guid, Status, boot, entry, guid, helpers, println};
 
@@ -49,6 +54,22 @@ struct Config {
     system: System,
     #[serde(default)]
     framebuffer: FrameBufferConfig,
+    userspace: Option<Userspace>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Userspace {
+    initial_process: String,
+    #[serde(default)]
+    loader: UserLoader,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserLoader {
+    #[serde(default)]
+    library_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -226,10 +247,37 @@ fn init() -> Result<Infallible, &'static str> {
             .ok_or("missing service registry")?
             .sub_keys;
         let mut files = Vec::new();
-        let mut size = a.len() + b.len() + wal.len();
+        let mut initial_path = String::new();
+        let mut initial_image = Vec::new();
+        let mut library_paths = Vec::new();
+        if let Some(userspace) = config.userspace {
+            initial_path = userspace.initial_process;
+            let paths = userspace.loader.library_paths;
+            if paths.len() > 64 || !initial_path.to_ascii_lowercase().ends_with(".exe")
+                || !initial_path.get(3..).is_some_and(|p| p.contains(['/', '\\']))
+            {
+                return Err("invalid initial process or library count");
+            }
+            for path in once(&initial_path).chain(&paths) {
+                if path.len() > 4096 || !(path.starts_with("C:/") || path.starts_with("C:\\"))
+                    || path[3..].split(['/', '\\']).any(|part| {
+                        part.is_empty() || part.ends_with([' ', '.']) || part.contains([':', '\0'])
+                    })
+                {
+                    return Err("invalid userspace boot path");
+                }
+            }
+            for path in paths {
+                library_paths.extend_from_slice(path.as_bytes());
+                library_paths.push(0);
+            }
+            initial_image = read(&mut root, &initial_path, false)?;
+        }
+        let mut size = a.len() + b.len() + wal.len()
+            + initial_path.len() + initial_image.len() + library_paths.len();
         let mut seen = BTreeSet::new();
         for (name, key) in services {
-            if key.string("Type") == Some("UserService") || key.number("Start") != Some(0) {
+            if key.string("Type").is_some_and(|kind| kind != "Driver") || key.number("Start") != Some(0) {
                 continue;
             }
             if files.len() == MAX_BOOT_DRIVERS
@@ -314,6 +362,9 @@ fn init() -> Result<Infallible, &'static str> {
             page_count: size.div_ceil(4096) as u64,
             snapshots: [store(&a), store(&b)],
             wal: store(&wal),
+            initial_path: store(initial_path.as_bytes()),
+            initial_image: store(&initial_image),
+            library_paths: store(&library_paths),
             drivers: unsafe { BootSlice::from_raw_parts(virt as *const BootDriverInfo, count) },
         };
         println!(
@@ -326,6 +377,40 @@ fn init() -> Result<Infallible, &'static str> {
         .info();
     let stack = pages(1024 * 1024)?;
     let top = stack.as_ptr() as u64 + stack.len() as u64;
+    let mut seed = [0u8; 32];
+    if let Ok(handle) = boot::get_handle_for_protocol::<Rng>()
+        && let Ok(mut rng) = boot::open_protocol_exclusive::<Rng>(handle)
+        && rng.get_rng(None, &mut seed).is_ok()
+    {
+        info.random_seed = Optional::Some(seed);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(info.random_seed, Optional::None) && __cpuid(1).ecx & (1 << 30) != 0 {
+        let filled = seed.chunks_exact_mut(8).all(|chunk| {
+            let mut word = 0;
+            if !(0..10).any(|_| unsafe { _rdrand64_step(&mut word) } == 1) {
+                return false;
+            }
+            chunk.copy_from_slice(&word.to_ne_bytes());
+            true
+        });
+        if filled {
+            info.random_seed = Optional::Some(seed);
+        }
+    }
+    if let Ok(time) = get_time() && time.is_valid().is_ok() {
+        let year = i64::from(time.year());
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let month = usize::from(time.month() - 1);
+        let days_per_month = [31, 28 + i64::from(leap), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let days_before = |y: i64| 365 * y + y / 4 - y / 100 + y / 400;
+        let days = days_before(year - 1) - days_before(1969)
+            + days_per_month[..month].iter().sum::<i64>() + i64::from(time.day()) - 1;
+        let minutes = i64::from(time.hour()) * 60 + i64::from(time.minute())
+            + i64::from(time.time_zone().unwrap_or(0));
+        info.unix_seconds = Optional::Some(days * 86400 + minutes * 60 + i64::from(time.second()));
+        info.nanoseconds = time.nanosecond();
+    }
     let map = boot::memory_map(MemoryType::LOADER_DATA).map_err(|_| "UEFI memory map")?;
     let length = map
         .entries()

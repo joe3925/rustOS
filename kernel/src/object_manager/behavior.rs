@@ -1,48 +1,6 @@
 use core::mem::size_of;
 use core::ptr::copy_nonoverlapping;
-use kernel_types::object_manager::ObjectTag;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InterfaceMask {
-    class: ObjectTag,
-    bits: u64,
-}
-
-impl InterfaceMask {
-    pub const fn new(class: ObjectTag, bits: u64) -> Self {
-        Self { class, bits }
-    }
-
-    pub const fn class(self) -> ObjectTag {
-        self.class
-    }
-
-    pub const fn bits(self) -> u64 {
-        self.bits
-    }
-
-    pub fn contains(self, other: Self) -> bool {
-        self.class == other.class && (self.bits & other.bits) == other.bits
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectOperation {
-    Observe,
-    Submit,
-    Consume,
-    Wait,
-    Configure,
-    AcquireMemory,
-    Map,
-    Transfer,
-    Destroy,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AccessContext {
-    pub caller_pid: u64,
-}
+use user_abi::object::{DIRECTORY_RIGHTS, ObjectRights, ObjectTag};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectQueryContext {
@@ -94,42 +52,32 @@ impl ObjectQueryBuffer {
     }
 }
 
-pub trait AccessPolicy: Send + Sync {
-    fn authorize(
-        &self,
-        context: AccessContext,
-        target: &dyn ObjectBehavior,
-        requested: InterfaceMask,
-    ) -> Result<(), ()>;
-}
-
-pub struct CapabilityAccessPolicy;
-
-impl AccessPolicy for CapabilityAccessPolicy {
-    fn authorize(
-        &self,
-        _context: AccessContext,
-        target: &dyn ObjectBehavior,
-        requested: InterfaceMask,
-    ) -> Result<(), ()> {
-        target
-            .supported_interfaces()
-            .contains(requested)
-            .then_some(())
-            .ok_or(())
-    }
-}
-
 pub trait ObjectBehavior: Send + Sync {
     fn class(&self) -> ObjectTag;
-    fn supported_interfaces(&self) -> InterfaceMask {
-        standard_interfaces(self.class())
-    }
-
-    fn required_interface(&self, operation: ObjectOperation) -> Option<InterfaceMask> {
+    fn supported_rights(&self) -> ObjectRights {
+        let observe = ObjectRights::OBSERVE;
+        let submit = ObjectRights::SUBMIT;
+        let consume = ObjectRights::CONSUME;
+        let wait = ObjectRights::WAIT;
+        let configure = ObjectRights::CONFIGURE;
+        let destroy = ObjectRights::DESTROY;
         match self.class() {
-            ObjectTag::Directory | ObjectTag::Symlink => None,
-            class => Some(interface_for_operation(class, operation)),
+            ObjectTag::Program => observe | wait | destroy,
+            ObjectTag::Thread => observe | wait | configure | destroy,
+            ObjectTag::Queue => observe | submit | consume | ObjectRights::TRANSFER | destroy,
+            ObjectTag::MemorySection => ObjectRights::MAP,
+            ObjectTag::MappingTarget => ObjectRights::MAP | ObjectRights::TRANSFER,
+            ObjectTag::CompletionQueue | ObjectTag::Generic => {
+                observe | submit | consume | wait | configure | destroy
+            }
+            ObjectTag::File => observe | submit | wait | configure | destroy,
+            ObjectTag::Module => observe | destroy,
+            ObjectTag::IoBufferBacking => observe | submit | destroy,
+            ObjectTag::ExecutorDomain => observe | submit | configure | destroy,
+            ObjectTag::Symlink => destroy,
+            ObjectTag::Directory => DIRECTORY_RIGHTS,
+            ObjectTag::SecurityContext => observe | ObjectRights::LAUNCH,
+            ObjectTag::Device => ObjectRights::empty(),
         }
     }
 
@@ -141,60 +89,4 @@ pub trait ObjectBehavior: Send + Sync {
     ) -> Result<(), ObjectQueryError> {
         Err(ObjectQueryError::UnsupportedClass)
     }
-
-    fn matches(&self, granted: InterfaceMask, operation: ObjectOperation) -> bool {
-        self.required_interface(operation)
-            .is_some_and(|required| granted.contains(required))
-    }
-}
-
-pub const OBSERVE_BIT: u64 = 1 << 0;
-pub const SUBMIT_BIT: u64 = 1 << 1;
-pub const CONSUME_BIT: u64 = 1 << 2;
-pub const WAIT_BIT: u64 = 1 << 3;
-pub const CONFIGURE_BIT: u64 = 1 << 4;
-pub const ACQUIRE_MEMORY_BIT: u64 = 1 << 5;
-pub const DESTROY_BIT: u64 = 1 << 6;
-pub const MAP_BIT: u64 = 1 << 7;
-pub const TRANSFER_BIT: u64 = 1 << 8;
-
-pub const fn standard_interfaces(class: ObjectTag) -> InterfaceMask {
-    let bits = match class {
-        ObjectTag::Program => OBSERVE_BIT | WAIT_BIT | DESTROY_BIT,
-        ObjectTag::Thread => OBSERVE_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT,
-        ObjectTag::Queue => OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | TRANSFER_BIT | DESTROY_BIT,
-        ObjectTag::MemorySection => MAP_BIT,
-        ObjectTag::MappingTarget => MAP_BIT | TRANSFER_BIT,
-        ObjectTag::CompletionQueue => {
-            OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT
-        }
-        ObjectTag::File => OBSERVE_BIT | SUBMIT_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT,
-        ObjectTag::Module => OBSERVE_BIT | DESTROY_BIT,
-        ObjectTag::Device => OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | CONFIGURE_BIT | ACQUIRE_MEMORY_BIT,
-        ObjectTag::IoBufferBacking => OBSERVE_BIT | SUBMIT_BIT | DESTROY_BIT,
-        ObjectTag::ExecutorDomain => OBSERVE_BIT | SUBMIT_BIT | CONFIGURE_BIT | DESTROY_BIT,
-        ObjectTag::Generic => {
-            OBSERVE_BIT | SUBMIT_BIT | CONSUME_BIT | WAIT_BIT | CONFIGURE_BIT | DESTROY_BIT
-        }
-        ObjectTag::Directory | ObjectTag::Symlink => 0,
-    };
-    InterfaceMask::new(class, bits)
-}
-
-pub const fn interface_for_operation(
-    class: ObjectTag,
-    operation: ObjectOperation,
-) -> InterfaceMask {
-    let bit = match operation {
-        ObjectOperation::Observe => OBSERVE_BIT,
-        ObjectOperation::Submit => SUBMIT_BIT,
-        ObjectOperation::Consume => CONSUME_BIT,
-        ObjectOperation::Wait => WAIT_BIT,
-        ObjectOperation::Configure => CONFIGURE_BIT,
-        ObjectOperation::AcquireMemory => ACQUIRE_MEMORY_BIT,
-        ObjectOperation::Map => MAP_BIT,
-        ObjectOperation::Transfer => TRANSFER_BIT,
-        ObjectOperation::Destroy => DESTROY_BIT,
-    };
-    InterfaceMask::new(class, bit)
 }

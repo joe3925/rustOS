@@ -34,7 +34,7 @@ impl Stopwatch {
     }
     #[inline(always)]
     pub fn elapsed_cycles(&self) -> u64 {
-        ActivePlatform::cycle_counter() - self.inner.start_cycles()
+        ActivePlatform::cycle_counter().saturating_sub(self.inner.start_cycles())
     }
 
     #[inline(always)]

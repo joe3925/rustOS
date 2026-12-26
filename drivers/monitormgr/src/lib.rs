@@ -11,14 +11,15 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
-use kernel_api::kernel_types::device::DeviceAccess;
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
+use user_abi::object::{DeviceInterfaceId, ObjectRights};
 use kernel_api::pnp::{
-    DriverStep, PnpOps, RemovalCause, RemovalError, StartDevice, create_control_device_and_link,
+    DriverStep, PnpOps, RemovalCause, RemovalError, StartDevice, create_control_device_with_init,
 };
-use kernel_api::protocol::display::{
-    DisplayClassClient, DisplayClassProtocol, IOCTL_MONITOR_ACQUIRE, IOCTL_MONITOR_CONFIGURE,
-    IOCTL_MONITOR_LIST, MONITOR_LINK,
+use kernel_api::protocol::display::{DisplayClassClient, DisplayClassProtocol};
+use user_abi::device::display::{
+    IOCTL_MONITOR_ACQUIRE, IOCTL_MONITOR_CONFIGURE, IOCTL_MONITOR_LIST, MONITOR_ACTIVE,
+    MONITOR_CONNECTED, MonitorAcquire, MonitorConfigure, MonitorRecord,
 };
 use kernel_api::request::DeviceControl;
 use kernel_api::spin::Mutex;
@@ -58,34 +59,33 @@ impl DeviceControlHandler for MonitorControl {
                     let info = DisplayClassClient::open_lower(&device)
                         .map_err(error)?
                         .snapshot()?;
-                    output.extend_from_slice(&id.to_le_bytes());
-                    let flags = u32::from(info.connected) | (u32::from(info.active) << 1);
-                    for field in [
-                        flags,
-                        info.current,
-                        info.modes.len() as u32,
-                        path.len() as u32,
-                    ] {
-                        output.extend_from_slice(&field.to_le_bytes());
-                    }
+                    let record = MonitorRecord {
+                        id,
+                        flags: u32::from(info.connected) * MONITOR_CONNECTED
+                            | u32::from(info.active) * MONITOR_ACTIVE,
+                        current: info.current,
+                        mode_count: info.modes.len() as u32,
+                        path_len: path.len() as u32,
+                    };
+                    output.extend_from_slice(&record.to_le_bytes());
                     output.extend_from_slice(path.as_bytes());
                     for mode in info.modes {
-                        for field in [
-                            mode.width,
-                            mode.height,
-                            mode.pitch,
-                            mode.bytes_per_pixel,
-                            mode.format,
-                            mode.refresh_millihertz,
-                        ] {
-                            output.extend_from_slice(&field.to_le_bytes());
-                        }
-                        output.extend_from_slice(&mode.size.to_le_bytes());
+                        output.extend_from_slice(&mode.to_le_bytes());
                     }
                 }
             }
-            IOCTL_MONITOR_CONFIGURE | IOCTL_MONITOR_ACQUIRE if input.len() >= 8 => {
-                let id = u64::from_le_bytes(input[..8].try_into().unwrap());
+            IOCTL_MONITOR_CONFIGURE | IOCTL_MONITOR_ACQUIRE => {
+                let invalid = || error(DriverErrorKind::InvalidParameter);
+                let (id, configuration) = if req.code == IOCTL_MONITOR_CONFIGURE {
+                    let config = MonitorConfigure::from_le_bytes(input.try_into().map_err(|_| invalid())?);
+                    if config.active > 1 {
+                        return Err(invalid());
+                    }
+                    (config.id, Some(config))
+                } else {
+                    let acquire = MonitorAcquire::from_le_bytes(input.try_into().map_err(|_| invalid())?);
+                    (acquire.id, None)
+                };
                 let device = OUTPUTS
                     .lock()
                     .values()
@@ -93,19 +93,10 @@ impl DeviceControlHandler for MonitorControl {
                     .and_then(|(_, weak)| weak.upgrade())
                     .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
                 let display = DisplayClassClient::open_lower(&device).map_err(error)?;
-                match req.code {
-                    IOCTL_MONITOR_CONFIGURE if input.len() == 16 => {
-                        let mode = u32::from_le_bytes(input[8..12].try_into().unwrap());
-                        let active = u32::from_le_bytes(input[12..].try_into().unwrap());
-                        if active > 1 {
-                            return Err(error(DriverErrorKind::InvalidParameter));
-                        }
-                        display.configure(mode, active == 1)?;
-                    }
-                    IOCTL_MONITOR_ACQUIRE if input.len() == 8 => {
-                        req.memory_export = Some(display.acquire()?);
-                    }
-                    _ => return Err(error(DriverErrorKind::InvalidParameter)),
+                if let Some(config) = configuration {
+                    display.configure(config.mode, config.active == 1)?;
+                } else {
+                    req.memory_export = Some(display.acquire()?);
                 }
             }
             _ => return Err(error(DriverErrorKind::InvalidParameter)),
@@ -123,12 +114,17 @@ pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelEr
         ..PnpOps::new()
     }));
     init.ops.register::<DeviceControlOp, MonitorControl>();
-    init.user_ioctls = &[
-        (IOCTL_MONITOR_LIST, DeviceAccess::Observe),
-        (IOCTL_MONITOR_CONFIGURE, DeviceAccess::Configure),
-        (IOCTL_MONITOR_ACQUIRE, DeviceAccess::AcquireMemory),
-    ];
-    create_control_device_and_link(driver, "monitormgr".into(), init, MONITOR_LINK.into())?;
+    init
+        .publish_interface(
+            DeviceInterfaceId::MonitorManager,
+            &[
+                (IOCTL_MONITOR_LIST, ObjectRights::OBSERVE),
+                (IOCTL_MONITOR_CONFIGURE, ObjectRights::CONFIGURE),
+                (IOCTL_MONITOR_ACQUIRE, ObjectRights::ACQUIRE_MEMORY),
+            ],
+        )
+        .map_err(error)?;
+    create_control_device_with_init(driver, env!("CARGO_PKG_NAME").into(), init)?;
     driver.set_device_add(add);
     Ok(())
 }

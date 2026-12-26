@@ -15,4 +15,5 @@ test = false
 configuration = "src/monitormgr.toml"
 
 [dependencies]
+user_abi = { workspace = true }
 kernel_api = { workspace = true }

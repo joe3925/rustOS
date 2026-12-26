@@ -13,20 +13,23 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{
     DriverErrorKind, ErrorKind, KernelError, RegistryErrorKind, ResultErrorContext,
-    error_with_message,
+    error, error_with_message,
 };
 use kernel_api::fs::{
     notify_label_published, notify_label_unpublished,
 };
 use kernel_api::kernel_types::device::DevNodeState;
-use kernel_api::kernel_types::device::DeviceAccess;
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
+use user_abi::object::{DeviceInterfaceId, ObjectRights};
+use user_abi::device::storage::{
+    IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC,
+};
 use kernel_api::kernel_types::pnp::{DeviceEvent, PnpOps, RemovalCause, RemovalError};
 use kernel_api::protocol::volmgr::{VolumeClient, VolumeProtocol};
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
-    DriverStep, add_class_listener, create_control_device_and_link, create_device_symlink_top,
+    DriverStep, add_class_listener, create_control_device_with_init, create_device_symlink_top,
     create_symlink, remove_symlink, set_preferred_function_driver,
 };
 use kernel_api::reg::{create_key, delete_value, get_system_partition, get_value, set_value, attach_system_volume_async};
@@ -34,10 +37,7 @@ use kernel_api::request::DeviceControl;
 use kernel_api::runtime::spawn_owned;
 use kernel_api::status::Data;
 use kernel_api::util::panic_common;
-use kernel_api::{
-    GLOBAL_CTRL_LINK, IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC, error,
-    println, request_handler,
-};
+use kernel_api::{error, println, request_handler};
 use kernel_sync::locks::AsyncMutex;
 use spin::Mutex;
 
@@ -238,17 +238,17 @@ pub extern "C" fn DriverEntry(_driver: &Arc<DriverObject>) -> Result<(), KernelE
         ..PnpOps::new()
     }));
     init.ops.register::<DeviceControlOp, MountMgrControl>();
-    init.user_ioctls = &[
-        (IOCTL_MOUNTMGR_QUERY, DeviceAccess::Observe),
-        (IOCTL_MOUNTMGR_LIST_FS, DeviceAccess::Observe),
-        (IOCTL_MOUNTMGR_RESYNC, DeviceAccess::Configure),
-    ];
-    let control = create_control_device_and_link(
-        _driver,
-        "mountmgr".to_string(),
-        init,
-        GLOBAL_CTRL_LINK.to_string(),
-    )?;
+    init
+        .publish_interface(
+            DeviceInterfaceId::MountManager,
+            &[
+                (IOCTL_MOUNTMGR_QUERY, ObjectRights::OBSERVE),
+                (IOCTL_MOUNTMGR_LIST_FS, ObjectRights::OBSERVE),
+                (IOCTL_MOUNTMGR_RESYNC, ObjectRights::CONFIGURE),
+            ],
+        )
+        .map_err(error)?;
+    let control = create_control_device_with_init(_driver, MOD_NAME.to_string(), init)?;
     add_class_listener("Volume".to_string(), volume_event, &control);
     Ok(())
 }
@@ -279,7 +279,7 @@ async fn prepare_volume(
     }
 
     let stable_id = guid_id(&entry.unique_partition_guid);
-    let stable_link = format!("\\GLOBAL\\Volumes\\{stable_id}");
+    let stable_link = format!(r"Volumes\{stable_id}");
     let driver_name = node
         .stack
         .read()
@@ -338,12 +338,16 @@ fn guid_id(guid: &[u8; 16]) -> String {
 }
 
 impl LabelReservation {
+    fn link(&self) -> String {
+        format!(r"StorageDevices\{}", &self.name[..1])
+    }
+
     fn unlink(&mut self) -> Result<(), KernelError> {
         if self.published {
             notify_label_unpublished(&self.name);
             self.published = false;
         }
-        let plain = format!("\\GLOBAL\\StorageDevices\\{}", &self.name[..1]);
+        let plain = self.link();
         if self.colon {
             remove_symlink_if_present(format!("{plain}:"))?;
             self.colon = false;
@@ -507,7 +511,7 @@ impl MountManager {
             if !current(label, &EVENTS.lock()) {
                 return Err(error::error(DriverErrorKind::NoSuchDevice));
             }
-            let plain = format!("\\GLOBAL\\StorageDevices\\{}", &name[..1]);
+            let plain = label.link();
             for (link, created) in [
                 (plain.clone(), &mut label.plain),
                 (format!("{plain}:"), &mut label.colon),
@@ -612,7 +616,6 @@ async fn mountmgr_remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError>
             .await
             .map_err(RemovalError::Incomplete)?;
     }
-    remove_symlink_if_present(GLOBAL_CTRL_LINK.to_string()).map_err(RemovalError::Incomplete)?;
     Ok(())
 }
 
@@ -627,6 +630,5 @@ async fn mountmgr_force_remove(
     for instance in instances {
         manager.remove(&instance).await?;
     }
-    remove_symlink_if_present(GLOBAL_CTRL_LINK.to_string())?;
     Ok(())
 }

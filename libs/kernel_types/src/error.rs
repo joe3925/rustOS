@@ -7,6 +7,7 @@ use core::panic::Location;
 use crate::dma::IoBufferError;
 use crate::irq::MsiBindError;
 use crate::arch::{Platform, PlatformInfo};
+use user_abi::status::FileStatus;
 
 pub const MAX_ERROR_BACKTRACE_DEPTH: usize = 64;
 
@@ -67,24 +68,24 @@ pub enum FileErrorKind {
     FileTooLarge,
 }
 
-impl FileErrorKind {
-    pub const fn abi_code(self) -> u64 {
-        match self {
-            Self::AlreadyExists => 1,
-            Self::PathNotFound => 2,
-            Self::UnknownFailure => 3,
-            Self::NoBuffer => 4,
-            Self::BufferError(_) => 5,
-            Self::FilesystemError => 6,
-            Self::NotFat => 8,
-            Self::DriveNotFound => 9,
-            Self::IncompatibleFlags => 10,
-            Self::CorruptFilesystem => 11,
-            Self::InternalError => 12,
-            Self::BadPath => 13,
-            Self::AccessDenied => 14,
-            Self::NoSpace => 15,
-            Self::FileTooLarge => 16,
+impl From<FileErrorKind> for FileStatus {
+    fn from(kind: FileErrorKind) -> Self {
+        match kind {
+            FileErrorKind::AlreadyExists => Self::AlreadyExists,
+            FileErrorKind::PathNotFound => Self::PathNotFound,
+            FileErrorKind::UnknownFailure => Self::UnknownFailure,
+            FileErrorKind::NoBuffer => Self::NoBuffer,
+            FileErrorKind::BufferError(_) => Self::BufferError,
+            FileErrorKind::FilesystemError => Self::FilesystemError,
+            FileErrorKind::NotFat => Self::NotFat,
+            FileErrorKind::DriveNotFound => Self::DriveNotFound,
+            FileErrorKind::IncompatibleFlags => Self::IncompatibleFlags,
+            FileErrorKind::CorruptFilesystem => Self::CorruptFilesystem,
+            FileErrorKind::InternalError => Self::InternalError,
+            FileErrorKind::BadPath => Self::BadPath,
+            FileErrorKind::AccessDenied => Self::AccessDenied,
+            FileErrorKind::NoSpace => Self::NoSpace,
+            FileErrorKind::FileTooLarge => Self::FileTooLarge,
         }
     }
 }

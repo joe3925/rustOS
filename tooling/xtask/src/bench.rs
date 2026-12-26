@@ -13,7 +13,7 @@ use fs2::available_space;
 use fscommon::StreamSlice;
 use gpt::GptConfig;
 use gpt::disk::LogicalBlockSize;
-use kernel_abi::bench_archive::{MAX_TRACE_INDEX, MAX_TRACE_PAYLOAD};
+use bench_format::{MAX_TRACE_INDEX, MAX_TRACE_PAYLOAD};
 #[cfg(target_os = "linux")]
 use rustix::fs::{Advice, SeekFrom, fadvise, seek};
 #[cfg(target_os = "linux")]

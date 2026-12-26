@@ -113,38 +113,33 @@ pub struct RuntimeFrameBitmapBuilder {
 
 impl RuntimeFrameBitmapBuilder {
     /// Populates preallocated storage without performing any heap allocation.
-    pub fn build(self, storage: &[BitmapWord]) -> Result<RuntimeFrameBitmap, BitmapResizeError> {
+    pub fn build(mut self, storage: &[BitmapWord]) -> Result<RuntimeFrameBitmap, BitmapResizeError> {
         let needed_words =
             bitmap_words_for_frames(self.frames).ok_or(BitmapResizeError::RamTooLarge)?;
         if storage.len() < needed_words {
             return Err(BitmapResizeError::AllocatedFramesWouldBeTruncated);
         }
-        if self.words.word_len() < needed_words {
+        if self.words.word_len() != needed_words {
             return Err(BitmapResizeError::AllocationFailed);
         }
 
-        for (word_index, word) in storage[..needed_words].iter().copied().enumerate() {
-            if self
-                .words
-                .compare_exchange_word(word_index, 0, word, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                return Err(BitmapResizeError::AllocationFailed);
-            }
+        let allocated = &storage[..needed_words];
+        self.words.words_mut().copy_from_slice(allocated);
+        let index = self.dirty_free.storage.words_mut();
+        let leaves = &mut index[..needed_words];
+        for (free, word) in leaves.iter_mut().zip(allocated) {
+            *free = !word;
         }
+        clear_unused_tail_bits(leaves, self.frames);
+        *self.dirty_free.indexed_count.get_mut() = count_set_bits_up_to(leaves, self.frames);
 
-        for word_index in 0..self.words.word_len() {
-            let mut free = !self.words.load_word(word_index, Ordering::Relaxed);
-
-            while free != 0 {
-                let bit = free.trailing_zeros() as usize;
-                let frame = word_index * WORD_BITS + bit;
-
-                if frame < self.frames {
-                    self.dirty_free.insert(&self.hierarchy, frame);
-                }
-
-                free &= free - 1;
+        for levels in self.hierarchy.levels.windows(2) {
+            let (lower, upper) = index.split_at_mut(levels[1].word_offset);
+            let children = &lower[levels[0].word_offset..];
+            for (parent, group) in upper.iter_mut().zip(children.chunks(WORD_BITS)) {
+                *parent = group.iter().enumerate().fold(0, |mask, (bit, &word)| {
+                    mask | (BitmapWord::from(word != 0) << bit)
+                });
             }
         }
 
@@ -1192,71 +1187,28 @@ pub fn range_fits_bitmap(bitmap: &FrameBitmap, start: usize, len: usize) -> bool
     end <= bitmap.frame_capacity()
 }
 
-/// Preserves allocated bits from `src` into `dst` up to `frames`.
-pub fn preserve_set_bits_limited(dst: &mut [BitmapWord], src: &[BitmapWord], frames: usize) {
-    if frames == 0 {
-        return;
-    }
-
-    let full_words = frames / WORD_BITS;
-    let common_full_words = min(full_words, min(dst.len(), src.len()));
-
-    for idx in 0..common_full_words {
-        dst[idx] |= src[idx];
-    }
-
-    let rem = frames & (WORD_BITS - 1);
-    if rem == 0 {
-        return;
-    }
-
-    if full_words >= dst.len() || full_words >= src.len() {
-        return;
-    }
-
-    dst[full_words] |= src[full_words] & low_bits_mask(rem);
-}
-
-/// Preserves reclaimed-free state from an old mutable bitmap into a new bitmap.
-pub fn preserve_reclaimed_free_bits_limited(
-    dst_memory: &mut [BitmapWord],
-    old_memory: &[BitmapWord],
-    old_reclaimed: &[BitmapWord],
+pub fn merge_boot_bitmap(
+    dst: &mut [BitmapWord],
+    allocated: &[BitmapWord],
+    reclaimed: &[BitmapWord],
     frames: usize,
 ) {
-    if frames == 0 {
-        return;
+    let full = frames / WORD_BITS;
+    let words = full.min(dst.len()).min(allocated.len());
+    let common = words.min(reclaimed.len());
+    for i in 0..common {
+        dst[i] = allocated[i] | (dst[i] & !reclaimed[i]);
+    }
+    for i in common..words {
+        dst[i] |= allocated[i];
     }
 
-    let full_words = frames / WORD_BITS;
-    let common_full_words = min(
-        full_words,
-        min(
-            dst_memory.len(),
-            min(old_memory.len(), old_reclaimed.len()),
-        ),
-    );
-
-    for idx in 0..common_full_words {
-        let reclaimed_free = old_reclaimed[idx] & !old_memory[idx];
-        dst_memory[idx] &= !reclaimed_free;
+    let rem = frames % WORD_BITS;
+    if rem != 0 && full < dst.len() && full < allocated.len() {
+        let mask = low_bits_mask(rem);
+        let freed = reclaimed.get(full).copied().unwrap_or(0);
+        dst[full] = (allocated[full] & mask) | (dst[full] & !(freed & mask));
     }
-
-    let rem = frames & (WORD_BITS - 1);
-    if rem == 0 {
-        return;
-    }
-
-    if full_words >= dst_memory.len()
-        || full_words >= old_memory.len()
-        || full_words >= old_reclaimed.len()
-    {
-        return;
-    }
-
-    let mask = low_bits_mask(rem);
-    let reclaimed_free = old_reclaimed[full_words] & !old_memory[full_words] & mask;
-    dst_memory[full_words] &= !reclaimed_free;
 }
 
 /// Counts allocated bits in a mutable bitmap up to `frames`.

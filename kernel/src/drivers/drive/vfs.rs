@@ -17,6 +17,7 @@ use kernel_types::io::{CachedIoTarget, IoTarget, IoTargetSource};
 use kernel_types::request::{
     Fs, FsClose, FsCreate, FsDelete, FsOpen, FsOperation, FsPayload, FsReadDir, FsRemoveDir, FsRename,
 };
+use user_abi::fs::OpenFlags;
 
 #[derive(Clone, Debug)]
 pub struct MountedVolume {
@@ -90,12 +91,7 @@ impl Vfs {
             let label_buf: [u8; 2] = [d as u8, b':'];
             // SAFETY: d is a validated ASCII drive letter, so [d, ':'] is valid UTF-8
             let label_str = unsafe { from_utf8_unchecked(&label_buf) };
-            let symlink = match self.label_map.read().get(label_str) {
-                Some(s) => s.clone(),
-                None => {
-                    format!("\\GLOBAL\\StorageDevices\\{}", d)
-                }
-            };
+            let symlink = self.label_map.read().get(label_str).cloned().ok_or(FileErrorKind::DriveNotFound)?;
             // Build the fs_path from components (without drive)
             let fs_path = user_path.with_symlink(None).map_err(|_| FileErrorKind::BadPath)?;
             return Ok((symlink, fs_path));

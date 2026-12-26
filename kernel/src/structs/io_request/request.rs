@@ -8,124 +8,37 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
-use crate::executable::program::{PROGRAM_MANAGER, Program, ProgramHandle, UserHandle};
+use crate::executable::program::{PROGRAM_MANAGER, Program, ProgramHandle};
 use crate::executable::pe_loadable::PELoader;
-use crate::executable::security::Security;
+use crate::security::Launch;
 use crate::file_system::file::{File, FileTransferError};
-use crate::object_manager::manager::{InterfaceMask, OBJECT_MANAGER, Object, ObjectPayload};
+use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::Timer;
-use crate::util::generate_guid;
+use crate::scheduling::task::UserThread;
+use user_abi::startup::{ExitReason, ProcessExitStatus};
 use kernel_executor::runtime::abort_task_if;
 use kernel_routing::io::send_to_device;
 use kernel_sync::completion::TaskToken;
-use kernel_types::guid_to_string;
-use kernel_types::object_manager::{ObjectTag, OmError};
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
-use kernel_types::error::{DriverErrorKind, ErrorKind, FileErrorKind, KernelError};
-use kernel_types::fs::{OpenFlags, OpenFlagsMask, Path};
+use kernel_types::error::{DriverErrorKind, ErrorKind, KernelError};
+use kernel_types::fs::{FsCreateParams, Path};
+use crate::drivers::drive::vfs::VFS;
+use user_abi::fs::{FILE_DIRECTORY, OpenFlags, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
+use user_abi::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId};
+use user_abi::object::{ObjectRights, UserHandle};
+use user_abi::status::{
+    FileStatus, IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IO_STATUS_DEVICE_ERROR,
+    IO_STATUS_FILE_ERROR_BASE, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
+    IO_STATUS_MESSAGE_ERROR_BASE, IO_STATUS_NOT_SUPPORTED, IO_STATUS_NO_MEMORY,
+    IO_STATUS_SUCCESS,
+};
 use kernel_types::io::IoTarget;
-use kernel_types::device::DeviceAccess;
 use kernel_types::status::PageMapError;
 use crate::memory::section::MemorySection;
-use crate::object_manager::behavior::{DESTROY_BIT, OBSERVE_BIT, WAIT_BIT};
 use kernel_types::request::DeviceControl;
 use spin::{Mutex, RwLock};
 use super::message::{MessageQueue, MessageReceipt, Packet};
-
-pub type RequestId = u64;
-
-pub const IO_STATUS_SUCCESS: u64 = 0;
-pub const IO_STATUS_CANCELLED: u64 = 0xC000_0120;
-pub const IO_STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
-pub const IO_STATUS_INVALID_HANDLE: u64 = 0xC000_0008;
-pub const IO_STATUS_BUFFER_TOO_SMALL: u64 = 0xC000_0023;
-pub const IO_STATUS_NO_MEMORY: u64 = 0xC000_0017;
-pub const IO_STATUS_NOT_SUPPORTED: u64 = 0xC000_00BB;
-pub const IO_STATUS_DEVICE_ERROR: u64 = 0xC000_0185;
-pub const IO_STATUS_FILE_ERROR_BASE: u64 = 0x0003_0000;
-pub const IO_STATUS_MESSAGE_ERROR_BASE: u64 = 0x0004_0000;
-
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IoOpcode {
-    FileOpen = 1,
-    FileRead = 2,
-    FileWrite = 3,
-    FileDelete = 4,
-    ListDir = 5,
-    ChangeDirectory = 6,
-    MqWait = 7,
-    ObjectDestroy = 8,
-    MessageSendAwait = 9,
-    ModuleLoad = 10,
-    MessageSend = 11,
-    Launch = 12,
-    SignalReady = 13,
-    WaitReady = 14,
-
-    TimerWait = 66,
-    ProcessWait = 67,
-    Ioctl = 68,
-}
-
-impl IoOpcode {
-    pub fn from_raw(raw: u32) -> Option<Self> {
-        match raw {
-            1 => Some(Self::FileOpen),
-            2 => Some(Self::FileRead),
-            3 => Some(Self::FileWrite),
-            4 => Some(Self::FileDelete),
-            5 => Some(Self::ListDir),
-            6 => Some(Self::ChangeDirectory),
-            7 => Some(Self::MqWait),
-            8 => Some(Self::ObjectDestroy),
-            9 => Some(Self::MessageSendAwait),
-            10 => Some(Self::ModuleLoad),
-            11 => Some(Self::MessageSend),
-            12 => Some(Self::Launch),
-            13 => Some(Self::SignalReady),
-            14 => Some(Self::WaitReady),
-            66 => Some(Self::TimerWait),
-            67 => Some(Self::ProcessWait),
-            68 => Some(Self::Ioctl),
-            _ => None,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct UserIoOp {
-    pub opcode: u32,
-    pub flags: u32,
-    pub target_handle: UserHandle,
-    pub user_token: u64,
-    pub buffer: u64,
-    pub length: u64,
-    pub offset: u64,
-    pub extra0: u64,
-    pub extra1: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct UserPathDescriptor {
-    pub address: u64,
-    pub length: u64,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct UserIoCompletion {
-    pub request_id: RequestId,
-    pub user_token: u64,
-    pub opcode: u32,
-    pub reserved: u32,
-    pub status: u64,
-    pub result: u64,
-    pub extra: u64,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct IoRequestOutput {
@@ -178,7 +91,7 @@ pub(crate) enum IoOperationValue {
     Complete,
     Bytes(usize),
     Handle(UserHandle),
-    Buffer { address: u64, length: usize },
+    Values(u64, u64),
 }
 
 impl From<Result<IoOperationValue, IoOperationError>> for IoRequestOutput {
@@ -187,16 +100,16 @@ impl From<Result<IoOperationValue, IoOperationError>> for IoRequestOutput {
             Ok(IoOperationValue::Complete) => Self::success(0, 0),
             Ok(IoOperationValue::Bytes(count)) => Self::success(count as u64, 0),
             Ok(IoOperationValue::Handle(handle)) => Self::success(handle, 0),
-            Ok(IoOperationValue::Buffer { address, length }) => Self::success(address, length as u64),
+            Ok(IoOperationValue::Values(result, extra)) => Self::success(result, extra),
             Err(error) => {
                 let (status, transferred) = match error {
                     IoOperationError::Kernel { error, transferred } => {
                         let status = match error.kind() {
                             ErrorKind::Driver(DriverErrorKind::InvalidParameter) => IO_STATUS_INVALID_PARAMETER,
                             ErrorKind::Driver(DriverErrorKind::InsufficientResources) => IO_STATUS_NO_MEMORY,
-                            ErrorKind::File(kind) => IO_STATUS_FILE_ERROR_BASE | kind.abi_code(),
+                            ErrorKind::File(kind) => IO_STATUS_FILE_ERROR_BASE | FileStatus::from(kind) as u64,
                             ErrorKind::Driver(_) | ErrorKind::Registry(_) => {
-                                IO_STATUS_FILE_ERROR_BASE | FileErrorKind::UnknownFailure.abi_code()
+                                IO_STATUS_FILE_ERROR_BASE | FileStatus::UnknownFailure as u64
                             }
                         };
                         (status, transferred)
@@ -219,6 +132,7 @@ struct FileObjectState {
 }
 
 pub struct FileObject {
+    cursor: AtomicU64,
     pub flags: OpenFlagsMask,
     state: Mutex<FileObjectState>,
 }
@@ -233,6 +147,7 @@ impl FileObject {
     pub fn new(file: File, flags: OpenFlagsMask) -> Self {
         Self {
             flags,
+            cursor: AtomicU64::new(0),
             state: Mutex::new(FileObjectState {
                 file: Some(file),
                 closed: false,
@@ -351,6 +266,17 @@ impl Drop for TakeFileFuture {
     }
 }
 
+pub enum FileAction {
+    Delete,
+    Rename(Path),
+    Flush,
+    SetLen(u64),
+    ZeroRange { offset: u64, length: u64 },
+    Metadata,
+    Seek { origin: u32, offset: u64 },
+    Append(IoBuffer<'static, 'static, ToDevice>),
+}
+
 pub enum KernelIoOp {
     FileOpen {
         owner_pid: u64,
@@ -361,30 +287,28 @@ pub enum KernelIoOp {
     FileRead {
         file: Arc<FileObject>,
         buffer: IoBuffer<'static, 'static, FromDevice>,
-        offset: u64,
+        offset: Option<u64>,
     },
     FileWrite {
         file: Arc<FileObject>,
         buffer: IoBuffer<'static, 'static, ToDevice>,
-        offset: u64,
+        offset: Option<u64>,
     },
-    FileDeleteHandle {
-        file: Arc<FileObject>,
-    },
+    FileControl { file: Arc<FileObject>, action: FileAction },
     FileDeletePath {
         path: Path,
     },
     ListDir {
-        owner: ProgramHandle,
         path: Path,
+        output: Option<IoBuffer<'static, 'static, FromDevice>>,
     },
+    CreateDir { path: Path },
+    RemoveDir { path: Path },
     ChangeDirectory {
         owner: ProgramHandle,
         path: Path,
     },
-    Launch { owner: ProgramHandle, path: Path, security: Security },
-    SignalReady { ready: Arc<OnceCell<bool>> },
-    WaitReady { ready: Arc<OnceCell<bool>> },
+    Launch { owner: ProgramHandle, launch: Launch },
     MqWait { queue: Arc<MessageQueue>, observed: u64 },
     ObjectDestroy {
         object: Arc<Object>,
@@ -398,14 +322,15 @@ pub enum KernelIoOp {
     TimerWait {
         timeout_ns: u64,
     },
+    ThreadWait { thread: Arc<UserThread> },
     ProcessWait {
-        exited: Arc<OnceCell<()>>,
+        exited: Arc<OnceCell<ProcessExitStatus>>,
     },
     Ioctl {
         target: IoTarget,
         code: u32,
         owner: ProgramHandle,
-        access: DeviceAccess,
+        required: ObjectRights,
         input: Vec<u8>,
         buffer: Option<IoBuffer<'static, 'static, FromDevice>>,
     },
@@ -418,17 +343,28 @@ impl KernelIoOp {
             Self::FileOpen { .. } => IoOpcode::FileOpen,
             Self::FileRead { .. } => IoOpcode::FileRead,
             Self::FileWrite { .. } => IoOpcode::FileWrite,
-            Self::FileDeleteHandle { .. } | Self::FileDeletePath { .. } => IoOpcode::FileDelete,
+            Self::FileDeletePath { .. } => IoOpcode::FileDelete,
+            Self::FileControl { action, .. } => match action {
+                FileAction::Delete => IoOpcode::FileDelete,
+                FileAction::Rename(_) => IoOpcode::FileRename,
+                FileAction::Flush => IoOpcode::FileFlush,
+                FileAction::SetLen(_) => IoOpcode::FileSetLen,
+                FileAction::ZeroRange { .. } => IoOpcode::FileZeroRange,
+                FileAction::Metadata => IoOpcode::FileMetadata,
+                FileAction::Seek { .. } => IoOpcode::FileSeek,
+                FileAction::Append(_) => IoOpcode::FileAppend,
+            },
             Self::ListDir { .. } => IoOpcode::ListDir,
+            Self::CreateDir { .. } => IoOpcode::CreateDir,
+            Self::RemoveDir { .. } => IoOpcode::RemoveDir,
             Self::ChangeDirectory { .. } => IoOpcode::ChangeDirectory,
             Self::Launch { .. } => IoOpcode::Launch,
-            Self::SignalReady { .. } => IoOpcode::SignalReady,
-            Self::WaitReady { .. } => IoOpcode::WaitReady,
             Self::MqWait { .. } => IoOpcode::MqWait,
             Self::ObjectDestroy { .. } => IoOpcode::ObjectDestroy,
             Self::MessageSend { packet, .. } => if packet.delivery.is_some() { IoOpcode::MessageSendAwait } else { IoOpcode::MessageSend },
             Self::ModuleLoad { .. } => IoOpcode::ModuleLoad,
             Self::TimerWait { .. } => IoOpcode::TimerWait,
+            Self::ThreadWait { .. } => IoOpcode::ThreadWait,
             Self::ProcessWait { .. } => IoOpcode::ProcessWait,
             Self::Ioctl { .. } => IoOpcode::Ioctl,
         }
@@ -452,45 +388,107 @@ impl KernelIoOp {
                 buffer,
                 offset,
             } => run_file_write(file, buffer, offset).await.into(),
-            Self::FileDeleteHandle { file } => run_file_delete_handle(file).await.into(),
             Self::FileDeletePath { path } => run_file_delete_path(path).await.into(),
-            Self::ListDir { owner, path } => run_list_dir(owner, path).await.into(),
-            Self::ChangeDirectory { owner, path } => run_change_directory(owner, path).await.into(),
-            Self::Launch { owner, path, security } => {
-                let Ok(mut loader) = PELoader::new(&path).await else {
-                    return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
+            Self::ListDir { path, mut output } => {
+                let entries = match File::list_dir(&path).await {
+                    Ok(entries) => entries,
+                    Err(error) => return Err(IoOperationError::from(error)).into(),
                 };
-                let Ok(child) = loader.load(security).await else {
+                let Some(required) = entries.iter().try_fold(0usize, |n, name| n.checked_add(name.len() + 1)) else {
+                    return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
+                };
+                if output.as_ref().map_or(0, |buf| buf.len()) < required {
+                    return IoRequestOutput { status: IO_STATUS_BUFFER_TOO_SMALL, result: required as u64, extra: 0 };
+                }
+                if let Some(buffer) = &mut output {
+                    let mut pos = 0;
+                    for name in &entries {
+                        if buffer.copy_from_slice(pos, name.as_bytes()).is_err()
+                            || buffer.copy_from_slice(pos + name.len(), &[0]).is_err()
+                        {
+                            return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
+                        }
+                        pos += name.len() + 1;
+                    }
+                }
+                IoRequestOutput::success(required as u64, entries.len() as u64)
+            }
+            Self::CreateDir { path } => VFS.create(FsCreateParams {
+                path, dir: true, flags: OpenFlags::CreateNew,
+            }).await.map(|_| IoOperationValue::Complete).map_err(IoOperationError::from).into(),
+            Self::RemoveDir { path } => File::remove_dir(&path).await
+                .map(|_| IoOperationValue::Complete).map_err(IoOperationError::from).into(),
+            Self::FileControl { file, action } => {
+                let result: Result<IoOperationValue, IoOperationError> = async {
+                    let mut lease = file.take().await.map_err(|_| IoOperationError::InvalidHandle)?;
+                    let handle = lease.file_mut();
+                    match action {
+                        FileAction::Delete => handle.delete().await?,
+                        FileAction::Rename(path) => handle.rename(&path).await?,
+                        FileAction::Flush => handle.flush().await?,
+                        FileAction::SetLen(length) => handle.set_len(length).await?,
+                        FileAction::ZeroRange { offset, length } => handle.zero_range(offset, length).await?,
+                        FileAction::Metadata => {
+                            let info = handle.metadata().await?;
+                            let flags = u64::from(info.attrs) | if info.is_dir { FILE_DIRECTORY } else { 0 };
+                            return Ok(IoOperationValue::Values(info.size, flags));
+                        }
+                        FileAction::Seek { origin, offset } => {
+                            let next = match origin {
+                                SEEK_START => Some(offset),
+                                SEEK_CURRENT => file.cursor.load(Ordering::Relaxed).checked_add_signed(offset as i64),
+                                SEEK_END => handle.metadata().await?.size.checked_add_signed(offset as i64),
+                                _ => None,
+                            }.ok_or(IoOperationError::InvalidParameter)?;
+                            file.cursor.store(next, Ordering::Relaxed);
+                            return Ok(IoOperationValue::Values(next, 0));
+                        }
+                        FileAction::Append(buffer) => {
+                            let result = handle.append_iobuffer(buffer).await;
+                            if result.as_ref().map_or_else(|failure| failure.transferred, |count| *count) != 0 {
+                                file.cursor.store(handle.size, Ordering::Relaxed);
+                            }
+                            return Ok(IoOperationValue::Bytes(result?));
+                        }
+                    }
+                    Ok(IoOperationValue::Complete)
+                }.await;
+                result.into()
+            }
+            Self::ChangeDirectory { owner, path } => run_change_directory(owner, path).await.into(),
+            Self::Launch { owner, launch } => {
+                if let Some(path) = &launch.working_directory
+                    && let Err(error) = File::list_dir(path).await
+                {
+                    return Err(IoOperationError::from(error)).into();
+                }
+                let parent = owner.read().system_queue.lock().as_ref().map(Arc::downgrade).unwrap_or_default();
+                let Ok(child) = PELoader::load(launch, parent).await else {
                     return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
                 };
                 let pid = child.read().pid;
                 let program = owner.read();
                 let handle = if program.terminating { 0 } else {
-                    program.create_user_handle_with_interface(Object::new(ObjectPayload::Program(child)),
-                        InterfaceMask::new(ObjectTag::Program, OBSERVE_BIT | WAIT_BIT | DESTROY_BIT))
+                    program.create_user_handle(
+                        Object::new(ObjectPayload::Program(child)),
+                        ObjectRights::OBSERVE | ObjectRights::WAIT | ObjectRights::DESTROY,
+                    )
                 };
                 if handle == 0 {
-                    drop(PROGRAM_MANAGER.kill_program(pid));
+                    drop(PROGRAM_MANAGER.kill_program(pid, ProcessExitStatus { code: 0, reason: ExitReason::Terminated }));
                     return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
                 }
                 IoRequestOutput::success(handle, pid)
             }
-            Self::SignalReady { ready } => match ready.set(true).await {
-                Ok(_) => IoRequestOutput::success(0, 0),
-                Err(_) => IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER),
-            },
-            Self::WaitReady { ready } => if *ready.wait().await {
-                IoRequestOutput::success(0, 0)
-            } else {
-                IoRequestOutput::error(IO_STATUS_CANCELLED)
-            },
             Self::MqWait { queue, observed } => match queue.wait(observed).await {
                 Ok(head) => IoRequestOutput::success(head, 0),
                 Err(()) => IoRequestOutput::error(IO_STATUS_INVALID_HANDLE),
             },
             Self::ObjectDestroy { object } => {
                 let output = object.destroy().await;
-                if output.status == IO_STATUS_SUCCESS {
+                if output.status == IO_STATUS_SUCCESS
+                    && !matches!(object.payload, ObjectPayload::Thread(_) | ObjectPayload::Program(_))
+                {
                     let _ = OBJECT_MANAGER.unlink_object(&object);
                     object.mark_dead();
                 }
@@ -519,10 +517,14 @@ impl KernelIoOp {
                 IoRequestOutput::success(0, 0)
             }
             Self::ProcessWait { exited } => {
-                exited.wait().await;
+                let status = exited.wait().await;
+                IoRequestOutput::success(u64::from(status.code), status.reason as u64)
+            }
+            Self::ThreadWait { thread } => {
+                thread.wait().await;
                 IoRequestOutput::success(0, 0)
             }
-            Self::Ioctl { target, code, input, mut buffer, owner, access } => {
+            Self::Ioctl { target, code, input, mut buffer, owner, required } => {
                 let mut request = DeviceControl::new_t(code, input);
                 if let Err(error) = send_to_device(target, &mut request).await {
                     return IoRequestOutput::error(match error.kind() {
@@ -547,13 +549,15 @@ impl KernelIoOp {
                     return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
                 }
                 let handle = if let Some(id) = request.memory_export {
-                    if access != DeviceAccess::AcquireMemory { return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER); }
+                    if !required.contains(ObjectRights::ACQUIRE_MEMORY) {
+                        return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
+                    }
                     let program = owner.read();
                     if program.terminating { return IoRequestOutput::error(IO_STATUS_CANCELLED); }
                     let Some(section) = MemorySection::acquire(id) else {
                         return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
                     };
-                    let handle = program.create_user_handle_for_object(Object::new(ObjectPayload::MemorySection(section)));
+                    let handle = program.create_private_handle(ObjectPayload::MemorySection(section));
                     if handle == 0 { return IoRequestOutput::error(IO_STATUS_NO_MEMORY); }
                     handle
                 } else { 0 };
@@ -563,9 +567,8 @@ impl KernelIoOp {
     }
 }
 
-const SLOT_BITS: u32 = 20;
-pub(crate) const SLOT_COUNT: usize = 1 << SLOT_BITS;
-const INDEX_MASK: u64 = (SLOT_COUNT - 1) as u64;
+const SLOT_BITS: u32 = MAX_QUEUE_CAPACITY.ilog2();
+const INDEX_MASK: u64 = (MAX_QUEUE_CAPACITY - 1) as u64;
 const FREE: u64 = 0;
 const RESERVED: u64 = 1;
 const INSTALLING: u64 = 2;
@@ -652,7 +655,7 @@ pub(crate) enum ReapReason {
 
 impl IoRequestTable {
     pub fn try_new(capacity: usize) -> Result<Self, RequestTableError> {
-        if !(1..=SLOT_COUNT).contains(&capacity) {
+        if !(1..=MAX_QUEUE_CAPACITY).contains(&capacity) {
             return Err(RequestTableError::Full);
         }
         let mut initial = Vec::new();
@@ -702,7 +705,7 @@ impl IoRequestTable {
             }
             let current = self.initial.len() + grown.len();
             drop(grown);
-            let add = current.div_ceil(2).min(SLOT_COUNT - current);
+            let add = current.div_ceil(2).min(MAX_QUEUE_CAPACITY - current);
             if add == 0 {
                 return Err(RequestTableError::Full);
             }
@@ -808,30 +811,31 @@ async fn run_file_open(
 ) -> Result<IoOperationValue, IoOperationError> {
     let file = File::open(&path, flags).await?;
     let program = owner.read();
-    if owner_pid != program.pid {
+    if owner_pid != program.pid || program.terminating {
         return Err(IoOperationError::InvalidHandle);
     }
-    let handle = program.publish_resource(
-        "IoEndpoints",
-        guid_to_string(&generate_guid()),
-        ObjectPayload::File(Arc::new(FileObject::new(file, flags))),
-    ).map_err(|error| match error {
-        OmError::OutOfMemory => IoOperationError::NoMemory,
-        _ => IoOperationError::InvalidHandle,
-    })?;
+    let handle = program.create_private_handle(ObjectPayload::File(Arc::new(FileObject::new(file, flags))));
+    if handle == 0 {
+        return Err(IoOperationError::NoMemory);
+    }
     Ok(IoOperationValue::Handle(handle))
 }
 
 pub(crate) async fn run_file_read(
     file: Arc<FileObject>,
     buffer: IoBuffer<'static, 'static, FromDevice>,
-    offset: u64,
+    offset: Option<u64>,
 ) -> Result<IoOperationValue, IoOperationError> {
     if buffer.len() == 0 {
         return Ok(IoOperationValue::Bytes(0));
     }
     let lease = file.take().await.map_err(|_| IoOperationError::InvalidHandle)?;
-    let result = lease.file().read_iobuffer_at(offset, buffer).await;
+    let position = offset.unwrap_or_else(|| file.cursor.load(Ordering::Relaxed));
+    let result = lease.file().read_iobuffer_at(position, buffer).await;
+    if offset.is_none() {
+        let transferred = result.as_ref().map_or_else(|failure| failure.transferred, |count| *count);
+        file.cursor.store(position.saturating_add(transferred as u64), Ordering::Relaxed);
+    }
     drop(lease);
     Ok(IoOperationValue::Bytes(result?))
 }
@@ -839,45 +843,26 @@ pub(crate) async fn run_file_read(
 pub(crate) async fn run_file_write(
     file: Arc<FileObject>,
     buffer: IoBuffer<'static, 'static, ToDevice>,
-    offset: u64,
+    offset: Option<u64>,
 ) -> Result<IoOperationValue, IoOperationError> {
     if buffer.len() == 0 {
         return Ok(IoOperationValue::Bytes(0));
     }
     let mut lease = file.take().await.map_err(|_| IoOperationError::InvalidHandle)?;
-    let result = lease.file_mut().write_iobuffer_at(offset, buffer).await;
+    let position = offset.unwrap_or_else(|| file.cursor.load(Ordering::Relaxed));
+    let result = lease.file_mut().write_iobuffer_at(position, buffer).await;
+    if offset.is_none() {
+        let transferred = result.as_ref().map_or_else(|failure| failure.transferred, |count| *count);
+        file.cursor.store(position.saturating_add(transferred as u64), Ordering::Relaxed);
+    }
     drop(lease);
     Ok(IoOperationValue::Bytes(result?))
-}
-
-async fn run_file_delete_handle(file: Arc<FileObject>) -> Result<IoOperationValue, IoOperationError> {
-    let mut lease = file.take().await.map_err(|_| IoOperationError::InvalidHandle)?;
-    lease.file_mut().delete().await?;
-    Ok(IoOperationValue::Complete)
 }
 
 async fn run_file_delete_path(path: Path) -> Result<IoOperationValue, IoOperationError> {
     let mut file = File::open(&path, OpenFlags::Open | OpenFlags::ReadWrite).await?;
     file.delete().await?;
     Ok(IoOperationValue::Complete)
-}
-
-async fn run_list_dir(owner: ProgramHandle, path: Path) -> Result<IoOperationValue, IoOperationError> {
-    let entries = File::list_dir(&path).await?;
-    let mut bytes = entries.join("\n").into_bytes();
-    bytes.push(0);
-    let program = owner.read();
-    if program.terminating {
-        return Err(IoOperationError::InvalidHandle);
-    }
-    let dst = program.virtual_map_auto_alloc(bytes.len()).map_err(|_| IoOperationError::NoMemory)?;
-    let address = dst.as_u64();
-    let copied = program.user_memory.lock().write_user(address, &bytes);
-    if copied.is_err() {
-        program.unmap_user_vm(dst, bytes.len()).map_err(|_| IoOperationError::NoMemory)?;
-        return Err(IoOperationError::InvalidParameter);
-    }
-    Ok(IoOperationValue::Buffer { address, length: bytes.len() })
 }
 
 async fn run_change_directory(owner: ProgramHandle, path: Path) -> Result<IoOperationValue, IoOperationError> {
@@ -893,8 +878,7 @@ async fn run_module_load(
 ) -> Result<IoOperationValue, IoOperationError> {
     let module = Program::load_module_for(&owner, path, search_dirs)
         .await.map_err(|_| IoOperationError::InvalidParameter)?;
-    let object = Object::new(ObjectPayload::Module(module));
-    let handle = owner.read().create_user_handle_for_object(object);
+    let handle = owner.read().create_private_handle(ObjectPayload::Module(module));
     if handle == 0 {
         Err(IoOperationError::NoMemory)
     } else {

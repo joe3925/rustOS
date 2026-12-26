@@ -230,7 +230,7 @@ async fn create_synthetic_i8042_pdo(parent: &Arc<DeviceObject>) -> Result<(), Ke
         compatible: vec![],
     };
 
-    let name = "\\Device\\ACPI_I8042".to_string();
+    let name = "ACPI_I8042".to_string();
     let instance = "ACPI\\I8042\\0".to_string();
 
     create_child_with_init(

@@ -139,6 +139,10 @@ impl<const BITS: usize> AtomicStateMap<BITS> {
         self.words.len()
     }
 
+    pub fn words_mut(&mut self) -> &mut [u64] {
+        AtomicU64::get_mut_slice(&mut self.words)
+    }
+
     pub fn load_word(&self, index: usize, ordering: Ordering) -> u64 {
         self.words[index].load(ordering)
     }

@@ -16,6 +16,7 @@ use spin::Mutex;
 use crate::error::error_with_message;
 use crate::executable::program::{PROGRAM_MANAGER, imports_module};
 use crate::object_manager::manager::OBJECT_MANAGER;
+use crate::object_manager::namespace::{DRIVER_ROOT, MODULE_ROOT};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use super::{IN_DRIVER_ENTRY, PnpManager, PNP_MANAGER, namespace_error};
 
@@ -114,7 +115,7 @@ impl PnpManager {
         }
         let mut program = program.write();
         if !failed {
-            for path in [format!("\\Drivers\\{name}"), format!("\\Modules\\{name}")] {
+            for path in [format!(r"{DRIVER_ROOT}\{name}"), format!(r"{MODULE_ROOT}\{name}")] {
                 match OBJECT_MANAGER.unlink(path) {
                     Ok(()) | Err(OmError::NotFound) => {}
                     Err(error) => return Err(namespace_error(error)),

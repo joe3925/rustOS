@@ -7,6 +7,7 @@ use core::mem::take;
 use core::ops::BitOr;
 use crate::dma::{FromDevice, IoBuffer, ToDevice};
 use crate::error::{FileErrorKind, KernelError};
+use user_abi::fs::{InvalidOpenOptions, OpenFlags, OpenOptions};
 
 #[repr(C)]
 pub struct File {
@@ -61,121 +62,9 @@ impl BitOr for FileAttribute {
     fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum OpenFlags {
-    ReadOnly = 1 << 0,
-    WriteOnly = 1 << 1,
-    ReadWrite = 1 << 2,
-    Create = 1 << 3,
-    CreateNew = 1 << 4,
-    Open = 1 << 5,
-    WriteThrough = 1 << 6,
-}
-
-/// A bitmask of `OpenFlags` for passing multiple flags efficiently.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(transparent)]
-pub struct OpenFlagsMask(u32);
-
-impl OpenFlagsMask {
-    pub const fn from_bits(bits: u32) -> Self { Self(bits) }
-
-    pub fn validate(self) -> Result<OpenOptions, InvalidOpenOptions> {
-        const ACCESS: u32 = OpenFlags::ReadOnly as u32 | OpenFlags::WriteOnly as u32 | OpenFlags::ReadWrite as u32;
-        const CREATION: u32 = OpenFlags::Create as u32 | OpenFlags::CreateNew as u32 | OpenFlags::Open as u32;
-        const KNOWN: u32 = ACCESS | CREATION | OpenFlags::WriteThrough as u32;
-        if self.0 & !KNOWN != 0 {
-            return Err(InvalidOpenOptions::UnknownBits);
-        }
-        if (self.0 & ACCESS).count_ones() > 1 {
-            return Err(InvalidOpenOptions::ConflictingAccess);
-        }
-        if (self.0 & CREATION).count_ones() > 1 {
-            return Err(InvalidOpenOptions::ConflictingCreation);
-        }
-        Ok(OpenOptions(self))
-    }
-
-    pub const fn new() -> Self {
-        Self(0)
-    }
-
-    pub const fn with(self, flag: OpenFlags) -> Self {
-        Self(self.0 | flag as u32)
-    }
-
-    pub const fn contains(self, flag: OpenFlags) -> bool {
-        (self.0 & flag as u32) != 0
-    }
-
-    pub const fn from_flag(flag: OpenFlags) -> Self {
-        Self(flag as u32)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvalidOpenOptions {
-    UnknownBits,
-    ConflictingAccess,
-    ConflictingCreation,
-}
-
 impl From<InvalidOpenOptions> for KernelError {
     fn from(_: InvalidOpenOptions) -> Self {
         Self::from_parts(FileErrorKind::BadPath.into(), None, None)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct OpenOptions(OpenFlagsMask);
-
-impl OpenOptions {
-    pub const fn contains(self, flag: OpenFlags) -> bool {
-        self.0.contains(flag)
-    }
-}
-
-impl From<OpenFlags> for OpenFlagsMask {
-    fn from(flag: OpenFlags) -> Self {
-        Self::from_flag(flag)
-    }
-}
-
-impl From<&[OpenFlags]> for OpenFlagsMask {
-    fn from(flags: &[OpenFlags]) -> Self {
-        let mut mask = Self::new();
-        for &f in flags {
-            mask = mask.with(f);
-        }
-        mask
-    }
-}
-
-impl<const N: usize> From<&[OpenFlags; N]> for OpenFlagsMask {
-    fn from(flags: &[OpenFlags; N]) -> Self {
-        Self::from(flags.as_slice())
-    }
-}
-
-impl From<&Vec<OpenFlags>> for OpenFlagsMask {
-    fn from(flags: &Vec<OpenFlags>) -> Self {
-        Self::from(flags.as_slice())
-    }
-}
-
-impl BitOr for OpenFlags {
-    type Output = OpenFlagsMask;
-    fn bitor(self, rhs: Self) -> OpenFlagsMask {
-        OpenFlagsMask::from_flag(self).with(rhs)
-    }
-}
-
-impl BitOr<OpenFlags> for OpenFlagsMask {
-    type Output = OpenFlagsMask;
-    fn bitor(self, rhs: OpenFlags) -> OpenFlagsMask {
-        self.with(rhs)
     }
 }
 

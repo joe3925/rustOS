@@ -15,7 +15,8 @@ use kernel_sync::locks::AsyncMutex;
 use kernel_types::error::{
     ErrorKind, FileErrorKind, KernelError, RegistryErrorKind,
 };
-use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::fs::Path;
+use user_abi::fs::OpenFlags;
 use kernel_types::status::Data;
 use reg::get_value;
 use registry_format::{

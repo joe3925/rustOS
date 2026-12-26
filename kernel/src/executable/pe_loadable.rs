@@ -1,36 +1,41 @@
-use super::boot_packages::BootImage;
-use super::program::{PROGRAM_MANAGER, Program, ProgramHandle};
-use super::security::Security;
-use crate::object_manager::behavior::{CONSUME_BIT, OBSERVE_BIT};
-use crate::object_manager::manager::{InterfaceMask, Object, ObjectPayload};
+use super::boot_packages::{BootImage, SYSTEM_LIBRARY_DIRECTORY};
+use super::program::{PROGRAM_MANAGER, Program, ProgramHandle, in_system_directory, system_library};
+use crate::object_manager::manager::{Object, ObjectPayload};
+use crate::security::Launch;
 use crate::structs::io_request::message::MessageQueue;
-use kernel_types::object_manager::ObjectTag;
+use user_abi::object::ObjectRights;
 use super::tls_entry;
 use crate::file_system::file::File;
-use crate::memory::paging::address_space::create_user_address_space;
+use crate::memory::paging::address_space::{create_user_address_space, kernel_address_space_root};
 use crate::memory::paging::layout::base_page_size;
-use crate::memory::user_pins::{MappedImage, UserMemoryPins};
+use crate::memory::user_pins::image::ImagePage;
+use crate::memory::user_pins::{MappedImage, PrivateMemory, UserMemoryPins};
 use crate::platform::{ActivePlatform, PagingPlatform};
 use crate::scheduling::task::Task;
+use crate::util::nul_position;
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
-use alloc::vec;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::convert::TryFrom;
-use core::iter::from_fn;
+use core::iter::{from_fn, once};
 use core::ops::{Deref, Range};
 use core::ptr::copy_nonoverlapping;
+use core::slice::from_raw_parts;
 use core::str::from_utf8;
 use goblin::pe::PE;
 use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE};
 use goblin::pe::tls::ImageTlsDirectory;
 use kernel_abi::arch::{INSTRUCTION_ALIGNMENT, PE_MACHINE};
-use kernel_types::arch::VirtAddr;
+use user_abi::startup::{PROCESS_STARTUP_VERSION, ProcessStartup, STARTUP_INITIAL};
+use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::error::{ErrorKind, FileErrorKind};
-use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::fs::Path;
+use user_abi::fs::OpenFlags;
 use kernel_types::memory::{
     Export, Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo,
     RangeGeometry, RangeManager, RangeReservation,
@@ -60,7 +65,8 @@ pub struct PELoader {
     pub(super) tls: Option<ImageTlsDirectory>,
     pub(super) tls_callbacks: Vec<u64>,
     relocations: Option<Range<usize>>,
-    path: Path,
+    private_directories: [Option<Range<u32>>; 2],
+    pub(super) path: Path,
 }
 
 struct PendingProcess {
@@ -80,7 +86,8 @@ struct PeProcessLayout {
     image_size: u64,
     guard_size: u64,
     stack_size: u64,
-    heap_size: u64,
+    heap_reserve: u64,
+    heap_commit: u64,
     total_size: u64,
 }
 
@@ -101,7 +108,13 @@ impl PELoader {
                 ErrorKind::File(FileErrorKind::PathNotFound) => LoadError::NoFile,
                 _ => LoadError::Io(error),
             })?;
-        let mut buffer = vec![0u8; file.size as usize].into_boxed_slice();
+        let mut buffer = Vec::new();
+        if buffer.try_reserve_exact(file.size as usize).is_err() {
+            let _ = file.close().await;
+            return Err(LoadError::NoMemory);
+        }
+        buffer.resize(file.size as usize, 0);
+        let mut buffer = buffer.into_boxed_slice();
         let read = file.read_exact_at(0, &mut buffer).await;
         let close = file.close().await;
         read.map_err(|failure| LoadError::Io(failure.error))?;
@@ -120,9 +133,13 @@ impl PELoader {
         }
         let opt_hdr = pe.header.optional_header.as_ref().ok_or(LoadError::MissingSections)?;
         let image_size = opt_hdr.windows_fields.size_of_image;
-        if opt_hdr.data_directories.get_tls_table().is_some_and(|dir| {
-            dir.size < 40 || dir.virtual_address.checked_add(dir.size).is_none_or(|end| end > image_size)
-        }) {
+        let tls = opt_hdr.data_directories.get_tls_table();
+        let iat = opt_hdr.data_directories.get_import_address_table();
+        if tls.is_some_and(|dir| dir.size < 40)
+            || [tls, iat].into_iter().flatten().any(|dir| {
+                dir.virtual_address.checked_add(dir.size).is_none_or(|end| end > image_size)
+            })
+        {
             return Err(LoadError::MissingSections);
         }
         if pe.sections.is_empty() || image_size == 0 {
@@ -239,6 +256,7 @@ impl PELoader {
             exports: pe
                 .exports
                 .iter()
+                .filter(|export| export.reexport.is_none() && export.rva != 0)
                 .map(|export| PeExportInfo {
                     name: export.name.map(|name| name.to_string()),
                     rva: export.rva as u64,
@@ -253,6 +271,7 @@ impl PELoader {
             tls_callbacks: pe.tls_data.map_or_else(Vec::new, |tls| tls.callbacks),
             buffer,
             relocations,
+            private_directories: [tls, iat].map(|dir| dir.map(|d| d.virtual_address..d.virtual_address + d.size)),
             path: path.clone(),
         })
     }
@@ -299,25 +318,29 @@ impl PELoader {
         let page_size = base_page_size();
         let image_size = self.image_allocation_size()?;
         let stack_size = align_up(self.pe.stack_reserve, page_size).ok_or(LoadError::NoMemory)?;
-        let heap_size = align_up(self.pe.heap_reserve, page_size).ok_or(LoadError::NoMemory)?;
+        if self.pe.heap_commit > self.pe.heap_reserve {
+            return Err(LoadError::Parse("PE heap commit exceeds reserve".to_string()));
+        }
+        let heap_reserve = align_up(self.pe.heap_reserve, page_size).ok_or(LoadError::NoMemory)?;
+        let heap_commit = align_up(self.pe.heap_commit, page_size).ok_or(LoadError::NoMemory)?;
         let guard_size = page_size;
 
         let total_size = image_size
             .checked_add(guard_size)
             .and_then(|v| v.checked_add(stack_size))
-            .and_then(|v| v.checked_add(heap_size))
             .ok_or(LoadError::NoMemory)?;
 
         Ok(PeProcessLayout {
             image_size,
             guard_size,
             stack_size,
-            heap_size,
+            heap_reserve,
+            heap_commit,
             total_size,
         })
     }
 
-    pub(crate) fn map_dll_unpatched(
+    pub(super) fn reserve_dll(
         &mut self,
         program: &mut Program,
     ) -> Result<(MappedImage, ModuleHandle), LoadError> {
@@ -326,14 +349,19 @@ impl PELoader {
         }
         let image_size = self.image_allocation_size()?;
         let range = self.reserve_image(&program.tracker, image_size)?;
-        unsafe { program.virtual_map(range.start(), image_size as usize)? };
+        let driver = program.address_space_root == kernel_address_space_root();
+        if driver {
+            unsafe { program.virtual_map(range.start(), image_size as usize)? };
+        }
         let mapped = MappedImage {
             range: Some(range),
             memory: program.user_memory.clone(),
         };
-        self.load_sections(program)?;
-        if self.pe.relocated {
-            self.relocate(program)?;
+        if driver {
+            self.load_sections(program)?;
+            if self.pe.relocated {
+                self.relocate(program)?;
+            }
         }
         let exports = self.collect_exports();
         let module = Module {
@@ -352,97 +380,163 @@ impl PELoader {
         Ok((mapped, handle))
     }
 
-    pub async fn load(&mut self, security: Security) -> Result<ProgramHandle, LoadError> {
-        if self.pe.is_dll {
+    pub async fn load(
+        launch: Launch,
+        parent: Weak<MessageQueue>,
+    ) -> Result<ProgramHandle, LoadError> {
+        let Launch {
+            image, security, boot_image, bootstrap_queue, arguments, environment, working_directory, stdio,
+        } = launch;
+        let initial = boot_image.is_some();
+        let mut loader = match boot_image {
+            Some(bytes) => Self::from_source(&image, ImageSource::Boot(bytes))?,
+            None => Self::new(&image).await?,
+        };
+        if loader.pe.is_dll {
             return Err(LoadError::IsNotExecutable);
         }
 
-        let entry = self.pe.entry_rva;
-        if entry == 0 || entry >= self.pe.size_of_image
+        let entry = loader.pe.entry_rva;
+        if entry == 0 || entry >= loader.pe.size_of_image
             || !u64::from(entry).is_multiple_of(INSTRUCTION_ALIGNMENT)
         {
             return Err(LoadError::NoEntryPoint);
         }
 
-        let layout = self.process_layout()?;
+        let layout = loader.process_layout()?;
         let range_tracker = Arc::new(RangeManager::new(RangeGeometry::new::<
             { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
             0x00007FFFFFFFFFFF,
             { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
         >()));
 
-        let range = self.reserve_image(&range_tracker, layout.total_size)?;
-        let stack_base = layout.stack_base(self.pe.loaded_image_base);
-        let stack_top = layout.stack_top(self.pe.loaded_image_base);
+        let range = loader.reserve_image(&range_tracker, layout.total_size)?;
+        let stack_base = layout.stack_base(loader.pe.loaded_image_base);
+        let stack_top = layout.stack_top(loader.pe.loaded_image_base);
 
-        let title = self.path.file_name().unwrap_or("unknown").to_string();
+        let title = loader.path.file_name().unwrap_or("unknown").to_string();
+        if system_library(&title).is_some() {
+            return Err(LoadError::IsNotExecutable);
+        }
 
         let new_frame = create_user_address_space()?;
         let mut program = Program::new(
             title,
-            self.path.clone(),
-            self.pe.loaded_image_base,
+            image,
+            loader.pe.loaded_image_base,
             new_frame,
             range_tracker,
+            security,
         );
+        program.parent = parent;
+        if let Some(directory) = working_directory {
+            program.working_dir = directory;
+        }
 
         let mut pending = PendingProcess {
             memory: program.user_memory.clone(),
             tracker: Some(program.tracker.clone()),
         };
         range.into_allocated_range();
-        program.pe_info = Some(self.pe.clone());
+        program.pe_info = Some(loader.pe.clone());
 
-        unsafe {
-            program.virtual_map(program.image_base, layout.image_size as usize)?;
-            if layout.heap_size != 0 {
-                program.virtual_map(stack_top, layout.heap_size as usize)?;
-            }
-        }
-        self.load_sections(&program)?;
-        if self.pe.relocated {
-            self.relocate(&program)?;
-        }
+        let heap_base = if layout.heap_reserve == 0 {
+            0
+        } else {
+            program.user_memory.lock().private_memory(
+                &program.tracker,
+                PrivateMemory::Reserve {
+                    bytes: layout.heap_reserve,
+                    commit: layout.heap_commit,
+                },
+            )?
+        };
 
-        let entry_addr = self.pe
+        let entry_addr = loader.pe
             .loaded_image_base
             .as_u64()
             .checked_add(entry as u64)
             .ok_or(LoadError::NoEntryPoint)?;
 
-        program.exports = self.collect_exports();
-        self.resolve_imports(&mut program).await?;
-        self.patch_imports(&mut program)?;
-        program.install_tls(self)?;
+        program.exports = loader.collect_exports();
+        for dll in loader.list_import_dlls() {
+            if !program.has_module(&dll) {
+                let (directories, existing, userspace) = program.module_search_state(Vec::new());
+                let root = Self::find_import(&dll, &directories, userspace, false).await?;
+                let loaders = Program::prepare_module_load(root, &directories, existing, userspace).await?;
+                program.commit_module_load(&dll, loaders)?;
+            }
+        }
+        {
+            let pages = loader.user_pages(&program)?;
+            program.user_memory.lock().map_image(program.image_base, &pages, None)?;
+        }
+        program.install_tls(&loader)?;
         program.tls_entry = tls_entry::map(&program)?;
 
         let queue = MessageQueue::create(&program.user_memory, &program.tracker, 128, 65536, true)?;
-        let system = program.create_user_handle_with_interface(
+        let system = program.create_user_handle(
             Object::new(ObjectPayload::Queue(queue.clone())),
-            InterfaceMask::new(ObjectTag::Queue, OBSERVE_BIT | CONSUME_BIT),
+            ObjectRights::OBSERVE | ObjectRights::CONSUME,
         );
         if system == 0 { return Err(LoadError::NoMemory); }
-        let layout = queue.layout().ok_or(LoadError::NoMemory)?;
+        let ring = queue.layout().ok_or(LoadError::NoMemory)?;
         *program.system_queue.lock() = Some(queue);
-        let role = if security.supervisor { 1u64 } else if security.service.is_some() { 2 } else { 0 };
-        let name = security.service.as_ref().map_or("", |service| service.name.as_str());
-        let mut startup = Vec::new();
-        for field in [1, role, system, layout.consumed, layout.published, layout.descriptors,
-            layout.payload, layout.slots as u64, layout.bytes as u64, name.len() as u64] {
-            startup.extend_from_slice(&field.to_le_bytes());
+        let bootstrap_queue = match bootstrap_queue {
+            Some(queue) => program.handle_table.write()
+                .insert(queue, ObjectRights::SUBMIT).map_err(LoadError::Publish)?,
+            None => 0,
+        };
+        let mut streams = [0; 3];
+        for (slot, entry) in streams.iter_mut().zip(stdio) {
+            if let Some(entry) = entry {
+                *slot = program.handle_table.write().insert(entry.object, entry.rights)
+                    .map_err(LoadError::Publish)?;
+            }
         }
-        startup.extend_from_slice(name.as_bytes());
-        let (address, mut allocation) = program.allocate_user_data(startup.len() as u64, 8)?;
-        program.user_memory.lock().write_user(address, &startup).map_err(|_| LoadError::NoMemory)?;
+        const { assert!(size_of::<ProcessStartup>() == 20 * size_of::<u64>()) };
+        let header_size = size_of::<ProcessStartup>() as u64;
+        let arguments_length = arguments.len() as u64;
+        let environment_length = environment.len() as u64;
+        let (address, mut allocation) = program.allocate_user_data(
+            header_size + arguments_length + environment_length,
+            align_of::<ProcessStartup>() as u64,
+        )?;
+        let startup = ProcessStartup {
+            version: PROCESS_STARTUP_VERSION,
+            flags: if initial { STARTUP_INITIAL } else { 0 },
+            system_queue: system,
+            system_queue_layout: ring,
+            bootstrap_queue,
+            stdio: streams,
+            arguments: if arguments.is_empty() { 0 } else { address + header_size },
+            arguments_length,
+            environment: if environment.is_empty() { 0 } else { address + header_size + arguments_length },
+            environment_length,
+            page_size: base_page_size(),
+            heap_base,
+            heap_reserve: layout.heap_reserve,
+            heap_commit: layout.heap_commit,
+        };
+        let header = unsafe { from_raw_parts((&raw const startup).cast::<u8>(), size_of::<ProcessStartup>()) };
+        {
+            let mut memory = program.user_memory.lock();
+            memory.write_user(address, header).map_err(|_| LoadError::NoMemory)?;
+            if !arguments.is_empty() {
+                memory.write_user(startup.arguments, &arguments).map_err(|_| LoadError::NoMemory)?;
+            }
+            if !environment.is_empty() {
+                memory.write_user(startup.environment, &environment).map_err(|_| LoadError::NoMemory)?;
+            }
+        }
         allocation.range.take().unwrap().into_allocated_range();
-        program.security = security;
         let thread = Task::new_user_mode(
             entry_addr as usize,
             address as usize,
             stack_base.as_u64()..stack_top.as_u64(),
-            self.pe.stack_commit,
+            loader.pe.stack_commit,
             &program,
-            self.path
+            loader.path
                 .parent()
                 .map(|p| p.to_string())
                 .unwrap_or_default(),
@@ -457,20 +551,170 @@ impl PELoader {
         Ok(child)
     }
 
-    pub async fn resolve_imports(&mut self, program: &mut Program) -> Result<(), LoadError> {
-        for dll in self.list_import_dlls() {
-            if !program.has_module(&dll) {
-                program
-                    .load_module(
-                        Path::from_string(r"C:\BIN\MOD")
-                            .expect("valid built-in path")
-                            .join(&dll)
-                            .map_err(|_| LoadError::NoFile)?,
-                    )
-                    .await?;
+    pub(super) async fn find_import(
+        dll: &str,
+        directories: &[Path],
+        userspace: bool,
+        protected: bool,
+    ) -> Result<Self, LoadError> {
+        if dll.is_empty() || dll.contains(['/', '\\', ':', '\0']) || dll.ends_with([' ', '.']) {
+            return Err(LoadError::NoFile);
+        }
+        if userspace && (protected || system_library(dll).is_some()) {
+            let path = Path::from_string(SYSTEM_LIBRARY_DIRECTORY)
+                .and_then(|dir| dir.join(system_library(dll).unwrap_or(dll)))
+                .map_err(|_| LoadError::NoFile)?;
+            return Self::new(&path).await;
+        }
+        for directory in directories {
+            let candidate = directory.clone().join(dll).map_err(|_| LoadError::NoFile)?;
+            match Self::new(&candidate).await {
+                Err(LoadError::NoFile) => continue,
+                result => return result,
             }
         }
-        Ok(())
+        Err(LoadError::NoFile)
+    }
+
+    pub(super) fn user_pages(&self, program: &Program) -> Result<Vec<ImagePage<'_>>, LoadError> {
+        const PAGE: usize = ActivePlatform::BASE_PAGE_SIZE as usize;
+        static ZERO: [u8; PAGE] = [0; PAGE];
+
+        let pe = &self.pe;
+        let size = pe.size_of_image as usize;
+        let headers = pe.size_of_headers as usize;
+        if headers > size || headers > self.buffer.len() {
+            return Err(LoadError::MissingSections);
+        }
+        let mut pages = Vec::new();
+        let count = size.div_ceil(PAGE);
+        pages.try_reserve_exact(count).map_err(|_| LoadError::NoMemory)?;
+        pages.resize(count, ImagePage {
+            bytes: Cow::Borrowed(&ZERO),
+            flags: PageFlags::PRESENT | PageFlags::USER_ACCESSIBLE | PageFlags::NO_EXECUTE,
+            private: false,
+        });
+
+        let mut sections: Vec<_> = pe.sections.iter().collect();
+        sections.sort_unstable_by_key(|section| section.virtual_address);
+        let mut previous_end = headers;
+        let mut executable_entry = false;
+        for section in &sections {
+            let start = section.virtual_address as usize;
+            let extent = section.virtual_size.max(section.raw_size) as usize;
+            if extent == 0 {
+                continue;
+            }
+            let end = start + extent;
+            if start < previous_end || end > size {
+                return Err(LoadError::MissingSections);
+            }
+            previous_end = end;
+            let executable = section.characteristics & IMAGE_SCN_MEM_EXECUTE != 0;
+            let writable = section.characteristics & IMAGE_SCN_MEM_WRITE != 0;
+            executable_entry |= executable && (start..end).contains(&(pe.entry_rva as usize));
+            for page in &mut pages[start / PAGE..end.div_ceil(PAGE)] {
+                if executable {
+                    page.flags.remove(PageFlags::NO_EXECUTE);
+                }
+                if writable {
+                    page.flags.insert(PageFlags::WRITABLE);
+                }
+                if page.flags.contains(PageFlags::WRITABLE) && !page.flags.contains(PageFlags::NO_EXECUTE) {
+                    return Err(LoadError::InvalidDllCharacteristics);
+                }
+                page.private |= section.name == ".tls" || section.name.starts_with(".tls$");
+            }
+        }
+        if !pe.is_dll && !executable_entry {
+            return Err(LoadError::NoEntryPoint);
+        }
+
+        let raw_sections = sections.iter().map(|section| {
+            let offset = section.raw_offset as usize;
+            (section.virtual_address as usize, &self.buffer[offset..offset + section.raw_size as usize])
+        });
+        for (mut start, mut bytes) in once((0, &self.buffer[..headers])).chain(raw_sections) {
+            while !bytes.is_empty() {
+                let page = &mut pages[start / PAGE];
+                let offset = start % PAGE;
+                let length = (PAGE - offset).min(bytes.len());
+                if length == PAGE {
+                    page.bytes = Cow::Borrowed(&bytes[..PAGE]);
+                } else {
+                    page.bytes_mut()?[offset..offset + length].copy_from_slice(&bytes[..length]);
+                }
+                start += length;
+                bytes = &bytes[length..];
+            }
+        }
+
+        for directory in self.private_directories.iter().flatten() {
+            if !directory.is_empty() {
+                for page in &mut pages[directory.start as usize / PAGE..(directory.end as usize).div_ceil(PAGE)] {
+                    page.private = true;
+                }
+            }
+        }
+        let mut patch = |rva: u64, length: usize, value: u64, add: bool| -> Result<(), LoadError> {
+            let start = rva as usize;
+            if start.checked_add(length).is_none_or(|end| end > size) {
+                return Err(LoadError::MissingSections);
+            }
+            let mut bytes = [0u8; 8];
+            let split = length.min(PAGE - start % PAGE);
+            let index = start / PAGE;
+            let offset = start % PAGE;
+            if add {
+                bytes[..split].copy_from_slice(&pages[index].bytes[offset..offset + split]);
+                if split < length {
+                    bytes[split..length].copy_from_slice(&pages[index + 1].bytes[..length - split]);
+                }
+            }
+            let result = value.wrapping_add(u64::from_le_bytes(bytes)).to_le_bytes();
+            pages[index].private = true;
+            pages[index].bytes_mut()?[offset..offset + split].copy_from_slice(&result[..split]);
+            if split < length {
+                pages[index + 1].private = true;
+                pages[index + 1].bytes_mut()?[..length - split].copy_from_slice(&result[split..length]);
+            }
+            Ok(())
+        };
+        if let Some(range) = &self.relocations {
+            let delta = pe.loaded_image_base.as_u64().wrapping_sub(pe.preferred_image_base);
+            for entry in parse_base_relocations(&self.buffer[range.clone()]) {
+                let entry = entry?;
+                match entry.relocation_type {
+                    BaseRelocType::Absolute => continue,
+                    BaseRelocType::Dir64 => patch(entry.virtual_address as u64, 8, delta, true)?,
+                    _ => return Err(LoadError::UnsupportedRelocationFormat),
+                }
+            }
+        }
+        let protected = pe.is_dll && in_system_directory(&self.path);
+        for import in &pe.imports {
+            let address = program.find_import(&import.dll, &import.name, protected)?;
+            patch(import.import_address_table_rva, 8, address.as_u64(), false)?;
+        }
+        if let Some(tls) = self.tls {
+            let raw_size = tls.end_address_of_raw_data.checked_sub(tls.start_address_of_raw_data)
+                .ok_or(LoadError::MissingSections)?;
+            if tls.address_of_index != 0 || raw_size != 0 || tls.size_of_zero_fill != 0 {
+                let index_rva = tls.address_of_index.checked_sub(pe.preferred_image_base)
+                    .ok_or(LoadError::MissingSections)?;
+                patch(index_rva, 4, program.next_tls_index() as u64, false)?;
+            }
+            if raw_size != 0 {
+                let start = tls.start_address_of_raw_data.checked_sub(pe.preferred_image_base)
+                    .ok_or(LoadError::MissingSections)? as usize;
+                let end = start.checked_add(raw_size as usize).filter(|end| *end <= size)
+                    .ok_or(LoadError::MissingSections)?;
+                for page in &mut pages[start / PAGE..end.div_ceil(PAGE)] {
+                    page.private = true;
+                }
+            }
+        }
+        Ok(pages)
     }
 
     pub fn load_sections(&self, program: &Program) -> Result<(), LoadError> {
@@ -591,7 +835,7 @@ impl PELoader {
             let symbol_name = &imp.name;
 
             let abs_addr =
-                program.find_import(dll_name.as_str(), symbol_name.as_str())?;
+                program.find_import(dll_name.as_str(), symbol_name.as_str(), false)?;
 
             let offset = imp.import_address_table_rva;
             if offset.checked_add(8).is_none_or(|end| end > image_size) {
@@ -618,7 +862,7 @@ impl PELoader {
 }
 
 fn pdb_path_to_string(bytes: &[u8]) -> String {
-    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    let end = nul_position(bytes).unwrap_or(bytes.len());
 
     from_utf8(&bytes[..end]).unwrap_or("").to_string()
 }

@@ -1,6 +1,7 @@
 use crate::drivers::pnp::driver_index::read_driver_package;
 use crate::memory::paging::frame_alloc::KernelFrameAllocator;
 use crate::memory::paging::types::MappingSize;
+use crate::security::{INITIAL_IDENTITY, Launch, Security};
 use crate::util::boot_info;
 use crate::{BOOT_PAYLOAD, registry};
 use alloc::collections::BTreeSet;
@@ -15,6 +16,13 @@ use kernel_types::arch::PhysAddr;
 use kernel_types::device::DriverPackage;
 use kernel_types::fs::Path;
 use kernel_types::pnp::BootType;
+use spin::Mutex;
+use user_abi::object::{DEVICE_RIGHTS, DeviceInterfaceId};
+use user_abi::security::Privileges;
+
+pub(crate) static INITIAL_PROCESS: Mutex<Option<Launch>> = Mutex::new(None);
+pub(super) const SYSTEM_LIBRARY_DIRECTORY: &str = "C:/System/Lib";
+pub(super) const SYSTEM_LIBRARIES: &[&str] = &["user_std.dll"];
 
 struct BootArena {
     physical_address: u64,
@@ -116,6 +124,45 @@ pub(crate) fn take_boot_drivers() -> Vec<BootstrappedDriver> {
         boot.read_only,
     )
     .expect("invalid boot registry");
+
+    let path = arena.checked(&payload.initial_path);
+    let image = arena.checked(&payload.initial_image);
+    let libraries = arena.checked(&payload.library_paths);
+    if !path.is_empty() {
+        assert!(!image.is_empty(), "empty initial executable");
+        let path = Path::parse(from_utf8(path).expect("invalid initial path"), None)
+            .expect("invalid initial path");
+        let directory = path.parent().expect("missing initial process directory");
+        assert!(directory.file_name().is_some(), "initial process needs a protected directory");
+        let library_paths = from_utf8(libraries).expect("invalid library path encoding")
+            .split_terminator('\0')
+            .map(|raw| Path::parse(raw, None).expect("invalid boot library directory"))
+            .collect();
+        let security = Security {
+            identity: INITIAL_IDENTITY,
+            groups: Vec::new(),
+            privileges: Privileges::all(),
+            devices: DeviceInterfaceId::ALL.iter().map(|&id| (id, DEVICE_RIGHTS)).collect(),
+            trusted_directory: Some(Arc::new(directory)),
+            library_paths,
+        };
+        *INITIAL_PROCESS.lock() = Some(Launch {
+            image: path,
+            boot_image: Some(BootImage {
+                arena: arena.clone(),
+                offset: image.as_ptr() as usize - arena.range.start,
+                len: image.len(),
+            }),
+            security: Arc::new(security),
+            bootstrap_queue: None,
+            stdio: [None, None, None],
+            working_directory: None,
+            arguments: Vec::new(),
+            environment: Vec::new(),
+        });
+    } else {
+        assert!(image.is_empty() && libraries.is_empty(), "incomplete userspace boot payload");
+    }
 
     let mut names = BTreeSet::new();
     let mut drivers = Vec::with_capacity(payload.drivers.len());

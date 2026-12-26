@@ -1,6 +1,6 @@
 use crate::symbols::SymbolSet;
 use fs2::available_space;
-use kernel_abi::bench_archive::{
+use bench_format::{
     BENCH_ARCHIVE_EXTENSION, BENCH_ARCHIVE_FORMAT, BenchArchiveRecordKind, BenchArchiveRecordMeta,
     MAX_TRACE_INDEX, MAX_TRACE_PAYLOAD, MAX_TRACE_RECORD, MAX_TRACE_REGIONS, fnv1a_update,
 };

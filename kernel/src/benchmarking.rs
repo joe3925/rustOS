@@ -25,6 +25,8 @@ mod correctness;
 #[cfg(feature = "kernel-bench")]
 mod heap;
 #[cfg(feature = "kernel-bench")]
+mod memory;
+#[cfg(feature = "kernel-bench")]
 mod multi_file;
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 mod runner;

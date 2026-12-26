@@ -34,18 +34,18 @@ pub use prost::Message;
 pub mod aml;
 pub mod arch;
 pub use kernel_executor::async_ffi;
-pub mod bench_archive;
 pub mod benchmark;
 pub mod capacity;
 pub mod device;
 pub mod dma;
 pub mod error;
-pub mod executor;
 pub mod fdt;
 pub mod fs;
 pub mod io;
 pub mod irq;
 pub mod memory;
+#[cfg(rustos_kernel_runtime)]
+mod memcmp;
 #[cfg(rustos_kernel_runtime)]
 mod memset;
 pub mod mmio;

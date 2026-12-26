@@ -1,7 +1,5 @@
 use core::fmt;
-use core::convert::Infallible;
 use core::fmt::{Arguments, Write};
-use core::str::from_utf8;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
 use kernel_types::device::DevNode;
@@ -10,22 +8,17 @@ use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use crate::memory::paging::address_space::kernel_address_space_root;
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size, kernel_space_base};
 use crate::memory::paging::mmio::map_physical_pages;
-use kernel_types::protocol::display::DisplayMode;
+use user_abi::device::display::DisplayMode;
 use crate::platform::{ActivePlatform, ConsolePlatform, resolve_mapping_in_root};
 use crate::util::take_framebuffer;
-use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
-use embedded_graphics::mono_font::iso_8859_5::FONT_9X18;
-use embedded_graphics::pixelcolor::Rgb888;
-use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, RgbColor, Size};
-use embedded_graphics::text::{Baseline, Text, TextStyle, TextStyleBuilder};
-use kernel_abi::{FrameBuffer, PixelFormat};
+use kernel_abi::{FrameBuffer, FrameBufferInfo, PixelFormat};
 use spin::mutex::SpinMutex;
 
 const FRAMEBUFFER_CONSOLE: bool = true;
 const FONT_HEIGHT: usize = 18;
 const FONT_WIDTH: usize = 9;
 const TAB_SPACES: usize = 4;
+static GLYPHS: [[u16; FONT_HEIGHT]; 95] = include!(concat!(env!("OUT_DIR"), "/console_rows.rs"));
 
 const PRINT_SLOT_SIZE: usize = 1024;
 const PRINT_SLOT_PAYLOAD: usize = PRINT_SLOT_SIZE - 1;
@@ -36,7 +29,7 @@ pub(crate) struct Cursor {
 }
 
 struct ConsoleWriter<'a> {
-    console: &'a mut Option<Console>,
+    console: &'a mut Option<Console<'static>>,
 }
 
 impl fmt::Write for ConsoleWriter<'_> {
@@ -51,11 +44,11 @@ impl fmt::Write for ConsoleWriter<'_> {
     }
 }
 
-pub struct Screen {
+pub struct Screen<'a> {
     _mapping: Option<KernelMapping>,
     pub(crate) physical: u64,
     pub(crate) cache: Option<PhysicalMappingCache>,
-    pub buffer_start: &'static mut [u8],
+    pub buffer_start: &'a mut [u8],
     pub width: usize,
     pub height: usize,
     pub total_size: usize,
@@ -70,51 +63,20 @@ pub struct Screen {
     is_greyscale: bool,
 }
 
-impl Screen {
+impl Screen<'static> {
     #[cfg_attr(irq_check, irq::forbidden)]
     pub fn clear_framebuffer() {
         let mut console = CONSOLE.lock();
-        if console.is_none() {
-            *console = Console::new();
-        }
         if let Some(console) = console.as_mut() {
-            console.screen.buffer_start.fill(0);
+            console.screen.clear_all();
+        } else {
+            *console = Screen::new().map(Console::new);
         }
     }
 
     pub fn new() -> Option<Self> {
         let mut fb = take_framebuffer()?;
         let info = fb.info();
-
-        let mut red_offset = 0usize;
-        let mut green_offset = 0usize;
-        let mut blue_offset = 0usize;
-        let mut is_greyscale = false;
-
-        match info.pixel_format {
-            PixelFormat::Rgb => {
-                red_offset = 0;
-                green_offset = 1;
-                blue_offset = 2;
-            }
-            PixelFormat::Bgr => {
-                blue_offset = 0;
-                green_offset = 1;
-                red_offset = 2;
-            }
-            PixelFormat::U8 => {
-                is_greyscale = true;
-            }
-            PixelFormat::Unknown {
-                red_position,
-                green_position,
-                blue_position,
-            } => {
-                red_offset = red_position as usize;
-                green_offset = green_position as usize;
-                blue_offset = blue_position as usize;
-            }
-        }
 
         let width = info.width as usize;
         let height = info.height as usize;
@@ -153,22 +115,43 @@ impl Screen {
         let buffer_start = unsafe { fb.into_buffer_mut() };
         buffer_start.fill(0);
 
-        Some(Self {
-            _mapping: owned,
+        Some(Self::from_buffer(buffer_start, info, physical, mapping.cache, owned))
+    }
+}
+
+impl<'a> Screen<'a> {
+    pub(crate) fn from_buffer(
+        buffer_start: &'a mut [u8],
+        info: FrameBufferInfo,
+        physical: u64,
+        cache: Option<PhysicalMappingCache>,
+        mapping: Option<KernelMapping>,
+    ) -> Self {
+        let (red_offset, green_offset, blue_offset) = match info.pixel_format {
+            PixelFormat::Rgb => (0, 1, 2),
+            PixelFormat::Bgr => (2, 1, 0),
+            PixelFormat::U8 => (0, 0, 0),
+            PixelFormat::Unknown { red_position, green_position, blue_position } => {
+                (red_position as usize, green_position as usize, blue_position as usize)
+            }
+        };
+
+        Self {
+            _mapping: mapping,
             physical,
-            cache: mapping.cache,
-            width,
-            height,
-            stride,
-            bytes_per_pixel: bpp,
-            total_size: info.byte_len as usize,
+            cache,
+            width: info.width,
+            height: info.height,
+            stride: info.stride,
+            bytes_per_pixel: info.bytes_per_pixel,
+            total_size: info.byte_len,
             pixel_format: info.pixel_format,
             buffer_start,
             red_offset,
             green_offset,
             blue_offset,
-            is_greyscale,
-        })
+            is_greyscale: info.pixel_format == PixelFormat::U8,
+        }
     }
 
     #[inline(always)]
@@ -271,65 +254,22 @@ impl Screen {
     }
 }
 
-impl OriginDimensions for Screen {
-    fn size(&self) -> Size {
-        Size::new(self.width as u32, self.height as u32)
-    }
-}
-
-impl DrawTarget for Screen {
-    type Color = Rgb888;
-    type Error = Infallible;
-
-    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
-    where
-        I: IntoIterator<Item = Pixel<Self::Color>>,
-    {
-        for Pixel(coord, color) in pixels {
-            if coord.x < 0 || coord.y < 0 {
-                continue;
-            }
-
-            let x = coord.x as usize;
-            let y = coord.y as usize;
-
-            if x >= self.width || y >= self.height {
-                continue;
-            }
-
-            self.write_pixel_unchecked(x, y, color.r(), color.g(), color.b());
-        }
-
-        Ok(())
-    }
-}
-
-pub struct Console {
-    pub screen: Screen,
+pub struct Console<'a> {
+    pub screen: Screen<'a>,
     pub cursor_pose: Cursor,
-
-    style: MonoTextStyle<'static, Rgb888>,
-    text_style: TextStyle,
 
     pending: [u8; PRINT_SLOT_SIZE],
     pending_len: usize,
 }
 
-impl Console {
-    pub fn new() -> Option<Self> {
-        let screen = Screen::new()?;
-
-        let style = MonoTextStyle::new(&FONT_9X18, Rgb888::new(52, 100, 235));
-        let text_style = TextStyleBuilder::new().baseline(Baseline::Top).build();
-
-        Some(Self {
+impl<'a> Console<'a> {
+    pub fn new(screen: Screen<'a>) -> Self {
+        Self {
             screen,
             cursor_pose: Cursor { x: 0, y: 0 },
-            style,
-            text_style,
             pending: [0; PRINT_SLOT_SIZE],
             pending_len: 0,
-        })
+        }
     }
 
     #[inline(always)]
@@ -450,10 +390,32 @@ impl Console {
             let take = self.pending_len.min(avail);
             let chunk = &self.pending[..take];
 
-            let s = from_utf8(chunk).unwrap_or("?");
-
-            let p = Point::new(self.cursor_pose.x as i32, self.cursor_pose.y as i32);
-            let _ = Text::with_text_style(s, p, self.style, self.text_style).draw(&mut self.screen);
+            let screen = &mut self.screen;
+            let mut x = self.cursor_pose.x;
+            let y = self.cursor_pose.y;
+            let [r, g, b] = [52, 100, 235];
+            let color = match (screen.pixel_format, screen.bytes_per_pixel) {
+                (PixelFormat::Rgb, 4) => Some([r, g, b]),
+                (PixelFormat::Bgr, 4) => Some([b, g, r]),
+                _ => None,
+            };
+            for &byte in chunk {
+                let glyph = &GLYPHS[(byte - b' ') as usize];
+                for (dy, &row) in glyph.iter().enumerate() {
+                    let mut bits = row;
+                    while bits != 0 {
+                        let px = x + bits.trailing_zeros() as usize;
+                        if let Some(rgb) = color && px < screen.width && y + dy < screen.height {
+                            let offset = ((y + dy) * screen.stride + px) * 4;
+                            screen.buffer_start[offset..offset + 3].copy_from_slice(&rgb);
+                        } else {
+                            screen.set(px, y + dy, r, g, b);
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+                x += FONT_WIDTH;
+            }
 
             self.cursor_pose.x = self.cursor_pose.x.saturating_add(take * FONT_WIDTH);
 
@@ -468,14 +430,14 @@ impl Console {
     }
 }
 
-impl fmt::Write for Console {
+impl fmt::Write for Console<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.push_bytes(s.as_bytes());
         Ok(())
     }
 }
 
-pub static CONSOLE: SpinMutex<Option<Console>> = SpinMutex::new(None);
+pub static CONSOLE: SpinMutex<Option<Console<'static>>> = SpinMutex::new(None);
 pub(crate) struct FirmwareDisplay {
     pub info: Option<(u64, DisplayMode)>,
     pub cache: Option<PhysicalMappingCache>,

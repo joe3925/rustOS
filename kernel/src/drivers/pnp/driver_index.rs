@@ -94,7 +94,7 @@ pub fn filter_key(kind: &str, id: &str, position: FilterPosition) -> String {
 
 pub fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
     let key = service_key(service);
-    if matches!(get_value(&key, "Type"), Some(Data::Str(kind)) if kind == "UserService") { return None; }
+    if matches!(get_value(&key, "Type"), Some(Data::Str(kind)) if kind != "Driver") { return None; }
     let image_path = match get_value(&key, "ImagePath")? {
         Data::Str(path) => Path::from_string(&path).ok()?,
         _ => return None,

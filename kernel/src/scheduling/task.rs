@@ -1,6 +1,6 @@
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use kernel_types::runtime::BlockOnThreadState;
 use core::mem;
 use core::cell::UnsafeCell;
@@ -8,7 +8,12 @@ use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, forget, replace};
 use core::ops::{Deref, Range};
 use core::ptr::{NonNull, null_mut, read};
-use core::task::Waker;
+use core::future::poll_fn;
+use core::pin::pin;
+use kernel_sync::queues::waiter_queue::WaiterQueue;
+use user_abi::startup::{ExitReason, ProcessExitStatus};
+use crate::object_manager::manager::OBJECT_MANAGER;
+use crate::object_manager::namespace::resource_path;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
 };
@@ -57,7 +62,26 @@ pub(super) enum TaskStack {
 }
 
 #[derive(Debug)]
+pub struct UserThread {
+    pub id: AtomicU64,
+    pub main: bool,
+    retired: AtomicBool,
+    waiters: WaiterQueue,
+}
+
+impl UserThread {
+    pub async fn wait(&self) {
+        let mut waiter = pin!(self.waiters.registration());
+        poll_fn(|cx| waiter.as_mut().poll_until(cx, || {
+            self.retired.load(Ordering::Acquire).then_some(())
+        })).await
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct UserStack {
+    thread: Arc<UserThread>,
+    workers: Weak<Mutex<Vec<TaskHandle>>>,
     pub(super) memory: Arc<UserMemoryPins>,
     bottom: u64,
     pub(super) syscall_stack: KernelStack,
@@ -132,7 +156,6 @@ pub struct TaskRef {
 
     /// Fast negative check for the common path where no lazy migration exists.
     pending_sched_binding_present: AtomicBool,
-    pub(crate) exit: Mutex<(bool, Option<Waker>)>,
 }
 
 /// Handle type used throughout the scheduler
@@ -520,6 +543,13 @@ pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelSt
 }
 
 impl TaskRef {
+    pub(crate) fn user_thread(&self) -> Option<&Arc<UserThread>> {
+        match &self.stack {
+            TaskStack::User(stack) => Some(&stack.thread),
+            TaskStack::Kernel(_) => None,
+        }
+    }
+
     pub(crate) fn user_tls(&self) -> Option<&UserTls> {
         match &self.stack {
             TaskStack::User(stack) => Some(&stack.tls),
@@ -568,6 +598,9 @@ impl TaskRef {
     #[inline(always)]
     pub fn set_task_id(&self, id: u64) {
         self.id.store(id, Ordering::Relaxed);
+        if let Some(thread) = self.user_thread() {
+            thread.id.store(id, Ordering::Release);
+        }
     }
 
     #[inline(always)]
@@ -683,6 +716,13 @@ impl Task {
         let exit_context =
             ActivePlatform::new_kernel_task_context(yield_terminated_task, 0, kernel_stack.top());
         let user_stack = Box::try_new(UserStack {
+            thread: Arc::try_new(UserThread {
+                id: AtomicU64::new(0),
+                main: program.main_thread.is_none(),
+                retired: AtomicBool::new(false),
+                waiters: WaiterQueue::new(),
+            }).map_err(|_| PageMapError::NoMemory)?,
+            workers: Arc::downgrade(&program.managed_threads),
             memory: memory.clone(),
             bottom: stack.start,
             syscall_stack: kernel_stack,
@@ -797,7 +837,6 @@ impl Task {
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
             pending_sched_binding: UnsafeCell::new(None),
             pending_sched_binding_present: AtomicBool::new(false),
-            exit: Mutex::new((false, None)),
         })
     }
 
@@ -1165,16 +1204,21 @@ impl TaskTable {
 
             if let Some(p) = self.reap_one_retired_idx(idx) {
                 let task = TaskHandle { ptr: unsafe { NonNull::new_unchecked(p) } };
-                if let Some(tls) = task.user_tls() {
-                    tls.storage.lock().take();
-                }
-                let waiter = {
-                    let mut exit = task.exit.lock();
-                    exit.0 = true;
-                    exit.1.take()
-                };
-                if let Some(waiter) = waiter {
-                    waiter.wake();
+                if let TaskStack::User(stack) = &task.stack {
+                    stack.tls.storage.lock().take();
+                    let pid = task.inner.read().parent_pid;
+                    let path = resource_path(pid, "Threads", task.task_id());
+                    if let Ok(object) = OBJECT_MANAGER.open_kernel(path) {
+                        let _ = OBJECT_MANAGER.unlink_object(&object);
+                    }
+                    if !stack.thread.main && let Some(workers) = stack.workers.upgrade() {
+                        let mut workers = workers.lock();
+                        if let Some(index) = workers.iter().position(|worker| TaskHandle::ptr_eq(worker, &task)) {
+                            workers.swap_remove(index);
+                        }
+                    }
+                    stack.thread.retired.store(true, Ordering::Release);
+                    stack.thread.waiters.notify_all();
                 }
                 if let TaskStack::User(stack) = &task.stack
                     && let Some(fault) = stack.fault.get()
@@ -1184,7 +1228,9 @@ impl TaskTable {
                         "Fatal user fault: pid={} tid={} {} ip={:#x} address={:x?} code={:#x}",
                         pid, task.task_id(), fault.reason, fault.instruction, fault.address, fault.code,
                     );
-                    drop(PROGRAM_MANAGER.kill_program(pid));
+                    drop(PROGRAM_MANAGER.kill_program(pid, ProcessExitStatus {
+                        code: fault.code as u32, reason: ExitReason::Fault,
+                    }));
                 }
             }
 

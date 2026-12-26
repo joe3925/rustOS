@@ -16,23 +16,7 @@ use kernel_types::dma::{
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::status::PageMapError;
-
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserBufferAccess {
-    Read = 0,
-    ReadWrite = 1,
-}
-
-impl UserBufferAccess {
-    pub fn from_raw(raw: u32) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Read),
-            1 => Some(Self::ReadWrite),
-            _ => None,
-        }
-    }
-}
+use user_abi::io::UserBufferAccess;
 
 #[derive(Debug)]
 pub struct KernelIoMapping {
@@ -41,8 +25,7 @@ pub struct KernelIoMapping {
 
 impl KernelIoMapping {
     /// This will map the Physical Memory Range to a contiguous virtual region from the kernels dynamic range.
-    /// The mappings will be writable.
-    fn map_pages(mut physical_memory: PhysicalMemoryIter<'_>) -> Result<Self, PageMapError> {
+    fn map_pages(mut physical_memory: PhysicalMemoryIter<'_>, access: UserBufferAccess) -> Result<Self, PageMapError> {
         let mapped_len = physical_memory.len();
         if mapped_len == 0 {
             return Err(PageMapError::NoMemory);
@@ -50,7 +33,10 @@ impl KernelIoMapping {
 
         let reservation = reserve_auto_kernel_range(mapped_len).map_err(|_| PageMapError::NoMemory)?;
         let base = reservation.start();
-        let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::GLOBAL;
+        let mut flags = PageFlags::PRESENT | PageFlags::NO_EXECUTE | PageFlags::GLOBAL;
+        if access == UserBufferAccess::ReadWrite {
+            flags |= PageFlags::WRITABLE;
+        }
         let mut mapped = 0u64;
 
         let result = (|| {
@@ -124,7 +110,7 @@ impl MappedIoBufferBacking {
         let page_size = base_page_size();
         let page_offset = pinned_memory.base_address().as_u64() & (page_size - 1);
 
-        let mapping = KernelIoMapping::map_pages((&pinned_memory).into_iter())
+        let mapping = KernelIoMapping::map_pages((&pinned_memory).into_iter(), access)
             .map_err(|_| IoBufferError::InvalidRange)?;
 
         let mapped_offset =

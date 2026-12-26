@@ -20,7 +20,7 @@ use core::hint::spin_loop;
 use core::mem::{size_of, take};
 use core::str::from_utf8;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use kernel_abi::bench_archive::{
+use bench_format::{
     BENCH_ARCHIVE_FORMAT, MAX_TRACE_INDEX, MAX_TRACE_PAYLOAD, MAX_TRACE_RECORD, MAX_TRACE_REGIONS,
 };
 use kernel_types::Message;
@@ -34,7 +34,8 @@ use kernel_types::benchmark::{
     BENCH_UNWIND_STATUS_UNKNOWN_FRAME, BENCH_UNWIND_STATUS_UNSUPPORTED_OPCODE,
     BenchDroppedSampleCounterProto, BenchRunHandle, BenchSampleChunkProto, BenchSampleProto,
 };
-use kernel_types::fs::{OpenFlags, Path};
+use kernel_types::fs::Path;
+use user_abi::fs::OpenFlags;
 use kernel_types::memory::{PeInfo, PePdbFormat, PePdbInfo};
 use serde_json::{Value, json, to_vec};
 use spin::{Mutex, MutexGuard, RwLock};

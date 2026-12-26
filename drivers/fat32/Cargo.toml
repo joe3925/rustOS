@@ -16,6 +16,7 @@ test = false
 configuration = "src/fat32.toml"
 
 [dependencies]
+user_abi = { workspace = true }
 kernel_sync = { path = "../../libs/kernel_sync", default-features = false }
 kernel_api = { workspace = true }
 spin = { version = "0.10", default-features = false, features = ["mutex"] }

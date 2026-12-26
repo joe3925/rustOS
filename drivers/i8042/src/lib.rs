@@ -112,7 +112,7 @@ pub async fn ps2_query_devrels(
             &["PS2\\Keyboard"],
             &["INPUT\\Keyboard", "INPUT\\GenericKbd"],
             "\\I8042\\Kbd0",
-            "\\Device\\Ps2Keyboard",
+            "Ps2Keyboard",
         ).await?;
     }
     if have_mouse {
@@ -122,7 +122,7 @@ pub async fn ps2_query_devrels(
             &["PS2\\Mouse"],
             &["INPUT\\Pointer", "INPUT\\GenericMouse"],
             "\\I8042\\Mouse0",
-            "\\Device\\Ps2Mouse",
+            "Ps2Mouse",
         ).await?;
     }
 
