@@ -1,0 +1,131 @@
+use crate::executable::boot_packages::BootImage;
+use crate::executable::program::HandleEntry;
+use crate::object_manager::manager::Object;
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use kernel_types::fs::Path;
+use kernel_types::object_manager::OmError;
+use user_abi::object::{DeviceInterfaceId, ObjectRights};
+use user_abi::security::Privileges;
+
+pub const INITIAL_IDENTITY: u64 = 1;
+static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(INITIAL_IDENTITY + 1);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Principal {
+    Everyone,
+    Process(u64),
+    Identity(u64),
+    Group(u64),
+}
+
+#[derive(Debug, Default)]
+pub struct SecurityDescriptor {
+    grants: Vec<(Principal, ObjectRights)>,
+    pub interface: Option<DeviceInterfaceId>,
+}
+
+impl SecurityDescriptor {
+    pub fn set(&mut self, principal: Principal, rights: ObjectRights) {
+        if let Some(index) = self.grants.iter().position(|(who, _)| *who == principal) {
+            if rights.is_empty() {
+                self.grants.swap_remove(index);
+            } else {
+                self.grants[index].1 = rights;
+            }
+        } else if !rights.is_empty() {
+            self.grants.push((principal, rights));
+        }
+    }
+
+    pub fn rights_for(&self, pid: u64, security: &Security) -> ObjectRights {
+        if let Some(id) = self.interface {
+            return security.devices.get(&id).copied().unwrap_or_default();
+        }
+        let mut rights = ObjectRights::empty();
+        for (principal, grant) in &self.grants {
+            let applies = match principal {
+                Principal::Everyone => true,
+                Principal::Process(owner) => *owner == pid,
+                Principal::Identity(id) => security.identity == *id,
+                Principal::Group(id) => security.groups.contains(id),
+            };
+            if applies {
+                rights |= *grant;
+            }
+        }
+        rights
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Security {
+    pub identity: u64,
+    pub groups: Vec<u64>,
+    pub privileges: Privileges,
+    pub devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
+    pub trusted_directory: Option<Arc<Path>>,
+    pub library_paths: Arc<[Path]>,
+}
+
+#[derive(Debug)]
+pub struct SecurityContext {
+    pub image: Path,
+    pub security: Arc<Security>,
+}
+
+pub struct Launch {
+    pub image: Path,
+    pub(crate) boot_image: Option<BootImage>,
+    pub security: Arc<Security>,
+    pub bootstrap_queue: Option<Arc<Object>>,
+    pub stdio: [Option<HandleEntry>; 3],
+    pub working_directory: Option<Path>,
+    pub arguments: Vec<u8>,
+    pub environment: Vec<u8>,
+}
+
+impl Security {
+    pub fn child(
+        &self,
+        image: &Path,
+        privileges: Privileges,
+        groups: Vec<u64>,
+        devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
+    ) -> Result<Arc<Self>, OmError> {
+        if !self.privileges.contains(Privileges::LAUNCH | privileges)
+            || devices.iter().any(|(id, rights)| {
+                !self.devices.get(id).is_some_and(|allowed| allowed.contains(*rights))
+            })
+        {
+            return Err(OmError::AccessDenied);
+        }
+        let privileged = privileges.contains(Privileges::DELEGATE)
+            || !groups.is_empty()
+            || devices.values().any(|rights| !ObjectRights::OBSERVE.contains(*rights));
+        if privileged {
+            let directory = self.trusted_directory.as_deref().ok_or(OmError::AccessDenied)?;
+            let path = image.as_str();
+            let len = directory.as_str().len();
+            if !self.privileges.contains(Privileges::DELEGATE)
+                || !path.get(..len).is_some_and(|prefix| prefix.eq_ignore_ascii_case(directory.as_str()))
+                || path.as_bytes().get(len) != Some(&b'/')
+            {
+                return Err(OmError::AccessDenied);
+            }
+        }
+        let identity = NEXT_IDENTITY.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            id.checked_add(1)
+        }).map_err(|_| OmError::OutOfMemory)?;
+        Ok(Arc::new(Self {
+            identity,
+            groups,
+            privileges,
+            devices,
+            trusted_directory: self.trusted_directory.clone(),
+            library_paths: self.library_paths.clone(),
+        }))
+    }
+}
