@@ -1,0 +1,82 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <?define Key="Software\KernelName\SDKs\$(env.SDK_MAJOR)" ?>
+  <Package Name="KernelName SDK $(env.SDK_VERSION)" Manufacturer="KernelName"
+           ProductCode="$(env.SDK_PRODUCT)" UpgradeCode="$(env.SDK_UPGRADE)"
+           Version="$(env.SDK_MSI_VERSION)" Scope="perUser" Language="1033" InstallerVersion="500">
+    <MajorUpgrade Schedule="afterInstallInitialize" MigrateFeatures="yes" AllowDowngrades="yes" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="medium" />
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(env.SDK_INPUTS)\license.rtf" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
+    <Property Id="ARPCOMMENTS" Value="KernelName API SDK $(env.SDK_MAJOR).x for x64 and ARM64. Change optional components or uninstall this SDK." />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="ExistingSdk" Root="HKCU" Key="$(var.Key)" Name="InstallationFolder" Type="raw" />
+    </Property>
+
+    <Feature Id="Core" Title="KernelName API SDK" Level="1" AllowAbsent="no" AllowAdvertise="no"
+             ConfigurableDirectory="INSTALLFOLDER"
+             Description="Install the compiler tools, headers and libraries for x64 and ARM64 kernels." />
+    <Feature Id="VS2022" Title="Visual Studio 2022" Level="1" AllowAdvertise="no"
+             Description="Add application, DLL, static library and utility templates to Visual Studio 2022." />
+    <Feature Id="VS2026" Title="Visual Studio 2026" Level="1" AllowAdvertise="no"
+             Description="Add application, DLL, static library and utility templates to Visual Studio 2026." />
+    <Feature Id="Environment" Title="Environment variables" Level="1" AllowAdvertise="no"
+             Description="Add the SDK tools to your PATH and set $(env.SDK_VARIABLE)." />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="Kits" Name="KernelName Kits">
+        <Directory Id="MSBuild" Name="MSBuild">
+          <Directory Id="SdkCatalog" Name="sdks">
+            <Component Id="Catalog" Guid="$(env.SDK_CATALOG_GUID)" Feature="Core">
+              <RegistryValue Root="HKCU" Key="$(var.Key)" Name="MSBuild" Value="1" Type="integer" KeyPath="yes" />
+              <File Id="SdkVersion" Name="KernelName-$(env.SDK_MAJOR).props" Source="$(env.SDK_STAGE)\build\$(env.SDK_MAJOR)\KernelName.props" />
+              <RemoveFolder Id="RemoveCatalog" On="uninstall" />
+              <RemoveFolder Id="RemoveMSBuild" Directory="MSBuild" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+        <Directory Id="INSTALLFOLDER" Name="SDKs">
+          <Component Id="Registration" Feature="Core">
+            <RegistryValue Root="HKCU" Key="$(var.Key)" Name="InstallationFolder"
+                           Value="[INSTALLFOLDER]" Type="string" KeyPath="yes" />
+            <RegistryValue Root="HKCU" Key="$(var.Key)" Name="ProductVersion"
+                           Value="$(env.SDK_VERSION)" Type="string" />
+            <RemoveFolder Id="RemoveSdkRoot" On="uninstall" />
+            <RemoveFolder Id="RemoveKits" Directory="Kits" On="uninstall" />
+          </Component>
+          <Component Id="UserEnvironment" Feature="Environment">
+            <RegistryValue Root="HKCU" Key="$(var.Key)" Name="Environment" Value="1" Type="integer" KeyPath="yes" />
+            <Environment Id="SdkPath" Name="Path" Action="set" Part="first" System="no"
+                         Value="[INSTALLFOLDER]bin\$(env.SDK_MAJOR)" />
+            <Environment Id="SdkRoot" Name="$(env.SDK_VARIABLE)" Action="set" System="no" Value="[INSTALLFOLDER]" />
+          </Component>
+          <?include $(env.SDK_INPUTS)\payload.wxi ?>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="PersonalFolder">
+      <?foreach Year in 2022;2026 ?>
+        <?if $(var.Year) = 2022 ?>
+          <?define Studio="2022" ?>
+        <?else?>
+          <?define Studio="18" ?>
+        <?endif?>
+        <Directory Id="Studio$(var.Year)" Name="Visual Studio $(var.Studio)">
+          <Directory Id="Templates$(var.Year)" Name="Templates">
+            <Directory Id="Projects$(var.Year)" Name="ProjectTemplates">
+              <?include $(env.SDK_INPUTS)\templates-$(var.Year).wxi ?>
+              <Component Id="TemplatesVS$(var.Year)" Feature="VS$(var.Year)">
+                <RegistryValue Root="HKCU" Key="$(var.Key)" Name="VS$(var.Year)" Value="1" Type="integer" KeyPath="yes" />
+                <RemoveFolder Id="RemoveProjects$(var.Year)" On="uninstall" />
+                <RemoveFolder Id="RemoveTemplates$(var.Year)" Directory="Templates$(var.Year)" On="uninstall" />
+                <RemoveFolder Id="RemoveStudio$(var.Year)" Directory="Studio$(var.Year)" On="uninstall" />
+              </Component>
+            </Directory>
+          </Directory>
+        </Directory>
+        <?undef Studio ?>
+      <?endforeach?>
+    </StandardDirectory>
+  </Package>
+</Wix>

@@ -16,7 +16,7 @@ test = false
 configuration = "src/mountmgr.toml"
 
 [dependencies]
-user_abi = { workspace = true }
+user_types = { workspace = true }
 kernel_api = { workspace = true }
 kernel_sync = { path = "../../libs/kernel_sync", default-features = false }
 spin = { version = "0.10" }

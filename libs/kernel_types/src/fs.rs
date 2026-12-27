@@ -7,7 +7,7 @@ use core::mem::take;
 use core::ops::BitOr;
 use crate::dma::{FromDevice, IoBuffer, ToDevice};
 use crate::error::{FileErrorKind, KernelError};
-use user_abi::fs::{InvalidOpenOptions, OpenFlags, OpenOptions};
+use user_types::fs::{InvalidOpenOptions, OpenFlags, OpenOptions};
 
 #[repr(C)]
 pub struct File {

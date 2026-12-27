@@ -17,7 +17,7 @@ use kernel_types::io::{CachedIoTarget, IoTarget, IoTargetSource};
 use kernel_types::request::{
     Fs, FsClose, FsCreate, FsDelete, FsOpen, FsOperation, FsPayload, FsReadDir, FsRemoveDir, FsRename,
 };
-use user_abi::fs::OpenFlags;
+use user_types::fs::OpenFlags;
 
 #[derive(Clone, Debug)]
 pub struct MountedVolume {

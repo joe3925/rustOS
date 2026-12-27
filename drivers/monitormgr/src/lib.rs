@@ -12,12 +12,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
-use user_abi::object::{DeviceInterfaceId, ObjectRights};
+use user_types::object::{DeviceInterfaceId, ObjectRights};
 use kernel_api::pnp::{
     DriverStep, PnpOps, RemovalCause, RemovalError, StartDevice, create_control_device_with_init,
 };
 use kernel_api::protocol::display::{DisplayClassClient, DisplayClassProtocol};
-use user_abi::device::display::{
+use user_types::device::display::{
     IOCTL_MONITOR_ACQUIRE, IOCTL_MONITOR_CONFIGURE, IOCTL_MONITOR_LIST, MONITOR_ACTIVE,
     MONITOR_CONNECTED, MonitorAcquire, MonitorConfigure, MonitorRecord,
 };

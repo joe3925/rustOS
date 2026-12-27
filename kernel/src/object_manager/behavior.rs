@@ -1,6 +1,6 @@
 use core::mem::size_of;
 use core::ptr::copy_nonoverlapping;
-use user_abi::object::{DIRECTORY_RIGHTS, ObjectRights, ObjectTag};
+use user_types::object::{DIRECTORY_RIGHTS, ObjectRights, ObjectTag};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectQueryContext {

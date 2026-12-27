@@ -25,7 +25,7 @@ use crate::file_system::file::File;
 use crate::platform::TimerPlatform;
 #[cfg(feature = "kernel-bench")]
 use kernel_types::fs::Path;
-use user_abi::fs::OpenFlags;
+use user_types::fs::OpenFlags;
 #[cfg(feature = "kernel-bench")]
 use serde_json::to_vec;
 #[cfg(feature = "kernel-bench")]

@@ -1,7 +1,7 @@
 use alloc::string::String;
 use crate::error::KernelError;
 use crate::object_manager::OmError;
-use user_abi::status::{CommonErr, MemErr, SyscallError};
+use user_types::status::{CommonErr, MemErr, SyscallError};
 
 #[derive(Debug)]
 #[repr(C)]

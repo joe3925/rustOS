@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Rule Name="ConfigurationGeneral" OverrideMode="Extend"
+      xmlns="http://schemas.microsoft.com/build/2009/properties">
+  <Rule.Categories>
+    <Category Name="References" DisplayName="Project References" />
+    <Category Name="Language" DisplayName="Language Standards" />
+  </Rule.Categories>
+
+  <StringProperty Name="TargetName" DisplayName="Target Name" Category="Output"
+                  Description="The output file name without its extension.">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </StringProperty.DataSource>
+  </StringProperty>
+  <StringProperty Name="TargetExt" DisplayName="Target Extension" Category="Output" ReadOnly="true"
+                  Description="The file extension for the selected configuration type.">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </StringProperty.DataSource>
+  </StringProperty>
+
+  <StringListProperty Name="PublicIncludeDirectories" DisplayName="Public Include Directories" Category="References"
+                      Separator=";" Subtype="folder" Description="Add these header directories to projects that reference this project.">
+    <StringListProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </StringListProperty.DataSource>
+  </StringListProperty>
+  <BoolProperty Name="CopyLocalProjectReference" DisplayName="Copy Project References to Output Directory" Category="References"
+                Description="Copy DLLs from referenced projects to the output directory.">
+    <BoolProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </BoolProperty.DataSource>
+  </BoolProperty>
+
+  <EnumProperty Name="KernelNameCStandard" DisplayName="C Language Standard" Category="Language" Default="c17"
+                Description="The language standard for C source files.">
+    <EnumValue Name="c11" DisplayName="C11" />
+    <EnumValue Name="c17" DisplayName="C17" />
+    <EnumValue Name="c23" DisplayName="C23" />
+  </EnumProperty>
+  <EnumProperty Name="KernelNameCppStandard" DisplayName="C++ Language Standard" Category="Language" Default="c++17"
+                Description="The language standard for C++ source files.">
+    <EnumValue Name="c++17" DisplayName="C++17" />
+    <EnumValue Name="c++20" DisplayName="C++20" />
+    <EnumValue Name="c++23" DisplayName="C++23" />
+  </EnumProperty>
+</Rule>

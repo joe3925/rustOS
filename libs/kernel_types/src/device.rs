@@ -14,7 +14,7 @@ use crate::error::DriverErrorKind;
 use crate::fs::Path;
 use crate::io::DeviceOps;
 use crate::memory::Module;
-use user_abi::object::{DEVICE_RIGHTS, DeviceInterfaceId, ObjectRights};
+use user_types::object::{DEVICE_RIGHTS, DeviceInterfaceId, ObjectRights};
 use crate::pnp::{BootType, DeviceIds, DriverRole, DriverUnloadPolicy, PnpOps};
 use kernel_sync::queues::waiter_queue::WaiterQueue;
 use spin::{Mutex, Once, RwLock};

@@ -24,7 +24,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-user_abi = { path = "../libs/user_abi" }
+user_types = { path = "../libs/user/user_types" }
 kernel_api = { path = "../libs/kernel_api", default-features = false }
 
 [profile.dev]

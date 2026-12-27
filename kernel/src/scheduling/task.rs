@@ -11,7 +11,7 @@ use core::ptr::{NonNull, null_mut, read};
 use core::future::poll_fn;
 use core::pin::pin;
 use kernel_sync::queues::waiter_queue::WaiterQueue;
-use user_abi::startup::{ExitReason, ProcessExitStatus};
+use user_types::startup::{ExitReason, ProcessExitStatus};
 use crate::object_manager::manager::OBJECT_MANAGER;
 use crate::object_manager::namespace::resource_path;
 use core::sync::atomic::{

@@ -20,8 +20,8 @@ use kernel_api::fs::{
 };
 use kernel_api::kernel_types::device::DevNodeState;
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
-use user_abi::object::{DeviceInterfaceId, ObjectRights};
-use user_abi::device::storage::{
+use user_types::object::{DeviceInterfaceId, ObjectRights};
+use user_types::device::storage::{
     IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC,
 };
 use kernel_api::kernel_types::pnp::{DeviceEvent, PnpOps, RemovalCause, RemovalError};

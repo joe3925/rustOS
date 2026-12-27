@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 3.24)
+project(@PROJECT_NAME@ LANGUAGES C CXX)
+set(project_type "@PROJECT_TYPE@")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+if(project_type STREQUAL "utility")
+    add_custom_target(${PROJECT_NAME} ALL)
+else()
+    find_package(UserAPI CONFIG REQUIRED)
+    file(GLOB_RECURSE sources CONFIGURE_DEPENDS
+        "Sources/*.c" "Sources/*.cc" "Sources/*.cpp" "Sources/*.cxx")
+    if(project_type STREQUAL "application")
+        add_executable(${PROJECT_NAME} ${sources})
+        if(PROJECT_IS_TOP_LEVEL)
+            set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME KernelName)
+        endif()
+    elseif(project_type STREQUAL "dynamic")
+        add_library(${PROJECT_NAME} SHARED ${sources})
+        target_compile_definitions(${PROJECT_NAME} PRIVATE KERNELNAME_BUILD_DLL)
+    elseif(project_type STREQUAL "static")
+        add_library(${PROJECT_NAME} STATIC ${sources})
+    else()
+        message(FATAL_ERROR "Unknown KernelName project type ${project_type}")
+    endif()
+    set_target_properties(${PROJECT_NAME} PROPERTIES
+        C_STANDARD 17 C_STANDARD_REQUIRED YES C_EXTENSIONS NO
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    target_include_directories(${PROJECT_NAME} PUBLIC Sources)
+    target_link_libraries(${PROJECT_NAME} PRIVATE UserAPI::user_api)
+endif()
+
+include(KernelNameReferences.cmake)

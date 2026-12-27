@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Rule Name="CL" DisplayName="C/C++" PageTemplate="tool" Order="10" SwitchPrefix="-" OverrideMode="Replace"
+      xmlns="http://schemas.microsoft.com/build/2009/properties">
+  <Rule.Categories>
+    <Category Name="General" DisplayName="General" />
+    <Category Name="Optimization" DisplayName="Optimization" />
+    <Category Name="Preprocessor" DisplayName="Preprocessor" />
+    <Category Name="Advanced" DisplayName="Advanced" />
+    <Category Name="All Options" DisplayName="All Options" Subtype="Search" />
+    <Category Name="Command Line" DisplayName="Command Line" Subtype="CommandLine" />
+  </Rule.Categories>
+  <Rule.DataSource>
+    <DataSource Persistence="ProjectFile" ItemType="ClCompile" Label="" HasConfigurationCondition="true" />
+  </Rule.DataSource>
+
+  <StringListProperty Name="AdditionalIncludeDirectories" DisplayName="Additional Include Directories" Category="General"
+                      Subtype="folder" Switch="I " Description="Search these directories for header files." />
+  <EnumProperty Name="WarningLevel" DisplayName="Warning Level" Category="General">
+    <EnumValue Name="TurnOffAllWarnings" DisplayName="Disable warnings (-w)" Switch="w" />
+    <EnumValue Name="EnableAllWarnings" DisplayName="Enable common warnings (-Wall)" Switch="Wall" />
+  </EnumProperty>
+  <BoolProperty Name="TreatWarningAsError" DisplayName="Treat Warnings as Errors" Category="General" Switch="Werror" />
+  <BoolProperty Name="Verbose" DisplayName="Show Compiler Commands" Category="General" Switch="v" />
+
+  <EnumProperty Name="Optimization" DisplayName="Optimization" Category="Optimization">
+    <EnumValue Name="Custom" DisplayName="Custom" Switch="" />
+    <EnumValue Name="Disabled" DisplayName="Disabled (-O0)" Switch="O0" />
+    <EnumValue Name="MinSize" DisplayName="Minimize size (-Os)" Switch="Os" />
+    <EnumValue Name="MaxSpeed" DisplayName="Optimize for speed (-O2)" Switch="O2" />
+    <EnumValue Name="Full" DisplayName="Full optimization (-O3)" Switch="O3" />
+  </EnumProperty>
+  <BoolProperty Name="StrictAliasing" DisplayName="Strict Aliasing" Category="Optimization"
+                Switch="fstrict-aliasing" ReverseSwitch="fno-strict-aliasing" />
+  <BoolProperty Name="OmitFramePointers" DisplayName="Omit Frame Pointers" Category="Optimization"
+                Switch="fomit-frame-pointer" ReverseSwitch="fno-omit-frame-pointer" />
+  <BoolProperty Name="FunctionLevelLinking" DisplayName="Function-Level Linking" Category="Optimization"
+                Switch="ffunction-sections" Description="Put each function in a separate section." />
+  <BoolProperty Name="DataLevelLinking" DisplayName="Data-Level Linking" Category="Optimization"
+                Switch="fdata-sections" Description="Put each data object in a separate section." />
+
+  <StringListProperty Name="PreprocessorDefinitions" DisplayName="Preprocessor Definitions" Category="Preprocessor"
+                      Switch="D " Description="Define each macro as NAME or NAME=value." />
+  <StringListProperty Name="UndefinePreprocessorDefinitions" DisplayName="Undefine Preprocessor Definitions"
+                      Category="Preprocessor" Switch="U " />
+  <StringListProperty Name="ForcedIncludeFiles" DisplayName="Forced Include Files" Category="Preprocessor"
+                      Subtype="file" Switch="include " Description="Include these headers before the source file." />
+  <BoolProperty Name="ShowIncludes" DisplayName="Show Includes" Category="Preprocessor" Switch="H" />
+
+  <EnumProperty Name="CompileAs" DisplayName="Compile As" Category="Advanced">
+    <EnumValue Name="Default" DisplayName="Use the file extension" Switch="" />
+    <EnumValue Name="CompileAsC" DisplayName="C (-x c)" Switch="x c" />
+    <EnumValue Name="CompileAsCpp" DisplayName="C++ (-x c++)" Switch="x c++" />
+  </EnumProperty>
+  <StringProperty Name="ObjectFileName" DisplayName="Object File Name" Category="Advanced" Subtype="file" Switch="o " />
+  <StringProperty Name="AdditionalOptions" DisplayName="Additional Options" Category="Command Line"
+                  Description="Pass these additional arguments to Clang." />
+</Rule>

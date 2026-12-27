@@ -507,7 +507,8 @@ fn usage() -> String {
         "  --symbols linked (default) stores shared symbols next to the packs",
         "  --symbols embedded includes binaries and debug data in each pack. Use --symbols none for raw addresses.",
         "  Linked and embedded release builds enable debug information unless CARGO_PROFILE_RELEASE_DEBUG is set.",
-        "  RUSTOS_BENCH_C_DRIVE_CASE=write-through selects the write-through case when building io.c-drive.",
+        "  RUSTOS_BENCH_C_DRIVE_CASE selects buffered, cached or write-through for both C drive suites.",
+        "  bench --suite io.c-drive-user runs the userspace program. Use --kernel-feature kernel-bench-user for a manual build.",
         "  build --kernel-feature kernel-bench creates a benchmark image; RUSTOS_BENCH_TAGS and RUSTOS_BENCH_SUITES select its benchmarks",
         "",
         "  build --pgo applies the latest merged profiles for the selected platform and build profile",
@@ -652,9 +653,32 @@ fn build_platform(
 
         let image = output.join("image").join(&plan.bootloader.output);
         if !context.reuse_boot_image {
+            let c_drive_user = if kernel_features.iter().any(|feature| feature == "kernel-bench-user") {
+                let arch = plan.bootloader.target.strip_suffix("-unknown-uefi")
+                    .ok_or_else(|| format!("Unsupported benchmark target {}", plan.bootloader.target))?;
+                let target = format!("{arch}-pc-windows-msvc");
+                let component = ResolvedComponent::resolve(
+                    &root.join("libs/c_drive_bench/Cargo.toml"), Some("c_drive_bench"),
+                    OsStr::new(&target), root.join("target/cargo").join(&plan.id).join("c_drive_user"),
+                    TargetKind::Binary { name: "c_drive_user".into(), extension: "exe" }, offline,
+                )?;
+                let mut command = component.command(root, "build", release, offline);
+                let flags = [
+                    "--cfg=rustos", "-Clinker=rust-lld", "-Clink-arg=/NODEFAULTLIB",
+                    "-Clink-arg=/SUBSYSTEM:NATIVE", "-Clink-arg=/ENTRY:c_drive_entry",
+                    "-Clink-arg=/STACK:1048576,65536",
+                ];
+                command.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
+                    .args(["--features", "userspace", "--message-format", "json-render-diagnostics"]);
+                component.configure_simd(&mut command)?;
+                Some(cargo_artifact(command, &component, "building userspace C drive benchmark", &ide_output)?.0)
+            } else {
+                None
+            };
             println!("==> creating UEFI boot image");
             create_uefi_image(ImageRequest {
                 kernel: &kernel_artifact.pe,
+                c_drive_user: c_drive_user.as_deref(),
                 loader: &loader.executable,
                 target: &plan.bootloader.target,
                 output: &image,
@@ -720,7 +744,7 @@ fn kernel_command(
         && configure(&mut kernel, &context.pgo, "kernel", &plan.kernel.target)?
     {
         features.push("kernel-pgo".to_string());
-        kernel.env("RUSTOS_BENCH_AUTORUN", if extra_features.iter().any(|feature| feature == "kernel-bench") { "1" } else { "0" });
+        kernel.env("RUSTOS_BENCH_AUTORUN", if extra_features.iter().any(|feature| matches!(feature.as_str(), "kernel-bench" | "kernel-bench-user")) { "1" } else { "0" });
     }
     for feature in extra_features {
         if !features.contains(feature) {

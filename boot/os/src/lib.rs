@@ -39,6 +39,7 @@ const CLASS_LIST: &[(&str, &str)] = &[
 
 pub struct ImageRequest<'a> {
     pub kernel: &'a Path,
+    pub c_drive_user: Option<&'a Path>,
     pub loader: &'a Path,
     pub target: &'a str,
     pub output: &'a Path,
@@ -296,6 +297,9 @@ pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, Box<dyn E
         {
             let root = fs.root_dir();
             write_image_entry(&root, "system/kernel.exe", File::open(request.kernel)?)?;
+            if let Some(image) = request.c_drive_user {
+                write_image_entry(&root, "system/c_drive_user.exe", File::open(image)?)?;
+            }
             let mut registry = Registry {
                 schema_version: SCHEMA_VERSION,
                 ..Registry::default()

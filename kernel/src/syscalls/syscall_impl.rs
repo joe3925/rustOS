@@ -42,28 +42,28 @@ use kernel_types::dma::IoBufferError;
 use kernel_types::fs::Path;
 use kernel_types::object_manager::OmError;
 use kernel_types::status::PageMapError;
-use user_abi::executor::{
+use user_types::executor::{
     USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
 };
-use user_abi::fs::{FILE_USE_CURSOR, OpenFlags, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
-use user_abi::io::{
+use user_types::fs::{FILE_USE_CURSOR, OpenFlags, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
+use user_types::io::{
     IoOpcode, MAX_IOCTL_INPUT, RequestId, UserBufferAccess,
     UserIoCompletion, UserIoOp, UserPathDescriptor,
 };
-use user_abi::memory::{SECTION_READ_ONLY, SECTION_READ_WRITE, SECTION_UNMAP};
-use user_abi::message::{
+use user_types::memory::{SECTION_READ_ONLY, SECTION_READ_WRITE, SECTION_UNMAP};
+use user_types::message::{
     Attachment, MAX_ATTACHMENTS, MAX_CLAIM_HANDLES, MAX_MESSAGE_BYTES, MessageSend, QueueLayout,
 };
-use user_abi::object::{
+use user_types::object::{
     DEVICE_RIGHTS, DIRECTORY_RIGHTS, MAX_EXPORT_NAME, MAX_OBJECT_NAME, DeviceInterfaceId,
     ObjectInformationClass, ObjectRights, ObjectTag,
     PRINCIPAL_EVERYONE, PRINCIPAL_GROUP, PRINCIPAL_IDENTITY, PRINCIPAL_PROCESS, UserHandle,
     UserObjectBasicInfo, UserPrincipal,
 };
-use user_abi::security::{DeviceGrant, MAX_GROUPS, Privileges, SecurityContextCreate};
-use user_abi::startup::{ExitReason, MAX_STARTUP_BYTES, ProcessExitStatus, ProcessLaunch, STDIN, SystemInfo, WallTime};
-use user_abi::status::{WAIT_CHANGED, WAIT_TIMEOUT, WAIT_WOKEN};
-use user_abi::status::{CommonErr, FileErr, MemErr, MsgErr, ProgErr, SyscallError, TaskErr};
+use user_types::security::{DeviceGrant, MAX_GROUPS, Privileges, SecurityContextCreate};
+use user_types::startup::{ExitReason, MAX_STARTUP_BYTES, ProcessExitStatus, ProcessLaunch, STDIN, SystemInfo, WallTime};
+use user_types::status::{WAIT_CHANGED, WAIT_TIMEOUT, WAIT_WOKEN};
+use user_types::status::{CommonErr, FileErr, MemErr, MsgErr, ProgErr, SyscallError, TaskErr};
 
 impl From<CompletionQueueError> for SyscallError {
     fn from(error: CompletionQueueError) -> Self {

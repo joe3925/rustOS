@@ -1,0 +1,20 @@
+<VSTemplate Version="3.0.0" Type="Project" xmlns="http://schemas.microsoft.com/developer/vstemplate/2005">
+  <TemplateData>
+    <Name>KernelName @TITLE@</Name>
+    <Description>@DESCRIPTION@</Description>
+    <Icon>KernelName.ico</Icon>
+    <ProjectType>VC</ProjectType>
+    <TemplateID>KernelName.@ID@</TemplateID>
+    <DefaultName>KernelName@TYPE@</DefaultName>
+    <CreateNewFolder>true</CreateNewFolder>
+    <ProvideDefaultName>true</ProvideDefaultName>
+    <LanguageTag>cpp</LanguageTag>
+    <PlatformTag>KernelName</PlatformTag>
+    <ProjectTypeTag>@TAG@</ProjectTypeTag>
+  </TemplateData>
+  <TemplateContent PreferedSolutionConfiguration="Debug|x64">
+    <Project File="Project.vcxproj" TargetFileName="$safeprojectname$.vcxproj" ReplaceParameters="true">
+      @PROJECT_ITEM@
+    </Project>
+  </TemplateContent>
+</VSTemplate>

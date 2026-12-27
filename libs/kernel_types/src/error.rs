@@ -7,7 +7,7 @@ use core::panic::Location;
 use crate::dma::IoBufferError;
 use crate::irq::MsiBindError;
 use crate::arch::{Platform, PlatformInfo};
-use user_abi::status::FileStatus;
+use user_types::status::FileStatus;
 
 pub const MAX_ERROR_BACKTRACE_DEPTH: usize = 64;
 

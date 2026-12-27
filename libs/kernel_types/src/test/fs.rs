@@ -2,7 +2,7 @@ use alloc::vec;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use crate::fs::{FileAttribute, Path, Span};
-use user_abi::fs::{OpenFlags, OpenFlagsMask};
+use user_types::fs::{OpenFlags, OpenFlagsMask};
 
 #[test]
 fn file_attributes_convert_from_raw_directory_values() {

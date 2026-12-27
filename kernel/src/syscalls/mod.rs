@@ -3,9 +3,9 @@ use crate::memory::user_pins::PrivateMemory;
 use crate::platform::{ActivePlatform, InterruptPlatform};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::{SYSCALL_ACTIVE, SYSCALL_EXIT_PENDING, yield_terminated_task};
-use user_abi::status::{CommonErr, SyscallError};
-use user_abi::syscall::{ARGUMENT_COUNT, SYSCALL_COUNT};
-use user_abi::user_syscalls;
+use user_types::status::{CommonErr, SyscallError};
+use user_types::syscall::{ARGUMENT_COUNT, SYSCALL_COUNT};
+use user_types::user_syscalls;
 use syscall_impl::*;
 
 pub(crate) mod syscall_impl;

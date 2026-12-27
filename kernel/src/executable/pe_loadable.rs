@@ -3,7 +3,7 @@ use super::program::{PROGRAM_MANAGER, Program, ProgramHandle, in_system_director
 use crate::object_manager::manager::{Object, ObjectPayload};
 use crate::security::Launch;
 use crate::structs::io_request::message::MessageQueue;
-use user_abi::object::ObjectRights;
+use user_types::object::ObjectRights;
 use super::tls_entry;
 use crate::file_system::file::File;
 use crate::memory::paging::address_space::{create_user_address_space, kernel_address_space_root};
@@ -30,12 +30,12 @@ use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE};
 use goblin::pe::tls::ImageTlsDirectory;
 use kernel_abi::arch::{INSTRUCTION_ALIGNMENT, PE_MACHINE};
-use user_abi::startup::{PROCESS_STARTUP_VERSION, ProcessStartup, STARTUP_INITIAL};
+use user_types::startup::{PROCESS_STARTUP_VERSION, ProcessStartup, STARTUP_INITIAL};
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::error::{ErrorKind, FileErrorKind};
 use kernel_types::fs::Path;
-use user_abi::fs::OpenFlags;
+use user_types::fs::OpenFlags;
 use kernel_types::memory::{
     Export, Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo,
     RangeGeometry, RangeManager, RangeReservation,

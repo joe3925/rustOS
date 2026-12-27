@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>KernelName API SDK @VERSION@</title>
+    <options customize="always" require-scripts="true" hostArchitectures="arm64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <script><![CDATA[
+        function installed(feature) {
+            if (!system.files.fileExistsAtPath("@SDK_ROOT@/build/@MAJOR@/sdk.json")) return true;
+            if (feature == "xcode") return system.files.fileExistsAtPath("@SDK_ROOT@/bin/@MAJOR@/kernelname-xcode");
+            return system.files.fileExistsAtPath("/private/etc/paths.d/kernelname-sdk-@MAJOR@");
+        }
+    ]]></script>
+    <choices-outline>
+        <line choice="api"/>
+        <line choice="path"/>
+        <line choice="addPath"/>
+        <line choice="xcode"/>
+        <line choice="addXcode"/>
+    </choices-outline>
+    <choice id="api" title="KernelName API SDK" enabled="false" start_selected="true"
+            description="Install the x64 and ARM64 SDK in @SDK_ROOT@ and its uninstaller in Applications. The drivers require LLVM and LLD.">
+        <pkg-ref id="@IDENTIFIER@.api.@MAJOR@"/>
+        <pkg-ref id="@IDENTIFIER@.uninstall.@MAJOR@"/>
+    </choice>
+    <choice id="path" title="Add SDK tools to PATH" visible="installed('path')" start_selected="true"
+            description="Add the SDK @MAJOR@ tools to new login shells for all users through /etc/paths.d/kernelname-sdk-@MAJOR@.">
+        <pkg-ref id="@IDENTIFIER@.path.@MAJOR@"/>
+    </choice>
+    <choice id="addPath" title="Add SDK tools to PATH" visible="!installed('path')" start_selected="false"
+            description="Add the SDK @MAJOR@ tools to new login shells for all users through /etc/paths.d/kernelname-sdk-@MAJOR@.">
+        <pkg-ref id="@IDENTIFIER@.path.@MAJOR@"/>
+    </choice>
+    <choice id="xcode" title="Xcode project templates" visible="installed('xcode')" start_selected="true"
+            description="Install kernelname-xcode for applications, dynamic and static libraries, and utilities. Xcode uses CMake and Ninja for arm64 and x64 builds.">
+        <pkg-ref id="@IDENTIFIER@.xcode.@MAJOR@"/>
+    </choice>
+    <choice id="addXcode" title="Xcode project templates" visible="!installed('xcode')" start_selected="false"
+            description="Install kernelname-xcode for applications, dynamic and static libraries, and utilities. Xcode uses CMake and Ninja for arm64 and x64 builds.">
+        <pkg-ref id="@IDENTIFIER@.xcode.@MAJOR@"/>
+    </choice>
+    <pkg-ref id="@IDENTIFIER@.api.@MAJOR@" version="@VERSION@">api.pkg</pkg-ref>
+    <pkg-ref id="@IDENTIFIER@.uninstall.@MAJOR@" version="@VERSION@">uninstall.pkg</pkg-ref>
+    <pkg-ref id="@IDENTIFIER@.path.@MAJOR@" version="@VERSION@"
+             active="choices.path.visible ? choices.path.selected : choices.addPath.selected">path.pkg</pkg-ref>
+    <pkg-ref id="@IDENTIFIER@.xcode.@MAJOR@" version="@VERSION@"
+             active="choices.xcode.visible ? choices.xcode.selected : choices.addXcode.selected">xcode.pkg</pkg-ref>
+</installer-gui-script>

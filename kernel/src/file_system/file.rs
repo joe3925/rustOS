@@ -25,7 +25,7 @@ use kernel_types::fs::{
 use kernel_types::request::{FsAppend, FsGetInfo, FsFlush, FsRead, FsSeek, FsSetLen, FsWrite, FsZeroRange};
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
-use user_abi::fs::{OpenFlags, OpenFlagsMask};
+use user_types::fs::{OpenFlags, OpenFlagsMask};
 
 #[derive(Debug)]
 pub struct FileTransferError {

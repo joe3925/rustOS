@@ -48,7 +48,7 @@ use kernel_types::device::{
 use kernel_types::error::{DriverErrorKind, KernelError, ResultErrorContext};
 use kernel_types::io::IoTarget;
 use kernel_types::object_manager::OmError;
-use user_abi::object::ObjectRights;
+use user_types::object::ObjectRights;
 use kernel_types::pnp::{
     BootType, DeviceEvent, DeviceIds, DeviceRelationType, DriverRole, DriverStep, InitComplete,
     DriverUnloadResult, ProbeContext, ProbeOutcome, QueryDeviceRelations, RemovalError, StartDevice,

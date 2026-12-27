@@ -30,7 +30,7 @@ use kernel_api::request::{
 use kernel_api::request_handler;
 use kernel_sync::locks::AsyncRwLock;
 use spin::{Mutex, Once};
-use user_abi::fs::OpenFlags;
+use user_types::fs::OpenFlags;
 
 type Fs = fatfs::FileSystem<BlockDev, NullTimeProvider, LossyOemCpConverter>;
 type FatFile<'a> = File<'a, BlockDev, NullTimeProvider, LossyOemCpConverter>;

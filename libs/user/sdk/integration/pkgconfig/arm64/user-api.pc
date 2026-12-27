@@ -1,0 +1,14 @@
+sdkroot=${pcfiledir}/../../../..
+kernelname_arch=arm64
+bindir=${sdkroot}/bin/@MAJOR@
+includedir=${sdkroot}/Include/@MAJOR@
+libdir=${sdkroot}/Lib/@MAJOR@/um/${kernelname_arch}
+cc=${bindir}/kernelname-cc
+cxx=${bindir}/kernelname-c++
+ar=${bindir}/kernelname-ar
+
+Name: User API
+Description: KernelName arm64 userspace API
+Version: @VERSION@
+Cflags: --arch=${kernelname_arch} -I${includedir}/shared -I${includedir}/um
+Libs: --arch=${kernelname_arch} -L${libdir} -luser_api

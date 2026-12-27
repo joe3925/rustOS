@@ -6,7 +6,7 @@ use kernel_sys::{
 };
 use kernel_types::error::KernelError;
 use kernel_types::fs::{File, Path};
-use user_abi::fs::OpenFlagsMask;
+use user_types::fs::OpenFlagsMask;
 
 pub use kernel_types::fs::*;
 pub async fn open(path: &Path, flags: impl Into<OpenFlagsMask>) -> Result<File, KernelError> {

@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_types::fs::Path;
 use kernel_types::object_manager::OmError;
-use user_abi::object::{DeviceInterfaceId, ObjectRights};
-use user_abi::security::Privileges;
+use user_types::object::{DeviceInterfaceId, ObjectRights};
+use user_types::security::Privileges;
 
 pub const INITIAL_IDENTITY: u64 = 1;
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(INITIAL_IDENTITY + 1);

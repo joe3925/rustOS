@@ -4,7 +4,7 @@ use core::str;
 use core::array::from_fn;
 use crate::file_system::file::File;
 use kernel_types::fs::Path;
-use user_abi::fs::OpenFlags;
+use user_types::fs::OpenFlags;
 use spin::{Mutex, Once};
 use crate::platform::{ActivePlatform, BenchmarkPlatform};
 

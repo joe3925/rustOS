@@ -17,8 +17,8 @@ use kernel_types::device::DriverPackage;
 use kernel_types::fs::Path;
 use kernel_types::pnp::BootType;
 use spin::Mutex;
-use user_abi::object::{DEVICE_RIGHTS, DeviceInterfaceId};
-use user_abi::security::Privileges;
+use user_types::object::{DEVICE_RIGHTS, DeviceInterfaceId};
+use user_types::security::Privileges;
 
 pub(crate) static INITIAL_PROCESS: Mutex<Option<Launch>> = Mutex::new(None);
 pub(super) const SYSTEM_LIBRARY_DIRECTORY: &str = "C:/System/Lib";

@@ -16,8 +16,8 @@ use kernel_executor::global_async::ExecutorDomainId;
 use kernel_executor::runtime::{SpawnToPortError, try_spawn_to_port_in_executor_domain};
 use kernel_sync::channels::mpmc::TryRecvError;
 use kernel_sync::completion::{CompletionPermit, PortReserveError, PortResizeError, TaskCompletion, TaskOutcome};
-use user_abi::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId, UserIoCompletion};
-use user_abi::status::IO_STATUS_CANCELLED;
+use user_types::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId, UserIoCompletion};
+use user_types::status::IO_STATUS_CANCELLED;
 use super::io_request::request::{
     IoRequestOutput, IoRequestTable, KernelIoOp, ReapReason, RequestTableError,
     run_file_read, run_file_write,

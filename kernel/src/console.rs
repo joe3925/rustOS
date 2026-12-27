@@ -8,7 +8,7 @@ use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use crate::memory::paging::address_space::kernel_address_space_root;
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size, kernel_space_base};
 use crate::memory::paging::mmio::map_physical_pages;
-use user_abi::device::display::DisplayMode;
+use user_types::device::display::DisplayMode;
 use crate::platform::{ActivePlatform, ConsolePlatform, resolve_mapping_in_root};
 use crate::util::take_framebuffer;
 use kernel_abi::{FrameBuffer, FrameBufferInfo, PixelFormat};

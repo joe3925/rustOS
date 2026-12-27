@@ -1,0 +1,26 @@
+[package]
+name = "c_drive_bench"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "c_drive_user"
+path = "src/main.rs"
+required-features = ["userspace"]
+
+[features]
+userspace = ["dep:user_api"]
+
+[dependencies]
+user_types = { path = "../user/user_types" }
+user_api = { path = "../user/user_api", optional = true, default-features = false, features = ["no_alloc"] }
+
+[profile.dev]
+opt-level = 3
+panic = "abort"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

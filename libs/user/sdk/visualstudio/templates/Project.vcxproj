@@ -1,0 +1,65 @@
+<Project DefaultTargets="Build" InitialTargets="RequireKernelNameSdk"
+         TreatAsLocalProperty="KernelNameSdkMajor;KernelNameLatestSdkMajor"
+         xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Debug|ARM64"><Configuration>Debug</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|ARM64"><Configuration>Release</Configuration><Platform>ARM64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{$guid1$}</ProjectGuid>
+    <Keyword>KernelName</Keyword>
+    <ApplicationType>KernelName</ApplicationType>
+    <ApplicationTypeRevision>1.0</ApplicationTypeRevision>
+    <TargetPlatformIdentifier>KernelName</TargetPlatformIdentifier>
+    <RootNamespace>$safeprojectname$</RootNamespace>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <Platform Condition="'$(Platform)' == ''">x64</Platform>
+    <KernelNameSdkVersion>Latest</KernelNameSdkVersion>
+  </PropertyGroup>
+  <PropertyGroup>
+    <KernelNameSdkVersionOptions>Latest</KernelNameSdkVersionOptions>
+    <KernelNameSdkMajor />
+    <KernelNameLatestSdkMajor />
+  </PropertyGroup>
+  <Import Project="$(LocalAppData)\KernelName Kits\MSBuild\sdks\KernelName-*.props" Condition="'$(KernelNameSdkRoot)'==''" />
+  <Import Project="$(KernelNameSdkRoot)\build\*\KernelName.props" Condition="'$(KernelNameSdkRoot)'!=''" />
+  <PropertyGroup>
+    <KernelNameSdkMajor Condition="'$(KernelNameSdkVersion)'=='Latest'">$(KernelNameLatestSdkMajor)</KernelNameSdkMajor>
+    <KernelNameSdkRoot Condition="'$(KernelNameSdkRoot)'=='' and '$(KernelNameSdkMajor)'!=''">$([MSBuild]::GetRegistryValue('HKEY_CURRENT_USER\Software\KernelName\SDKs\$(KernelNameSdkMajor)', 'InstallationFolder', '$(LocalAppData)\KernelName Kits\SDKs'))</KernelNameSdkRoot>
+  </PropertyGroup>
+  <Import Project="$(KernelNameSdkRoot)\build\$(KernelNameSdkMajor)\visualstudio\KernelName.Platform.props" Condition="'$(KernelNameSdkMajor)'!=''" />
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" Condition="'$(KernelNameSdkMajor)'!=''" />
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ConfigurationType>@TYPE@</ConfigurationType>
+    <PlatformToolset>KernelName</PlatformToolset>
+    <UseDebugLibraries>true</UseDebugLibraries>
+  </PropertyGroup>
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ConfigurationType>@TYPE@</ConfigurationType>
+    <PlatformToolset>KernelName</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+  </PropertyGroup>
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
+    <ConfigurationType>@TYPE@</ConfigurationType>
+    <PlatformToolset>KernelName</PlatformToolset>
+    <UseDebugLibraries>true</UseDebugLibraries>
+  </PropertyGroup>
+  <PropertyGroup Label="Configuration" Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
+    <ConfigurationType>@TYPE@</ConfigurationType>
+    <PlatformToolset>KernelName</PlatformToolset>
+    <UseDebugLibraries>false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" Condition="'$(KernelNameSdkMajor)'!=''" />
+  <ImportGroup Label="ExtensionSettings" />
+  <ImportGroup Label="PropertySheets" />
+  <PropertyGroup Label="UserMacros" />
+  @SOURCES@
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" Condition="'$(KernelNameSdkMajor)'!=''" />
+  <ImportGroup Label="ExtensionTargets" />
+  <Target Name="RequireKernelNameSdk" Condition="'$(KernelNameSdkMajor)'==''">
+    <Error Condition="'$(KernelNameSdkVersion)'=='Latest'" Text="No KernelName SDK is available. Install an SDK or set KernelNameSdkRoot to a portable SDK directory." />
+    <Error Text="$(MSBuildProjectFile) requires KernelName SDK $(KernelNameSdkVersion). Install that major version or change KernelNameSdkVersion in the project." />
+  </Target>
+</Project>

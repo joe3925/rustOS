@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Rule Name="ConfigurationGeneral" DisplayName="General" PageTemplate="generic"
+      xmlns="http://schemas.microsoft.com/build/2009/properties">
+  <Rule.Categories>
+    <Category Name="Platform" DisplayName="KernelName" />
+    <Category Name="Output" DisplayName="Output" />
+  </Rule.Categories>
+  <Rule.DataSource>
+    <DataSource Persistence="ProjectFile" Label="Configuration" SourceOfDefaultValue="AfterContext" />
+  </Rule.DataSource>
+
+  <StringProperty Name="TargetPlatformIdentifier" DisplayName="Target OS" Category="Platform" ReadOnly="true"
+                  Description="The operating system that runs the application.">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="Globals" HasConfigurationCondition="false" SourceOfDefaultValue="AfterContext" />
+    </StringProperty.DataSource>
+  </StringProperty>
+  <StringProperty Name="KernelNameTarget" DisplayName="Target Triple" Category="Platform" ReadOnly="true"
+                  Description="Select x64 or ARM64 in the Platform list to change the compiler target.">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </StringProperty.DataSource>
+  </StringProperty>
+  <EnumProperty Name="ConfigurationType" DisplayName="Configuration Type" Category="Platform"
+                Description="Select the output type or use a utility project for custom build commands.">
+    <EnumValue Name="Application" DisplayName="Application (.exe)" />
+    <EnumValue Name="DynamicLibrary" DisplayName="Dynamic Library (.dll)" />
+    <EnumValue Name="StaticLibrary" DisplayName="Static Library (.lib)" />
+    <EnumValue Name="Utility" DisplayName="Utility" />
+  </EnumProperty>
+  <EnumProperty Name="PlatformToolset" DisplayName="Platform Toolset" Category="Platform"
+                Description="The compiler and linker for the selected platform.">
+    <EnumValue Name="KernelName" DisplayName="KernelName LLVM" />
+  </EnumProperty>
+  <DynamicEnumProperty Name="KernelNameSdkVersion" DisplayName="KernelName SDK Version" Category="Platform"
+                       EnumProvider="ProjectExpression" Description="Latest selects the highest installed major. A pinned major uses its installed release, including after a downgrade. If that major is missing, the project requires it to be installed.">
+    <DynamicEnumProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="Globals" HasConfigurationCondition="false" SourceOfDefaultValue="AfterContext" />
+    </DynamicEnumProperty.DataSource>
+    <DynamicEnumProperty.ProviderSettings>
+      <NameValuePair Name="Include" Value="$(KernelNameSdkVersionOptions)" />
+    </DynamicEnumProperty.ProviderSettings>
+  </DynamicEnumProperty>
+  <StringProperty Name="KernelNameInstalledSdkVersion" DisplayName="Resolved SDK Version" Category="Platform" ReadOnly="true"
+                  Description="The installed SDK release used for this build.">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </StringProperty.DataSource>
+  </StringProperty>
+
+  <StringProperty Name="OutDir" DisplayName="Output Directory" Category="Output" Subtype="folder"
+                  Description="The directory for build output.">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </StringProperty.DataSource>
+  </StringProperty>
+  <StringProperty Name="IntDir" DisplayName="Intermediate Directory" Category="Output" Subtype="folder"
+                  Description="The directory for intermediate files. Use a separate directory for each platform and configuration.">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
+    </StringProperty.DataSource>
+  </StringProperty>
+
+  <StringProperty Name="ProjectGuid" Visible="false">
+    <StringProperty.DataSource>
+      <DataSource Persistence="ProjectFile" Label="Globals" HasConfigurationCondition="false" />
+    </StringProperty.DataSource>
+  </StringProperty>
+  <StringProperty Name="Platform" Visible="false" />
+  <StringProperty Name="Configuration" Visible="false" />
+  <StringProperty Name="DefaultPlatformToolset" Visible="false" />
+  <StringProperty Name="ProjectName" Visible="false" ReadOnly="true" />
+  <StringProperty Name="MSBuildProjectDirectory" Visible="false" />
+  <StringProperty Name="TargetPath" Visible="false" />
+  <BoolProperty Name="_IsClang" Visible="false" />
+</Rule>

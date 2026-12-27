@@ -16,7 +16,7 @@ use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::Timer;
 use crate::scheduling::task::UserThread;
-use user_abi::startup::{ExitReason, ProcessExitStatus};
+use user_types::startup::{ExitReason, ProcessExitStatus};
 use kernel_executor::runtime::abort_task_if;
 use kernel_routing::io::send_to_device;
 use kernel_sync::completion::TaskToken;
@@ -24,10 +24,10 @@ use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{DriverErrorKind, ErrorKind, KernelError};
 use kernel_types::fs::{FsCreateParams, Path};
 use crate::drivers::drive::vfs::VFS;
-use user_abi::fs::{FILE_DIRECTORY, OpenFlags, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
-use user_abi::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId};
-use user_abi::object::{ObjectRights, UserHandle};
-use user_abi::status::{
+use user_types::fs::{FILE_DIRECTORY, OpenFlags, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
+use user_types::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId};
+use user_types::object::{ObjectRights, UserHandle};
+use user_types::status::{
     FileStatus, IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IO_STATUS_DEVICE_ERROR,
     IO_STATUS_FILE_ERROR_BASE, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
     IO_STATUS_MESSAGE_ERROR_BASE, IO_STATUS_NOT_SUPPORTED, IO_STATUS_NO_MEMORY,

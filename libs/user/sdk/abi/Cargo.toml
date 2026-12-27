@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "kernelname-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "kernelname_api"
+crate-type = ["staticlib"]
+
+[dependencies]
+user_api = { path = "../../user_api", default-features = false }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

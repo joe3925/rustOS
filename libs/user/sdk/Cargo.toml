@@ -1,0 +1,17 @@
+[package]
+name = "kernelname-sdk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[build-dependencies]
+syn = { version = "2", features = ["full"] }
+user_types.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+uuid = { version = "1", features = ["v5"] }

@@ -1,9 +1,9 @@
 use super::request::IoRequestOutput;
-use user_abi::message::{
+use user_types::message::{
     DESCRIPTORS_OFFSET, Descriptor, FLAG_AWAIT_RECEIPT, MAX_QUEUE_BYTES, MAX_QUEUE_SLOTS,
     MIN_QUEUE_SLOTS, NOTIFY_OFFSET, QueueLayout,
 };
-use user_abi::status::IO_STATUS_CANCELLED;
+use user_types::status::IO_STATUS_CANCELLED;
 use crate::executable::program::HandleEntry;
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
 use crate::memory::paging::map::{allocate_auto_kernel_mapping, kernel_virt_to_phys};

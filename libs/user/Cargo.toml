@@ -1,0 +1,14 @@
+[workspace]
+members = ["user_types", "user_sys", "user_api", "sdk"]
+default-members = ["user_types", "user_sys", "user_api"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/joe3925/rustOS"
+
+[workspace.dependencies]
+user_types = { path = "user_types", version = "0.1.0" }
+user_sys = { path = "user_sys", version = "0.1.0" }

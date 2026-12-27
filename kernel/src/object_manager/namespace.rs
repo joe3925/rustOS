@@ -2,7 +2,7 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use core::fmt::Display;
-use user_abi::object::DeviceInterfaceId;
+use user_types::object::DeviceInterfaceId;
 
 pub(super) const USER_ROOT: &str = r"\Objects";
 pub(crate) const PROCESS_ROOT: &str = r"\Process";

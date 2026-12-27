@@ -14,7 +14,7 @@ use crate::console::{CONSOLE, FIRMWARE_DISPLAY};
 use crate::memory::section::{register_region, revoke_region};
 use kernel_abi::PixelFormat;
 use kernel_types::protocol::display::BOOT_DISPLAY;
-use user_abi::device::display::{DisplayMode, FORMAT_BGR, FORMAT_CUSTOM, FORMAT_RGB, FORMAT_U8};
+use user_types::device::display::{DisplayMode, FORMAT_BGR, FORMAT_CUSTOM, FORMAT_RGB, FORMAT_U8};
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::file_system::file::{File, attach_system_volume};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
@@ -70,7 +70,7 @@ use kernel_types::dma::{
 use kernel_types::error::{DriverErrorKind, KernelError};
 use kernel_types::fdt::DeviceTree;
 use kernel_types::fs::Path;
-use user_abi::fs::OpenFlagsMask;
+use user_types::fs::OpenFlagsMask;
 use kernel_types::io::IoTarget;
 use kernel_types::irq::{
     HardwareInterruptId, InterruptTrigger, IrqHandle, IrqHandlerDescriptor, MsiBindError, MsiBinding, MsiBindingRequest,

@@ -11,6 +11,6 @@ license = "Apache-2.0"
 crate-type = ["rlib"]
 
 [dependencies]
-user_abi = { path = "../user_abi" }
+user_types = { path = "../user/user_types" }
 kernel_abi = { path = "../kernel_abi" }
 kernel_types = { path = "../kernel_types" }

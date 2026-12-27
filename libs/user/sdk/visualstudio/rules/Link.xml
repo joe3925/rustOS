@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Rule Name="Link" DisplayName="Linker" PageTemplate="tool" Order="20" SwitchPrefix="/" OverrideMode="Replace"
+      xmlns="http://schemas.microsoft.com/build/2009/properties">
+  <Rule.Categories>
+    <Category Name="General" DisplayName="General" />
+    <Category Name="Input" DisplayName="Input" />
+    <Category Name="Debugging" DisplayName="Debugging" />
+    <Category Name="Optimization" DisplayName="Optimization" />
+    <Category Name="All Options" DisplayName="All Options" Subtype="Search" />
+    <Category Name="Command Line" DisplayName="Command Line" Subtype="CommandLine" />
+  </Rule.Categories>
+  <Rule.DataSource>
+    <DataSource Persistence="ProjectFile" ItemType="Link" Label="" HasConfigurationCondition="true" />
+  </Rule.DataSource>
+
+  <StringProperty Name="OutputFile" DisplayName="Output File" Category="General" Subtype="file" ReadOnly="true"
+                  Switch="OUT" Separator=":" Description="Use the General page to change the output directory or target name." />
+  <StringListProperty Name="AdditionalLibraryDirectories" DisplayName="Additional Library Directories" Category="General"
+                      Subtype="folder" Switch="LIBPATH:" Description="Search these directories for libraries." />
+  <BoolProperty Name="TreatLinkerWarningAsErrors" DisplayName="Treat Linker Warnings as Errors" Category="General"
+                Switch="WX" ReverseSwitch="WX:NO" />
+  <BoolProperty Name="LinkLibraryDependencies" DisplayName="Link Library Dependencies" Category="General"
+                IncludeInCommandLine="false" Description="Link the libraries from referenced projects.">
+    <BoolProperty.DataSource>
+      <DataSource Persistence="ProjectFile" ItemType="ProjectReference" Label="" HasConfigurationCondition="true" />
+    </BoolProperty.DataSource>
+  </BoolProperty>
+  <BoolProperty Name="UseLibraryDependencyInputs" DisplayName="Use Library Dependency Inputs" Category="General"
+                IncludeInCommandLine="false" Description="Link the object files from referenced static library projects directly.">
+    <BoolProperty.DataSource>
+      <DataSource Persistence="ProjectFile" ItemType="ProjectReference" Label="" HasConfigurationCondition="true" />
+    </BoolProperty.DataSource>
+  </BoolProperty>
+
+  <StringListProperty Name="AdditionalDependencies" DisplayName="Additional Dependencies" Category="Input"
+                      Subtype="file" Description="Link these libraries and object files. Keep the inherited SDK dependencies." />
+  <StringListProperty Name="ForceSymbolReferences" DisplayName="Force Symbol References" Category="Input"
+                      Switch="INCLUDE:" Description="Keep these symbols even if the program does not reference them." />
+
+  <EnumProperty Name="GenerateDebugInformation" DisplayName="Generate Debug Information" Category="Debugging">
+    <EnumValue Name="false" DisplayName="No" Switch="" />
+    <EnumValue Name="true" DisplayName="Yes (/DEBUG)" Switch="DEBUG" />
+  </EnumProperty>
+  <StringProperty Name="ProgramDatabaseFile" DisplayName="Program Database File" Category="Debugging"
+                  Subtype="file" Switch="PDB" Separator=":" />
+  <BoolProperty Name="GenerateMapFile" DisplayName="Generate Map File" Category="Debugging" Switch="MAP">
+    <Argument Property="MapFileName" IsRequired="false" />
+  </BoolProperty>
+  <StringProperty Name="MapFileName" DisplayName="Map File Name" Category="Debugging" Subtype="file" Separator=":" />
+
+  <BoolProperty Name="OptimizeReferences" DisplayName="Remove Unused Sections" Category="Optimization"
+                Switch="OPT:REF" ReverseSwitch="OPT:NOREF" />
+  <BoolProperty Name="EnableCOMDATFolding" DisplayName="Fold Identical COMDATs" Category="Optimization"
+                Switch="OPT:ICF" ReverseSwitch="OPT:NOICF" />
+  <StringProperty Name="AdditionalOptions" DisplayName="Additional Options" Category="Command Line"
+                  Description="Pass these additional arguments to lld-link." />
+</Rule>

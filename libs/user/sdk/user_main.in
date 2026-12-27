@@ -1,0 +1,6 @@
+#include <user_api.h>
+
+uint32_t user_main(const UserProcessStartup *startup) {
+    (void)startup;
+    return 0;
+}

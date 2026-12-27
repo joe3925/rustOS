@@ -17,7 +17,7 @@ use kernel_types::benchmark::{
 };
 use kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
 use kernel_types::fs::Path;
-use user_abi::fs::OpenFlags;
+use user_types::fs::OpenFlags;
 use super::{bench_case_end, bench_case_fail, bench_case_start, bench_measure, bench_region};
 use super::task_batch::yield_once;
 

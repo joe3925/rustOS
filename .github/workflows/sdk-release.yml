@@ -1,0 +1,230 @@
+name: KernelName SDK release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - libs/user/sdk/Cargo.toml
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.sdk.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect an SDK version increase
+        id: sdk
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          def version(source):
+              value = tomllib.loads(source)["package"]["version"]
+              match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?", value, re.ASCII)
+              if not match:
+                  raise ValueError(f"Invalid SDK package version {value!r}")
+              major, minor, patch, pre = match.groups()
+              suffix = tuple((0, int(part)) if part.isdigit() else (1, part)
+                             for part in (pre or "").split("."))
+              return value, (int(major), int(minor), int(patch), pre is None, suffix)
+
+          path = Path("libs/user/sdk/Cargo.toml")
+          if not path.is_file():
+              raise SystemExit(0)
+          current, order = version(path.read_text(encoding="utf-8"))
+          before = os.environ["BEFORE"]
+          if before != "0" * 40 and subprocess.check_output(["git", "ls-tree", before, "--", path]):
+              previous, old_order = version(subprocess.check_output(["git", "show", f"{before}:{path}"], text=True))
+              if order <= old_order:
+                  print(f"SDK version did not increase from {previous} to {current}")
+                  raise SystemExit(0)
+          if subprocess.check_output(["git", "tag", "--list", f"sdk-v{current}"]):
+              raise SystemExit(f"SDK tag sdk-v{current} already exists")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={current}", file=output)
+
+  build:
+    name: SDK installer (${{ matrix.host }})
+    needs: version
+    if: needs.version.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            host: windows-x64
+            extension: msi
+          - runner: macos-15
+            host: macos-arm64
+            extension: pkg
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      INSTALLER: libs/user/target/release/KernelNameSDK-${{ needs.version.outputs.version }}-${{ matrix.host }}.${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check .NET SDK and select Windows LLVM
+        if: runner.os == 'Windows'
+        run: |
+          dotnet --version
+          Join-Path $env:ProgramFiles 'LLVM\bin' >> $env:GITHUB_PATH
+
+      - name: Install Apple Silicon LLVM
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          brew install llvm lld
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+
+      - name: Build installer with both kernel targets
+        shell: bash
+        run: |
+          rustup target add x86_64-unknown-uefi aarch64-unknown-uefi
+          cargo build --release --manifest-path libs/user/sdk/Cargo.toml
+          test -s "$INSTALLER"
+
+      - name: Install Windows SDK for the current user
+        id: install_windows
+        if: runner.os == 'Windows'
+        run: |
+          $msi = (Resolve-Path -LiteralPath $env:INSTALLER).Path
+          $root = Join-Path $env:RUNNER_TEMP 'KernelName Kits'
+          $arguments = '/i "{0}" /qn /norestart INSTALLFOLDER="{1}"' -f $msi, $root
+          $setup = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -notin 0, 3010) { throw "Windows Installer failed with exit code $($setup.ExitCode)" }
+          "SDK_ROOT=$($root.Replace('\', '/'))" >> $env:GITHUB_ENV
+
+      - name: Install macOS package
+        id: install_macos
+        if: runner.os == 'macOS'
+        run: |
+          sudo /usr/sbin/installer -pkg "$INSTALLER" -target /
+          echo "SDK_ROOT=/Library/Developer/KernelName/SDKs" >> "$GITHUB_ENV"
+
+      - name: Build installed Visual Studio projects
+        if: runner.os == 'Windows'
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (!$msbuild) { throw 'Visual Studio C++ build tools not found' }
+          $templates = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'Visual Studio 2022/Templates/ProjectTemplates'
+          New-Item -ItemType Directory -Path out | Out-Null
+          foreach ($language in 'C','Cpp') {
+            $project = Join-Path $PWD "out/$($language.ToLowerInvariant())"
+            Expand-Archive -LiteralPath "$templates/KernelName-$language.zip" -DestinationPath $project
+            $file = Join-Path $project 'Project.vcxproj'
+            $xml = [IO.File]::ReadAllText($file).Replace('$guid1$', [guid]::NewGuid().ToString()).Replace('$safeprojectname$', 'KernelName')
+            [IO.File]::WriteAllText($file, $xml)
+            foreach ($platform in 'x64','ARM64') {
+              $out = Join-Path $project "build/$($platform.ToLowerInvariant())"
+              & $msbuild $file /nologo /p:Configuration=Release "/p:Platform=$platform" "/p:OutDir=$out/" /p:TargetName=KernelName
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
+
+      - name: Build installed Xcode projects
+        if: runner.os == 'macOS'
+        run: |
+          major=${VERSION%%.*}
+          grep -Fx "$SDK_ROOT/bin/$major" "/etc/paths.d/kernelname-sdk-$major"
+          mkdir -p out
+          for language in c cpp; do
+            project="$PWD/out/$language"
+            "$SDK_ROOT/bin/$major/kernelname-xcode" "$project" "$language"
+            for arch in arm64 x64; do
+              xcodebuild -project "$project/KernelName.xcodeproj" -target KernelName -configuration "$arch"
+              test -s "$project/build/$arch/KernelName.exe"
+            done
+          done
+
+      - name: Verify C and C++ project outputs for both kernel architectures
+        shell: bash
+        run: |
+          for arch in x64 arm64; do
+            machine=ARM64
+            if [[ "$arch" == x64 ]]; then machine=AMD64; fi
+            for image in out/{c,cpp}/build/"$arch"/KernelName.exe; do
+              headers=$(llvm-readobj --file-headers --coff-imports "$image")
+              grep -F "Machine: IMAGE_FILE_MACHINE_$machine " <<< "$headers"
+              grep -F "Subsystem: IMAGE_SUBSYSTEM_NATIVE " <<< "$headers"
+              if grep -F 'Import {' <<< "$headers"; then exit 1; fi
+            done
+          done
+
+      - name: Uninstall Windows SDK
+        if: always() && runner.os == 'Windows' && steps.install_windows.outcome == 'success'
+        run: |
+          $msi = (Resolve-Path -LiteralPath $env:INSTALLER).Path
+          $arguments = '/x "{0}" /qn /norestart' -f $msi
+          $setup = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode -notin 0, 3010) { throw "Windows uninstall failed with exit code $($setup.ExitCode)" }
+
+      - name: Uninstall macOS SDK
+        if: always() && runner.os == 'macOS' && steps.install_macos.outcome == 'success'
+        run: sudo /bin/bash "$SDK_ROOT/build/${VERSION%%.*}/uninstall"
+
+      - name: Upload portable Windows SDK
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v6
+        with:
+          name: sdk-windows-x64-portable
+          path: libs/user/target/release/KernelNameSDK-${{ env.VERSION }}-windows-x64.zip
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload verified installer
+        uses: actions/upload-artifact@v6
+        with:
+          name: sdk-${{ matrix.host }}
+          path: ${{ env.INSTALLER }}
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sdk-*
+          merge-multiple: true
+          path: installers
+
+      - name: Publish KernelName SDK release
+        working-directory: installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=("KernelNameSDK-$VERSION-windows-x64.msi" "KernelNameSDK-$VERSION-windows-x64.zip" "KernelNameSDK-$VERSION-macos-arm64.pkg")
+          sha256sum "${files[@]}" > SHA256SUMS
+          flags=(--latest=false)
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "sdk-v$VERSION" "${files[@]}" SHA256SUMS "${flags[@]}" \
+            --target "$GITHUB_SHA" --title "KernelName SDK $VERSION" \
+            --notes "Choose the Windows x64 MSI, the portable Windows x64 ZIP, or the Apple Silicon macOS package. Each includes the KernelName user API for x64 and ARM64 kernel targets."

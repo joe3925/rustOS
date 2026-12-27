@@ -35,7 +35,7 @@ use kernel_types::benchmark::{
     BenchDroppedSampleCounterProto, BenchRunHandle, BenchSampleChunkProto, BenchSampleProto,
 };
 use kernel_types::fs::Path;
-use user_abi::fs::OpenFlags;
+use user_types::fs::OpenFlags;
 use kernel_types::memory::{PeInfo, PePdbFormat, PePdbInfo};
 use serde_json::{Value, json, to_vec};
 use spin::{Mutex, MutexGuard, RwLock};

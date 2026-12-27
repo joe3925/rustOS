@@ -15,7 +15,7 @@ use crate::security::{INITIAL_IDENTITY, Principal, SecurityContext, SecurityDesc
 use crate::memory::user_pins::UserView;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::UserThread;
-use user_abi::startup::{ExitReason, ProcessExitStatus};
+use user_types::startup::{ExitReason, ProcessExitStatus};
 use crate::structs::completion_queue::CompletionQueue;
 use crate::structs::executor_domain::UserExecutorDomain;
 use crate::structs::io_request::request::{FileObject, IoRequestOutput};
@@ -24,15 +24,15 @@ use kernel_executor::global_async::ExecutorDomainState;
 use kernel_types::device::{DevNode, DeviceObject, ModuleHandle};
 use kernel_types::io::{IoRoute, IoTarget};
 use kernel_types::object_manager::OmError;
-use user_abi::fs::OpenFlags;
-use user_abi::executor::{DOMAIN_ACTIVE, DOMAIN_DEAD, DOMAIN_DRAINING, UserExecutorDomainInfo};
-use user_abi::object::{
+use user_types::fs::OpenFlags;
+use user_types::executor::{DOMAIN_ACTIVE, DOMAIN_DEAD, DOMAIN_DRAINING, UserExecutorDomainInfo};
+use user_types::object::{
     DIRECTORY_RIGHTS, MAX_DIRECTORY_DEPTH, ObjectInformationClass, ObjectRights, ObjectTag,
     UserDeviceInfo, UserHandle, UserIoBufferBackingInfo,
     UserModuleInfo, UserObjectBasicInfo, UserProgramInfo, UserQueueInfo,
 };
-use user_abi::security::SecurityContextInfo;
-use user_abi::status::IO_STATUS_INVALID_PARAMETER;
+use user_types::security::SecurityContextInfo;
+use user_types::status::IO_STATUS_INVALID_PARAMETER;
 use lazy_static::lazy_static;
 use spin::{Mutex, RwLock};
 

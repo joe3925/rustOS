@@ -85,12 +85,13 @@ impl ResolvedComponent {
     }
 
     pub fn configure_simd(&self, command: &mut Command) -> Result<(), String> {
-        let Some(target @ ("x86_64-rustos-kernel" | "x86_64-rustos-driver")) =
+        let Some(target @ ("x86_64-rustos-kernel" | "x86_64-rustos-driver" | "x86_64-pc-windows-msvc")) =
             Path::new(&self.target).file_stem().and_then(OsStr::to_str)
         else {
             return Ok(());
         };
         let flags: &[&str] = match var("RUSTOS_X86_SIMD").as_deref() {
+            Err(VarError::NotPresent) if target == "x86_64-pc-windows-msvc" => &["-Ctarget-cpu=x86-64-v3"],
             Err(VarError::NotPresent) => return Ok(()),
             Err(error) => return Err(format!("Invalid RUSTOS_X86_SIMD: {error}")),
             Ok("x86-64-v2") => &["-Ctarget-cpu=x86-64-v2"],

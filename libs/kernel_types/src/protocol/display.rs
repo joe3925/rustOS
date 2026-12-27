@@ -2,7 +2,7 @@ use crate::error::KernelError;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 use super::{ProtocolType, Schema, protocol};
-use user_abi::device::display::DisplayMode;
+use user_types::device::display::DisplayMode;
 
 pub const DISPLAY_CLASS: &str = "DisplayOutput";
 pub const BOOT_DISPLAY: &str = "PLATFORM\\BOOTFB\\0";

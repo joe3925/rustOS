@@ -21,6 +21,11 @@ use super::multi_file::multi_file_suite;
 use super::scheduler::{handoff, lifecycle};
 use super::scheduler::dispatch::suite;
 use super::task_batch::run_task_batch;
+#[cfg(feature = "kernel-bench-user")]
+use c_drive_user::c_drive_user_suite;
+
+#[cfg(feature = "kernel-bench-user")]
+mod c_drive_user;
 
 /// Independent boots dominate confidence. More boots narrow uncertainty but increase CI time.
 /// Ten is the practical minimum for xtask's 99% model; 8â€“12 is the recommended range.
@@ -122,6 +127,14 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
             "End-to-end C drive read/write workload",
             vec!["ci".to_string(), "io".to_string()],
             c_drive_suite,
+        )
+        .with_independent_boots(INDEPENDENT_BOOTS),
+        #[cfg(feature = "kernel-bench-user")]
+        BenchSuiteDescriptor::new(
+            "io.c-drive-user",
+            "End-to-end C drive read/write workload in userspace",
+            vec!["io".to_string(), "userspace".to_string()],
+            c_drive_user_suite,
         )
         .with_independent_boots(INDEPENDENT_BOOTS),
         BenchSuiteDescriptor::new(
