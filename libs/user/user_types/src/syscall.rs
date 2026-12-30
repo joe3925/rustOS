@@ -1,4 +1,9 @@
 pub const ARGUMENT_COUNT: usize = 4;
+pub const IO_ARGUMENT_COUNT: usize = 7;
+pub const SYS_IO_SUBMIT: usize = 49;
+pub const SYS_IO_SUBMIT_VOLATILE_FPU: usize = (1 << 32) | SYS_IO_SUBMIT;
+pub const IO_SUBMIT_QUEUE: u64 = 1 << 63;
+pub const IO_SUBMIT_DESCRIPTOR: u64 = 1 << 62;
 
 #[macro_export]
 macro_rules! user_syscalls {
@@ -12,10 +17,6 @@ macro_rules! user_syscalls {
                 request_capacity: usize,
                 completion_capacity: usize,
                 flags: u64
-            );
-            SYS_IO_ENQUEUE = 4 => sys_io_enqueue(
-                handle: $crate::object::UserHandle,
-                op_ptr: *const $crate::io::UserIoOp
             );
             SYS_IO_ENQUEUE_MANY = 5 => sys_io_enqueue_many(
                 handle: $crate::object::UserHandle,
@@ -155,7 +156,7 @@ macro_rules! user_syscalls {
 macro_rules! syscall_numbers {
     ($($id:ident = $number:literal => $name:ident($($arg:ident: $ty:ty),*);)*) => {
         $(pub const $id: usize = $number;)*
-        pub const SYSCALL_COUNT: usize = [$($id,)*].len();
+        pub const SYSCALL_COUNT: usize = SYS_IO_SUBMIT + 1;
     };
 }
 

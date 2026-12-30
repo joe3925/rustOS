@@ -19,9 +19,10 @@ use crate::scheduling::fifo_scheduler::{
     FifoClass, FifoPriority, FifoTaskState, build_fifo_domain, fifo_task_sched_binding,
 };
 use crate::scheduling::reclaim::{drain, has_pending};
+use crate::scheduling::rcu;
 use crate::scheduling::runtime::yield_now;
 use crate::scheduling::state::{SchedState, State};
-use crate::scheduling::task::{Task, TaskError, TaskHandle, TaskStack, TaskTable, TaskUpdate};
+use crate::scheduling::task::{Task, TaskError, TaskHandle, TaskStack, TaskTable, TaskUpdate, UserStack};
 use crate::scheduling::tls::CURRENT_PROCESS_ID;
 use crate::structs::per_cpu::PerCpu;
 use crate::structs::stopwatch::Stopwatch;
@@ -31,13 +32,21 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::ptr::null_mut;
+use core::ptr::{from_ref, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use kernel_types::irq::{IrqFrame, IrqHandleRef, PlatformCpuId};
 use spin::{Mutex, MutexGuard, Once};
 
 const TASK_TABLE_INITIAL_SLOTS: usize = 4096;
+
+#[inline]
+fn returns_to_user(state: &State) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    { state.cs & 3 == 3 }
+    #[cfg(target_arch = "aarch64")]
+    { state.spsr & 0xf == 0 }
+}
 
 pub(crate) fn kernel_task_sched_binding() -> TaskSchedBinding {
     fifo_task_sched_binding(FifoPriority::Normal)
@@ -187,15 +196,17 @@ fn timer_due() -> bool {
 
 pub(crate) fn start_reaper() {
     REAPER.call_once(|| {
-        let task = Task::new_kernel_mode(reaper_entry, 0, StackSize::Tiny, "reaper".into(), 0);
+        let task = Task::new_kernel_mode(reaper_entry, 0, StackSize::Medium, "reaper".into(), 0);
         scheduler().add_task(task.clone());
         task
     });
 }
 
 extern "C" fn reaper_entry(_: usize) {
+    let mut participant = rcu::DOMAIN.get().unwrap().register().pin();
     loop {
         scheduler().reap_retired_tasks();
+        let backlog = rcu::pending() && unsafe { rcu::collect(&mut participant) };
         while timer_due() {
             let mut timers = TIMERS.lock();
             let Some(entry) = timers.first_entry() else { break };
@@ -210,7 +221,7 @@ extern "C" fn reaper_entry(_: usize) {
                 TimerWake::Async(waker) => waker.wake(),
             }
         }
-        if has_pending() || scheduler().all_tasks.has_retired() {
+        if backlog || has_pending() || scheduler().all_tasks.has_retired() {
             yield_now();
         } else {
             scheduler().park_current();
@@ -525,6 +536,7 @@ impl Scheduler {
     }
 
     pub fn park_current(&self) {
+        debug_assert!(ActivePlatform::with_interrupts_disabled(|| !ActivePlatform::current_percpu().rcu.active()));
         if !ActivePlatform::interrupts_enabled() || current_is_in_interrupt() {
             panic!("cannot park in interrupt context");
         }
@@ -624,6 +636,13 @@ impl Scheduler {
                 );
                 continue;
             };
+            if returns_to_user(&context)
+                && candidate.user_stack().is_some_and(|stack| stack.syscall.exit.load(Ordering::Acquire))
+            {
+                candidate.finish_exit();
+                self.handle_switch_out(&mut candidate, cpu_id, now_cycles, SwitchOutOutcome::Terminated);
+                continue;
+            }
             selected = Some((candidate, context, fpu, root, pid));
             break;
         }
@@ -714,9 +733,11 @@ impl Scheduler {
         }
         if let TaskStack::User(stack) = &next.stack {
             unsafe { ActivePlatform::activate_user_tls(stack.tls.thread_pointer) };
-            ActivePlatform::current_percpu()
-                .exception_stack_top
-                .store(stack.syscall_stack.top().as_u64(), Ordering::Release);
+            let cpu = ActivePlatform::current_percpu();
+            cpu.syscall_user_stack.store(from_ref::<UserStack>(stack.as_ref()).cast_mut(), Ordering::Release);
+            cpu.exception_stack_top.store(stack.syscall_stack.top().as_u64(), Ordering::Release);
+        } else if previous.as_ref().is_some_and(|prev| prev.user_stack().is_some()) {
+            ActivePlatform::current_percpu().syscall_user_stack.store(null_mut(), Ordering::Release);
         }
         self.restore_thread_local_storage(&next);
         if next.tls_thread_pointer.load(Ordering::Relaxed) != 0 {
@@ -874,7 +895,10 @@ pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'st
 
     let timer_pending = current.timer_reschedule_pending.load(Ordering::Relaxed);
     let yield_pending = current.yield_reschedule_pending.load(Ordering::Relaxed);
-    if !timer_pending && !yield_pending {
+    let stack = unsafe { current.syscall_user_stack.load(Ordering::Acquire).as_ref() };
+    let user = stack.is_some() && returns_to_user(unsafe { &*state });
+    let exit = user && stack.is_some_and(|stack| stack.syscall.exit.load(Ordering::Acquire));
+    if !timer_pending && !yield_pending && !exit {
         if !current.local_schedule_pending.load(Ordering::Relaxed) {
             return;
         }
@@ -886,8 +910,27 @@ pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'st
         }
     }
 
+    if current.rcu.active() {
+        return;
+    }
+    if timer_pending && rcu::pending() {
+        unsafe { current.rcu.quiescent() };
+    }
     let _guard = InterruptGuard::for_irq();
     let scheduler = scheduler();
+    if let Some(stack) = stack {
+        if user {
+            if let Some(transfer) = unsafe { (*stack.syscall.transfer.get()).take() } {
+                transfer.defer_reclaim();
+            }
+            if exit {
+                let task = scheduler.get_current_task(current.cpu_id as usize).expect("user IRQ without a task");
+                task.exit_user_context(unsafe { &mut *state });
+            }
+        } else {
+            stack.syscall.evict.store(true, Ordering::Relaxed);
+        }
+    }
     let Some(mut access) = scheduler.try_core_scheduler(current.cpu_id as usize) else {
         return;
     };
@@ -922,7 +965,7 @@ pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'st
     }
     drop(local);
     if timer_pending {
-        if current.cpu_id == 0 && timer_due() {
+        if current.cpu_id == 0 && (timer_due() || rcu::pending()) {
             wake_reaper();
         }
         scheduler.maybe_balance();

@@ -4,6 +4,10 @@ use core::ptr::null;
 use crate::domain::{BatchSlot, ExecutorDomain};
 use crate::global_async::{BatchExit, GlobalAsyncExecutor, Suspend, WorkerShared};
 use crate::growable_slab::SlabHandle;
+use crate::runtime::PortTaskGroup;
+use crate::runtime::slab::slot::TaskSlot;
+use crate::runtime::slab::ptr::decode_slab_task_ptr;
+use crate::sync::atomic::Ordering;
 
 pub use kernel_sync::workers::thread_pool::{Job, JobFn};
 
@@ -29,6 +33,14 @@ pub(crate) struct SlabCache {
 }
 
 impl SlabCache {
+    pub(crate) fn clear(&mut self) {
+        if let Some(flush) = self.flush.take() {
+            unsafe { flush(self.owner, &mut self.entries[..self.len]) };
+            self.len = 0;
+            self.owner = null();
+        }
+    }
+
     pub const fn new() -> Self {
         Self {
             owner: null(),
@@ -46,8 +58,35 @@ impl SlabCache {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PollContext {
+    Task(CurrentExecutorContext),
+    Caller(CallerActivation),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CallerActivation {
+    pub domain_id: u64,
+    pub slot: &'static TaskSlot,
+    pub group: *const PortTaskGroup,
+}
+
+impl CallerActivation {
+    pub(crate) fn activate<E: ExecutorPlatform>(&self, tls: &ExecutorThreadLocal<E>) -> CurrentExecutorContext {
+        let task_id = self.slot.task_id.load(Ordering::Relaxed) as usize;
+        let (_, _, generation) = decode_slab_task_ptr(task_id).expect("invalid caller task");
+        let context = CurrentExecutorContext { task_id, domain_id: self.domain_id };
+        tls.current.set(Some(PollContext::Task(context)));
+        self.slot.arm_caller(generation);
+        if !unsafe { &*self.group }.publish(self.slot) && self.slot.request_abort() {
+            self.slot.record_wake();
+        }
+        context
+    }
+}
+
 pub struct ExecutorThreadLocal<E: ExecutorPlatform> {
-    pub(crate) current: Cell<Option<CurrentExecutorContext>>,
+    pub(crate) current: Cell<Option<PollContext>>,
     pub(crate) current_wake: Cell<usize>,
     pub(crate) worker: Cell<*const WorkerShared>,
     pub(crate) batch: Cell<*const BatchSlot>,
@@ -118,7 +157,10 @@ impl<E: ExecutorPlatform> Drop for ExecutorSuspendGuard<E> {
 }
 
 pub fn current_executor_context<E: ExecutorPlatform>() -> Option<CurrentExecutorContext> {
-    with_executor_local::<E, _>(|tls| tls.current.get())
+    with_executor_local::<E, _>(|tls| match tls.current.get()? {
+        PollContext::Task(context) => Some(context),
+        PollContext::Caller(caller) => Some(caller.activate(tls)),
+    })
 }
 
 pub struct CurrentExecutorContextGuard<E: ExecutorPlatform> {
@@ -128,7 +170,8 @@ pub struct CurrentExecutorContextGuard<E: ExecutorPlatform> {
 
 impl<E: ExecutorPlatform> CurrentExecutorContextGuard<E> {
     pub fn enter(context: CurrentExecutorContext) -> Self {
-        let previous = with_executor_local::<E, _>(|tls| tls.current.replace(Some(context)));
+        let previous = current_executor_context::<E>();
+        with_executor_local::<E, _>(|tls| tls.current.set(Some(PollContext::Task(context))));
 
         Self {
             previous,
@@ -139,22 +182,20 @@ impl<E: ExecutorPlatform> CurrentExecutorContextGuard<E> {
 
 impl<E: ExecutorPlatform> Drop for CurrentExecutorContextGuard<E> {
     fn drop(&mut self) {
-        with_executor_local::<E, _>(|tls| tls.current.set(self.previous));
+        with_executor_local::<E, _>(|tls| tls.current.set(self.previous.map(PollContext::Task)));
     }
 }
 
-pub(crate) struct PollContextGuard<E: ExecutorPlatform> {
-    pub(crate) previous: Option<CurrentExecutorContext>,
+pub(crate) struct PollContextGuard<'a, E: ExecutorPlatform> {
+    pub(crate) local: &'a ExecutorThreadLocal<E>,
+    pub(crate) previous: Option<PollContext>,
     pub(crate) previous_wake: usize,
-    pub(crate) _platform: PhantomData<(fn() -> E, *const ())>,
 }
 
-impl<E: ExecutorPlatform> Drop for PollContextGuard<E> {
+impl<E: ExecutorPlatform> Drop for PollContextGuard<'_, E> {
     fn drop(&mut self) {
-        with_executor_local::<E, _>(|tls| {
-            tls.current.set(self.previous);
-            tls.current_wake.set(self.previous_wake);
-        });
+        self.local.current.set(self.previous);
+        self.local.current_wake.set(self.previous_wake);
     }
 }
 

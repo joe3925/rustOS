@@ -1,12 +1,15 @@
 use core::arch::naked_asm;
 use core::mem::size_of;
-use crate::structs::per_cpu::{PERCPU_EXCEPTION_STACK_TOP_OFF, PERCPU_SYSCALL_USER_RSP_OFF};
+use crate::structs::per_cpu::{
+    PERCPU_EXCEPTION_STACK_TOP_OFF, PERCPU_SYSCALL_USER_RSP_OFF, PERCPU_SYSCALL_USER_STACK_OFF,
+};
 use crate::syscalls::dispatch;
 use super::super::cpu::platform_cpu_id;
 use super::super::gdt::PER_CPU_GDT;
 use super::super::interrupts::entry::{FPU_ALIGNMENT, FPU_STATE_OFFSET};
 use super::super::scheduling::state::{FpuState, XSTATE_MASK};
 use crate::{x86_stack_fpu_restore, x86_stack_fpu_save};
+use user_types::syscall::{IO_ARGUMENT_COUNT, SYS_IO_SUBMIT, SYS_IO_SUBMIT_VOLATILE_FPU};
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::registers::model_specific::{LStar, SFMask, Star};
@@ -26,51 +29,74 @@ pub fn syscall_init() {
 
     Star::write(user_cs, user_ss, kernel_cs, kernel_ss).expect("Bad STAR segment selectors");
 }
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct SyscallFrame {
-    pub r11: u64,
-    pub r10: u64,
-    pub r9: u64,
-    pub r8: u64,
-    pub rdx: u64,
-    pub rcx: u64,
-    pub rbx: u64,
-    pub rax: u64,
-}
+
+const _: () = assert!(IO_ARGUMENT_COUNT == 7);
+
 #[unsafe(naked)]
 pub unsafe extern "C" fn syscall_entry() -> ! {
     naked_asm!(
         "swapgs",
-        "lfence",
         "mov qword ptr gs:[{user_rsp}], rsp",
         "mov rsp, qword ptr gs:[{stack_top}]",
         "push qword ptr gs:[{user_rsp}]",
-        "push rax",
         "push rbx",
         "push rcx",
-        "push rdx",
-        "push r8",
-        "push r9",
-        "push r10",
+        "mov rcx, qword ptr gs:[{user_stack}]",
         "push r11",
+        "push r14",
+        "push r13",
+        "push r12",
+        "push r9",
+        "push r8",
+        "push rdx",
+        "push r10",
         "mov rbx, rsp",
-        "cld",
-        x86_stack_fpu_save!(),
-        "mov  rcx, rbx",
+        "mov r8, rcx",
+        "mov rcx, rax",
+        "mov rdx, {volatile_call}",
+        "cmp rcx, rdx",
+        "jne 2f",
+        "mov ecx, {submit_call}",
+        ".if {xstate_mask} == 7",
+        "sub rsp, 40",
+        "vstmxcsr [rsp + 32]",
+        "vzeroupper",
+        "mov rdx, rbx",
         "call {handler}",
-        x86_stack_fpu_restore!(),
-        "pop  r11",
+        "vxorps xmm0, xmm0, xmm0",
+        "vxorps xmm1, xmm1, xmm1",
+        "vxorps xmm2, xmm2, xmm2",
+        "vxorps xmm3, xmm3, xmm3",
+        "vxorps xmm4, xmm4, xmm4",
+        "vxorps xmm5, xmm5, xmm5",
+        "vzeroupper",
+        "vldmxcsr [rsp + 32]",
+        "mov rsp, rbx",
+        ".else",
+        "jmp 2f",
+        ".endif",
+        "3:",
         "pop  r10",
-        "pop  r9",
-        "pop  r8",
         "pop  rdx",
+        "pop  r8",
+        "pop  r9",
+        "add  rsp, 24",
+        "pop  r11",
         "pop  rcx",
         "pop  rbx",
-        "pop  rax",
         "pop  rsp",
         "swapgs",
         "sysretq",
+        "2:",
+        x86_stack_fpu_save!(),
+        "mov rdx, rbx",
+        "call {handler}",
+        "mov r8, rax",
+        x86_stack_fpu_restore!(),
+        "mov rax, r8",
+        "jmp 3b",
+
+        user_stack = const PERCPU_SYSCALL_USER_STACK_OFF,
 
         user_rsp = const PERCPU_SYSCALL_USER_RSP_OFF,
         stack_top = const PERCPU_EXCEPTION_STACK_TOP_OFF,
@@ -80,11 +106,8 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         fpu_state_offset = const FPU_STATE_OFFSET,
         fpu_alignment = const FPU_ALIGNMENT,
         xstate_mask = const XSTATE_MASK,
-        handler = sym syscall_handler,
+        volatile_call = const SYS_IO_SUBMIT_VOLATILE_FPU,
+        submit_call = const SYS_IO_SUBMIT,
+        handler = sym dispatch,
     );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn syscall_handler(frame: &mut SyscallFrame) {
-    frame.rax = dispatch(frame.rax as usize, &[frame.r10, frame.rdx, frame.r8, frame.r9]);
 }

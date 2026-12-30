@@ -1,7 +1,7 @@
 use core::iter::once;
 use slice::{from_raw_parts, from_raw_parts_mut};
 use super::*;
-use super::backing::{BackingMemory, LeaseHandle, LeaseSlot, LeaseSnapshot};
+use super::backing::BackingMemory;
 
 struct VirtualFrameTranslation {
     phys_addr: u64,
@@ -462,35 +462,6 @@ pub(super) fn validate_dma_mapping_layout(
         }
         IoBufferDmaMappingLayout::IdentityExtents => Ok(()),
     }
-}
-
-pub(super) fn validate_snapshot(
-    slot: &LeaseSlot,
-    handle: LeaseHandle,
-    granularity: usize,
-    backing_len: usize,
-) -> Result<LeaseSnapshot, IoBufferError> {
-    let snapshot = slot.snapshot().ok_or(IoBufferError::InvalidLease)?;
-    if snapshot.generation as usize != handle.generation {
-        return Err(IoBufferError::InvalidLease);
-    }
-    let start = snapshot
-        .range
-        .first
-        .checked_mul(granularity)
-        .ok_or(IoBufferError::LengthOverflow)?;
-    let represented_len = snapshot
-        .range
-        .count
-        .checked_mul(granularity)
-        .ok_or(IoBufferError::LengthOverflow)?;
-    let len = represented_len.min(backing_len.saturating_sub(start));
-    Ok(LeaseSnapshot {
-        start,
-        len,
-        access: snapshot.access,
-        dma_record: snapshot.dma_record,
-    })
 }
 
 pub(super) unsafe fn checked_slice<'a>(

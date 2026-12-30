@@ -60,7 +60,7 @@ pub async fn persist_next_repetition(current: usize) -> bool {
     }
 
     let path = Path::from_string(STATE_PATH).expect("valid built-in path");
-    let mut file = match File::open(&path, &[OpenFlags::Create, OpenFlags::WriteThrough]).await {
+    let file = match File::open(&path, &[OpenFlags::Create, OpenFlags::WriteThrough]).await {
         Ok(file) => file,
         Err(_) => {
             match File::open(

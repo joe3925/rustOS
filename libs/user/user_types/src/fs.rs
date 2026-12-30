@@ -107,4 +107,3 @@ pub const SEEK_START: u32 = 0;
 pub const SEEK_CURRENT: u32 = 1;
 pub const SEEK_END: u32 = 2;
 pub const FILE_DIRECTORY: u64 = 1 << 32;
-pub const FILE_USE_CURSOR: u32 = 1;

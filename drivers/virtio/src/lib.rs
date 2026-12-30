@@ -156,6 +156,7 @@ struct CompletionFit {
 #[derive(Default)]
 pub(crate) struct CompletionPollPolicy {
     fit: Mutex<CompletionFit>,
+    single_cpu: bool,
 }
 
 #[inline]
@@ -263,11 +264,16 @@ pub(crate) async fn wait_completion_hybrid(
     byte_len: usize,
 ) -> Result<u8, CompletionError> {
     let profile_timer = KernelStopwatch::start();
-    if byte_len >= 4 * 1024 * 1024 && !completion.is_ready() {
+    let deferred = byte_len >= 4 * 1024 * 1024 && !completion.is_ready();
+    if deferred {
         yield_once().await;
     }
 
-    if !completion.is_ready() {
+    let wait_for_irq = deferred
+        && qs.completion_poll.single_cpu
+        && qs.irq_handle.get().is_some()
+        && !qs.polling.load(Ordering::Acquire);
+    if !wait_for_irq && !completion.is_ready() {
         let poll_ns = virtio_completion_should_poll(&qs.completion_poll, byte_len);
         if poll_ns.is_some() || qs.irq_handle.get().is_none() {
             let poll_timer = KernelStopwatch::start();
@@ -489,7 +495,10 @@ async fn virtio_init_complete(
         flush_supported: init_result.flush_supported,
         read_only: init_result.read_only,
     };
-    let completion_poll = Arc::new(CompletionPollPolicy::default());
+    let completion_poll = Arc::new(CompletionPollPolicy {
+        single_cpu: cpu_count == 1,
+        ..Default::default()
+    });
     let prepared = (|| -> Result<(), KernelError> {
         let queues = span("virtio.prepare-queues");
         for index in 0..target_queue_count {

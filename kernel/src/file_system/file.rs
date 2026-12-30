@@ -1,6 +1,8 @@
 use alloc::string::{String, ToString};
 use alloc::sync::Weak;
 use alloc::vec::Vec;
+use async_lock::Mutex;
+use core::sync::atomic::{AtomicBool, Ordering};
 use crate::{error, println};
 use crate::benchmarking::used_memory;
 #[cfg(feature = "kernel-bench")]
@@ -18,11 +20,11 @@ use kernel_executor::runtime::TaskOutcome;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
 use kernel_types::error::{ErrorKind, FileErrorKind, KernelError};
 use kernel_types::fs::{
-    FileInfo, FsGetInfoParams, FsAppendParams, FsCreateParams, FsDeleteParams, FsFlushParams, FsListDirParams, FsOpenParams,
-    FsReadParams, FsRemoveDirParams, FsRenameParams, FsSeekParams, FsSeekWhence, FsSetLenParams,
-    FsWriteParams, FsZeroRangeParams, Path, TransferOutcome,
+    AppendOutcome, FileInfo, FsAppendParams, FsCreateParams, FsDeleteParams, FsFlushParams,
+    FsGetInfoParams, FsListDirParams, FsOpenParams, FsReadParams, FsRemoveDirParams, FsRenameParams,
+    FsSetLenParams, FsWriteParams, FsZeroRangeParams, OpenedFile, Path, TransferOutcome,
 };
-use kernel_types::request::{FsAppend, FsGetInfo, FsFlush, FsRead, FsSeek, FsSetLen, FsWrite, FsZeroRange};
+use kernel_types::request::{FsAppend, FsGetInfo, FsFlush, FsRead, FsSetLen, FsWrite, FsZeroRange};
 #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
 use crate::benchmarking::{exit_benchmark_vm, register_builtin_suites, run_configured_suites};
 use user_types::fs::{OpenFlags, OpenFlagsMask};
@@ -62,14 +64,13 @@ impl FileTransferError {
 #[derive(Debug)]
 pub struct File {
     handle: Option<VfsHandle>,
-    path: Path,
-    pub(crate) size: u64,
-    is_dir: bool,
+    pub(crate) path: Mutex<Path>,
     write_through: bool,
+    pub(crate) closed: AtomicBool,
 }
 
 impl File {
-    fn handle(&self) -> &VfsHandle {
+    pub(crate) fn handle(&self) -> &VfsHandle {
         self.handle.as_ref().expect("open file has no handle")
     }
 
@@ -125,25 +126,33 @@ impl File {
         }
         Ok(())
     }
-    pub fn set_write_through(&mut self, enable: bool) {
-        self.write_through = enable;
-    }
 
     pub async fn open(path: &Path, flags: impl Into<OpenFlagsMask>) -> Result<Self, KernelError> {
-        let flags = flags.into().validate()?;
-        let write_through = flags.contains(OpenFlags::WriteThrough);
-        let (handle, res) = VFS.open(FsOpenParams { flags, path: path.clone() }).await?;
-        Ok(Self {
-            handle: Some(handle),
-            path: path.clone(),
-            size: res.size,
-            is_dir: res.is_dir,
-            write_through,
-        })
+        Ok(Self::open_with_info(path, flags).await?.0)
     }
 
-    pub async fn delete(&mut self) -> Result<(), KernelError> {
-        VFS.delete(FsDeleteParams { path: self.path.clone() }).await
+    pub async fn open_with_info(
+        path: &Path,
+        flags: impl Into<OpenFlagsMask>,
+    ) -> Result<(Self, OpenedFile), KernelError> {
+        let flags = flags.into().validate()?;
+        let write_through = flags.contains(OpenFlags::WriteThrough);
+        let (handle, info) = VFS.open(FsOpenParams { flags, path: path.clone() }).await?;
+        let file = Self {
+            handle: Some(handle),
+            path: Mutex::new(path.clone()),
+            write_through,
+            closed: AtomicBool::new(false),
+        };
+        Ok((file, info))
+    }
+
+    pub async fn delete(&self) -> Result<(), KernelError> {
+        let path = self.path.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(error::error(FileErrorKind::PathNotFound));
+        }
+        VFS.delete(FsDeleteParams { path: path.clone() }).await
     }
 
     pub async fn list_dir(path: &Path) -> Result<Vec<String>, KernelError> {
@@ -218,7 +227,7 @@ impl File {
         FileTransferError::finish(result)
     }
 
-    pub async fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize, FileTransferError> {
+    pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FileTransferError> {
         if data.is_empty() {
             return Ok(0);
         }
@@ -230,7 +239,7 @@ impl File {
     }
 
     pub async fn write_iobuffer_at<'buffer>(
-        &mut self,
+        &self,
         offset: u64,
         buffer: IoBuffer<'buffer, 'buffer, ToDevice>,
     ) -> Result<usize, FileTransferError> {
@@ -250,13 +259,10 @@ impl File {
                 buffer: Some(buffer),
             })
             .await?;
-        if result.bytes_transferred != 0 {
-            self.size = self.size.max(offset.saturating_add(result.bytes_transferred as u64));
-        }
         FileTransferError::finish(result)
     }
 
-    pub async fn write(&mut self, data: &[u8]) -> Result<(), FileTransferError> {
+    pub async fn write(&self, data: &[u8]) -> Result<(), FileTransferError> {
         let mut written = 0;
         while written < data.len() {
             let count = self.write_at(written as u64, &data[written..])
@@ -292,22 +298,14 @@ impl File {
         Ok(())
     }
 
-    pub async fn rename(&mut self, dst: &Path) -> Result<(), KernelError> {
-        VFS.rename(FsRenameParams { src: self.path.clone(), dst: dst.clone() }).await?;
-        self.path = dst.clone();
+    pub async fn rename(&self, dst: &Path) -> Result<(), KernelError> {
+        let mut path = self.path.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(error::error(FileErrorKind::PathNotFound));
+        }
+        VFS.rename(FsRenameParams { src: path.clone(), dst: dst.clone() }).await?;
+        *path = dst.clone();
         Ok(())
-    }
-
-    pub async fn seek(
-        &self,
-        offset: i64,
-        origin: FsSeekWhence,
-    ) -> Result<u64, KernelError> {
-        VFS.call_handle::<FsSeek>(self.handle(), |fs_file_id| FsSeekParams {
-            fs_file_id,
-            offset,
-            origin,
-        }).await?
     }
 
     pub async fn metadata(&self) -> Result<FileInfo, KernelError> {
@@ -320,7 +318,7 @@ impl File {
 
     pub async fn close(mut self) -> Result<(), KernelError> {
         let Some(handle) = self.handle.take() else { return Ok(()); };
-        match spawn::<KernelExecutorPlatform, _, _>(VFS.close(handle)).await {
+        match spawn::<KernelExecutorPlatform, _, _>(async move { VFS.close(&handle).await }).await {
             TaskOutcome::Completed(result) => result,
             _ => Err(error::error(FileErrorKind::FilesystemError)),
         }
@@ -330,55 +328,37 @@ impl File {
     /// If `new_size` is less than the current size, the file is truncated.
     /// If `new_size` is greater than the current size, the file is extended
     /// with zero bytes for reads in the extended region.
-    pub async fn set_len(&mut self, new_size: u64) -> Result<(), KernelError> {
+    pub async fn set_len(&self, new_size: u64) -> Result<(), KernelError> {
         VFS.call_handle::<FsSetLen>(self.handle(), |fs_file_id| FsSetLenParams {
             fs_file_id,
             new_size,
-        }).await??;
-        self.size = new_size;
-        Ok(())
+        }).await?
     }
 
     /// Appends data to the end of the file atomically.
-    /// Returns the number of bytes written and updates the cached file size.
-    pub async fn append(&mut self, data: &[u8]) -> Result<usize, FileTransferError> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-
-        let len = data.len();
-        let buffer = unsafe { IoBuffer::from_virt_to_device(data.as_ptr() as usize, len) };
-
+    pub async fn append(&self, data: &[u8]) -> Result<AppendOutcome, KernelError> {
+        let buffer = unsafe { IoBuffer::from_virt_to_device(data.as_ptr() as usize, data.len()) };
         self.append_iobuffer(buffer).await
     }
 
     pub async fn append_iobuffer<'buffer>(
-        &mut self,
+        &self,
         buffer: IoBuffer<'buffer, 'buffer, ToDevice>,
-    ) -> Result<usize, FileTransferError> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-
-        let handle = self.handle();
+    ) -> Result<AppendOutcome, KernelError> {
         if !buffer.is_cpu_accessible() {
-            return Err(error::error(FileErrorKind::NoBuffer).into());
+            return Err(error::error(FileErrorKind::NoBuffer));
         }
-        let res = VFS
-            .call_handle::<FsAppend>(handle, |fs_file_id| FsAppendParams {
-                write_through: self.write_through,
-                fs_file_id,
-                buffer: Some(buffer),
-            })
-            .await?;
-        self.size = res.new_size;
-        FileTransferError::finish(res.transfer)
+        VFS.call_handle::<FsAppend>(self.handle(), |fs_file_id| FsAppendParams {
+            write_through: self.write_through,
+            fs_file_id,
+            buffer: Some(buffer),
+        }).await
     }
 
     /// Zeros the specified byte range within the file.
     /// The range must be within the current file bounds (offset <= file_len).
     /// If the range extends past EOF, only bytes up to EOF are zeroed.
-    pub async fn zero_range(&mut self, offset: u64, len: u64) -> Result<(), KernelError> {
+    pub async fn zero_range(&self, offset: u64, len: u64) -> Result<(), KernelError> {
         VFS.call_handle::<FsZeroRange>(self.handle(), |fs_file_id| FsZeroRangeParams {
             fs_file_id,
             offset,
@@ -388,9 +368,9 @@ impl File {
 }
 impl Drop for File {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
+        if !*self.closed.get_mut() && let Some(handle) = self.handle.take() {
             spawn_detached::<KernelExecutorPlatform, _>(async move {
-                if let Err(error) = VFS.close(handle).await {
+                if let Err(error) = VFS.close(&handle).await {
                     println!("failed to close dropped file: {error}");
                 }
             });

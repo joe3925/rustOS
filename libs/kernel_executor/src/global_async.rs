@@ -5,9 +5,7 @@ use crate::platform::{
     ExecutorBatchGuard, ExecutorPlatform, ExecutorThreadLocal, Job, SlabCache, with_executor_local,
 };
 use crate::runtime::blocking::BlockingRegistry;
-use crate::runtime::operations::{
-    SpawnToPortError, drain_retired_block_on_states, has_retired_block_on_states,
-};
+use crate::runtime::operations::{drain_retired_block_on_states, has_retired_block_on_states};
 use crate::runtime::slab::config::SlabConfig;
 use crate::runtime::slab::ptr::{decode_slab_task_ptr, poll_slab_task};
 use crate::runtime::slab::queued::QueuedTask;
@@ -19,7 +17,7 @@ use crate::sync::{Arc, Mutex};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hint::spin_loop;
-use core::iter::once;
+use core::iter::{from_fn, once};
 use core::marker::PhantomData;
 use core::mem::replace;
 use core::ptr::{eq, from_ref, null};
@@ -111,11 +109,7 @@ impl<E: ExecutorPlatform> Drop for WorkerGuard<'_, E> {
         with_executor_local::<E, _>(|tls| {
             let mut caches = tls.caches.borrow_mut();
             for cache in &mut *caches {
-                if let Some(flush) = cache.flush.take() {
-                    unsafe { flush(cache.owner, &mut cache.entries[..cache.len]) };
-                    cache.len = 0;
-                    cache.owner = null();
-                }
+                cache.clear();
             }
             if let Some(previous) = self.previous_caches.take() {
                 *caches = previous;
@@ -128,8 +122,8 @@ impl<E: ExecutorPlatform> Drop for WorkerGuard<'_, E> {
     }
 }
 
-struct ExecutorRuntime<E: ExecutorPlatform> {
-    domains: ExecutorDomainTable<E>,
+pub(crate) struct ExecutorRuntime<E: ExecutorPlatform> {
+    pub(crate) domains: ExecutorDomainTable<E>,
     workers: Box<[WorkerShared]>,
 }
 
@@ -197,7 +191,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
     }
 
     #[inline]
-    fn runtime(&self) -> &ExecutorRuntime<E> {
+    pub(crate) fn runtime(&self) -> &ExecutorRuntime<E> {
         self.runtime
             .get()
             .expect("global async executor not initialized")
@@ -255,7 +249,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             let queued = unsafe {
                 owned
                     .spawned
-                    .push_or_overflow(queued_slot, |tasks| self.inject_tasks(domain, tasks))
+                    .push_or_overflow(queued_slot, |tasks| self.inject_tasks(domain, tasks, false))
             };
             let workers = self.worker_count();
             Some(
@@ -296,21 +290,6 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         })
     }
 
-    #[inline]
-    pub(crate) fn with_active_executor_domain<R>(
-        &self,
-        domain_id: ExecutorDomainId,
-        f: impl FnOnce(&ExecutorDomain<E>, &ExecutorThreadLocal<E>) -> R,
-    ) -> Result<R, SpawnToPortError> {
-        self.with_executor_domain(domain_id, #[inline(always)] |domain, local| {
-            if domain.state() != ExecutorDomainState::Active {
-                return Err(SpawnToPortError::DomainClosing);
-            }
-            Ok(f(domain, local))
-        })
-        .ok_or(SpawnToPortError::InvalidDomain)?
-    }
-
     pub(crate) fn release_local_batch<P: ReleasePolicy>(&self) {
         if P::CHECK_IRQ && E::in_interrupt_context() {
             return;
@@ -327,6 +306,14 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         if let Some(task) = batch.local_task.take() {
             self.inject_task(domain, task);
         }
+        if batch.local_chain.is_some() {
+            let mut tail = from_fn(|| {
+                let task = batch.local_chain?;
+                batch.local_chain = unsafe { task.slot() }.ready_next.load(Ordering::Relaxed);
+                Some(task)
+            });
+            self.inject_tasks(domain, &mut tail, true);
+        }
         batch.local_runs = 0;
         owned.state.store(BATCH_EMPTY, Ordering::Release);
         if P::NOTIFY && self.has_runnable_tasks(None) {
@@ -334,11 +321,47 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         }
     }
 
+    #[inline]
+    fn publish_injection(&self, domain: &ExecutorDomain<E>, inject: &Injection) {
+        let was_empty = domain.inject_len.load(Ordering::Relaxed) == 0;
+        domain.inject_len.store(inject.len, Ordering::Release);
+        if was_empty && inject.len != 0 {
+            self.runtime().domains.mark_ready(domain.id());
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn inject_chain(
+        &self,
+        domain: &ExecutorDomain<E>,
+        first: QueuedTask,
+        last: QueuedTask,
+        count: usize,
+        prefer_local: bool,
+    ) {
+        let mut inject = domain.inject.lock();
+        self.import_incoming(domain, &mut inject);
+        if let Some(previous) = inject.tail {
+            unsafe { previous.slot() }
+                .ready_next
+                .store(Some(first), Ordering::Relaxed);
+        } else {
+            inject.head = Some(first);
+            if prefer_local && count > 1 {
+                inject.local_prefix = Some((last, count));
+            }
+        }
+        inject.tail = Some(last);
+        inject.len += count;
+        self.publish_injection(domain, &inject);
+    }
+
     #[inline(always)]
     fn inject_tasks<I: Iterator<Item = QueuedTask>>(
         &self,
         domain: &ExecutorDomain<E>,
         tasks: &mut I,
+        prefer_local: bool,
     ) {
         let Some(first) = tasks.next() else {
             return;
@@ -352,21 +375,8 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 count += 1;
             }
             tail.ready_next.store(None, Ordering::Relaxed);
-            {
-                let mut inject = domain.inject.lock();
-                self.import_incoming(domain, &mut inject);
-                if let Some(previous) = inject.tail {
-                    unsafe { previous.slot() }
-                        .ready_next
-                        .store(Some(first), Ordering::Relaxed);
-                } else {
-                    inject.head = Some(first);
-                }
-                inject.tail = Some(unsafe { QueuedTask::from_slot(tail) });
-                inject.len += count;
-                domain.inject_len.store(inject.len, Ordering::Release);
-            }
-            self.runtime().domains.mark_ready(domain.id());
+            let last = unsafe { QueuedTask::from_slot(tail) };
+            self.inject_chain(domain, first, last, count, prefer_local);
             return;
         }
         let tail = unsafe { first.slot() };
@@ -447,12 +457,10 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             }
             inject.tail = Some(task);
             inject.len += 1;
-            domain.inject_len.store(inject.len, Ordering::Release);
+            self.publish_injection(domain, &inject);
         } else {
-            self.inject_tasks(domain, &mut once(task));
-            return;
+            self.inject_tasks(domain, &mut once(task), false);
         }
-        self.runtime().domains.mark_ready(domain.id());
     }
 
     #[inline(never)]
@@ -460,6 +468,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         &self,
         domain: &ExecutorDomain<E>,
         local: &StealQueue<256>,
+        chain: &mut Option<QueuedTask>,
         limit: usize,
     ) -> Option<QueuedTask> {
         if domain.inject_len.load(Ordering::Acquire) == 0
@@ -470,6 +479,24 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
         {
             let mut inject = domain.inject.lock();
             self.import_incoming(domain, &mut inject);
+            if let Some((tail, count)) = inject.local_prefix.take()
+                && (limit > 1 || !local.has_work())
+            {
+                debug_assert!(chain.is_none());
+                let first = inject.head.unwrap();
+                let first_slot = unsafe { first.slot() };
+                *chain = first_slot.ready_next.load(Ordering::Relaxed);
+                first_slot.ready_next.store(None, Ordering::Relaxed);
+                let last = unsafe { tail.slot() };
+                inject.head = last.ready_next.load(Ordering::Relaxed);
+                last.ready_next.store(None, Ordering::Relaxed);
+                inject.len -= count;
+                if inject.len == 0 {
+                    inject.tail = None;
+                }
+                self.publish_injection(domain, &inject);
+                return Some(first);
+            }
             let count = if limit > 1 {
                 (inject.len / domain.batches.len() + 1)
                     .min(limit)
@@ -496,7 +523,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             if inject.len == 0 {
                 inject.tail = None;
             }
-            domain.inject_len.store(inject.len, Ordering::Release);
+            self.publish_injection(domain, &inject);
             first
         }
     }
@@ -754,6 +781,11 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             let mut selected = if continued_lifo {
                 batch.local_runs += 1;
                 batch.local_task.take()
+            } else if let Some(task) = batch.local_chain {
+                let slot = unsafe { task.slot() };
+                batch.local_chain = slot.ready_next.load(Ordering::Relaxed);
+                slot.ready_next.store(None, Ordering::Relaxed);
+                Some(task)
             } else {
                 let injected = if batch.tick % batch.global_interval == 0 {
                     let next =
@@ -761,7 +793,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                     if u32::abs_diff(batch.global_interval, next) > 2 {
                         batch.global_interval = next;
                     }
-                    self.take_injected(domain, &owned.spawned, 1)
+                    self.take_injected(domain, &owned.spawned, &mut batch.local_chain, 1)
                 } else {
                     None
                 };
@@ -776,7 +808,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
             if selected.is_none() {
                 let cap = owned.spawned.remaining_slots().min(128);
                 let count = cap.max(1);
-                selected = self.take_injected(domain, &owned.spawned, count);
+                selected = self.take_injected(domain, &owned.spawned, &mut batch.local_chain, count);
             }
             if selected.is_none() {
                 batch.finish_poll_sample::<E>();
@@ -799,7 +831,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                         unsafe { victim.spawned.steal::<false>(Some(&owned.spawned)) }
                     });
                     if selected.is_none() {
-                        selected = self.take_injected(domain, &owned.spawned, 1);
+                        selected = self.take_injected(domain, &owned.spawned, &mut batch.local_chain, 1);
                     }
                 }
             }

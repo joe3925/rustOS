@@ -35,7 +35,7 @@ pub(crate) fn dispatch_sync(state: &mut State, origin: Aarch64ExceptionOrigin) {
     if matches!(origin, Aarch64ExceptionOrigin::LowerElAarch64 | Aarch64ExceptionOrigin::LowerElAarch32) {
         let (reason, address) = match class {
             ESR_EL1_EC_DATA_ABORT_LOWER_EL if is_translation_fault(syndrome) => {
-                match resolve_current_user_stack_fault(fault_address) {
+                match resolve_current_user_stack_fault(state, fault_address) {
                     Ok(()) => return,
                     Err(reason) => (reason, Some(fault_address)),
                 }
@@ -105,7 +105,7 @@ pub(crate) fn data_abort(state: &mut State, info: Aarch64ExceptionInfo) {
     if matches!(info.origin, Aarch64ExceptionOrigin::CurrentElSp0)
         && is_translation_fault(info.syndrome)
     {
-        match resolve_current_kernel_stack_fault(info.fault_address) {
+        match resolve_current_kernel_stack_fault(info.fault_address, state.sp) {
             KernelStackFaultResolution::Grown => return,
             KernelStackFaultResolution::Overflow => {
                 panic_exception!(

@@ -28,6 +28,10 @@
 
 - Considering how simple this is for me to impl, it greatly improves the best case performance and the worse case (The IoBufferBacking is exceeded because the user is running a bunch of IoOps at the same time), isn't hurt at all, this fast path could be worth it, I will probably end up needing to solve the IoBufferBacking parallelism problem if I impl this in the dll or not.
 
+# UIO-4
+## Interrupt wake-up latency
+Compare a blocked kernel thread and a blocked user thread that wait for the same type of interrupt. Start timing at interrupt handler entry. Record when the waiter becomes runnable, when it resumes in the kernel, and when the user thread returns to userspace. Report the total time for each path and the additional time for userspace.
+
 # FBM-GEN
 
 # IOB-2 

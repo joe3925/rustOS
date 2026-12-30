@@ -1,6 +1,7 @@
 use kernel_sync::completion::TaskToken;
 use core::hint::{cold_path, spin_loop};
 use core::ptr::eq;
+use crate::future_allocation::FutureAllocation;
 use crate::global_async::GlobalAsyncExecutor;
 use crate::growable_slab::{GrowableSlab, MAX_LOCAL_SLOTS, SLAB_GENERATION_MASK, SlabHandle};
 use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, with_executor_local};
@@ -9,6 +10,8 @@ use super::config::SlabConfig;
 use super::constants::NUM_SHARDS;
 use super::ptr::{decode_slab_task_ptr, encode_slab_task_ptr};
 use super::slot::TaskSlot;
+use super::super::operations::PortTaskGroup;
+use super::super::task::{STATE_COMPLETED, STATE_IDLE};
 
 const GEN_SHIFT: u32 = 16;
 const REF_MASK: u32 = 0xFFFF;
@@ -27,6 +30,17 @@ fn unpack_gen(packed: u64) -> u32 {
 #[inline]
 fn unpack_ref(packed: u64) -> u32 {
     packed as u32 & REF_MASK
+}
+
+impl TaskSlot {
+    pub(crate) fn arm_caller(&self, generation: u32) {
+        let _ = self.gen_ref.compare_exchange(
+            pack_gen_ref(generation, 0),
+            pack_gen_ref(generation, 2),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 pub struct TaskTable<E: ExecutorPlatform> {
@@ -64,7 +78,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
         refs: u32,
         local: Option<&ExecutorThreadLocal<E>>,
     ) -> Option<(SlotHandle, &TaskSlot)> {
-        assert!(refs != 0 && refs <= REF_MASK);
+        assert!(refs <= REF_MASK);
         let (handle, slot) = if local.is_some()
             && (GLOBAL
                 || GlobalAsyncExecutor::<E>::global()
@@ -72,18 +86,56 @@ impl<E: ExecutorPlatform> TaskTable<E> {
                     .get()
                     .is_some_and(|table| eq(table, self)))
         {
-            unsafe { self.slab.reserve_cached(local.unwrap(), 0, 8)? }
+            unsafe { self.slab.reserve_cached(local.unwrap(), 0, 8) }
         } else {
-            let handle = self.slab.reserve()?;
-            (handle, self.slab.get(handle)?)
-        };
+            self.slab.reserve().and_then(|handle| self.slab.get(handle).map(|slot| (handle, slot)))
+        }?;
+        Some(unsafe { Self::activate(handle, slot, refs) })
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn activate(
+        handle: SlabHandle,
+        slot: &TaskSlot,
+        refs: u32,
+    ) -> (SlotHandle, &TaskSlot) {
         slot.task_id.store(
             encode_slab_task_ptr(handle.shard, handle.local_index, handle.generation) as u64,
             Ordering::Relaxed,
         );
         slot.gen_ref
             .store(pack_gen_ref(handle.generation, refs), Ordering::Release);
-        Some((SlotHandle { handle }, slot))
+        (SlotHandle { handle }, slot)
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn finish_caller(
+        &'static self,
+        handle: SlotHandle,
+        slot: &'static TaskSlot,
+        cache: &mut Option<(SlabHandle, FutureAllocation, &'static TaskSlot)>,
+        group: &PortTaskGroup,
+    ) {
+        if slot.gen_ref.load(Ordering::Acquire) == pack_gen_ref(handle.handle.generation, 0) {
+            slot.state.store(STATE_IDLE, Ordering::Relaxed);
+            return;
+        }
+        if slot.port_owner.load(Ordering::Relaxed) != 0 {
+            group.retire(slot);
+        }
+        let (_, allocation, _) = cache.take().unwrap();
+        slot.state.store(STATE_COMPLETED, Ordering::Release);
+        let previous = slot.gen_ref.fetch_sub(2, Ordering::AcqRel);
+        debug_assert_eq!(unpack_gen(previous), handle.handle.generation);
+        debug_assert!(unpack_ref(previous) >= 2);
+        if unpack_ref(previous) == 2 {
+            slot.release_last_ref();
+            let (fresh, slot) = unsafe { self.slab.renew(handle.handle) };
+            unsafe { Self::activate(fresh, slot, 0) };
+            *cache = Some((fresh, allocation, slot));
+        } else {
+            unsafe { allocation.release() };
+        }
     }
 
     #[inline]
@@ -249,6 +301,9 @@ impl<E: ExecutorPlatform> TaskTable<E> {
 
     fn release_slot(&self, handle: SlabHandle, slot: &TaskSlot) {
         slot.release_last_ref();
+        if slot.port_keys_exhausted() {
+            return;
+        }
         unsafe {
             if GlobalAsyncExecutor::<E>::global().task_table
                 .get()
@@ -293,7 +348,7 @@ impl<E: ExecutorPlatform> TaskTable<E> {
 }
 
 pub struct SlotHandle {
-    handle: SlabHandle,
+    pub(crate) handle: SlabHandle,
 }
 
 impl SlotHandle {

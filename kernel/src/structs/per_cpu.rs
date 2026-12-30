@@ -1,11 +1,13 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
-use core::ptr::from_ref;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use core::ptr::{from_ref, null_mut};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize};
 use crate::arch::tls::{PERCPU_MIMALLOC_HEAP_OFFSET, PERCPU_TLS_ARRAY_POINTER_OFFSET};
 use crate::idt::interrupt_impl::{SOFT_IRQ_QUEUE_HEAD_OFF, SoftIrqQueue};
 use crate::platform::{ActivePlatform, InterruptPlatform};
+use crate::scheduling::task::UserStack;
+use crate::scheduling::rcu::CpuReader;
 use kernel_types::irq::PlatformCpuId;
 use spin::{Mutex, Once};
 
@@ -25,7 +27,8 @@ pub struct PerCpu {
     pub soft_irq_kick_pending: AtomicBool,
     pub soft_irq_stack_top: AtomicUsize,
     pub syscall_user_rsp: AtomicU64,
-    pub reserved0: [u8; 0x10],
+    pub(crate) syscall_user_stack: AtomicPtr<UserStack>,
+    pub reserved0: [u8; 8],
 
     pub tls_array_pointer: AtomicU64,
     pub exception_stack_top: AtomicU64,
@@ -34,6 +37,7 @@ pub struct PerCpu {
 
     pub platform_cpu_id: Once<PlatformCpuId>,
     pub(crate) local_interrupts: <ActivePlatform as InterruptPlatform>::LocalInterruptState,
+    pub(crate) rcu: CpuReader,
 }
 
 pub const PERCPU_IS_IN_INTERRUPT_OFF: usize = offset_of!(PerCpu, is_in_interrupt);
@@ -42,6 +46,7 @@ pub const PERCPU_CPU_ID_OFF: usize = offset_of!(PerCpu, cpu_id);
 pub const PERCPU_SELF_POINTER_OFF: usize = offset_of!(PerCpu, self_pointer);
 pub const PERCPU_MIMALLOC_HEAP_OFF: usize = offset_of!(PerCpu, mimalloc_heap);
 pub const PERCPU_TLS_ARRAY_POINTER_OFF: usize = offset_of!(PerCpu, tls_array_pointer);
+pub const PERCPU_SYSCALL_USER_STACK_OFF: usize = offset_of!(PerCpu, syscall_user_stack);
 pub const PERCPU_SYSCALL_USER_RSP_OFF: usize = offset_of!(PerCpu, syscall_user_rsp);
 pub const PERCPU_EXCEPTION_STACK_TOP_OFF: usize = offset_of!(PerCpu, exception_stack_top);
 pub const PERCPU_ACTIVE_EXCEPTION_FPU_OFF: usize = offset_of!(PerCpu, active_exception_fpu);
@@ -90,7 +95,8 @@ pub fn alloc_or_get_percpu(cpu_id: usize, platform_cpu_id: PlatformCpuId) -> &'s
         soft_irq_kick_pending: AtomicBool::new(false),
         soft_irq_stack_top: AtomicUsize::new(0),
         syscall_user_rsp: AtomicU64::new(0),
-        reserved0: [0; 0x10],
+        syscall_user_stack: AtomicPtr::new(null_mut()),
+        reserved0: [0; 8],
 
         tls_array_pointer: AtomicU64::new(0),
         exception_stack_top: AtomicU64::new(0),
@@ -98,6 +104,7 @@ pub fn alloc_or_get_percpu(cpu_id: usize, platform_cpu_id: PlatformCpuId) -> &'s
 
         platform_cpu_id: Once::new(),
         local_interrupts: Default::default(),
+        rcu: CpuReader::new(),
     }));
 
     percpu.self_pointer = from_ref(&*percpu).expose_provenance();

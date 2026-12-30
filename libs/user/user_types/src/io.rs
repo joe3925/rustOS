@@ -3,6 +3,9 @@ use crate::object::UserHandle;
 pub type RequestId = u64;
 pub const MAX_IOCTL_INPUT: u64 = 65536;
 pub const MAX_QUEUE_CAPACITY: usize = 1 << 20;
+pub const IO_BATCH_DESCRIPTOR: u64 = 0xffff_ffff_ffff_ffff;
+pub const IO_BATCH_INDIRECT: u64 = 1;
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserBufferAccess {
@@ -42,15 +45,16 @@ pub enum IoOpcode {
     FileFlush = 17,
     FileSetLen = 18,
     FileAppend = 19,
-    FileSeek = 20,
     FileMetadata = 21,
     FileZeroRange = 22,
     TimerWait = 66,
     ProcessWait = 67,
     Ioctl = 68,
+    DebugNop = 69,
 }
 
 impl IoOpcode {
+    #[inline]
     pub fn from_raw(raw: u32) -> Option<Self> {
         match raw {
             1 => Some(Self::FileOpen),
@@ -72,12 +76,12 @@ impl IoOpcode {
             17 => Some(Self::FileFlush),
             18 => Some(Self::FileSetLen),
             19 => Some(Self::FileAppend),
-            20 => Some(Self::FileSeek),
             21 => Some(Self::FileMetadata),
             22 => Some(Self::FileZeroRange),
             66 => Some(Self::TimerWait),
             67 => Some(Self::ProcessWait),
             68 => Some(Self::Ioctl),
+            69 => Some(Self::DebugNop),
             _ => None,
         }
     }
@@ -95,6 +99,16 @@ pub struct UserIoOp {
     pub offset: u64,
     pub extra0: u64,
     pub extra1: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UserIoBatch {
+    pub base: u64,
+    pub count: u64,
+    pub stride: u64,
+    pub flags: u64,
+    pub request_ids: u64,
 }
 
 #[repr(C)]

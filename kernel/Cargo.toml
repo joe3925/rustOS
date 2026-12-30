@@ -12,7 +12,6 @@ path = "src/main.rs"
 
 [features]
 kernel-bench = ["dep:bench_format"]
-kernel-bench-user = ["kernel-bench", "dep:c_drive_bench"]
 kernel-pgo = ["kernel-bench", "dep:minicov"]
 kernel-correctness = ["kernel-self-tests"]
 kernel-self-tests = []
@@ -20,7 +19,6 @@ kernel-self-tests = []
 [dependencies]
 user_types = { path = "../libs/user/user_types" }
 bench_format = { path = "../libs/bench_format", optional = true }
-c_drive_bench = { path = "../libs/c_drive_bench", optional = true }
 minicov = { version = "=0.3.9", optional = true }
 spin = { version = "0.10.0" }
 bitflags = "2.6.0"
@@ -49,6 +47,7 @@ memchr = { version = "2.8", default-features = false }
 kernel_types = { path = "../libs/kernel_types", default-features = false }
 kernel_abi = { path = "../libs/kernel_abi" }
 kernel_routing = { path = "../libs/kernel_routing" }
+crossbeam-epoch = { version = "0.9.20", default-features = false, features = ["alloc"] }
 crossbeam-queue = { version = "0.3.12", default-features = false, features = [
     "alloc",
 ] }

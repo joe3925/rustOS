@@ -3,7 +3,7 @@ mod slots;
 
 pub use slots::{CompletionError, CompletionHandle, CompletionTable, CompletionToken};
 
-pub use port::{CompletionPort, PortPermit, PortReserveError, PortResizeError};
+pub use port::{CompletionPort, PortPermit, PortPermits, PortReserveError, PortResizeError};
 
 use core::num::NonZeroUsize;
 

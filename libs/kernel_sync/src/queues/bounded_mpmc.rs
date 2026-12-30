@@ -44,13 +44,6 @@ impl<T> QueueSlot<T> {
     unsafe fn read_value(&self) -> T {
         unsafe { self.value.with_mut(|slot| (*slot).assume_init_read()) }
     }
-
-    #[inline]
-    unsafe fn drop_value(&self) {
-        unsafe {
-            self.value.with_mut(|slot| (*slot).assume_init_drop());
-        }
-    }
 }
 
 unsafe impl<T: Send> Send for QueueSlot<T> {}
@@ -175,6 +168,18 @@ impl<T> MpmcRing<T> {
             Err(BoundedMpmcPopError::Contended)
         }
     }
+
+    pub(crate) fn published_cells(&self) -> impl Iterator<Item = &UnsafeCell<MaybeUninit<T>>> {
+        let head = self.pop_pos.load(Ordering::Relaxed);
+        let tail = self.push_pos.load(Ordering::Acquire);
+        let capacity = self.slots.len();
+        (0..tail.wrapping_sub(head).min(capacity)).filter_map(move |offset| {
+            let pos = head.wrapping_add(offset);
+            let slot = &self.slots[pos % capacity];
+            (slot.sequence.load(Ordering::Acquire) == pos.wrapping_add(1)).then_some(&slot.value)
+        })
+    }
+
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
@@ -194,23 +199,8 @@ impl<T> MpmcRing<T> {
 
 impl<T> Drop for MpmcRing<T> {
     fn drop(&mut self) {
-        let cap = self.slots.len();
-        let head = self.pop_pos.load(Ordering::Relaxed);
-        let tail = self.push_pos.load(Ordering::Relaxed);
-        let count = tail.wrapping_sub(head).min(cap);
-
-        for offset in 0..count {
-            let pos = head.wrapping_add(offset);
-            let slot = &self.slots[pos % cap];
-
-            if slot.sequence.load(Ordering::Acquire) == pos.wrapping_add(1) {
-                unsafe {
-                    slot.drop_value();
-                }
-
-                slot.sequence
-                    .store(pos.wrapping_add(cap), Ordering::Release);
-            }
+        for cell in self.published_cells() {
+            cell.with_mut(|slot| unsafe { (*slot).assume_init_drop() });
         }
     }
 }

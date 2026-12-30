@@ -204,7 +204,7 @@ pub(crate) fn page_fault(stack_frame: &mut State, error_code: PageFaultErrorCode
         } else if is_protection {
             "data access violation"
         } else {
-            match resolve_current_user_stack_fault(fault) {
+            match resolve_current_user_stack_fault(stack_frame, fault) {
                 Ok(()) => return,
                 Err(reason) => reason,
             }
@@ -218,7 +218,7 @@ pub(crate) fn page_fault(stack_frame: &mut State, error_code: PageFaultErrorCode
         return raise_user_fatal(stack_frame, fault_info);
     }
     if !is_protection && !is_user && stack_frame.cs & 3 == 0 {
-        match resolve_current_kernel_stack_fault(fault) {
+        match resolve_current_kernel_stack_fault(fault, stack_frame.rsp) {
             KernelStackFaultResolution::Grown => return,
             KernelStackFaultResolution::Overflow => {
                 unsafe { Cr3::write(kernel_cr3(), Cr3::read().1) };

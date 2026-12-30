@@ -1,10 +1,18 @@
+use core::intrinsics::likely;
 use core::sync::atomic::Ordering;
 use crate::memory::user_pins::PrivateMemory;
+#[cfg(not(target_arch = "x86_64"))]
+use crate::platform::CpuPlatform;
 use crate::platform::{ActivePlatform, InterruptPlatform};
+#[cfg(target_arch = "x86_64")]
+use crate::scheduling::task::UserStack;
 use crate::scheduling::scheduler::scheduler;
-use crate::scheduling::task::{SYSCALL_ACTIVE, SYSCALL_EXIT_PENDING, yield_terminated_task};
+use crate::scheduling::task::yield_terminated_task;
 use user_types::status::{CommonErr, SyscallError};
-use user_types::syscall::{ARGUMENT_COUNT, SYSCALL_COUNT};
+use user_types::syscall::{
+    ARGUMENT_COUNT, IO_ARGUMENT_COUNT, SYSCALL_COUNT, SYS_COMPLETION_WAIT, SYS_IO_SUBMIT,
+    SYS_OBJECT_CLOSE, SYS_WAIT_ON_ADDRESS,
+};
 use user_types::user_syscalls;
 use syscall_impl::*;
 
@@ -32,16 +40,13 @@ macro_rules! invoke {
 
 macro_rules! syscall_table {
     ($($id:ident = $number:literal => $name:ident($($arg:ident: $ty:ty),*);)*) => {
-        const SYSCALL_TABLE: [Handler; SYSCALL_COUNT] = {
-            let mut index = 0;
+        const SYSCALL_TABLE: [Option<Handler>; SYSCALL_COUNT] = {
+            let mut table: [Option<Handler>; SYSCALL_COUNT] = [None; SYSCALL_COUNT];
             $(
-                assert!($number == index);
-                index += 1;
+                assert!($number != SYS_IO_SUBMIT && table[$number].is_none());
+                table[$number] = Some(|[$($arg,)* ..]| invoke!($name $(, $arg as $ty)*));
             )*
-            assert!(index == SYSCALL_COUNT);
-            [$(
-                |[$($arg,)* ..]| invoke!($name $(, $arg as $ty)*),
-            )*]
+            table
         };
     };
 }
@@ -49,21 +54,50 @@ macro_rules! syscall_table {
 user_syscalls!(syscall_table);
 
 #[unsafe(export_name = "kernel_syscall_dispatch")]
-pub(crate) extern "C" fn dispatch(num: usize, args: &[u64; ARGUMENT_COUNT]) -> u64 {
-    let task = scheduler().get_local_current_task().expect("syscall without a running task");
-    if task.syscall_state.compare_exchange(0, SYSCALL_ACTIVE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+pub(crate) extern "C" fn dispatch(
+    num: usize,
+    args: &mut [u64; IO_ARGUMENT_COUNT],
+    #[cfg(target_arch = "x86_64")] current: *const UserStack,
+) -> u64 {
+    #[cfg(not(target_arch = "x86_64"))]
+    let current = ActivePlatform::current_percpu().syscall_user_stack.load(Ordering::Acquire);
+    let stack = unsafe { current.as_ref() }.expect("syscall without a user stack");
+    let syscall = &stack.syscall;
+    if !syscall.exit.load(Ordering::Acquire) {
         ActivePlatform::enable_interrupts();
-        let result = SYSCALL_TABLE.get(num)
-            .ok_or(SyscallError::Common(CommonErr::NotImplemented, num as u32))
-            .and_then(|handler| handler(*args))
-            .unwrap_or_else(SyscallError::encode);
+        let release_binding = || drop(unsafe { (*syscall.transfer.get()).take() });
+        let result = if likely(num == SYS_IO_SUBMIT) {
+            match sys_io_submit(stack, args) {
+                Ok(id) => id,
+                Err(error) => {
+                    release_binding();
+                    error.encode()
+                }
+            }
+        } else {
+            match num {
+                SYS_OBJECT_CLOSE => release_binding(),
+                SYS_COMPLETION_WAIT if args[2] != 0 && args[3] != 0 => release_binding(),
+                SYS_WAIT_ON_ADDRESS if args[2] != 0 => release_binding(),
+                _ => {}
+            }
+            SYSCALL_TABLE.get(num).copied().flatten()
+                .ok_or(SyscallError::Common(CommonErr::NotImplemented, num as u32))
+                .and_then(|handler| handler([args[0], args[1], args[2], args[3]]))
+                .unwrap_or_else(SyscallError::encode)
+        };
         ActivePlatform::disable_interrupts();
-        if task.syscall_state.fetch_and(!SYSCALL_ACTIVE, Ordering::AcqRel) & SYSCALL_EXIT_PENDING == 0 {
+        if syscall.evict.load(Ordering::Relaxed) {
+            ActivePlatform::enable_interrupts();
+            release_binding();
+            ActivePlatform::disable_interrupts();
+            syscall.evict.store(false, Ordering::Relaxed);
+        }
+        if !syscall.exit.load(Ordering::Acquire) {
             return result;
         }
     }
-    task.terminate();
-    drop(task);
+    scheduler().get_local_current_task().expect("syscall without a running task").finish_exit();
     ActivePlatform::enable_interrupts();
     yield_terminated_task(0);
     unreachable!()

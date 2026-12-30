@@ -425,7 +425,7 @@ fn matches_selection(descriptor: &BenchSuiteDescriptor, names: &[String], tags: 
 pub(super) async fn write_output_file(directory: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
     let path = Path::from_string(&format!("{directory}\\{name}"))
         .map_err(|error| format!("file path: {error:?}"))?;
-    let mut file = File::open(&path, &[OpenFlags::CreateNew, OpenFlags::ReadWrite]).await
+    let file = File::open(&path, &[OpenFlags::CreateNew, OpenFlags::ReadWrite]).await
         .map_err(|error| format!("Cannot create {name}: {error:?}"))?;
     let written: Result<(), String> = async {
         let mut offset = 0;

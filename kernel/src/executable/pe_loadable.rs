@@ -103,17 +103,17 @@ impl PeProcessLayout {
 
 impl PELoader {
     pub async fn new(path: &Path) -> Result<Self, LoadError> {
-        let file = File::open(path, &[OpenFlags::Open, OpenFlags::ReadOnly]).await
+        let (file, info) = File::open_with_info(path, &[OpenFlags::Open, OpenFlags::ReadOnly]).await
             .map_err(|error| match error.kind() {
                 ErrorKind::File(FileErrorKind::PathNotFound) => LoadError::NoFile,
                 _ => LoadError::Io(error),
             })?;
         let mut buffer = Vec::new();
-        if buffer.try_reserve_exact(file.size as usize).is_err() {
+        if buffer.try_reserve_exact(info.size as usize).is_err() {
             let _ = file.close().await;
             return Err(LoadError::NoMemory);
         }
-        buffer.resize(file.size as usize, 0);
+        buffer.resize(info.size as usize, 0);
         let mut buffer = buffer.into_boxed_slice();
         let read = file.read_exact_at(0, &mut buffer).await;
         let close = file.close().await;

@@ -405,14 +405,12 @@ const DMA_RECORD_INITIALIZING: usize = 1;
 const DMA_RECORD_RECLAIMING: usize = 2;
 const DMA_RECORD_ACTIVE: usize = 3;
 const DMA_RECORD_STATE_MASK: usize = 3;
-const DMA_RECORD_PERSISTENT: usize = 4;
-const DMA_RECORD_REF_SHIFT: u32 = 3;
+const DMA_RECORD_REF_SHIFT: u32 = 2;
 const DMA_RECORD_REF_ONE: usize = 1 << DMA_RECORD_REF_SHIFT;
 
 pub(super) struct DmaRecordPayload {
     pub(super) mapped_start: usize,
     pub(super) mapped_len: usize,
-    pub(super) access: u8,
     pub(super) mapping: DmaMappedBuffer,
 }
 
@@ -435,7 +433,6 @@ impl DmaRecord {
 
     pub(super) fn try_initialize(
         &self,
-        persistent: bool,
         payload: DmaRecordPayload,
     ) -> Result<(), DmaRecordPayload> {
         if self
@@ -452,20 +449,17 @@ impl DmaRecord {
         }
 
         unsafe { (*self.payload.get()).write(payload) };
-        let persistent = if persistent { DMA_RECORD_PERSISTENT } else { 0 };
         self.control.store(
-            DMA_RECORD_ACTIVE | persistent | DMA_RECORD_REF_ONE,
+            DMA_RECORD_ACTIVE | DMA_RECORD_REF_ONE,
             Ordering::Release,
         );
         Ok(())
     }
 
-    pub(super) fn try_retain(&self, persistent_only: bool) -> Result<bool, IoBufferError> {
+    pub(super) fn try_retain(&self) -> Result<bool, IoBufferError> {
         let mut control = self.control.load(Ordering::Acquire);
         loop {
-            if control & DMA_RECORD_STATE_MASK != DMA_RECORD_ACTIVE
-                || (persistent_only && control & DMA_RECORD_PERSISTENT == 0)
-            {
+            if control & DMA_RECORD_STATE_MASK != DMA_RECORD_ACTIVE {
                 return Ok(false);
             }
             let Some(next) = control.checked_add(DMA_RECORD_REF_ONE) else {

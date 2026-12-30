@@ -11,10 +11,11 @@ use core::str::from_utf8;
 use user_api::memory::Reservation;
 use user_api::object::{ObjectRights, ObjectTag};
 use user_api::system::{SystemInfo, WallTime};
+use user_api::user_types::io::{UserIoBatch, UserIoCompletion, UserIoOp};
 use user_api::user_types::object::UserHandle;
 use user_api::user_types::status::{
-    IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
-    IO_STATUS_NO_MEMORY, IO_STATUS_SUCCESS, is_err,
+    CommonErr, IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
+    IO_STATUS_NO_MEMORY, IO_STATUS_SUCCESS, SyscallError, is_err,
 };
 use user_api::user_types::user_syscalls;
 use user_api::{Error, Handle, check, process, system, thread, user_sys};
@@ -35,6 +36,39 @@ macro_rules! export_syscalls {
                 unsafe { user_sys::$name($($arg),*) }
             }
         )*
+
+        #[unsafe(export_name = "user_sys_io_enqueue")]
+        unsafe extern "C" fn sys_io_enqueue(queue: UserHandle, op: *const UserIoOp) -> u64 {
+            unsafe { user_sys::sys_io_enqueue(queue, op) }
+        }
+
+        #[unsafe(export_name = "user_sys_io_enqueue_batch")]
+        unsafe extern "C" fn sys_io_enqueue_batch(queue: UserHandle, batch: *const UserIoBatch) -> u64 {
+            unsafe { user_sys::sys_io_enqueue_batch(queue, batch) }
+        }
+
+        #[unsafe(export_name = "user_sys_io_submit")]
+        unsafe extern "C" fn sys_io_submit(domain: UserHandle, queue: UserHandle, op: *const UserIoOp) -> u64 {
+            unsafe { user_sys::sys_io_submit(domain, queue, op) }
+        }
+
+        #[unsafe(export_name = "user_sys_io_execute")]
+        unsafe extern "C" fn sys_io_execute(
+            queue: UserHandle,
+            op: *const UserIoOp,
+            out: *mut UserIoCompletion,
+        ) -> u64 {
+            if op.is_null() || !op.is_aligned() || out.is_null() || !out.is_aligned() {
+                return SyscallError::Common(CommonErr::InvalidPtr, 0).encode();
+            }
+            let input = unsafe { op.read() };
+            let mut completion = UserIoCompletion::default();
+            let id = unsafe { user_sys::sys_io_execute(queue, &input, &mut completion) };
+            if !is_err(id) {
+                unsafe { out.write(completion) };
+            }
+            id
+        }
     };
 }
 

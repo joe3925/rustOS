@@ -1,7 +1,6 @@
 use crate::volume::METADATA_OWNER_ID;
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::sync::Arc;
 use core::cmp::min;
 use core::hint::{cold_path, unlikely};
 use core::num::NonZeroU32;
@@ -9,7 +8,7 @@ use core::slice;
 use fatfs::{IoBase, IoError, IoKind, Read, ReadIoBuffer, Seek, SeekFrom, Write, WriteIoBuffer};
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::kernel_types::dma::{
-    FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, ToDevice,
+    FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, OwnedIoBufferBacking, ToDevice,
 };
 use kernel_api::kernel_types::io::{CachedIoTarget, IoTarget};
 use kernel_api::kernel_types::storage::PartitionGeometry;
@@ -53,7 +52,7 @@ pub struct BlockDev {
     volume: CachedIoTarget,
     capacity_bytes: u64,
     pos: u64,
-    scratch_backing: Arc<IoBufferBacking<'static>>,
+    scratch_backing: OwnedIoBufferBacking,
     pub(crate) owner: u64,
 }
 

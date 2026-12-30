@@ -3,9 +3,28 @@ use core::task::{RawWaker, RawWakerVTable, Waker};
 use kernel_sync::completion::TaskToken;
 use crate::global_async::GlobalAsyncExecutor;
 use crate::platform::{ExecutorPlatform, POLL_NOTIFIED, current_executor_context, with_executor_local};
+use crate::sync::atomic::Ordering;
+use super::slab::slot::TaskSlot;
 use super::slab::ptr::{decode_slab_task_ptr, encode_slab_task_ptr, enqueue_slab_task};
 
 impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
+    pub(crate) const CALLER_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+        |ptr| {
+            let slot = unsafe { &*ptr.cast::<TaskSlot>() };
+            let id = slot.task_id.load(Ordering::Relaxed) as usize;
+            let (_, _, generation) = decode_slab_task_ptr(id).unwrap();
+            slot.arm_caller(generation);
+            RawWaker::new(without_provenance(id), &Self::SLAB_WAKER_VTABLE)
+        },
+        |ptr| {
+            unsafe { &*ptr.cast::<TaskSlot>() }.record_wake();
+        },
+        |ptr| {
+            unsafe { &*ptr.cast::<TaskSlot>() }.record_wake();
+        },
+        |_| {},
+    );
+
     const SLAB_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
         slab_clone_waker::<E>,
         slab_wake_by_ref::<E>,

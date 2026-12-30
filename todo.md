@@ -27,6 +27,7 @@ If there is a * it must be completed before user space is started
 1. [x] * Currently the request_io code expects the user to provide a raw unpinned buffer. Change this to expect some type of registered buffer and so that read no longer allocates.
 2. [x] * Expose a way for users to register there buffers. 
 3. [x] * Verify that all syscalls reject invalid user pointers and ranges. Fix any gaps in the checks that use `UserMemoryPins`.
+4. [ ] Compare interrupt wake-up latency for a waiting kernel thread and a waiting user thread. See [UIO-4](notes.md#uio-4).
 
 ## Proc Management (PRM)
 1. [x] * Audit how the proc manager handles user space mappings I wrote that a while ago and haven't changed it much while the kernel has evolved a lot.

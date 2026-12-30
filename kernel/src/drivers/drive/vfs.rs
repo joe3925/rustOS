@@ -229,8 +229,8 @@ impl Vfs {
         Ok((handle, opened))
     }
 
-    pub(crate) async fn close(&self, handle: VfsHandle) -> Result<(), KernelError> {
-        self.call_handle::<FsClose>(&handle, |fs_file_id| FsCloseParams { fs_file_id }).await?
+    pub(crate) async fn close(&self, handle: &VfsHandle) -> Result<(), KernelError> {
+        self.call_handle::<FsClose>(handle, |fs_file_id| FsCloseParams { fs_file_id }).await?
     }
 
     pub async fn create(&self, mut p: FsCreateParams) -> Result<(), KernelError> {

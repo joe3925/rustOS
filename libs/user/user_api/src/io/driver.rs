@@ -242,7 +242,7 @@ impl Submitter {
         file: &Handle,
         buffer: IoBuffer,
         range: Range<usize>,
-        offset: Option<u64>,
+        offset: u64,
     ) -> Result<Request<IoBuffer>, Error> {
         let op = Operation::read(file, buffer.registration(), range, offset)?;
         self.start(*op.wire(), Some(buffer))
@@ -253,7 +253,7 @@ impl Submitter {
         file: &Handle,
         buffer: IoBuffer,
         range: Range<usize>,
-        offset: Option<u64>,
+        offset: u64,
     ) -> Result<Request<IoBuffer>, Error> {
         let op = Operation::write(file, buffer.registration(), range, offset)?;
         self.start(*op.wire(), Some(buffer))

@@ -449,16 +449,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         if !options.correctness {
             context.kernel_environment.insert("RUSTOS_BENCH_AUTORUN".into(), "1".into());
         }
-        let feature = if options.correctness {
-            "kernel-correctness"
-        } else if (options.suites.is_empty() && options.tags.is_empty())
-            || options.suites.iter().any(|suite| suite == "io.c-drive-user")
-            || options.tags.iter().any(|tag| matches!(tag.as_str(), "io" | "userspace"))
-        {
-            "kernel-bench-user"
-        } else {
-            "kernel-bench"
-        };
+        let feature = if options.correctness { "kernel-correctness" } else { "kernel-bench" };
         let built = build_platform(root, &platform, &context, options.release, options.offline, &[feature.to_string()])?;
         (built.image, Some(built.manifest))
     };
@@ -567,7 +558,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
                     file.sync_all()?;
                     #[cfg(target_os = "linux")]
                     if repetition == 2 && !options.correctness && !options.pgo && symbols.is_none()
-                        && suite_boots.iter().any(|(name, boots)| matches!(name.as_str(), "io.c-drive" | "io.c-drive-user") && *boots >= 2)
+                        && suite_boots.iter().any(|(name, boots)| name == "io.c-drive" && *boots >= 2)
                     {
                         let mut buffer = vec![0; 4 * 1024 * 1024];
                         let mut offset = 0;

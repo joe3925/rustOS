@@ -1,6 +1,7 @@
 pub(crate) mod domain;
 pub(crate) mod fifo_scheduler;
-mod reclaim;
+pub(crate) mod rcu;
+pub(crate) mod reclaim;
 #[allow(dead_code)]
 pub mod runtime;
 pub(crate) mod scheduler;

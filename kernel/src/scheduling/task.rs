@@ -17,7 +17,7 @@ use crate::object_manager::namespace::resource_path;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
 };
-use crate::executable::program::{PROGRAM_MANAGER, Program};
+use crate::executable::program::{HandleTable, IoBinding, PROGRAM_MANAGER, Program};
 use crate::executable::tls::UserTls;
 use crate::memory::paging::address_space::current_address_space_root;
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
@@ -34,6 +34,8 @@ use crate::scheduling::runtime::yield_now;
 use crate::scheduling::scheduler::{kernel_task_sched_binding, scheduler, user_task_sched_binding};
 use crate::scheduling::state::{FpuState, SchedState, State};
 use crate::scheduling::tls::KernelTls;
+use crate::structs::completion_queue::BlockingIo;
+use crate::structs::io_request::request::IoRequestOutput;
 use crate::vec::Vec;
 use kernel_sync::queues::WaitState;
 use kernel_types::arch::{PageFlags, VirtAddr};
@@ -46,8 +48,6 @@ pub const IDLE_UUID_UPPER: u64 = 0x1c82f35548bcbe24;
 pub const IDLE_MAGIC_LOWER: u64 = 0x890189d70ecaca7f;
 /// Sentinel value indicating no task in wait queue
 pub const WAIT_QUEUE_NONE: u64 = 0;
-pub(crate) const SYSCALL_ACTIVE: u8 = 1;
-pub(crate) const SYSCALL_EXIT_PENDING: u8 = 2;
 const SCHED_STATE_MASK: u8 = 7;
 const SCHED_UPDATING: u8 = 8;
 const SCHED_PERMIT: u8 = 16;
@@ -62,14 +62,42 @@ pub(super) enum TaskStack {
 }
 
 #[derive(Debug)]
+pub(crate) struct SyscallContext {
+    pub(crate) exit: AtomicBool,
+    pub(crate) evict: AtomicBool,
+    pub(crate) version: Arc<AtomicU64>,
+    pub(crate) transfer: UnsafeCell<Option<Box<IoBinding>>>,
+}
+
+unsafe impl Sync for SyscallContext {}
+
+#[derive(Debug)]
 pub struct UserThread {
     pub id: AtomicU64,
     pub main: bool,
+    pub(crate) io_result: Mutex<BlockingIo>,
     retired: AtomicBool,
     waiters: WaiterQueue,
 }
 
 impl UserThread {
+    pub(crate) fn wait_for_io(&self, exit: &AtomicBool) -> Option<IoRequestOutput> {
+        loop {
+            let mut slot = self.io_result.lock();
+            if let BlockingIo::Ready(value) = *slot {
+                *slot = BlockingIo::Idle;
+                return Some(value);
+            }
+            if exit.load(Ordering::Acquire) {
+                *slot = BlockingIo::Idle;
+                return None;
+            }
+            *slot = BlockingIo::Waiting;
+            drop(slot);
+            scheduler().park_current();
+        }
+    }
+
     pub async fn wait(&self) {
         let mut waiter = pin!(self.waiters.registration());
         poll_fn(|cx| waiter.as_mut().poll_until(cx, || {
@@ -79,8 +107,10 @@ impl UserThread {
 }
 
 #[derive(Debug)]
-pub(super) struct UserStack {
-    thread: Arc<UserThread>,
+pub(crate) struct UserStack {
+    pub(crate) syscall: SyscallContext,
+    pub(crate) thread: Arc<UserThread>,
+    pub(crate) handles: Arc<HandleTable>,
     workers: Weak<Mutex<Vec<TaskHandle>>>,
     pub(super) memory: Arc<UserMemoryPins>,
     bottom: u64,
@@ -141,7 +171,6 @@ pub struct TaskRef {
 
     pub stack_size: AtomicU64,
 
-    pub(crate) syscall_state: AtomicU8,
 
     /// Scheduler-restored kernel TLS pointer for this task.
     pub tls_thread_pointer: AtomicU64,
@@ -179,12 +208,24 @@ impl TaskHandle {
     }
 
     pub fn terminate(&self) {
-        if !self.is_kernel_mode()
-            && self.syscall_state.fetch_or(SYSCALL_EXIT_PENDING, Ordering::AcqRel) & SYSCALL_ACTIVE != 0
-        {
+        if let Some(stack) = self.user_stack() {
+            stack.syscall.exit.store(true, Ordering::Release);
             scheduler().unpark(self);
+            scheduler().kick_remote_core(self.target_cpu());
             return;
         }
+        self.finish_exit();
+    }
+
+    #[cold]
+    pub(super) fn exit_user_context(&self, state: &mut State) {
+        let stack = self.user_stack().expect("user return without a user stack");
+        self.finish_exit();
+        ActivePlatform::restore_fpu_state(EXIT_FPU_STATE.get().expect("missing user exit FPU state"));
+        unsafe { ActivePlatform::restore_task_context(&stack.exit_context, state) };
+    }
+
+    pub(crate) fn finish_exit(&self) {
         let previous = self.sched_state.try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
             let mut next = (word & !SCHED_STATE_MASK) | SchedState::Terminated as u8;
             if word & SCHED_STATE_MASK == SchedState::Blocked as u8 && word & SCHED_UPDATING != 0 {
@@ -465,12 +506,10 @@ pub(crate) fn raise_user_fatal(state: &mut State, fault: UserFault) {
     };
     assert_eq!(current_address_space_root(), stack.memory.address_space_root());
     stack.fault.call_once(|| fault);
-    task.terminate();
-    ActivePlatform::restore_fpu_state(EXIT_FPU_STATE.get().expect("missing user exit FPU state"));
-    unsafe { ActivePlatform::restore_task_context(&stack.exit_context, state) };
+    task.exit_user_context(state);
 }
 
-pub(crate) fn resolve_current_user_stack_fault(fault_address: u64) -> Result<(), &'static str> {
+pub(crate) fn resolve_current_user_stack_fault(state: &mut State, fault_address: u64) -> Result<(), &'static str> {
     const MAX_PAGES_PER_FAULT: usize = 16;
     let task = scheduler()
         .get_current_task(ActivePlatform::current_cpu_id())
@@ -479,6 +518,10 @@ pub(crate) fn resolve_current_user_stack_fault(fault_address: u64) -> Result<(),
         panic!("user stack fault in a kernel task");
     };
     assert_eq!(current_address_space_root(), stack.memory.address_space_root());
+    if stack.syscall.exit.load(Ordering::Acquire) {
+        task.exit_user_context(state);
+        return Ok(());
+    }
     let page_size = base_page_size();
     let mut guard = task.guard_page.load(Ordering::Acquire);
     if (stack.bottom - page_size..stack.bottom).contains(&fault_address) {
@@ -505,14 +548,32 @@ pub(crate) fn resolve_current_user_stack_fault(fault_address: u64) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelStackFaultResolution {
+pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64, stack_pointer: u64) -> KernelStackFaultResolution {
     let Some(task) =
         scheduler().get_current_task(ActivePlatform::current_cpu_id())
     else {
         return KernelStackFaultResolution::NotStack;
     };
-    if !task.is_kernel_mode() {
-        return KernelStackFaultResolution::NotStack;
+    let page_size = base_page_size();
+    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
+    if let TaskStack::User(user) = &task.stack {
+        let stack = &user.syscall_stack;
+        let top = stack.top().as_u64();
+        let reserved_start = top.saturating_sub(kernel_stack_max_bytes());
+        let mut mapped = stack.mapped_start.load(Ordering::Acquire);
+        if !(reserved_start..=top).contains(&stack_pointer)
+            || !(reserved_start..mapped).contains(&fault_address)
+        {
+            return KernelStackFaultResolution::NotStack;
+        }
+        while fault_address < mapped {
+            mapped -= page_size;
+            if let Err(error) = unsafe { map_kernel_range(VirtAddr::new(mapped), page_size, flags, false) } {
+                return KernelStackFaultResolution::GrowthFailed(error);
+            }
+            stack.mapped_start.store(mapped, Ordering::Release);
+        }
+        return KernelStackFaultResolution::Grown;
     }
 
     let stack_top = task.stack_start.load(Ordering::Acquire);
@@ -521,8 +582,6 @@ pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelSt
         return KernelStackFaultResolution::NotStack;
     }
 
-    let page_size = base_page_size();
-    let flags = PageFlags::PRESENT | PageFlags::WRITABLE | PageFlags::NO_EXECUTE;
     while fault_address
         < task
             .guard_page
@@ -543,18 +602,19 @@ pub(crate) fn resolve_current_kernel_stack_fault(fault_address: u64) -> KernelSt
 }
 
 impl TaskRef {
-    pub(crate) fn user_thread(&self) -> Option<&Arc<UserThread>> {
+    pub(crate) fn user_stack(&self) -> Option<&UserStack> {
         match &self.stack {
-            TaskStack::User(stack) => Some(&stack.thread),
+            TaskStack::User(stack) => Some(stack),
             TaskStack::Kernel(_) => None,
         }
     }
 
+    pub(crate) fn user_thread(&self) -> Option<&Arc<UserThread>> {
+        self.user_stack().map(|stack| &stack.thread)
+    }
+
     pub(crate) fn user_tls(&self) -> Option<&UserTls> {
-        match &self.stack {
-            TaskStack::User(stack) => Some(&stack.tls),
-            TaskStack::Kernel(_) => None,
-        }
+        self.user_stack().map(|stack| &stack.tls)
     }
 
     /// Get the current scheduling state
@@ -716,12 +776,21 @@ impl Task {
         let exit_context =
             ActivePlatform::new_kernel_task_context(yield_terminated_task, 0, kernel_stack.top());
         let user_stack = Box::try_new(UserStack {
+            handles: program.handle_table.clone(),
+            syscall: SyscallContext {
+                exit: AtomicBool::new(false),
+                evict: AtomicBool::new(false),
+                version: program.handle_table.version.clone(),
+                transfer: UnsafeCell::new(None),
+            },
             thread: Arc::try_new(UserThread {
                 id: AtomicU64::new(0),
                 main: program.main_thread.is_none(),
+                io_result: Mutex::new(BlockingIo::Idle),
                 retired: AtomicBool::new(false),
                 waiters: WaiterQueue::new(),
-            }).map_err(|_| PageMapError::NoMemory)?,
+            })
+            .map_err(|_| PageMapError::NoMemory)?,
             workers: Arc::downgrade(&program.managed_threads),
             memory: memory.clone(),
             bottom: stack.start,
@@ -831,7 +900,6 @@ impl Task {
             stack_start: AtomicU64::new(stack_top),
             guard_page: AtomicU64::new(initial_guard_page(stack_top, stack_size)),
             stack_size: AtomicU64::new(stack_size),
-            syscall_state: AtomicU8::new(0),
             tls_thread_pointer: AtomicU64::new(tls_thread_pointer),
             sched_binding: RwLock::new(sched_binding),
             active_domain_id: AtomicU32::new(active_domain_id.0 as u32),
@@ -1205,6 +1273,7 @@ impl TaskTable {
             if let Some(p) = self.reap_one_retired_idx(idx) {
                 let task = TaskHandle { ptr: unsafe { NonNull::new_unchecked(p) } };
                 if let TaskStack::User(stack) = &task.stack {
+                    drop(unsafe { (*stack.syscall.transfer.get()).take() });
                     stack.tls.storage.lock().take();
                     let pid = task.inner.read().parent_pid;
                     let path = resource_path(pid, "Threads", task.task_id());

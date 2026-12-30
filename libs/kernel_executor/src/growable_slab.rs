@@ -5,7 +5,6 @@ use core::marker::PhantomData;
 use core::ptr::{from_ref, null, null_mut};
 use core::sync::atomic::AtomicPtr;
 use crate::platform::{ExecutorPlatform, ExecutorThreadLocal, SlabCacheEntry, with_executor_local};
-use crate::sync::spin_loop;
 use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 pub(crate) const SLAB_GENERATION_BITS: u32 = 29;
@@ -21,9 +20,10 @@ pub struct SlabHandle {
     pub generation: u32,
 }
 
+#[repr(C, align(64))]
 struct StableSlot<T> {
-    state: AtomicU32,
     value: UnsafeCell<T>,
+    state: AtomicU32,
 }
 
 unsafe impl<T: Send> Send for StableSlot<T> {}
@@ -67,6 +67,44 @@ impl<T> SlabChunk<T> {
         Self {
             free_bitmap: bitmap.into_boxed_slice(),
             slots: slots.into_boxed_slice(),
+        }
+    }
+}
+
+pub(crate) struct SlabBatch<'a, T> {
+    word: &'a AtomicU64,
+    slots: &'a [StableSlot<T>],
+    mask: u64,
+    base: u32,
+    shard: u8,
+}
+
+impl<T> Iterator for SlabBatch<'_, T> {
+    type Item = SlabCacheEntry;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.mask == 0 {
+            return None;
+        }
+        let bit = self.mask.trailing_zeros();
+        self.mask &= self.mask - 1;
+        let slot = &self.slots[bit as usize];
+        Some(SlabCacheEntry {
+            handle: SlabHandle {
+                shard: self.shard,
+                local_index: self.base + bit,
+                generation: slot.state.load(Ordering::Relaxed) >> 1,
+            },
+            slot: from_ref(slot).cast(),
+        })
+    }
+}
+
+impl<T> Drop for SlabBatch<'_, T> {
+    fn drop(&mut self) {
+        if self.mask != 0 {
+            self.word.fetch_or(self.mask, Ordering::Release);
         }
     }
 }
@@ -135,76 +173,21 @@ impl<T> SlabShard<T> {
         true
     }
 
-    fn try_reserve(&self, shard: u8) -> Option<SlabHandle> {
+    #[inline(always)]
+    fn reserve_batch(&self, shard: u8, limit: usize) -> Option<SlabBatch<'_, T>> {
         loop {
             let published = self.published_chunks.load(Ordering::Acquire);
             let words_per_chunk = self.slots_per_chunk.div_ceil(64);
             let total_words = published * words_per_chunk;
-            if total_words == 0 {
-                return None;
-            }
-            let hint = self.alloc_hint.load(Ordering::Relaxed);
+            let hint = self.alloc_hint.load(Ordering::Relaxed).min(total_words);
             for offset in 0..total_words {
-                let global_word = (hint / 64 + offset) % total_words;
-                let chunk_index = global_word / words_per_chunk;
-                let local_word = global_word % words_per_chunk;
-                let chunk_ptr = self.chunks[chunk_index].load(Ordering::Acquire);
-                if chunk_ptr.is_null() {
-                    continue;
-                }
-                let chunk = unsafe { &*chunk_ptr };
-                let word = &chunk.free_bitmap[local_word];
-                loop {
-                    let bits = word.load(Ordering::Relaxed);
-                    if bits == 0 {
-                        break;
-                    }
-                    let bit = bits.trailing_zeros() as usize;
-                    let local_in_chunk = local_word * 64 + bit;
-                    if local_in_chunk >= self.slots_per_chunk {
-                        break;
-                    }
-                    if word
-                        .compare_exchange_weak(
-                            bits,
-                            bits & !(1u64 << bit),
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        )
-                        .is_err()
-                    {
-                        spin_loop();
-                        continue;
-                    }
-                    let index = chunk_index * self.slots_per_chunk + local_in_chunk;
-                    let slot = &chunk.slots[local_in_chunk];
-                    let generation = ((slot.state.load(Ordering::Relaxed) >> 1) + 1) & SLAB_GENERATION_MASK;
-                    slot.state.store((generation << 1) | 1, Ordering::Release);
-                    self.alloc_hint.store(index + 1, Ordering::Relaxed);
-                    return Some(SlabHandle {
-                        shard,
-                        local_index: index as u32,
-                        generation,
-                    });
-                }
-            }
-            if !self.grow_chunk() {
-                return None;
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn reserve_batch(&self, shard: u8, entries: &mut [SlabCacheEntry]) -> usize {
-        loop {
-            let published = self.published_chunks.load(Ordering::Acquire);
-            let words_per_chunk = self.slots_per_chunk.div_ceil(64);
-            let total_words = published * words_per_chunk;
-            let hint = self.alloc_hint.load(Ordering::Relaxed);
-            for offset in 0..total_words {
-                let global_word = (hint / 64 + offset) % total_words;
-                let chunk_index = global_word / words_per_chunk;
-                let local_word = global_word % words_per_chunk;
+                let index = hint + offset;
+                let global_word = if index < total_words { index } else { index - total_words };
+                let (chunk_index, local_word) = if global_word < words_per_chunk {
+                    (0, global_word)
+                } else {
+                    (global_word / words_per_chunk, global_word % words_per_chunk)
+                };
                 let chunk_ptr = self.chunks[chunk_index].load(Ordering::Acquire);
                 if chunk_ptr.is_null() {
                     continue;
@@ -214,14 +197,11 @@ impl<T> SlabShard<T> {
                 let mut bits = word.load(Ordering::Relaxed);
                 while bits != 0 {
                     let mut remaining = bits;
-                    let mut selected = 0u64;
-                    for _ in 0..entries.len() {
+                    for _ in 0..limit {
                         if remaining == 0 {
                             break;
                         }
-                        let bit = 1u64 << remaining.trailing_zeros();
-                        selected |= bit;
-                        remaining &= !bit;
+                        remaining &= remaining - 1;
                     }
                     match word.compare_exchange_weak(
                         bits,
@@ -230,32 +210,23 @@ impl<T> SlabShard<T> {
                         Ordering::Relaxed,
                     ) {
                         Ok(_) => {
-                            let mut count = 0;
-                            while selected != 0 {
-                                let bit = selected.trailing_zeros() as usize;
-                                selected &= !(1u64 << bit);
-                                let local = local_word * 64 + bit;
-                                let slot = &chunk.slots[local];
-                                entries[count] = SlabCacheEntry {
-                                    handle: SlabHandle {
-                                        shard,
-                                        local_index: (chunk_index * self.slots_per_chunk + local) as u32,
-                                        generation: slot.state.load(Ordering::Relaxed) >> 1,
-                                    },
-                                    slot: from_ref(slot).cast(),
-                                };
-                                count += 1;
-                            }
-                            self.alloc_hint
-                                .store(global_word * 64 + 64, Ordering::Relaxed);
-                            return count;
+                            let next = global_word + usize::from(remaining == 0);
+                            self.alloc_hint.store(next, Ordering::Relaxed);
+                            let first = local_word * 64;
+                            return Some(SlabBatch {
+                                word,
+                                slots: &chunk.slots[first..],
+                                mask: bits ^ remaining,
+                                base: (chunk_index * self.slots_per_chunk + first) as u32,
+                                shard,
+                            });
                         }
                         Err(actual) => bits = actual,
                     }
                 }
             }
             if !self.grow_chunk() {
-                return 0;
+                return None;
             }
         }
     }
@@ -307,7 +278,7 @@ impl<T> SlabShard<T> {
             let local = index % self.slots_per_chunk;
             let chunk = &*self.chunks[chunk_index].load(Ordering::Acquire);
             chunk.free_bitmap[local / 64].fetch_or(1u64 << (local % 64), Ordering::Release);
-            self.alloc_hint.store(index, Ordering::Relaxed);
+            self.alloc_hint.store(chunk_index * self.slots_per_chunk.div_ceil(64) + local / 64, Ordering::Relaxed);
             true
         }
     }
@@ -365,8 +336,9 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
         };
         for offset in 0..self.shards.len() {
             let shard = (start + offset) % self.shards.len();
-            if let Some(handle) = self.shards[shard].try_reserve(shard as u8) {
-                return Some(handle);
+            if let Some(mut batch) = self.shards[shard].reserve_batch(shard as u8, 1) {
+                let entry = batch.next().unwrap();
+                return Some(unsafe { self.activate_entry(entry) }.0);
             }
         }
         None
@@ -380,8 +352,8 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
         limit: usize,
     ) -> Option<(SlabHandle, &T)> {
         let uncached = || {
-            let handle = self.reserve()?;
-            Some((handle, self.get(handle)?))
+            let entry = self.reserve_batch(tls, 1)?.next()?;
+            Some(unsafe { self.activate_entry(entry) })
         };
         debug_assert!(!E::in_interrupt_context());
         if tls.batch.get().is_null() {
@@ -397,40 +369,46 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
             return uncached();
         }
         if cache.len == 0 {
-            let shard_count = self.shards.len();
-            let mut shard = tls.allocation_cursor.get();
-            if shard >= shard_count {
-                shard %= shard_count;
-            }
-            for _ in 0..shard_count {
-                cache.len = self.shards[shard]
-                    .reserve_batch(shard as u8, &mut cache.entries[..limit]);
-                if cache.len != 0 {
-                    tls.allocation_cursor.set(shard);
-                    break;
-                }
-                shard += 1;
-                if shard == shard_count {
-                    shard = 0;
-                }
-            }
-            if cache.len == 0 {
-                return None;
+            for entry in self.reserve_batch(tls, limit)? {
+                cache.entries[cache.len] = entry;
+                cache.len += 1;
             }
         }
         cache.len -= 1;
-        let entry = cache.entries[cache.len];
+        Some(unsafe { self.activate_entry(cache.entries[cache.len]) })
+    }
+
+    #[inline(always)]
+    pub(crate) fn reserve_batch(
+        &self,
+        tls: &ExecutorThreadLocal<E>,
+        limit: usize,
+    ) -> Option<SlabBatch<'_, T>> {
+        debug_assert!(limit != 0);
+        let shard_count = self.shards.len();
+        let hint = tls.allocation_cursor.get();
+        let mut shard = if hint < shard_count { hint } else { hint % shard_count };
+        for _ in 0..shard_count {
+            if let Some(batch) = self.shards[shard].reserve_batch(shard as u8, limit) {
+                let next = shard + 1;
+                tls.allocation_cursor.set(if next == shard_count { 0 } else { next });
+                return Some(batch);
+            }
+            shard += 1;
+            if shard == shard_count {
+                shard = 0;
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn activate_entry(&self, entry: SlabCacheEntry) -> (SlabHandle, &T) {
         let handle = entry.handle;
         let slot = unsafe { &*entry.slot.cast::<StableSlot<T>>() };
         let generation = (handle.generation + 1) & SLAB_GENERATION_MASK;
         slot.state.store((generation << 1) | 1, Ordering::Release);
-        Some((
-            SlabHandle {
-                generation,
-                ..handle
-            },
-            unsafe { &*slot.value.get() },
-        ))
+        (SlabHandle { generation, ..handle }, unsafe { &*slot.value.get() })
     }
 
     pub(crate) unsafe fn release_cached(
@@ -517,10 +495,32 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
         }
     }
 
+    pub(crate) fn lookup(
+        &self,
+        shard: u8,
+        local_index: u32,
+        generation: Option<u32>,
+    ) -> Option<(SlabHandle, &T)> {
+        let mut handle = SlabHandle { shard, local_index, generation: 0 };
+        let slot = self.shards.get(shard as usize)?.cached_slot(handle)?;
+        let state = slot.state.load(Ordering::Acquire);
+        if state & 1 == 0 || generation.is_some_and(|expected| expected != state >> 1) {
+            return None;
+        }
+        handle.generation = state >> 1;
+        Some((handle, unsafe { &*slot.value.get() }))
+    }
+
     pub fn get(&self, handle: SlabHandle) -> Option<&T> {
-        let shard = self.shards.get(handle.shard as usize)?;
-        let slot = shard.slot(handle)?;
-        Some(unsafe { &*slot.value.get() })
+        let (_, slot) = self.lookup(handle.shard, handle.local_index, Some(handle.generation))?;
+        Some(slot)
+    }
+
+    pub(crate) unsafe fn renew(&self, handle: SlabHandle) -> (SlabHandle, &T) {
+        let slot = self.shards[handle.shard as usize].slot(handle).expect("invalid retained task slot");
+        let generation = (handle.generation + 1) & SLAB_GENERATION_MASK;
+        slot.state.store((generation << 1) | 1, Ordering::Release);
+        (SlabHandle { generation, ..handle }, unsafe { &*slot.value.get() })
     }
 
     pub unsafe fn get_mut_ptr(&self, handle: SlabHandle) -> Option<*mut T> {
@@ -564,20 +564,28 @@ impl<T, E: ExecutorPlatform> GrowableSlab<T, E> {
             if *remaining == 0 {
                 return false;
             }
-            let index = cursor[2];
-            cursor[2] += 1;
-            *remaining -= 1;
-            let slot = &chunk.slots[index];
-            let state = slot.state.load(Ordering::Acquire);
-            if state & 1 != 0 {
-                visit(
-                    SlabHandle {
-                        shard: cursor[0] as u8,
-                        local_index: (cursor[1] * shard.slots_per_chunk + index) as u32,
-                        generation: state >> 1,
-                    },
-                    unsafe { &*slot.value.get() },
-                );
+            let start = cursor[2];
+            let offset = start % 64;
+            let count = (64 - offset).min(chunk.slots.len() - start).min(*remaining);
+            let free = chunk.free_bitmap[start / 64].load(Ordering::Acquire);
+            let mut reserved = (!free >> offset) & (u64::MAX >> (64 - count));
+            cursor[2] += count;
+            *remaining -= count;
+            while reserved != 0 {
+                let index = start + reserved.trailing_zeros() as usize;
+                reserved &= reserved - 1;
+                let slot = &chunk.slots[index];
+                let state = slot.state.load(Ordering::Acquire);
+                if state & 1 != 0 {
+                    visit(
+                        SlabHandle {
+                            shard: cursor[0] as u8,
+                            local_index: (cursor[1] * shard.slots_per_chunk + index) as u32,
+                            generation: state >> 1,
+                        },
+                        unsafe { &*slot.value.get() },
+                    );
+                }
             }
         }
         true

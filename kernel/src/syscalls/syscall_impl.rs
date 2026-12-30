@@ -1,16 +1,19 @@
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::ready;
 use core::str;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::slice::from_raw_parts;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::copy_nonoverlapping;
+use core::task::Poll;
 use crate::{format, print};
 use crate::security::{Launch, Principal, Security, SecurityContext};
 use crate::executable::program::{
-    HandleTable, HandleLookupError, HandleEntry, PROGRAM_MANAGER, Program, ProgramHandle,
+    BoundIo, HandleRead, HandleLookupError, HandleEntry, IoBinding, PROGRAM_MANAGER, Program, ProgramHandle,
 };
 use crate::memory::io_buffer::MappedIoBufferBacking;
 use crate::memory::user_pins::{MappedImage, PrivateMemory, UserMemoryLock, UserMemoryPins, UserRangePin, UserView};
@@ -25,12 +28,20 @@ use crate::object_manager::namespace::resource_path;
 use crate::platform::{ActivePlatform, PagingPlatform, resolve_mapping_in_root};
 use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
 use crate::scheduling::scheduler::{Timer, TimerWake, scheduler};
-use crate::scheduling::task::{SYSCALL_EXIT_PENDING, Task, TaskHandle};
-use crate::structs::completion_queue::{CompletionQueue, CompletionQueueError};
+use crate::scheduling::reclaim::ReclaimNode;
+use crate::scheduling::rcu::ReadGuard;
+use crate::scheduling::task::{Task, TaskHandle, UserStack, UserThread};
+use crate::structs::completion_queue::{
+    CompletionQueue, CompletionQueueError, CompletionTarget, SubmissionQueue,
+};
 use crate::structs::executor_domain::{DEFAULT_PROCESS_IO_WEIGHT, UserExecutorDomain};
 use crate::structs::io_request::message::{MessageDelivery, MessageQueue, MessageReceipt, Packet};
-use crate::structs::io_request::request::{FileAction, FileObject, IoRequestOutput, KernelIoOp};
+use crate::structs::io_request::request::{
+    FileAction, IoRequestOutput, KernelIoOp,
+    run_file_flush, run_file_read, run_file_write,
+};
 use crate::util::{TOTAL_TIME, boot_info, nul_position};
+use kernel_executor::runtime::{CallerFrame, PORT_BATCH_SIZE};
 use kernel_abi::Optional;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
@@ -38,16 +49,16 @@ use spin::{Mutex, Once};
 use kernel_executor::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
 use kernel_abi::arch::INSTRUCTION_ALIGNMENT;
 use kernel_types::arch::VirtAddr;
-use kernel_types::dma::IoBufferError;
+use kernel_types::dma::{FromDevice, IoBufferError, OwnedIoBufferBacking, ToDevice};
 use kernel_types::fs::Path;
 use kernel_types::object_manager::OmError;
 use kernel_types::status::PageMapError;
 use user_types::executor::{
     USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
 };
-use user_types::fs::{FILE_USE_CURSOR, OpenFlags, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
+use user_types::fs::{OpenFlags, OpenFlagsMask};
 use user_types::io::{
-    IoOpcode, MAX_IOCTL_INPUT, RequestId, UserBufferAccess,
+    IO_BATCH_DESCRIPTOR, IO_BATCH_INDIRECT, IoOpcode, MAX_IOCTL_INPUT, RequestId, UserBufferAccess, UserIoBatch,
     UserIoCompletion, UserIoOp, UserPathDescriptor,
 };
 use user_types::memory::{SECTION_READ_ONLY, SECTION_READ_WRITE, SECTION_UNMAP};
@@ -64,13 +75,13 @@ use user_types::security::{DeviceGrant, MAX_GROUPS, Privileges, SecurityContextC
 use user_types::startup::{ExitReason, MAX_STARTUP_BYTES, ProcessExitStatus, ProcessLaunch, STDIN, SystemInfo, WallTime};
 use user_types::status::{WAIT_CHANGED, WAIT_TIMEOUT, WAIT_WOKEN};
 use user_types::status::{CommonErr, FileErr, MemErr, MsgErr, ProgErr, SyscallError, TaskErr};
+use user_types::syscall::{IO_ARGUMENT_COUNT, IO_SUBMIT_DESCRIPTOR, IO_SUBMIT_QUEUE};
 
 impl From<CompletionQueueError> for SyscallError {
     fn from(error: CompletionQueueError) -> Self {
         Self::Common(match error {
             CompletionQueueError::InvalidCapacity => CommonErr::InvalidPtr,
-            CompletionQueueError::RequestTableFull
-            | CompletionQueueError::CompletionQueueFull
+            CompletionQueueError::CompletionQueueFull
             | CompletionQueueError::AllocationFailed
             | CompletionQueueError::TaskTableFull => CommonErr::ResourceExhausted,
             CompletionQueueError::RequestNotFound => CommonErr::InvalidHandle,
@@ -96,6 +107,7 @@ unsafe impl UserWire for UserExecutorDomainCreate {}
 unsafe impl UserWire for UserExecutorDomainUpdate {}
 unsafe impl UserWire for MessageSend {}
 unsafe impl UserWire for QueueLayout {}
+unsafe impl UserWire for UserIoBatch {}
 unsafe impl UserWire for UserIoOp {}
 unsafe impl UserWire for UserPrincipal {}
 unsafe impl UserWire for UserPathDescriptor {}
@@ -213,11 +225,12 @@ fn current_process() -> Result<(u64, ProgramHandle), SyscallError> {
 fn resolve_completion_queue(
     handle: UserHandle,
     caller_pid: u64,
-    handles: &HandleTable,
+    handles: &HandleRead<'_>,
     required: ObjectRights,
 ) -> Result<Arc<CompletionQueue>, SyscallError> {
+    let guard = ReadGuard::new();
     let entry = handles
-        .resolve_for(handle, required)
+        .borrow_for(handle, required, &guard)
         .map_err(|error| handle_lookup_error(error, handle))?;
 
     let queue = match &entry.object.payload {
@@ -234,7 +247,7 @@ fn resolve_completion_queue(
     Ok(queue)
 }
 
-fn resolve_file_object(handle: UserHandle, caller: &ProgramHandle, write: bool) -> Result<Arc<FileObject>, SyscallError> {
+fn resolve_file_object(handle: UserHandle, caller: &ProgramHandle, write: bool) -> Result<Arc<Object>, SyscallError> {
     let program = caller.read();
     let handles = program.handle_table.read();
     let required = if write {
@@ -245,7 +258,7 @@ fn resolve_file_object(handle: UserHandle, caller: &ProgramHandle, write: bool) 
     let entry = handles.resolve_for(handle, required)
         .map_err(|error| handle_lookup_error(error, handle))?;
     match &entry.object.payload {
-        ObjectPayload::File(file) => Ok(file.clone()),
+        ObjectPayload::File(_) => Ok(entry.object),
         _ => Err(invalid_handle(handle)),
     }
 }
@@ -253,13 +266,13 @@ fn resolve_file_object(handle: UserHandle, caller: &ProgramHandle, write: bool) 
 fn resolve_io_buffer_backing(
     caller: &ProgramHandle,
     handle: UserHandle,
-) -> Result<Arc<MappedIoBufferBacking>, SyscallError> {
+) -> Result<Arc<Object>, SyscallError> {
     let program = caller.read();
     let handles = program.handle_table.read();
     let entry = handles.resolve_for(handle, ObjectRights::SUBMIT)
         .map_err(|error| handle_lookup_error(error, handle))?;
     match &entry.object.payload {
-        ObjectPayload::IoBufferBacking(backing) => Ok(backing.clone()),
+        ObjectPayload::IoBufferBacking(_) => Ok(entry.object),
         _ => Err(invalid_handle(handle)),
     }
 }
@@ -302,7 +315,7 @@ pub(crate) fn sys_io_buffer_register(user_address: u64, length: usize, access: u
     if program.terminating {
         return Err(SyscallError::Common(CommonErr::Closed, 0));
     }
-    checked_handle(program.create_private_handle(ObjectPayload::IoBufferBacking(Arc::new(backing))))
+    checked_handle(program.create_private_handle(ObjectPayload::IoBufferBacking(backing)))
 }
 
 fn resolve_executor_domain(
@@ -399,18 +412,16 @@ fn prepare_packet(
     })
 }
 
-fn build_file_io_op(
-    handles: &HandleTable,
+fn resolve_file_transfer(
+    handles: &HandleRead<'_>,
     opcode: IoOpcode,
     op: UserIoOp,
-) -> Result<KernelIoOp, SyscallError> {
-    let length = usize::try_from(op.length)
-        .map_err(|_| INVALID_POINTER)?;
+) -> Result<(Arc<Object>, Arc<Object>), SyscallError> {
     let (file, backing) = {
         let backing_entry = handles.resolve_for(op.buffer, ObjectRights::SUBMIT)
             .map_err(|error| handle_lookup_error(error, op.buffer))?;
         let backing = match &backing_entry.object.payload {
-            ObjectPayload::IoBufferBacking(backing) => backing.clone(),
+            ObjectPayload::IoBufferBacking(_) => backing_entry.object,
             _ => return Err(invalid_handle(op.buffer)),
         };
         let direction = if opcode == IoOpcode::FileRead {
@@ -422,25 +433,40 @@ fn build_file_io_op(
             .resolve_for(op.target_handle, ObjectRights::SUBMIT | direction)
             .map_err(|error| handle_lookup_error(error, op.target_handle))?;
         let file = match &file_entry.object.payload {
-            ObjectPayload::File(file) => file.clone(),
+            ObjectPayload::File(_) => file_entry.object,
             _ => return Err(invalid_handle(op.target_handle)),
         };
         (file, backing)
     };
-    if op.flags & !FILE_USE_CURSOR != 0 {
+    if op.flags != 0 {
         return Err(INVALID_POINTER);
     }
-    let offset = (op.flags & FILE_USE_CURSOR == 0).then_some(op.offset);
+    Ok((file, backing))
+}
+
+fn transfer_error(error: IoBufferError, buffer: UserHandle) -> SyscallError {
+    match error {
+        IoBufferError::InvalidLease => invalid_handle(buffer),
+        _ => map_io_buffer_error(error),
+    }
+}
+
+fn build_file_transfer(
+    file: Arc<Object>,
+    backing: &OwnedIoBufferBacking,
+    opcode: IoOpcode,
+    op: UserIoOp,
+) -> Result<KernelIoOp, SyscallError> {
+    let offset = op.offset;
+    let start = op.extra0 as usize;
+    let length = op.length as usize;
     if opcode == IoOpcode::FileRead {
-        Ok(KernelIoOp::FileRead {
-            file,
-            buffer: backing
-                .create_from_device(op.extra0 as usize, length)
-                .map_err(map_io_buffer_error)?,
-            offset,
-        })
+        let buffer = backing.lease_from_device(start, length)
+            .map_err(|error| transfer_error(error, op.buffer))?;
+        Ok(KernelIoOp::FileRead { file, buffer, offset })
     } else {
-        let buffer = backing.create_to_device(op.extra0 as usize, length).map_err(map_io_buffer_error)?;
+        let buffer = backing.lease_to_device(start, length)
+            .map_err(|error| transfer_error(error, op.buffer))?;
         if opcode == IoOpcode::FileAppend {
             Ok(KernelIoOp::FileControl { file, action: FileAction::Append(buffer) })
         } else {
@@ -488,6 +514,7 @@ fn build_kernel_io_op(
         .ok_or_else(|| SyscallError::Common(CommonErr::NotImplemented, op.opcode))?;
 
     match opcode {
+        IoOpcode::DebugNop => Ok(KernelIoOp::DebugNop),
         IoOpcode::FileOpen => {
             let path = copy_user_string(caller, op.buffer, op.length as usize)?;
 
@@ -619,7 +646,8 @@ fn build_kernel_io_op(
         IoOpcode::FileRead | IoOpcode::FileWrite | IoOpcode::FileAppend => {
             let program = caller.read();
             let handles = program.handle_table.read();
-            build_file_io_op(&handles, opcode, op)
+            let (file, backing) = resolve_file_transfer(&handles, opcode, op)?;
+            build_file_transfer(file, &backing.io_buffer().backing, opcode, op)
         }
         IoOpcode::FileDelete => {
             if op.target_handle != 0 {
@@ -641,8 +669,8 @@ fn build_kernel_io_op(
                 None
             } else {
                 let backing = resolve_io_buffer_backing(caller, op.target_handle)?;
-                Some(backing.create_from_device(op.extra0 as usize, op.extra1 as usize)
-                    .map_err(map_io_buffer_error)?)
+                Some(backing.io_buffer().backing.lease::<FromDevice>(op.extra0 as usize, op.extra1 as usize)
+                    .map_err(|error| transfer_error(error, op.target_handle))?)
             };
             Ok(KernelIoOp::ListDir { path: resolve_with_working_dir(caller, &path)?, output })
         }
@@ -659,20 +687,18 @@ fn build_kernel_io_op(
                 }),
             }
         }
-        IoOpcode::FileFlush | IoOpcode::FileMetadata | IoOpcode::FileSetLen
-        | IoOpcode::FileZeroRange | IoOpcode::FileSeek => {
+        IoOpcode::FileFlush => Ok(KernelIoOp::FileFlush {
+            file: resolve_file_object(op.target_handle, caller, false)?,
+        }),
+        IoOpcode::FileMetadata | IoOpcode::FileSetLen | IoOpcode::FileZeroRange => {
             let write = matches!(opcode, IoOpcode::FileZeroRange | IoOpcode::FileSetLen);
             let file = resolve_file_object(op.target_handle, caller, write)?;
             let action = match opcode {
-                IoOpcode::FileFlush => FileAction::Flush,
                 IoOpcode::FileMetadata => FileAction::Metadata,
                 IoOpcode::FileSetLen => FileAction::SetLen(op.length),
                 IoOpcode::FileZeroRange => {
                     op.offset.checked_add(op.length).ok_or(INVALID_POINTER)?;
                     FileAction::ZeroRange { offset: op.offset, length: op.length }
-                }
-                IoOpcode::FileSeek if matches!(op.flags, SEEK_START | SEEK_CURRENT | SEEK_END) => {
-                    FileAction::Seek { origin: op.flags, offset: op.offset }
                 }
                 _ => return Err(INVALID_POINTER),
             };
@@ -760,9 +786,9 @@ fn build_kernel_io_op(
             } else {
                 let backing = resolve_io_buffer_backing(caller, op.buffer)?;
                 Some(
-                    backing
-                        .create_from_device(op.extra0 as usize, op.length as usize)
-                        .map_err(map_io_buffer_error)?,
+                    backing.io_buffer().backing
+                        .lease::<FromDevice>(op.extra0 as usize, op.length as usize)
+                        .map_err(|error| transfer_error(error, op.buffer))?,
                 )
             };
             Ok(KernelIoOp::Ioctl {
@@ -1014,16 +1040,226 @@ pub(crate) fn sys_completion_queue_create(
     checked_handle(program.create_private_handle(ObjectPayload::CompletionQueue(queue)))
 }
 
-pub(crate) fn sys_io_enqueue(
-    handle: UserHandle,
-    op_ptr: *const UserIoOp,
+impl BoundIo {
+    #[inline(always)]
+    fn submit(
+        &mut self,
+        queue: &SubmissionQueue,
+        domain: &UserExecutorDomain,
+        target: CompletionTarget<'_>,
+        input: UserIoOp,
+    ) -> Result<(RequestId, Poll<IoRequestOutput>), SyscallError> {
+        let BoundIo::File { backing, file } = self else {
+            let (id, result) = domain.submit_future(queue, target, IoOpcode::DebugNop, || {
+                ready(IoRequestOutput::success(0, 0))
+            }).map_err(|(cause, _)| cause)?;
+            return Ok((id, result.map(|value| value.output)));
+        };
+        let length = usize::try_from(input.length).map_err(|_| INVALID_POINTER)?;
+        let offset = input.offset;
+        let start = input.extra0 as usize;
+        let backing = &backing.io_buffer().backing;
+        let result = if input.opcode == IoOpcode::FileRead as u32 {
+            let data = backing.lease::<FromDevice>(start, length)
+                .map_err(|error| transfer_error(error, input.buffer))?;
+            domain.submit_future(queue, target, IoOpcode::FileRead, || {
+                run_file_read(file.take().unwrap(), data, offset)
+            })
+        } else {
+            let data = backing.lease::<ToDevice>(start, length)
+                .map_err(|error| transfer_error(error, input.buffer))?;
+            domain.submit_future(queue, target, IoOpcode::FileWrite, || {
+                run_file_write(file.take().unwrap(), data, offset)
+            })
+        };
+        let (id, result) = result.map_err(|(cause, _)| cause)?;
+        Ok((id, result.map(|value| {
+            *file = value.file;
+            value.output
+        })))
+    }
+}
+
+#[inline(always)]
+pub(super) fn sys_io_submit(
+    stack: &UserStack,
+    args: &mut [u64; IO_ARGUMENT_COUNT],
 ) -> Result<u64, SyscallError> {
-    let (pid, caller) = current_process()?;
-    let input = read_wire(&caller.read().user_memory, op_ptr)?;
-    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectRights::SUBMIT)?;
-    let op = build_kernel_io_op(pid, &caller, input)?;
-    let cancellation = queue.submit(op, input.user_token).map_err(|error| error.cause)?;
-    Ok(cancellation.into_wire())
+    let thread = &stack.thread;
+    let cache = unsafe { &mut *stack.syscall.transfer.get() };
+    let registers = || UserIoOp {
+        opcode: args[1] as u32,
+        flags: ((args[1] & !IO_SUBMIT_QUEUE) >> 32) as u32,
+        target_handle: args[2],
+        buffer: args[3],
+        length: args[4],
+        offset: args[5],
+        extra0: args[6],
+        ..UserIoOp::default()
+    };
+    let cached = if let Some(binding) = cache.as_deref_mut()
+        && binding.key[0] == args[0]
+        && binding.key[1] == args[1]
+        && binding.key[2] == args[2]
+        && binding.key[3] == args[3]
+        && binding.version == stack.syscall.version.load(Ordering::Acquire)
+        && match &binding.operation {
+            BoundIo::File { file, .. } => file.as_ref().is_some_and(|file| !file.file().closed.load(Ordering::Acquire)),
+            BoundIo::DebugNop => true,
+        }
+    {
+        let target = CompletionTarget::Caller(thread, Some(&mut binding.frame));
+        let submission = binding.operation.submit(
+            &binding.queue, &binding.queue.default_domain, target, registers(),
+        )?;
+        Some(Ok((submission, args[1] as u32)))
+    } else {
+        None
+    };
+    let ((id, result), submitted_opcode) = cached.unwrap_or_else(
+        #[inline(never)]
+        || {
+            let [handle, kind, target_handle, buffer, ..] = *args;
+            let key = [handle, kind, target_handle, buffer];
+            *cache = None;
+            let queued = kind & IO_SUBMIT_QUEUE != 0;
+            let required = if queued {
+                ObjectRights::SUBMIT
+            } else {
+                ObjectRights::SUBMIT | ObjectRights::CONSUME | ObjectRights::WAIT
+            };
+            let descriptor = kind & IO_SUBMIT_DESCRIPTOR != 0;
+            let (input, process, selected) = if descriptor {
+                if kind & !(IO_SUBMIT_QUEUE | IO_SUBMIT_DESCRIPTOR) != 0 {
+                    return Err(INVALID_POINTER);
+                }
+                let (pid, caller) = current_process()?;
+                let input = read_wire(&caller.read().user_memory, target_handle as *const UserIoOp)?;
+                let domain = if buffer == 0 {
+                    None
+                } else {
+                    Some(resolve_executor_domain(buffer, pid, &caller, ObjectRights::SUBMIT)?)
+                };
+                (input, Some((pid, caller)), domain)
+            } else {
+                (registers(), None, None)
+            };
+            let opcode = IoOpcode::from_raw(input.opcode)
+                .ok_or(SyscallError::Common(CommonErr::NotImplemented, input.opcode))?;
+            let version = stack.handles.version.load(Ordering::Acquire);
+            let table = stack.handles.read();
+            let owner = stack.handles.owner_pid.load(Ordering::Acquire);
+            if owner == u64::MAX {
+                return Err(SyscallError::Common(CommonErr::Closed, 0));
+            }
+            let queue = resolve_completion_queue(handle, owner, &table, required)?;
+            let submission = if matches!(opcode, IoOpcode::FileRead | IoOpcode::FileWrite | IoOpcode::DebugNop) {
+                let mut operation = if opcode == IoOpcode::DebugNop {
+                    BoundIo::DebugNop
+                } else {
+                    let (file, backing) = resolve_file_transfer(&table, opcode, input)?;
+                    BoundIo::File {
+                        backing,
+                        file: Some(file),
+                    }
+                };
+                let domain = selected.as_deref().unwrap_or(&queue.default_domain);
+                let mut frame = CallerFrame::new();
+                let target = if queued {
+                    CompletionTarget::Queue(&queue, input.user_token)
+                } else {
+                    CompletionTarget::Caller(thread, Some(&mut frame))
+                };
+                let submission = operation.submit(&queue, domain, target, input)?;
+                if !queued && !descriptor && version != 0 && submission.1.is_ready() {
+                    *cache = Box::try_new(IoBinding {
+                        reclaim: ReclaimNode::new(|node| unsafe { drop(Box::from_raw(node.cast::<IoBinding>())) }),
+                        key,
+                        version,
+                        queue: queue.submission.clone(),
+                        operation,
+                        frame,
+                    }).ok();
+                }
+                submission
+            } else {
+                let (pid, caller) = match process {
+                    Some(process) => process,
+                    None if opcode == IoOpcode::FileFlush => current_process()?,
+                    None => return Err(INVALID_POINTER),
+                };
+                let domain = selected.as_deref().unwrap_or(&queue.default_domain);
+                let op = build_kernel_io_op(pid, &caller, input)?;
+                let mut frame = CallerFrame::new();
+                let target = if queued {
+                    CompletionTarget::Queue(&queue, input.user_token)
+                } else {
+                    CompletionTarget::Caller(thread, (opcode == IoOpcode::FileFlush).then_some(&mut frame))
+                };
+                let (id, result) = match op {
+                    KernelIoOp::FileFlush { file } => domain.submit_future(&queue, target, opcode, || run_file_flush(file)),
+                    op => domain.submit_future(&queue, target, opcode, || op.execute()),
+                }.map_err(|(cause, _)| cause)?;
+                (id, result.map(|value| value.output))
+            };
+            Ok::<_, SyscallError>((submission, input.opcode))
+        },
+    )?;
+    if args[1] & IO_SUBMIT_QUEUE != 0 {
+        return Ok(id);
+    }
+    let value = if let Poll::Ready(value) = result {
+        value
+    } else {
+        *cache = None;
+        let Some(mut output) = thread.wait_for_io(&stack.syscall.exit) else {
+            return Ok(id);
+        };
+        if submitted_opcode == IoOpcode::DebugNop as u32 {
+            output.extra = 1;
+        }
+        output
+    };
+    args[1] = value.status;
+    args[2] = value.result;
+    args[3] = value.extra;
+    Ok(id)
+}
+
+fn read_batch_elements<T: UserWire + Copy>(
+    memory: &mut UserMemoryLock<'_>,
+    base: u64,
+    stride: u64,
+    out: &mut [T],
+) -> usize {
+    let width = size_of::<T>();
+    let mut first = 0;
+    if stride == width as u64 {
+        let mut copied = 0;
+        let size = out.len() * width;
+        let result = unsafe {
+            memory.access_bytes(VirtAddr::new(base), size, false, true, |src, offset, len| {
+                copy_nonoverlapping(src, out.as_mut_ptr().cast::<u8>().add(offset), len);
+                copied = offset + len;
+            })
+        };
+        if result.is_ok() {
+            return out.len();
+        }
+        first = copied / width;
+    }
+    for (i, item) in out.iter_mut().enumerate().skip(first) {
+        let address = VirtAddr::new(base + i as u64 * stride);
+        let result = unsafe {
+            memory.access_bytes(address, width, false, true, |src, offset, len| {
+                copy_nonoverlapping(src, (item as *mut T).cast::<u8>().add(offset), len);
+            })
+        };
+        if result.is_err() {
+            return i;
+        }
+    }
+    out.len()
 }
 
 pub(crate) fn sys_io_enqueue_many(
@@ -1036,28 +1272,119 @@ pub(crate) fn sys_io_enqueue_many(
         return Ok(0);
     }
     let (pid, caller) = current_process()?;
-    let memory = caller.read().user_memory.clone();
-    let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectRights::SUBMIT)?;
-    let input_size = user_array_size(ops_ptr, count)?;
-    let output = {
-        let mut guard = memory.lock();
-        guard.validate_user_range(ops_ptr as u64, input_size, false).map_err(|_| INVALID_POINTER)?;
-        pin_user_buffer(&mut guard, out_cancellations, count, true)?
+    let (memory, handles) = {
+        let program = caller.read();
+        (program.user_memory.clone(), program.handle_table.clone())
     };
-    for index in 0..count {
-        let result = read_wire(&memory, ops_ptr.wrapping_add(index)).and_then(|input| {
-            let op = build_kernel_io_op(pid, &caller, input)?;
-            let cancellation = queue.submit(op, input.user_token).map_err(|error| error.cause)?;
-            Ok(cancellation.into_wire())
-        });
-        match result {
-            Ok(token) => output.write(index * size_of::<RequestId>(), &token.to_ne_bytes())
-                .map_err(|_| INVALID_POINTER)?,
-            Err(error) if index == 0 => return Err(error),
-            Err(_) => return Ok(index as u64),
+    let queue = resolve_completion_queue(handle, pid, &handles.read(), ObjectRights::SUBMIT)?;
+    let batch = if count == IO_BATCH_DESCRIPTOR as usize {
+        if !out_cancellations.is_null() {
+            return Err(INVALID_POINTER);
+        }
+        read_wire::<UserIoBatch>(&memory, ops_ptr.cast())?
+    } else {
+        UserIoBatch {
+            base: ops_ptr as u64,
+            count: count as u64,
+            stride: size_of::<UserIoOp>() as u64,
+            flags: 0,
+            request_ids: out_cancellations as u64,
+        }
+    };
+    let width = match batch.flags {
+        0 => size_of::<UserIoOp>(),
+        IO_BATCH_INDIRECT => size_of::<u64>(),
+        _ => return Err(INVALID_POINTER),
+    };
+    if batch.count == 0 {
+        return Ok(0);
+    }
+    let layout = ActivePlatform::user_virtual_layout();
+    let end = (batch.count - 1).checked_mul(batch.stride)
+        .and_then(|offset| batch.base.checked_add(offset))
+        .and_then(|last| last.checked_add(width as u64)).ok_or(INVALID_POINTER)?;
+    if batch.stride < width as u64 || (batch.base | batch.stride) & 7 != 0
+        || batch.base < layout.start || end > layout.end
+    {
+        return Err(INVALID_POINTER);
+    }
+    let count = batch.count as usize;
+    let output = if batch.request_ids == 0 {
+        None
+    } else {
+        Some(pin_user_buffer(&mut memory.lock(), batch.request_ids as *mut RequestId, count, true)?)
+    };
+    let mut inputs = [UserIoOp::default(); PORT_BATCH_SIZE];
+    let mut ids = [0u64; PORT_BATCH_SIZE];
+    let mut accepted = 0;
+    while accepted < count {
+        let start = accepted;
+        let limit = (count - start).min(PORT_BATCH_SIZE);
+        let base = batch.base + start as u64 * batch.stride;
+        let valid = {
+            let mut guard = memory.lock();
+            if batch.flags == IO_BATCH_INDIRECT {
+                let pointers = read_batch_elements(&mut guard, base, batch.stride, &mut ids[..limit]);
+                let mut n = 0;
+                for &address in &ids[..pointers] {
+                    if address & 7 != 0 || read_batch_elements(
+                        &mut guard, address, size_of::<UserIoOp>() as u64, &mut inputs[n..n + 1],
+                    ) == 0 {
+                        break;
+                    }
+                    n += 1;
+                }
+                n
+            } else {
+                read_batch_elements(&mut guard, base, batch.stride, &mut inputs[..limit])
+            }
+        };
+        if valid == 0 {
+            if start == 0 {
+                return Err(INVALID_POINTER);
+            }
+            break;
+        }
+        let result = queue.default_domain.with_batch(&queue, valid, |tasks| -> Result<(), SyscallError> {
+            let mut binding: Option<([u64; 3], Arc<Object>, Arc<Object>)> = None;
+            for (index, &input) in inputs[..valid].iter().enumerate() {
+                let op = match IoOpcode::from_raw(input.opcode) {
+                    Some(opcode @ (IoOpcode::FileRead | IoOpcode::FileWrite | IoOpcode::FileAppend)) => {
+                        let key = [input.target_handle, input.buffer, (input.flags as u64) << 32 | input.opcode as u64];
+                        if binding.as_ref().is_none_or(|(previous, ..)| *previous != key) {
+                            let table = handles.read();
+                            let (file, backing) = resolve_file_transfer(&table, opcode, input)?;
+                            binding = Some((key, file, backing));
+                        }
+                        let (_, file, backing) = binding.as_ref().unwrap();
+                        build_file_transfer(file.clone(), &backing.io_buffer().backing, opcode, input)?
+                    }
+                    _ => {
+                        binding = None;
+                        build_kernel_io_op(pid, &caller, input)?
+                    }
+                };
+                let id = tasks.submit(op, input.user_token).map_err(|error| error.cause)?;
+                if output.is_some() {
+                    ids[index] = id;
+                }
+                accepted += 1;
+            }
+            Ok(())
+        }).map_err(SyscallError::from).and_then(|result| result);
+        if let Some(output) = &output && accepted != start {
+            let width = size_of::<RequestId>();
+            let bytes = unsafe { from_raw_parts(ids.as_ptr().cast::<u8>(), (accepted - start) * width) };
+            output.write(start * width, bytes).map_err(|_| INVALID_POINTER)?;
+        }
+        if accepted == 0 {
+            result?;
+        }
+        if accepted - start < limit {
+            break;
         }
     }
-    Ok(count as u64)
+    Ok(accepted as u64)
 }
 
 pub(crate) fn sys_completion_poll(
@@ -1083,7 +1410,7 @@ pub(crate) fn sys_completion_wait(
         let handles = program.handle_table.read();
         let queue = resolve_completion_queue(handle, pid, &handles, ObjectRights::CONSUME)?;
         if timeout_ns != 0 {
-            handles.resolve_for(handle, ObjectRights::WAIT).map_err(|error| handle_lookup_error(error, handle))?;
+            handles.borrow_for(handle, ObjectRights::WAIT, &ReadGuard::new()).map_err(|error| handle_lookup_error(error, handle))?;
         }
         queue
     };
@@ -1096,7 +1423,9 @@ pub(crate) fn sys_completion_wait(
         let limit = (max - total).min(batch.len());
         let timeout = if total == 0 { timeout_ns } else { 0 };
         let count = queue.wait_completions(&mut batch[..limit], timeout, &task, || {
-            task.syscall_state.load(Ordering::Acquire) & SYSCALL_EXIT_PENDING != 0
+            task.user_stack().is_some_and(|stack| {
+                stack.syscall.exit.load(Ordering::Acquire)
+            })
         });
         if count != 0 {
             const { assert!(size_of::<UserIoCompletion>() == 48) };
@@ -1114,7 +1443,7 @@ pub(crate) fn sys_completion_wait(
 pub(crate) fn sys_io_cancel(handle: UserHandle, cancellation: RequestId) -> Result<u64, SyscallError> {
     let (pid, caller) = current_process()?;
     let queue = resolve_completion_queue(handle, pid, &caller.read().handle_table.read(), ObjectRights::SUBMIT)?;
-    queue.cancel_wire(cancellation)?;
+    queue.cancel(cancellation)?;
     Ok(0)
 }
 
@@ -1289,8 +1618,8 @@ pub(crate) fn sys_object_duplicate(handle: UserHandle, rights_bits: u64) -> Resu
     let mut table = program.handle_table.write();
     let rights = ObjectRights::from_bits(rights_bits)
         .ok_or(SyscallError::Common(CommonErr::AccessDenied, handle as u32))?;
-    let object = table.resolve_for(handle, rights)
-        .map_err(|error| handle_lookup_error(error, handle))?.object.clone();
+    let object = program.handle_table.read().resolve_for(handle, rights)
+        .map_err(|error| handle_lookup_error(error, handle))?.object;
     Ok(table.insert(object, rights)?)
 }
 
@@ -1635,7 +1964,9 @@ pub(crate) fn sys_wait_on_address(address: *const u32, expected: u32, timeout_ns
             let Some(index) = queue.iter().position(|(_, waiter)| TaskHandle::ptr_eq(waiter, &task)) else {
                 return Ok(WAIT_WOKEN);
             };
-            if task.syscall_state.load(Ordering::Acquire) & SYSCALL_EXIT_PENDING != 0
+            if task.user_stack().is_some_and(|stack| {
+                stack.syscall.exit.load(Ordering::Acquire)
+            })
                 || timer.as_ref().is_some_and(Timer::expired)
             {
                 queue.remove(index);

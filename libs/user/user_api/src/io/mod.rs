@@ -4,19 +4,19 @@ mod buffer;
 mod driver;
 mod operation;
 
-use crate::thread::yield_now;
 use crate::{Error, Handle, check, timeout_ns};
-use core::slice;
+use core::mem::size_of;
+use core::ptr::null_mut;
 use core::time::Duration;
 use user_sys::{
-    sys_completion_poll, sys_completion_queue_create, sys_completion_wait,
+    submit_descriptor, submit_io, sys_completion_poll, sys_completion_queue_create, sys_completion_wait,
     sys_executor_domain_configure, sys_executor_domain_create, sys_io_buffer_register,
-    sys_io_cancel, sys_io_enqueue, sys_io_enqueue_many,
+    sys_io_cancel, sys_io_enqueue_batch, sys_io_enqueue_many, sys_io_submit, try_submit_registers,
 };
 use user_types::executor::{
     USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
 };
-use user_types::io::{MAX_QUEUE_CAPACITY, UserIoOp};
+use user_types::io::{IO_BATCH_INDIRECT, MAX_QUEUE_CAPACITY, UserIoBatch, UserIoOp};
 use user_types::object::ObjectRights;
 use user_types::status::IO_STATUS_SUCCESS;
 
@@ -86,6 +86,10 @@ impl IoDomain {
         Ok(Self { handle })
     }
 
+    pub fn submit(&self, queue: &CompletionQueue, operation: Operation<'_>) -> Result<RequestId, Error> {
+        check(unsafe { sys_io_submit(self.handle.as_raw(), queue.handle.as_raw(), operation.wire()) })
+    }
+
     pub fn set_weight(&self, weight: u64) -> Result<(), Error> {
         let update = UserExecutorDomainUpdate {
             fields: USER_EXECUTOR_UPDATE_WEIGHT,
@@ -104,6 +108,23 @@ impl IoDomain {
 pub struct CompletionQueue {
     handle: Handle,
     _domain: Handle,
+}
+
+#[macro_export]
+macro_rules! submit_strided {
+    ($queue:expr, $records:expr, $record:path, $field:tt, $ids:expr $(,)?) => {{
+        let queue: &$crate::io::CompletionQueue = &$queue;
+        let records: &[_] = $records;
+        let ids: &mut [$crate::io::RequestId] = $ids;
+        let offset = if let ::core::option::Option::Some(record) = records.first() {
+            let &$record { $field: ref field, .. } = record;
+            let op: *const $crate::io::Operation<'_> = &raw const *field;
+            op.addr() - ::core::ptr::from_ref(record).addr()
+        } else {
+            0
+        };
+        unsafe { queue.submit_strided(records, offset, ids) }
+    }};
 }
 
 impl CompletionQueue {
@@ -129,7 +150,7 @@ impl CompletionQueue {
     }
 
     pub fn submit(&self, operation: Operation<'_>) -> Result<RequestId, Error> {
-        check(unsafe { sys_io_enqueue(self.handle.as_raw(), operation.wire()) })
+        check(unsafe { submit_io(self.handle.as_raw(), operation.wire(), None) })
     }
 
     pub fn submit_many(
@@ -137,18 +158,70 @@ impl CompletionQueue {
         operations: &[Operation<'_>],
         ids: &mut [RequestId],
     ) -> Result<usize, Error> {
-        if ids.len() < operations.len() {
-            return Err(Error::BufferTooSmall(operations.len()));
+        if let [operation] = operations {
+            let id = self.submit(*operation)?;
+            if let Some(out) = ids.first_mut() {
+                *out = id;
+            }
+            return Ok(1);
         }
-        let accepted = check(unsafe {
-            sys_io_enqueue_many(
-                self.handle.as_raw(),
-                operations.as_ptr().cast::<UserIoOp>(),
-                operations.len(),
-                ids.as_mut_ptr(),
-            )
+        unsafe { self.submit_strided(operations, 0, ids) }
+    }
+
+    pub unsafe fn submit_strided<T>(
+        &self,
+        records: &[T],
+        offset: usize,
+        ids: &mut [RequestId],
+    ) -> Result<usize, Error> {
+        let base = records.as_ptr().cast::<u8>().wrapping_add(offset);
+        self.submit_batch(base, records.len(), size_of::<T>(), 0, ids)
+    }
+
+    pub fn submit_indirect(
+        &self,
+        operations: &[&Operation<'_>],
+        ids: &mut [RequestId],
+    ) -> Result<usize, Error> {
+        self.submit_batch(
+            operations.as_ptr().cast(), operations.len(), size_of::<&Operation<'_>>(),
+            IO_BATCH_INDIRECT, ids,
+        )
+    }
+
+    #[inline]
+    fn submit_batch(
+        &self,
+        base: *const u8,
+        count: usize,
+        stride: usize,
+        flags: u64,
+        ids: &mut [RequestId],
+    ) -> Result<usize, Error> {
+        if count == 0 {
+            return Ok(0);
+        }
+        let output = if ids.is_empty() {
+            null_mut()
+        } else if ids.len() < count {
+            return Err(Error::BufferTooSmall(count));
+        } else {
+            ids.as_mut_ptr()
+        };
+        let queue = self.handle.as_raw();
+        let accepted = check(if flags == 0 && stride == size_of::<UserIoOp>() {
+            unsafe { sys_io_enqueue_many(queue, base.cast(), count, output) }
+        } else {
+            let batch = UserIoBatch {
+                base: base as u64,
+                count: count as u64,
+                stride: stride as u64,
+                flags,
+                request_ids: output as u64,
+            };
+            unsafe { sys_io_enqueue_batch(queue, &batch) }
         })?;
-        if accepted > operations.len() as u64 {
+        if accepted > count as u64 {
             return Err(Error::InvalidData);
         }
         Ok(accepted as usize)
@@ -194,7 +267,8 @@ pub struct Completion {
 }
 
 impl Completion {
-    pub unsafe fn from_raw(raw: UserIoCompletion) -> Result<Self, Error> {
+    #[inline(always)]
+    fn check_status(raw: &UserIoCompletion) -> Result<(), Error> {
         if raw.status != IO_STATUS_SUCCESS {
             return Err(Error::Io {
                 status: raw.status,
@@ -202,6 +276,12 @@ impl Completion {
                 extra: raw.extra,
             });
         }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub unsafe fn from_raw(raw: UserIoCompletion) -> Result<Self, Error> {
+        Self::check_status(&raw)?;
         let opcode = IoOpcode::from_raw(raw.opcode).ok_or(Error::InvalidData)?;
         let handle = match opcode {
             IoOpcode::FileOpen | IoOpcode::ModuleLoad | IoOpcode::Launch => {
@@ -241,18 +321,28 @@ impl BlockingQueue {
         })
     }
 
+    #[inline(always)]
     pub fn execute(&mut self, op: Operation<'_>) -> Result<Completion, Error> {
-        let mut raw = UserIoCompletion::default();
-        let id = self.queue.submit(op)?;
-        loop {
-            match self.queue.wait(slice::from_mut(&mut raw), None) {
-                Ok(1) if raw.request_id == id => return unsafe { Completion::from_raw(raw) },
-                Ok(_) => continue,
-                Err(_) => {
-                    let _ = self.queue.cancel(id);
-                    let _ = yield_now();
-                }
-            }
-        }
+        let queue = self.queue.handle.as_raw();
+        unsafe { try_submit_registers(queue, op.wire(), false) }.map_or_else(
+            #[inline(never)]
+            move || {
+                let raw = unsafe { submit_descriptor(queue, op.wire(), false) };
+                check(raw.request_id)?;
+                unsafe { Completion::from_raw(raw) }
+            },
+            |(opcode, raw)| {
+                check(raw.request_id)?;
+                Completion::check_status(&raw)?;
+                Ok(Completion {
+                    request_id: raw.request_id,
+                    user_token: raw.user_token,
+                    opcode,
+                    result: raw.result,
+                    extra: raw.extra,
+                    handle: None,
+                })
+            },
+        )
     }
 }

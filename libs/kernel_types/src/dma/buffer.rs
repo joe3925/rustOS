@@ -1,17 +1,18 @@
-use super::backing::{BackingMemory, LeaseHandle};
+use super::backing::{BackingMemory, BackingPtr, LeaseHandle};
 use super::construction::{
     checked_slice, checked_slice_mut, describe_virtual_buffer_to_frames,
     validate_dma_mapping_layout,
 };
 use super::*;
 use core::any::type_name;
+use core::hint::cold_path;
 use core::ops::Deref;
 use fmt::{Debug, Formatter};
 use ptr::{copy_nonoverlapping, read};
 
 #[repr(C)]
 pub struct OwnedIoBuffer<Access: IoBufferAccess> {
-    backing: Arc<IoBufferBacking<'static>>,
+    backing: BackingPtr,
     lease: LeaseHandle,
     offset: usize,
     len: usize,
@@ -21,13 +22,13 @@ pub struct OwnedIoBuffer<Access: IoBufferAccess> {
 impl<Access: IoBufferAccess> OwnedIoBuffer<Access> {
     pub fn into_buffer(self) -> IoBuffer<'static, 'static, Access> {
         let this = ManuallyDrop::new(self);
-        IoBuffer::new_owned(unsafe { read(&this.backing) }, this.lease, this.offset, this.len)
+        unsafe { IoBuffer::new_owned(this.backing, read(&this.lease), this.offset, this.len) }
     }
 }
 
 impl<Access: IoBufferAccess> Drop for OwnedIoBuffer<Access> {
     fn drop(&mut self) {
-        self.backing.release_lease(self.lease);
+        unsafe { self.backing.release(&self.lease, self.offset) };
     }
 }
 
@@ -41,7 +42,7 @@ pub struct IoBuffer<'backing, 'data, Access: IoBufferAccess> {
 // Keep the backing pointer before the lease in the Backing payload. With three
 // variants, repr(Rust) reordered these fields and generated overlapping stack
 // copies on the create/drop hot path (nightly-2026-11-01).
-#[repr(C)]
+#[repr(C, usize)]
 enum IoBufferSource<'backing, 'data, Access: IoBufferAccess> {
     Backing {
         backing: LeaseBacking<'backing, 'data>,
@@ -54,10 +55,10 @@ enum IoBufferSource<'backing, 'data, Access: IoBufferAccess> {
     Virt(VirtIoBuffer),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum LeaseBacking<'backing, 'data> {
     Borrowed(&'backing IoBufferBacking<'data>),
-    Owned(Arc<IoBufferBacking<'static>>),
+    Owned(BackingPtr),
 }
 
 impl<'data> Deref for LeaseBacking<'_, 'data> {
@@ -253,7 +254,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
     }
 
     pub(super) fn new_owned(
-        backing: Arc<IoBufferBacking<'static>>,
+        backing: BackingPtr,
         lease: LeaseHandle,
         offset: usize,
         len: usize,
@@ -277,8 +278,8 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                 if backing.storage.is_some() =>
             {
                 Ok(OwnedIoBuffer {
-                    backing: unsafe { read(backing) },
-                    lease: *lease,
+                    backing: *backing,
+                    lease: unsafe { read(lease) },
                     offset: this.offset,
                     len: this.len,
                     access: PhantomData,
@@ -355,23 +356,26 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
         }
         let this = ManuallyDrop::new(self);
         match &this.source {
-            IoBufferSource::Backing { backing, lease } => match backing.split_lease(*lease, mid) {
-                Ok(right) => Ok((
+            IoBufferSource::Backing { backing, lease } => {
+                let (left, right) = match backing.split_lease(lease, this.offset, mid) {
+                    Ok(parts) => parts,
+                    Err(err) => return Err((ManuallyDrop::into_inner(this), err)),
+                };
+                Ok((
                     Self {
-                        source: IoBufferSource::Backing { backing: backing.clone(), lease: *lease },
+                        source: IoBufferSource::Backing { backing: *backing, lease: left },
                         offset: this.offset,
                         len: mid,
                         _access: PhantomData,
                     },
                     Self {
-                        source: IoBufferSource::Backing { backing: unsafe { read(backing) }, lease: right },
+                        source: IoBufferSource::Backing { backing: *backing, lease: right },
                         offset: this.offset + mid,
                         len: this.len - mid,
                         _access: PhantomData,
                     },
-                )),
-                Err(err) => Err((ManuallyDrop::into_inner(this), err)),
-            },
+                ))
+            }
             IoBufferSource::Factory { anchor, mapping } => {
                 if let FactoryDmaMapping::Owned { backing, record } = mapping {
                     match backing.retain_dma_record(*record) {
@@ -624,14 +628,52 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             return Err(IoBufferError::InvalidRange);
         }
 
-        if let Some(source) = self.try_as_slice() {
-            dst.copy_from_slice(&source[offset..end]);
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let source = if let Some(backing) = self.backing() {
+            backing.ensure_available()?;
+            match backing.memory {
+                BackingMemory::SingleRead { ptr, .. }
+                | BackingMemory::SingleWrite { ptr, .. }
+                | BackingMemory::Pinned { ptr, .. } => Some(ptr + self.offset),
+                _ => None,
+            }
+        } else {
+            let IoBufferSource::Virt(virt) = &self.source else { unreachable!() };
+            Some(virt.virt_base)
+        };
+        if let Some(source) = source {
+            unsafe { copy_nonoverlapping((source + offset) as *const u8, dst.as_mut_ptr(), dst.len()) };
             return Ok(());
         }
 
         self.visit_cpu_chunks(offset, dst.len(), |address, copied, count| unsafe {
             copy_nonoverlapping(address as *const u8, dst.as_mut_ptr().add(copied), count);
         })
+    }
+}
+
+pub struct ContiguousIoWriter<'a> {
+    base: usize,
+    len: usize,
+    storage: Option<&'a IoBufferStorage<dyn Send + Sync>>,
+}
+
+impl ContiguousIoWriter<'_> {
+    #[inline]
+    pub fn copy_from_slice(&mut self, offset: usize, src: &[u8]) -> Result<(), IoBufferError> {
+        let end = offset.checked_add(src.len()).ok_or(IoBufferError::LengthOverflow)?;
+        if end > self.len {
+            return Err(IoBufferError::InvalidRange);
+        }
+        if self.storage.is_some_and(IoBufferStorage::is_quarantined) {
+            return Err(IoBufferError::DmaCleanupRetained);
+        }
+        if !src.is_empty() {
+            unsafe { copy_nonoverlapping(src.as_ptr(), (self.base + offset) as *mut u8, src.len()) };
+        }
+        Ok(())
     }
 }
 
@@ -654,20 +696,35 @@ impl<'backing, 'data, Access: WritableIoBufferAccess> IoBuffer<'backing, 'data, 
         }
     }
 
+    #[inline]
+    pub fn contiguous_writer(&mut self) -> Result<Option<ContiguousIoWriter<'_>>, IoBufferError> {
+        let (base, storage) = if let Some(backing) = self.backing() {
+            let ptr = match backing.memory {
+                BackingMemory::SingleWrite { ptr, .. }
+                | BackingMemory::Pinned { ptr, writable: true } => ptr,
+                BackingMemory::SegmentedWrite(_) | BackingMemory::None => return Ok(None),
+                _ => return Err(IoBufferError::InvalidBackingKind),
+            };
+            (ptr + self.offset, backing.storage.as_deref())
+        } else {
+            let IoBufferSource::Virt(virt) = &self.source else { unreachable!() };
+            (virt.virt_base, None)
+        };
+        Ok(Some(ContiguousIoWriter { base, len: self.len, storage }))
+    }
+
     /// Copies a contiguous CPU buffer into a logical range of this buffer.
     pub fn copy_from_slice(&mut self, offset: usize, src: &[u8]) -> Result<(), IoBufferError> {
-        let end = offset
-            .checked_add(src.len())
-            .ok_or(IoBufferError::LengthOverflow)?;
-        if end > self.len() {
-            return Err(IoBufferError::InvalidRange);
-        }
-
-        if let Some(destination) = self.try_as_mut_slice() {
-            destination[offset..end].copy_from_slice(src);
+        if src.is_empty() && offset <= self.len {
             return Ok(());
         }
-
+        if let Some(mut dst) = self.contiguous_writer()? {
+            return dst.copy_from_slice(offset, src);
+        }
+        let end = offset.checked_add(src.len()).ok_or(IoBufferError::LengthOverflow)?;
+        if end > self.len {
+            return Err(IoBufferError::InvalidRange);
+        }
         self.visit_cpu_chunks(offset, src.len(), |address, copied, count| unsafe {
             copy_nonoverlapping(src.as_ptr().add(copied), address, count);
         })
@@ -713,11 +770,8 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                 });
             }
             IoBufferSource::Backing { backing, lease } => {
-                if let Err(err) = backing.lease_snapshot(*lease) {
-                    return Err((self, err, mapped));
-                }
                 let result = backing.allocate_dma_record(self.offset, self.len, mapped)
-                    .and_then(|record| match backing.replace_dma_record(*lease, Some(&record)) {
+                    .and_then(|record| match backing.replace_dma_record(lease, Some(&record)) {
                         Ok(()) => Ok(record.into_lease()),
                         Err(err) => Err((err, record.recover_mapping())),
                     });
@@ -752,7 +806,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
                 dma.mapping.take().unwrap().unmap().map_err(|_| IoBufferError::DmaCleanupRetained)
             }
             IoBufferSource::Backing { backing, lease } => {
-                backing.lease_snapshot(*lease).and_then(|_| backing.replace_dma_record(*lease, None))
+                backing.replace_dma_record(lease, None)
             }
         };
         match result {
@@ -768,9 +822,7 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
             backing.ensure_available()?;
         }
         match &self.source {
-            IoBufferSource::Backing { backing, lease } => backing
-                .lease_snapshot(*lease)
-                .and_then(|snapshot| backing.dma_record_snapshot_for_lease(snapshot)),
+            IoBufferSource::Backing { backing, lease } => backing.dma_record_snapshot_for_lease(lease),
             IoBufferSource::Factory { anchor, mapping } => match mapping {
                 FactoryDmaMapping::Inherited => anchor.dma_mapping_snapshot(),
                 FactoryDmaMapping::Unmapped => Ok(None),
@@ -840,9 +892,19 @@ impl<'backing, 'data, Access: IoBufferAccess> IoBuffer<'backing, 'data, Access> 
 
 impl<'backing, 'data, Access: IoBufferAccess> Drop for IoBuffer<'backing, 'data, Access> {
     fn drop(&mut self) {
-        match &self.source {
-            IoBufferSource::Virt(_) => {}
-            IoBufferSource::Backing { backing, lease } => backing.release_lease(*lease),
+        match &mut self.source {
+            IoBufferSource::Virt(virt) => {
+                if let Some(details) = virt.details.take() {
+                    cold_path();
+                    drop(details);
+                }
+            }
+            IoBufferSource::Backing { backing: LeaseBacking::Borrowed(backing), lease } => {
+                IoBufferBacking::release_lease(*backing, lease, self.offset);
+            }
+            IoBufferSource::Backing { backing: LeaseBacking::Owned(backing), lease } => {
+                unsafe { backing.release(lease, self.offset) };
+            }
             IoBufferSource::Factory { mapping: FactoryDmaMapping::Owned { backing, record }, .. } => {
                 let _ = backing.release_dma_record(*record);
             }

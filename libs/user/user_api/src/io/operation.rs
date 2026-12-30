@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use core::mem::size_of;
 use core::ops::Range;
 use core::ptr::from_ref;
-use user_types::fs::{FILE_USE_CURSOR, OpenFlagsMask, SEEK_CURRENT, SEEK_END, SEEK_START};
+use user_types::fs::OpenFlagsMask;
 use user_types::io::{IoOpcode, MAX_IOCTL_INPUT, UserBufferAccess, UserIoOp, UserPathDescriptor};
 use user_types::startup::ProcessLaunch;
 
@@ -81,26 +81,21 @@ impl<'a> Operation<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn transfer(
         opcode: IoOpcode,
         file: &'a Handle,
         buffer: &'a Registration,
         range: Range<usize>,
-        offset: Option<u64>,
+        offset: u64,
     ) -> Result<Self, Error> {
         Self::check_range(buffer, &range, opcode == IoOpcode::FileRead)?;
         let mut request = Self::target(opcode, file);
         request.op.buffer = buffer.as_raw();
         request.op.extra0 = range.start as u64;
         request.op.length = range.len() as u64;
-        if let Some(offset) = offset {
-            offset
-                .checked_add(request.op.length)
-                .ok_or(Error::Overflow)?;
-            request.op.offset = offset;
-        } else if opcode != IoOpcode::FileAppend {
-            request.op.flags = FILE_USE_CURSOR;
-        }
+        offset.checked_add(request.op.length).ok_or(Error::Overflow)?;
+        request.op.offset = offset;
         Ok(request)
     }
 
@@ -112,20 +107,22 @@ impl<'a> Operation<'a> {
         Ok(request)
     }
 
+    #[inline]
     pub fn read(
         file: &'a Handle,
         buffer: &'a Registration,
         range: Range<usize>,
-        offset: Option<u64>,
+        offset: u64,
     ) -> Result<Self, Error> {
         Self::transfer(IoOpcode::FileRead, file, buffer, range, offset)
     }
 
+    #[inline]
     pub fn write(
         file: &'a Handle,
         buffer: &'a Registration,
         range: Range<usize>,
-        offset: Option<u64>,
+        offset: u64,
     ) -> Result<Self, Error> {
         Self::transfer(IoOpcode::FileWrite, file, buffer, range, offset)
     }
@@ -135,7 +132,7 @@ impl<'a> Operation<'a> {
         buffer: &'a Registration,
         range: Range<usize>,
     ) -> Result<Self, Error> {
-        Self::transfer(IoOpcode::FileAppend, file, buffer, range, None)
+        Self::transfer(IoOpcode::FileAppend, file, buffer, range, 0)
     }
 
     pub fn delete(file: &'a Handle) -> Self {
@@ -189,16 +186,6 @@ impl<'a> Operation<'a> {
     pub fn set_len(file: &'a Handle, length: u64) -> Self {
         let mut request = Self::target(IoOpcode::FileSetLen, file);
         request.op.length = length;
-        request
-    }
-
-    pub fn seek(file: &'a Handle, from: SeekFrom) -> Self {
-        let mut request = Self::target(IoOpcode::FileSeek, file);
-        (request.op.flags, request.op.offset) = match from {
-            SeekFrom::Start(offset) => (SEEK_START, offset),
-            SeekFrom::Current(offset) => (SEEK_CURRENT, offset as u64),
-            SeekFrom::End(offset) => (SEEK_END, offset as u64),
-        };
         request
     }
 
@@ -256,6 +243,10 @@ impl<'a> Operation<'a> {
 
     pub fn process_wait(process: &'a Handle) -> Self {
         Self::target(IoOpcode::ProcessWait, process)
+    }
+
+    pub fn debug_nop() -> Self {
+        Self::new(IoOpcode::DebugNop)
     }
 
     pub fn timer_wait(timeout_ns: u64) -> Self {

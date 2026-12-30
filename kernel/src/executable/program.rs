@@ -15,7 +15,11 @@ use crate::platform::{ActivePlatform, PagingPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::TaskHandle;
+use crate::scheduling::rcu::{Rcu, ReadGuard};
+use crate::scheduling::reclaim::{ReclaimNode, enqueue};
+use crate::structs::completion_queue::SubmissionQueue;
 use crate::util::generate_guid;
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -23,10 +27,11 @@ use alloc::vec::Vec;
 use alloc::{format, vec};
 use async_lock::OnceCell;
 use core::future::Future;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use user_types::startup::ProcessExitStatus;
-use kernel_executor::runtime::{TaskOutcome, spawn};
-use crate::structs::io_request::message::{MessageQueue, Packet};
+use kernel_executor::runtime::{CallerFrame, TaskOutcome, spawn};
+use crate::structs::io_request::message::{MessageQueue, MessageReceipt, Packet};
 use crate::security::Security;
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
@@ -40,40 +45,18 @@ use user_types::object::{ObjectRights, UserHandle};
 use kernel_types::status::LoadError::NoSuchSymbol;
 use kernel_types::status::{LoadError, PageMapError};
 use lazy_static::lazy_static;
-use spin::{Mutex, RwLock};
+use spin::{Mutex, MutexGuard, Once, RwLock};
 
 type ObjectRef = Arc<Object>;
 pub type ProgramHandle = Arc<RwLock<Program>>;
 
 const INITIAL_HANDLE_CAPACITY: usize = 128;
-const HANDLE_SLOT_MASK: u64 = u32::MAX as u64;
 
 #[inline]
 fn obj_as_program(obj: &ObjectRef) -> Option<ProgramHandle> {
     match &obj.payload {
         ObjectPayload::Program(p) => Some(p.clone()),
         _ => None,
-    }
-}
-#[derive(Debug)]
-struct HandleSlot {
-    generation: u32,
-    entry: Option<HandleEntry>,
-    retired: bool,
-}
-
-impl HandleSlot {
-    fn retire(&mut self) -> Option<ObjectRef> {
-        let object = self.entry.take().map(|entry| {
-            entry.object.user_handle_closed(entry.rights);
-            entry.object
-        });
-        if self.generation == i32::MAX as u32 {
-            self.retired = true;
-        } else if !self.retired {
-            self.generation += 1;
-        }
-        object
     }
 }
 
@@ -90,70 +73,175 @@ pub enum HandleLookupError {
 }
 
 #[derive(Debug)]
+pub(crate) enum BoundIo {
+    File {
+        backing: Arc<Object>,
+        file: Option<Arc<Object>>,
+    },
+    DebugNop,
+}
+
+#[derive(Debug)]
+#[repr(C)]
+pub(crate) struct IoBinding {
+    pub(crate) reclaim: ReclaimNode,
+    pub(crate) key: [u64; 4],
+    pub(crate) version: u64,
+    pub(crate) queue: SubmissionQueue,
+    pub(crate) operation: BoundIo,
+    pub(crate) frame: CallerFrame<KernelExecutorPlatform>,
+}
+
+impl IoBinding {
+    pub(crate) fn defer_reclaim(self: Box<Self>) {
+        let node = NonNull::from(Box::leak(self)).cast();
+        unsafe { enqueue(node) };
+    }
+}
+
+#[derive(Debug)]
+enum SlotEntry {
+    Shared(HandleEntry),
+    Resource(Weak<Object>, ObjectRights),
+}
+
+#[derive(Debug)]
+struct HandleSlot {
+    entry: SlotEntry,
+    generation: u32,
+    publication: u64,
+}
+
+#[derive(Debug)]
+struct HandleAllocator {
+    resources: BTreeMap<u32, ObjectRef>,
+    free: Vec<(u32, u32)>,
+    capacity: usize,
+}
+
+#[derive(Debug)]
 pub struct HandleTable {
-    slots: Vec<HandleSlot>,
-    free: Vec<u32>,
+    pub(crate) version: Arc<AtomicU64>,
+    pub(crate) owner_pid: AtomicU64,
+    published: AtomicU64,
+    chunks: [Once<Box<[Rcu<HandleSlot>]>>; 26],
+    allocator: Mutex<HandleAllocator>,
+}
+
+pub(crate) struct HandleRead<'a> {
+    table: &'a HandleTable,
+    publication: u64,
+}
+
+pub(crate) struct HandleWriter<'a> {
+    table: &'a HandleTable,
+    allocator: MutexGuard<'a, HandleAllocator>,
+    publication: u64,
 }
 
 impl HandleTable {
     pub fn new() -> Self {
-        let mut slots = Vec::with_capacity(INITIAL_HANDLE_CAPACITY);
-        let mut free = Vec::with_capacity(INITIAL_HANDLE_CAPACITY);
-
-        // Slot zero is permanently reserved so handle value zero is invalid.
-        slots.push(HandleSlot {
-            generation: 0,
-            entry: None,
-            retired: true,
-        });
-
-        for index in 1..INITIAL_HANDLE_CAPACITY {
-            slots.push(HandleSlot {
-                generation: 1,
-                entry: None,
-                retired: false,
-            });
-            free.push(index as u32);
+        Self {
+            version: Arc::new(AtomicU64::new(1)),
+            owner_pid: AtomicU64::new(u64::MAX),
+            published: AtomicU64::new(0),
+            chunks: [const { Once::new() }; 26],
+            allocator: Mutex::new(HandleAllocator { resources: BTreeMap::new(), free: Vec::new(), capacity: 0 }),
         }
+    }
 
-        Self { slots, free }
+    #[inline(always)]
+    pub(crate) fn read(&self) -> HandleRead<'_> {
+        HandleRead {
+            table: self,
+            publication: self.published.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn write(&self) -> HandleWriter<'_> {
+        HandleWriter {
+            table: self,
+            allocator: self.allocator.lock(),
+            publication: self.published.load(Ordering::Relaxed).checked_add(1).expect("handle publication exhausted"),
+        }
+    }
+
+    #[inline(always)]
+    fn slot(&self, index: u32) -> Option<&Rcu<HandleSlot>> {
+        let chunk = 25u32.saturating_sub(index.leading_zeros());
+        let base = if chunk == 0 { 0 } else { 64u32 << chunk };
+        self.chunks[chunk as usize].get()?.get((index - base) as usize)
     }
 
     #[inline]
     fn encode(slot: u32, generation: u32) -> UserHandle {
         ((generation as u64) << 32) | slot as u64
     }
+}
 
-    #[inline]
-    fn decode(handle: UserHandle) -> Option<(usize, u32)> {
-        if handle == 0 {
+impl HandleRead<'_> {
+    #[inline(always)]
+    fn lookup<'a>(&'a self, handle: UserHandle, guard: &'a ReadGuard) -> Option<&'a SlotEntry> {
+        let slot = self.table.slot(handle as u32)?.get(guard)?;
+        if slot.generation != (handle >> 32) as u32 || slot.publication > self.publication {
             return None;
         }
-        Some(((handle & HANDLE_SLOT_MASK) as usize, (handle >> 32) as u32))
+        Some(&slot.entry)
     }
 
-    fn grow(&mut self) -> Result<(), ()> {
-        let old_len = self.slots.len();
-        let additional = old_len.max(INITIAL_HANDLE_CAPACITY);
-        self.slots.try_reserve(additional).map_err(|_| ())?;
-        self.free.try_reserve(additional).map_err(|_| ())?;
+    #[inline]
+    pub(crate) fn borrow_for<'a>(
+        &'a self,
+        handle: UserHandle,
+        required: ObjectRights,
+        guard: &'a ReadGuard,
+    ) -> Result<&'a HandleEntry, HandleLookupError> {
+        let Some(SlotEntry::Shared(entry)) = self.lookup(handle, guard) else {
+            return Err(HandleLookupError::Invalid);
+        };
+        entry.check(required)?;
+        Ok(entry)
+    }
 
-        for index in old_len..old_len + additional {
-            if index > u32::MAX as usize {
-                break;
-            }
-            self.slots.push(HandleSlot {
-                generation: 1,
-                entry: None,
-                retired: false,
-            });
-            self.free.push(index as u32);
+    #[inline(always)]
+    fn acquire(&self, handle: UserHandle) -> Option<HandleEntry> {
+        let guard = ReadGuard::new();
+        match self.lookup(handle, &guard)? {
+            SlotEntry::Shared(entry) => Some(entry.clone()),
+            SlotEntry::Resource(object, rights) => Some(HandleEntry {
+                object: object.upgrade()?,
+                rights: *rights,
+            }),
         }
-
-        (!self.free.is_empty()).then_some(()).ok_or(())
     }
 
-    pub fn insert(
+    #[inline]
+    pub(crate) fn resolve_for(
+        &self,
+        handle: UserHandle,
+        required: ObjectRights,
+    ) -> Result<HandleEntry, HandleLookupError> {
+        let entry = self.acquire(handle).ok_or(HandleLookupError::Invalid)?;
+        entry.check(required)?;
+        Ok(entry)
+    }
+}
+
+impl HandleEntry {
+    #[inline(always)]
+    fn check(&self, required: ObjectRights) -> Result<(), HandleLookupError> {
+        if !self.object.is_alive() {
+            return Err(HandleLookupError::Invalid);
+        }
+        if required.is_empty() || !self.rights.contains(required) {
+            return Err(HandleLookupError::AccessDenied);
+        }
+        Ok(())
+    }
+}
+
+impl HandleWriter<'_> {
+    pub(crate) fn insert(
         &mut self,
         object: ObjectRef,
         rights: ObjectRights,
@@ -164,77 +252,115 @@ impl HandleTable {
         if rights.is_empty() || !object.behavior().supported_rights().contains(rights) {
             return Err(OmError::AccessDenied);
         }
-        if self.free.is_empty() {
-            self.grow().map_err(|_| OmError::OutOfMemory)?;
-        }
-
-        let slot_index = self.free.pop().ok_or(OmError::OutOfMemory)?;
-        let slot = self.slots.get_mut(slot_index as usize).ok_or(OmError::OutOfMemory)?;
-        debug_assert!(!slot.retired && slot.entry.is_none());
-        object.user_handle_opened(rights);
-        slot.entry = Some(HandleEntry { object, rights });
-        Ok(Self::encode(slot_index, slot.generation))
-    }
-
-    pub fn resolve_entry(&self, handle: UserHandle) -> Option<&HandleEntry> {
-        let (slot_index, generation) = Self::decode(handle)?;
-        let slot = self.slots.get(slot_index)?;
-        if slot.retired || slot.generation != generation {
-            return None;
-        }
-        let entry = slot.entry.as_ref()?;
-        entry.object.is_alive().then_some(entry)
-    }
-
-    pub fn resolve_for(
-        &self,
-        handle: UserHandle,
-        required: ObjectRights,
-    ) -> Result<&HandleEntry, HandleLookupError> {
-        let entry = self
-            .resolve_entry(handle)
-            .ok_or(HandleLookupError::Invalid)?;
-        if required.is_empty() || !entry.rights.contains(required) {
-            return Err(HandleLookupError::AccessDenied);
-        }
-        Ok(entry)
-    }
-
-    pub fn close(&mut self, handle: UserHandle) -> Option<ObjectRef> {
-        let (slot_index, generation) = Self::decode(handle)?;
-        let slot = self.slots.get_mut(slot_index)?;
-        if slot.retired || slot.generation != generation {
-            return None;
-        }
-
-        slot.entry.as_ref()?;
-        let object = slot.retire()?;
-        if !slot.retired {
-            self.free.push(slot_index as u32);
-        }
-        Some(object)
-    }
-
-    pub fn handle_to_program(&self, target_pid: u64) -> Option<UserHandle> {
-        self.slots.iter().enumerate().find_map(|(index, slot)| {
-            let obj = &slot.entry.as_ref()?.object;
-            if let Some(ph) = obj_as_program(obj) {
-                if ph.read().pid == target_pid {
-                    return Some(Self::encode(index as u32, slot.generation));
-                }
+        if self.allocator.free.is_empty() {
+            let start = self.allocator.capacity;
+            if start > u32::MAX as usize {
+                return Err(OmError::OutOfMemory);
             }
-            None
+            let count = start.max(INITIAL_HANDLE_CAPACITY);
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(count).map_err(|_| OmError::OutOfMemory)?;
+            slots.resize_with(count, Rcu::empty);
+            self.allocator.free.try_reserve_exact(start + count).map_err(|_| OmError::OutOfMemory)?;
+            let chunk = 25u32.saturating_sub((start as u32).leading_zeros());
+            self.table.chunks[chunk as usize].call_once(|| slots.into_boxed_slice());
+            self.allocator.free.extend((start.max(1)..start + count).map(|i| (i as u32, 1)));
+            self.allocator.capacity = start + count;
+        }
+
+        let &(index, generation) = self.allocator.free.last().unwrap();
+        let immediate = match &object.payload {
+            ObjectPayload::IoBufferBacking(_) | ObjectPayload::MemorySection(_)
+            | ObjectPayload::MappingTarget(_) => true,
+            ObjectPayload::Generic(value) => value.is::<MessageReceipt>(),
+            _ => false,
+        };
+        let entry = if immediate {
+            SlotEntry::Resource(Arc::downgrade(&object), rights)
+        } else {
+            SlotEntry::Shared(HandleEntry { object: object.clone(), rights })
+        };
+        let slot = Box::try_new(HandleSlot {
+            generation,
+            entry,
+            publication: self.publication,
+        }).map_err(|_| OmError::OutOfMemory)?;
+        self.allocator.free.pop();
+        object.user_handle_opened(rights);
+        if immediate {
+            self.allocator.resources.insert(index, object);
+        }
+        self.table.slot(index).unwrap().replace(Some(slot));
+        Ok(HandleTable::encode(index, generation))
+    }
+
+    fn invalidate_transfers(&self) {
+        let version = &self.table.version;
+        let next = version.load(Ordering::Relaxed).checked_add(1).expect("handle version exhausted");
+        version.store(next, Ordering::Release);
+    }
+
+    pub(crate) fn close(&mut self, handle: UserHandle) -> Option<ObjectRef> {
+        let index = handle as u32;
+        let slot = self.table.slot(index)?;
+        let (generation, entry) = {
+            let guard = ReadGuard::new();
+            let current = slot.get(&guard)?;
+            if current.generation != (handle >> 32) as u32 {
+                return None;
+            }
+            let generation = current.generation;
+            let entry = match &current.entry {
+                SlotEntry::Shared(entry) => entry.clone(),
+                SlotEntry::Resource(_, rights) => {
+                    let rights = *rights;
+                    drop(guard);
+                    HandleEntry { object: self.allocator.resources.remove(&index).unwrap(), rights }
+                }
+            };
+            (generation, entry)
+        };
+        let version = &self.table.version;
+        let next = version.load(Ordering::Relaxed).checked_add(1).expect("handle version exhausted");
+        version.store(0, Ordering::Release);
+        slot.replace(None);
+        version.store(next, Ordering::Release);
+        entry.object.user_handle_closed(entry.rights);
+        if generation < i32::MAX as u32 {
+            self.allocator.free.push((index, generation + 1));
+        }
+        Some(entry.object)
+    }
+
+    fn handle_to_program(&self, target_pid: u64) -> Option<UserHandle> {
+        (1..self.allocator.capacity).find_map(|index| {
+            let (program, generation) = {
+                let guard = ReadGuard::new();
+                let slot = self.table.slot(index as u32)?.get(&guard)?;
+                let SlotEntry::Shared(entry) = &slot.entry else { return None };
+                (obj_as_program(&entry.object)?, slot.generation)
+            };
+            (program.read().pid == target_pid).then(|| HandleTable::encode(index as u32, generation))
         })
     }
 
-    pub fn drain(&mut self) {
-        self.free.clear();
-        for (index, slot) in self.slots.iter_mut().enumerate().skip(1) {
-            slot.retire();
-            if !slot.retired {
-                self.free.push(index as u32);
+    fn drain(&mut self) {
+        self.invalidate_transfers();
+        for index in 1..self.allocator.capacity {
+            let generation = {
+                let guard = ReadGuard::new();
+                self.table.slot(index as u32).unwrap().get(&guard).map(|slot| slot.generation)
+            };
+            if let Some(generation) = generation {
+                self.close(HandleTable::encode(index as u32, generation));
             }
         }
+    }
+}
+
+impl Drop for HandleWriter<'_> {
+    fn drop(&mut self) {
+        self.table.published.store(self.publication, Ordering::Release);
     }
 }
 
@@ -257,7 +383,7 @@ pub struct Program {
     pub tracker: Arc<RangeManager>,
     pub exports: Vec<Export>,
 
-    pub handle_table: RwLock<HandleTable>,
+    pub handle_table: Arc<HandleTable>,
     pub working_dir: Path,
 
     pub security: Arc<Security>,
@@ -294,7 +420,7 @@ impl Program {
             // TODO: consider getting rid of this and having usermemory provide it
             address_space_root,
             tracker,
-            handle_table: RwLock::new(HandleTable::new()),
+            handle_table: Arc::new(HandleTable::new()),
             working_dir,
             user_memory: Arc::new(UserMemoryPins::new(address_space_root)),
             security,
@@ -706,11 +832,10 @@ impl Program {
         self.handle_table
             .read()
             .resolve_for(handle, required)
-            .cloned()
     }
 
     pub fn resolve_handle_entry(&self, handle: UserHandle) -> Option<HandleEntry> {
-        self.handle_table.read().resolve_entry(handle).cloned()
+        self.handle_table.read().acquire(handle).filter(|entry| entry.object.is_alive())
     }
 
     pub fn create_private_handle(&self, payload: ObjectPayload) -> UserHandle {
@@ -756,7 +881,7 @@ impl Program {
     }
 
     pub fn has_handle(&self, pid: u64) -> Option<UserHandle> {
-        self.handle_table.read().handle_to_program(pid)
+        self.handle_table.write().handle_to_program(pid)
     }
 
 }
@@ -780,6 +905,7 @@ impl ProgramManager {
             OBJECT_MANAGER.ensure_standard_roots()?;
         }
         prog.pid = pid;
+        prog.handle_table.owner_pid.store(pid, Ordering::Release);
         let main = prog.main_thread.clone();
         if let Some(task) = &main {
             task.inner.write().parent_pid = pid;
@@ -856,6 +982,10 @@ impl ProgramManager {
                 let main = program.main_thread.as_ref().ok_or(LoadError::NoMainThread)?;
                 let mut tasks = program.managed_threads.lock().clone();
                 tasks.push(main.clone());
+                let handles = program.handle_table.write();
+                program.handle_table.owner_pid.store(u64::MAX, Ordering::Release);
+                handles.invalidate_transfers();
+                drop(handles);
                 program.terminating = true;
                 (tasks, program.user_memory.clone(), program.address_space_root, program.tracker.clone())
             };

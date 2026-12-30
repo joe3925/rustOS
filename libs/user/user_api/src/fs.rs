@@ -1,4 +1,4 @@
-use crate::io::{BlockingQueue, Completion, Operation, Registration};
+use crate::io::{BlockingQueue, Completion, Operation, Registration, SeekFrom};
 use crate::memory::Section;
 use crate::{Error, Handle};
 use core::str::{SplitTerminator, from_utf8};
@@ -10,6 +10,7 @@ use user_types::status::IO_STATUS_BUFFER_TOO_SMALL;
 #[derive(Debug)]
 pub struct File {
     handle: Handle,
+    cursor: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,14 +26,21 @@ impl File {
         path: &str,
         flags: impl Into<OpenFlagsMask>,
     ) -> Result<Self, Error> {
-        let handle = queue
-            .execute(Operation::open(path, flags)?)?
-            .into_handle()?;
-        Ok(Self { handle })
+        Ok(Self::open_with_size(queue, path, flags)?.0)
+    }
+
+    pub fn open_with_size(
+        queue: &mut BlockingQueue,
+        path: &str,
+        flags: impl Into<OpenFlagsMask>,
+    ) -> Result<(Self, u64), Error> {
+        let completion = queue.execute(Operation::open(path, flags)?)?;
+        let size = completion.extra;
+        Ok((Self::from_handle(completion.into_handle()?), size))
     }
 
     pub fn from_handle(handle: Handle) -> Self {
-        Self { handle }
+        Self { handle, cursor: 0 }
     }
 
     pub const fn handle(&self) -> &Handle {
@@ -52,8 +60,34 @@ impl File {
         })
     }
 
-    pub fn read(&self, queue: &mut BlockingQueue, output: &mut [u8]) -> Result<usize, Error> {
-        self.read_into(queue, output, None)
+    pub const fn position(&self) -> u64 {
+        self.cursor
+    }
+
+    pub fn seek(&mut self, queue: &mut BlockingQueue, from: SeekFrom) -> Result<u64, Error> {
+        let position = match from {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(offset) => self.cursor.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.metadata(queue)?.size.checked_add_signed(offset),
+        }
+        .ok_or(Error::InvalidArgument)?;
+        self.cursor = position;
+        Ok(position)
+    }
+
+    fn advance(&mut self, result: Result<usize, Error>, len: usize) -> Result<usize, Error> {
+        let count = match result {
+            Ok(count) => count as u64,
+            Err(Error::Io { result, .. }) if result <= len as u64 => result,
+            _ => return result,
+        };
+        self.cursor += count;
+        result
+    }
+
+    pub fn read(&mut self, queue: &mut BlockingQueue, output: &mut [u8]) -> Result<usize, Error> {
+        let result = self.read_at(queue, output, self.position());
+        self.advance(result, output.len())
     }
 
     pub fn read_at(
@@ -61,15 +95,6 @@ impl File {
         queue: &mut BlockingQueue,
         output: &mut [u8],
         offset: u64,
-    ) -> Result<usize, Error> {
-        self.read_into(queue, output, Some(offset))
-    }
-
-    fn read_into(
-        &self,
-        queue: &mut BlockingQueue,
-        output: &mut [u8],
-        offset: Option<u64>,
     ) -> Result<usize, Error> {
         let len = output.len();
         if len == 0 {
@@ -81,8 +106,9 @@ impl File {
         Ok(transfer(queue, op, len)?.result as usize)
     }
 
-    pub fn write(&self, queue: &mut BlockingQueue, input: &[u8]) -> Result<usize, Error> {
-        self.write_from(queue, input, None, false)
+    pub fn write(&mut self, queue: &mut BlockingQueue, input: &[u8]) -> Result<usize, Error> {
+        let result = self.write_at(queue, input, self.position());
+        self.advance(result, input.len())
     }
 
     pub fn write_at(
@@ -91,32 +117,33 @@ impl File {
         input: &[u8],
         offset: u64,
     ) -> Result<usize, Error> {
-        self.write_from(queue, input, Some(offset), false)
-    }
-
-    pub fn append(&self, queue: &mut BlockingQueue, input: &[u8]) -> Result<usize, Error> {
-        self.write_from(queue, input, None, true)
-    }
-
-    fn write_from(
-        &self,
-        queue: &mut BlockingQueue,
-        input: &[u8],
-        offset: Option<u64>,
-        append: bool,
-    ) -> Result<usize, Error> {
         let len = input.len();
         if len == 0 {
             return Ok(0);
         }
         let buffer =
             unsafe { Registration::new(input.as_ptr().cast_mut(), len, UserBufferAccess::Read)? };
-        let op = if append {
-            Operation::append(&self.handle, &buffer, 0..len)?
-        } else {
-            Operation::write(&self.handle, &buffer, 0..len, offset)?
-        };
+        let op = Operation::write(&self.handle, &buffer, 0..len, offset)?;
         Ok(transfer(queue, op, len)?.result as usize)
+    }
+
+    pub fn append(&mut self, queue: &mut BlockingQueue, input: &[u8]) -> Result<usize, Error> {
+        let len = input.len();
+        if len == 0 {
+            return Ok(0);
+        }
+        let buffer =
+            unsafe { Registration::new(input.as_ptr().cast_mut(), len, UserBufferAccess::Read)? };
+        let op = Operation::append(&self.handle, &buffer, 0..len)?;
+        let result = transfer(queue, op, len);
+        match &result {
+            Ok(completion) if completion.result != 0 => self.cursor = completion.extra,
+            Err(Error::Io { result, extra, .. }) if *result != 0 && *result <= len as u64 => {
+                self.cursor = *extra;
+            }
+            _ => {}
+        }
+        result.map(|completion| completion.result as usize)
     }
 }
 

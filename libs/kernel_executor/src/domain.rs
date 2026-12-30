@@ -47,7 +47,8 @@ const DOMAIN_SLOT_REAPING: usize = 5;
 const DOMAIN_SLOT_CLEANUP: usize = 6;
 const DOMAIN_SLOT_CLEANING: usize = 7;
 const DOMAIN_READER_CLOSED: usize = 1usize << (usize::BITS - 1);
-const DOMAIN_READER_COUNT: usize = !DOMAIN_READER_CLOSED;
+const DOMAIN_READER_DRAINING: usize = DOMAIN_READER_CLOSED >> 1;
+const DOMAIN_READER_COUNT: usize = DOMAIN_READER_DRAINING - 1;
 
 const DOMAIN_CHUNK_BITS: usize = 6;
 const DOMAIN_CHUNK_SIZE: usize = 1 << DOMAIN_CHUNK_BITS;
@@ -60,6 +61,7 @@ pub(crate) const BATCH_OWNED: u8 = 2;
 #[repr(align(64))]
 pub(crate) struct ReadyBatch {
     pub local_task: Option<QueuedTask>,
+    pub local_chain: Option<QueuedTask>,
     pub local_runs: u8,
     pub tick: u32,
     pub random: u64,
@@ -104,6 +106,7 @@ unsafe impl Sync for BatchSlot {}
 pub(crate) struct Injection {
     pub head: Option<QueuedTask>,
     pub tail: Option<QueuedTask>,
+    pub local_prefix: Option<(QueuedTask, usize)>,
     pub len: usize,
 }
 
@@ -226,6 +229,7 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
                     state: AtomicU8::new(BATCH_EMPTY),
                     batch: UnsafeCell::new(ReadyBatch {
                         local_task: None,
+                        local_chain: None,
                         local_runs: 0,
                         tick: 0,
                         random: (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
@@ -241,6 +245,7 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
             inject: SchedulerMutex::new(Injection {
                 head: None,
                 tail: None,
+                local_prefix: None,
                 len: 0,
             }),
             inject_len: AtomicUsize::new(0),
@@ -288,7 +293,7 @@ impl<E: ExecutorPlatform> ExecutorDomain<E> {
         let _ = self.state.compare_exchange(
             ExecutorDomainState::Active as u8,
             ExecutorDomainState::Draining as u8,
-            Ordering::AcqRel,
+            Ordering::SeqCst,
             Ordering::Acquire,
         );
     }
@@ -339,14 +344,8 @@ impl<E: ExecutorPlatform> Deref for DomainBorrow<'_, E> {
 impl<E: ExecutorPlatform> Drop for DomainBorrow<'_, E> {
     fn drop(&mut self) {
         let index = self.id.slot() as usize;
-        let draining = self.notify && self.state() != ExecutorDomainState::Active;
-        if self.slot.readers.fetch_sub(1, Ordering::SeqCst) & DOMAIN_READER_COUNT == 1
-            && (draining
-                || matches!(
-                    self.slot.state.load(Ordering::SeqCst),
-                    DOMAIN_SLOT_RETIRED | DOMAIN_SLOT_REAPING
-                ))
-        {
+        let previous = self.slot.readers.fetch_sub(1, Ordering::SeqCst);
+        if previous == DOMAIN_READER_DRAINING | 1 && self.notify {
             self.reclamation.request(index);
         }
     }
@@ -407,7 +406,7 @@ pub struct ExecutorDomainTable<E: ExecutorPlatform> {
     workers: usize,
     ready: [AtomicUsize; MAX_DOMAIN_SLOTS.div_ceil(usize::BITS as usize)],
     ready_groups: AtomicU64,
-    selection: SchedulerMutex<u64>,
+    pub(crate) selection: SchedulerMutex<u64>,
 }
 
 impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
@@ -587,6 +586,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
             .borrow_executor_domain(domain_id)
             .ok_or(DestroyExecutorDomainError::InvalidDomain)?;
         domain.move_to_draining();
+        slot.readers.fetch_or(DOMAIN_READER_DRAINING, Ordering::SeqCst);
         self.reclamation.request(domain_id.slot() as usize);
         drop(domain);
         if !E::in_interrupt_context() {
@@ -684,27 +684,22 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                     continue;
                 }
                 if !domain.has_queued_work() {
-                    if domain
-                        .batches
-                        .iter()
-                        .all(|batch| batch.state.load(Ordering::Acquire) == BATCH_EMPTY)
+                    if domain.batches.iter().any(|batch| batch.state.load(Ordering::Acquire) != BATCH_EMPTY) {
+                        continue;
+                    }
+                    if let Some(inject) = domain.inject.try_lock()
+                        && inject.len == 0
                     {
                         self.ready[word_index].fetch_and(!(1usize << bit), Ordering::AcqRel);
+                        drop(inject);
                         fence(Ordering::SeqCst);
                         if domain.has_queued_work()
-                            || domain
-                                .batches
-                                .iter()
-                                .any(|batch| batch.state.load(Ordering::Acquire) != BATCH_EMPTY)
+                            || domain.batches.iter().any(|batch| batch.state.load(Ordering::Acquire) != BATCH_EMPTY)
                         {
                             self.mark_ready(id);
-                            if !domain.has_queued_work() {
-                                continue;
-                            }
-                        } else {
-                            continue;
                         }
-                    } else {
+                    }
+                    if !domain.has_queued_work() {
                         continue;
                     }
                 }
@@ -772,6 +767,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn has_competition(&self, id: ExecutorDomainId) -> bool {
         let index = id.slot() as usize;
         let mut groups = self.ready_groups.load(Ordering::Acquire);
@@ -808,32 +804,26 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                 if slot.state.load(Ordering::SeqCst) == DOMAIN_SLOT_ACTIVE {
                     let id = ExecutorDomainId::from_parts(index as u32, slot.generation());
                     if let Some(mut domain) = self.borrow_executor_domain(id) {
-                        if domain.state() == ExecutorDomainState::Draining
-                            && GlobalAsyncExecutor::<E>::global()
-                                .blocking_tasks
-                                .lock()
-                                .entries
-                                .iter()
-                                .flatten()
-                                .any(|task| task.domain_id == domain.id())
-                        {
-                            domain.notify = false;
+                        if domain.state() != ExecutorDomainState::Draining {
                             continue;
                         }
-                        if domain.state() == ExecutorDomainState::Draining
-                            && slot
-                                .readers
-                                .compare_exchange(
-                                    1,
-                                    DOMAIN_READER_CLOSED | 1,
-                                    Ordering::SeqCst,
-                                    Ordering::SeqCst,
-                                )
-                                .is_ok()
-                        {
+                        let executor = GlobalAsyncExecutor::<E>::global();
+                        let blocking = executor.blocking_tasks.lock();
+                        if blocking.entries.iter().flatten().any(|task| task.domain_id == id) {
                             domain.notify = false;
+                            drop(domain);
+                            continue;
+                        }
+                        if slot.readers.compare_exchange(
+                            DOMAIN_READER_DRAINING | 1,
+                            DOMAIN_READER_CLOSED | 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ).is_ok() {
+                            drop(domain);
                             slot.state.store(DOMAIN_SLOT_CLEANUP, Ordering::SeqCst);
                         }
+                        drop(blocking);
                     }
                 }
                 if slot
@@ -850,7 +840,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                     let cleanup = unsafe { &mut *domain.cleanup.get() };
                     let table = get_task_table::<E>();
                     let mut remaining = 256usize;
-                    let queues = 2 + domain.batches.len() * 2;
+                    let queues = 2 + domain.batches.len() * 3;
                     while remaining != 0
                         && (cleanup.queue_head.is_some() || cleanup.queue_index < queues)
                     {
@@ -861,15 +851,18 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                                 let mut inject = domain.inject.lock();
                                 cleanup.queue_head = take(&mut inject.head);
                                 inject.tail = None;
+                                inject.local_prefix = None;
                                 inject.len = 0;
                                 domain.inject_len.store(0, Ordering::Release);
                             } else if queue == 1 {
                                 cleanup.queue_head = domain.incoming.swap(None, Ordering::Acquire);
                             } else {
                                 let queue = queue - 2;
-                                let owned = &domain.batches[queue / 2];
-                                cleanup.queue_head = if queue % 2 == 0 {
+                                let owned = &domain.batches[queue / 3];
+                                cleanup.queue_head = if queue % 3 == 0 {
                                     unsafe { take(&mut (*owned.batch.get()).local_task) }
+                                } else if queue % 3 == 1 {
+                                    unsafe { take(&mut (*owned.batch.get()).local_chain) }
                                 } else {
                                     let task = unsafe { owned.spawned.pop() };
                                     if task.is_some() {
@@ -994,7 +987,7 @@ impl<E: ExecutorPlatform> ExecutorDomainTable<E> {
                 slot.generation
                     .store(generation as usize, Ordering::Release);
                 unsafe { drop(Arc::from_raw(raw)) };
-                slot.readers.store(0, Ordering::SeqCst);
+                slot.readers.fetch_and(DOMAIN_READER_COUNT, Ordering::SeqCst);
                 slot.state.store(DOMAIN_SLOT_EMPTY, Ordering::SeqCst);
             }
         }

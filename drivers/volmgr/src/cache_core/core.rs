@@ -21,8 +21,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use kernel_api::benchmark::span;
 use kernel_api::kernel_types::dma::{
-    FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig,
-    IoBufferError, ToDevice,
+    ContiguousIoWriter, FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig,
+    IoBufferError, OwnedIoBufferBacking, ToDevice,
 };
 use kernel_api::memory::{
     PageTableFlags, VirtAddr, allocate_auto_contiguous_kernel_mapping,
@@ -55,10 +55,9 @@ trait ReadDestination {
     fn copy_from_slice_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError>;
 }
 
-impl ReadDestination for [u8] {
+impl ReadDestination for ContiguousIoWriter<'_> {
     fn copy_from_slice_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoBufferError> {
-        self[offset..offset + bytes.len()].copy_from_slice(bytes);
-        Ok(())
+        self.copy_from_slice(offset, bytes)
     }
 }
 
@@ -510,7 +509,7 @@ where
     read_stream_blocks: usize,
     write_stream: Mutex<(u64, u64)>,
     cache_base: VirtAddr,
-    cache_backing: Arc<IoBufferBacking<'static>>,
+    cache_backing: OwnedIoBufferBacking,
 }
 
 struct Writeback {
@@ -1220,8 +1219,8 @@ where
                 }
 
                 let buffer = req.buffer.as_mut().ok_or(CacheError::InvalidConfig)?;
-                if let Some(dst) = buffer.try_as_mut_slice() {
-                    return self.read_at(offset, len, &mut dst[..len], &mut req.transferred).await;
+                if let Some(mut dst) = buffer.contiguous_writer().map_err(CacheError::InvalidIoBuffer)? {
+                    return self.read_at(offset, len, &mut dst, &mut req.transferred).await;
                 }
                 self.read_at(offset, len, buffer, &mut req.transferred).await
             }
@@ -2519,7 +2518,7 @@ impl Writeback {
                         if *batches_left == 0 {
                             break;
                         }
-                        if *cursor != 0
+                        if (*cursor != 0 || batch != 0 || keys.is_empty())
                             && keys.len() - *cursor < cache.writeback.writeback_batch_blocks
                         {
                             keys.clear();

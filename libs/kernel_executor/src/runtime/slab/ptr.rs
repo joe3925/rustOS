@@ -13,7 +13,7 @@ const PTR_GEN_BITS: usize = SLAB_GENERATION_BITS as usize;
 
 const PTR_SHARD_SHIFT: usize = 0;
 const PTR_LOCAL_SHIFT: usize = PTR_SHARD_SHIFT + PTR_SHARD_BITS;
-const PTR_GEN_SHIFT: usize = PTR_LOCAL_SHIFT + PTR_LOCAL_BITS;
+pub(crate) const PTR_GEN_SHIFT: usize = PTR_LOCAL_SHIFT + PTR_LOCAL_BITS;
 
 const PTR_SHARD_MASK: usize = (1usize << PTR_SHARD_BITS) - 1;
 const PTR_LOCAL_MASK: usize = (1usize << PTR_LOCAL_BITS) - 1;

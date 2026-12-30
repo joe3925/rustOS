@@ -53,7 +53,7 @@ struct WorkerResult {
     error: Option<String>,
 }
 
-async fn run_worker(mut input: WorkerInput, shared: Arc<Shared>) -> WorkerResult {
+async fn run_worker(input: WorkerInput, shared: Arc<Shared>) -> WorkerResult {
     let mut result = WorkerResult {
         read_bytes: 0,
         write_bytes: 0,
@@ -251,9 +251,9 @@ pub(super) extern "C" fn multi_file_suite(handle: BenchRunHandle) -> AbiFuture<'
                 for local_file in 0..FILES_PER_WORKER {
                     let file_id = worker * FILES_PER_WORKER + local_file + 1;
                     let path = Path::from_string(&format!("C:\\bench\\multi-file\\file-{file_id}.bin")).map_err(|error| format!("file path: {error:?}"))?;
-                    let mut file = File::open(&path, &[OpenFlags::Create, OpenFlags::ReadWrite]).await
+                    let (file, info) = File::open_with_info(&path, &[OpenFlags::Create, OpenFlags::ReadWrite]).await
                         .map_err(|error| format!("open {file_id}: {error:?}"))?;
-                    if file.size != FILE_BYTES as u64 {
+                    if info.size != FILE_BYTES as u64 {
                         file.set_len(FILE_BYTES as u64).await
                             .map_err(|error| format!("size {file_id}: {error:?}"))?;
                     }

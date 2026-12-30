@@ -15,7 +15,7 @@ use fatfs::{
 use kernel_api::device::DeviceObject;
 use kernel_api::error::{DriverErrorKind, FileErrorKind, KernelError, error};
 use kernel_api::fs::{
-    AppendOutcome, FileAttribute, FileInfo, FsSeekWhence, OpenedFile, TransferOutcome,
+    AppendOutcome, FileAttribute, FileInfo, OpenedFile, TransferOutcome,
 };
 use kernel_api::kernel_types::dma::{
     IoBuffer, IoBufferBacking, IoBufferBackingConfig, ToDevice,
@@ -157,7 +157,6 @@ impl FileState {
 
 struct FileCtx {
     file: Option<Arc<FileNode>>,
-    pos: AtomicU64,
     active: AtomicBool,
 }
 
@@ -442,7 +441,6 @@ async fn write_cached_file<'buffer>(
         let buffer = buffer.ok_or_else(|| error(FileErrorKind::NoBuffer))?;
         let offset = offset.unwrap_or(old_size);
         if buffer.is_empty() {
-            ctx.pos.store(offset, Ordering::Release);
             return Ok(());
         }
         let end = offset
@@ -465,9 +463,6 @@ async fn write_cached_file<'buffer>(
             }
             let result = file.write_iobuffer_with(block, buffer, IoKind::Data).await;
             bytes_transferred = file.position().saturating_sub(offset) as usize;
-            if bytes_transferred != 0 || result.is_ok() {
-                ctx.pos.store(file.position(), Ordering::Release);
-            }
             result
         }
         .await;
@@ -535,7 +530,6 @@ impl FileSystem for Fat32Fs {
             let is_dir = file.is_none();
             let id = vdx.handles.lock().insert(FileCtx {
                 file,
-                pos: AtomicU64::new(0),
                 active: AtomicBool::new(true),
             })?;
             Ok(OpenedFile { fs_file_id: id, is_dir, size })
@@ -593,7 +587,6 @@ impl FileSystem for Fat32Fs {
                 .take()
                 .ok_or_else(|| error(FileErrorKind::NoBuffer))?;
             if params.offset >= state.cached.size() || buffer.is_empty() {
-                ctx.pos.store(params.offset, Ordering::Release);
                 return Ok(());
             }
             let (cached, save_cursor) = match cursor {
@@ -612,9 +605,6 @@ impl FileSystem for Fat32Fs {
                     .await?;
                 let result = file.read_iobuffer_with(block, buffer, IoKind::Data).await;
                 bytes_transferred = file.position().saturating_sub(params.offset) as usize;
-                if bytes_transferred != 0 || result.is_ok() {
-                    ctx.pos.store(file.position(), Ordering::Release);
-                }
                 result
             }
             .await;
@@ -682,40 +672,10 @@ impl FileSystem for Fat32Fs {
 
     #[request_handler]
     async fn seek<'req, 'data, 'b>(
-        dev: &Arc<DeviceObject>,
+        _dev: &Arc<DeviceObject>,
         req: &'b mut kernel_api::request::Fs<'data, FsSeek>,
     ) -> Result<DriverStep, KernelError> {
-        let vdx = ext_mut::<VolCtrlDevExt>(dev);
-        let params = &req.payload.params;
-        let result = async {
-            let ctx = { vdx.handles.lock().ctx(params.fs_file_id)? };
-            let state = match &ctx.file {
-                Some(file) => Some(file.state.read().await),
-                None => None,
-            };
-            if let Some(state) = &state {
-                state.check()?;
-            }
-            ctx.check()?;
-            let size = state.as_ref().map_or(0, |state| state.cached.size());
-            let calculate = |old| {
-                let base = match params.origin {
-                    FsSeekWhence::Set => 0,
-                    FsSeekWhence::Cur => old,
-                    FsSeekWhence::End => size,
-                };
-                (base as i128 + params.offset as i128).clamp(0, u64::MAX as i128) as u64
-            };
-            let old = ctx
-                .pos
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                    Some(calculate(old))
-                })
-                .unwrap();
-            Ok::<u64, KernelError>(calculate(old))
-        }
-        .await;
-        req.payload.result = Some(result);
+        req.payload.result = Some(Err(error(DriverErrorKind::NotImplemented)));
         Ok(DriverStep::Complete)
     }
 
@@ -988,7 +948,6 @@ impl FileSystem for Fat32Fs {
                     return Err(map_fatfs_err(err));
                 }
             }
-            ctx.pos.fetch_min(params.new_size, Ordering::AcqRel);
             flush_file(&vdx, &mut state, node.owner).await
         }
         .await;

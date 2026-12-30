@@ -9,7 +9,7 @@ use syn::{
     Token, Type, Visibility, braced, parse_file, parse_quote, parse_str,
 };
 use user_types::executor::UserExecutorDomainUpdate;
-use user_types::io::{UserIoCompletion, UserIoOp};
+use user_types::io::{UserIoBatch, UserIoCompletion, UserIoOp};
 use user_types::startup::ProcessStartup;
 use user_types::syscall::SYSCALL_COUNT;
 use user_types::user_syscalls;
@@ -329,6 +329,10 @@ pub fn generate(types_src: &Path, output: &Path) {
         };
     }
     user_syscalls!(declarations);
+    raw.push_str("uint64_t user_sys_io_enqueue(UserHandle queue, const UserIoOp *op);\n");
+    raw.push_str("uint64_t user_sys_io_enqueue_batch(UserHandle queue, const UserIoBatch *batch);\n");
+    raw.push_str("uint64_t user_sys_io_submit(UserHandle domain, UserHandle queue, const UserIoOp *op);\n");
+    raw.push_str("uint64_t user_sys_io_execute(UserHandle queue, const UserIoOp *op, UserIoCompletion *out);\n");
     let mut out = String::from(
         "#ifndef KERNELNAME_USER_TYPES_H\n#define KERNELNAME_USER_TYPES_H\n#include <stddef.h>\n#include <stdint.h>\n\n",
     );
@@ -338,6 +342,7 @@ pub fn generate(types_src: &Path, output: &Path) {
     out.push_str("#pragma pack(pop)\n\n");
     for (name, size) in [
         ("UserProcessStartup", size_of::<ProcessStartup>()),
+        ("UserIoBatch", size_of::<UserIoBatch>()),
         ("UserIoCompletion", size_of::<UserIoCompletion>()),
         ("UserIoOp", size_of::<UserIoOp>()),
     ] {

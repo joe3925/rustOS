@@ -728,7 +728,7 @@ fn module_json(name: &str, path: &str, address: u64, pe: Option<&PeInfo>) -> Val
 }
 
 async fn write_trace_record(
-    file: &mut File,
+    file: &File,
     offset: &mut u64,
     kind: &str,
     chunk: u32,
@@ -784,7 +784,7 @@ pub(super) async fn stage_trace(
     .map_err(|error| format!("Cannot create trace directory: {error:?}"))?;
     let path = Path::from_string(&format!("{directory}\\trace.bin"))
         .map_err(|error| format!("Trace path: {error:?}"))?;
-    let mut file = File::open(&path, &[OpenFlags::CreateNew, OpenFlags::ReadWrite])
+    let file = File::open(&path, &[OpenFlags::CreateNew, OpenFlags::ReadWrite])
         .await
         .map_err(|error| format!("Cannot open trace payload: {error:?}"))?;
     let mut offset = 0;
@@ -807,7 +807,7 @@ pub(super) async fn stage_trace(
             "program": {"pid": 0, "name": "kernel", "image_path": "kernel.exe"},
             "modules": trace.modules,
         })).map_err(|error| format!("Trace module list: {error}"))?;
-        let debug_record = write_trace_record(&mut file, &mut offset, "debug", 0, &debug).await?;
+        let debug_record = write_trace_record(&file, &mut offset, "debug", 0, &debug).await?;
         let total = total_usable_bytes();
         let heap = heap_capacity_bytes();
         let mut regions = Vec::with_capacity(region_count);
@@ -916,17 +916,17 @@ pub(super) async fn stage_trace(
                         dropped: dropped.clone(),
                         max_seq_by_core: max_seq,
                     }.encode_to_vec();
-                    records.push(write_trace_record(&mut file, &mut offset, "samples", chunk, &bytes).await?);
+                    records.push(write_trace_record(&file, &mut offset, "samples", chunk, &bytes).await?);
                 }
                 if !spans.is_empty() {
-                    records.push(write_trace_record(&mut file, &mut offset, "spans", chunk, spans.as_bytes()).await?);
+                    records.push(write_trace_record(&file, &mut offset, "spans", chunk, spans.as_bytes()).await?);
                 }
                 if cursors.is_empty() {
                     region.end.write(&mut memory, run_id, total, heap);
                 }
                 if !memory.is_empty() {
                     memory.insert_str(0, "run_id,timestamp_ns,core,used_bytes,total_bytes,heap_used_bytes,heap_total_bytes,core_sched_ns,core_switches\n");
-                    records.push(write_trace_record(&mut file, &mut offset, "memory", chunk, memory.as_bytes()).await?);
+                    records.push(write_trace_record(&file, &mut offset, "memory", chunk, memory.as_bytes()).await?);
                 }
                 if cursors.is_empty() { break; }
                 chunk += 1;

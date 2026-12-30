@@ -35,12 +35,6 @@ impl<T> PortChunk<T> {
         { Ok(Arc::new(chunk)) }
     }
 
-    fn try_reserve(&self) -> bool {
-        self.available
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-            .is_ok()
-    }
-
     fn is_idle(&self) -> bool {
         self.available.load(Ordering::Acquire) == self.capacity && self.queue.is_empty()
     }
@@ -60,8 +54,37 @@ pub struct CompletionPort<P: Platform, T> {
 pub struct PortPermit<P: Platform, T> {
     port: Arc<CompletionPort<P, T>>,
     chunk: Arc<PortChunk<T>>,
-    consumed: bool,
+    credits: usize,
 }
+
+pub struct PortPermits<P: Platform, T> {
+    reserved: Option<PortPermit<P, T>>,
+}
+
+impl<P: Platform, T> Iterator for PortPermits<P, T> {
+    type Item = PortPermit<P, T>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let reserved = self.reserved.as_mut()?;
+        if reserved.credits == 1 {
+            return self.reserved.take();
+        }
+        reserved.credits -= 1;
+        Some(PortPermit {
+            port: reserved.port.clone(),
+            chunk: reserved.chunk.clone(),
+            credits: 1,
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.reserved.as_ref().map_or(0, |permit| permit.credits);
+        (n, Some(n))
+    }
+}
+
+impl<P: Platform, T> ExactSizeIterator for PortPermits<P, T> {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortReserveError {
@@ -113,6 +136,15 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
 
     #[cfg_attr(irq_check, irq::forbidden)]
     pub fn try_reserve(self: &Arc<Self>) -> Result<PortPermit<P, T>, PortReserveError> {
+        self.try_reserve_many(1).map(|permits| permits.reserved.unwrap())
+    }
+
+    #[inline]
+    #[cfg_attr(irq_check, irq::forbidden)]
+    pub fn try_reserve_many(self: &Arc<Self>, max: usize) -> Result<PortPermits<P, T>, PortReserveError> {
+        if max == 0 {
+            return Ok(PortPermits { reserved: None });
+        }
         let chunks = self.chunks.read();
         if self.closed.load(Ordering::Acquire) {
             return Err(PortReserveError::Closed);
@@ -121,11 +153,15 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         let start = self.reserve_hint.fetch_add(1, Ordering::Relaxed);
         for offset in 0..count {
             let chunk = &chunks[(start + offset) % count];
-            if chunk.try_reserve() {
-                return Ok(PortPermit {
-                    port: self.clone(),
-                    chunk: chunk.clone(),
-                    consumed: false,
+            if let Ok(available) = chunk.available.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n != 0).then_some(n.saturating_sub(max))
+            }) {
+                return Ok(PortPermits {
+                    reserved: Some(PortPermit {
+                        port: self.clone(),
+                        chunk: chunk.clone(),
+                        credits: available.min(max),
+                    }),
                 });
             }
         }
@@ -199,17 +235,37 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
         Ok(target_capacity)
     }
 
+    #[cold]
+    #[cfg_attr(irq_check, irq::forbidden)]
+    pub fn contains_key(&self, key: u64) -> bool {
+        let chunks = self.chunks.write();
+        chunks.iter().any(|chunk| {
+            chunk.queue.published_cells().any(|cell| {
+                cell.with(|ptr| unsafe { (*ptr).assume_init_ref().key == key })
+            })
+        })
+    }
+
+    #[inline]
     #[cfg_attr(irq_check, irq::forbidden)]
     pub fn try_recv(&self) -> Result<TaskCompletion<T>, TryRecvError> {
+        self.try_recv_from(&mut None)
+    }
+
+    #[inline]
+    #[cfg_attr(irq_check, irq::forbidden)]
+    pub fn try_recv_from(&self, next: &mut Option<usize>) -> Result<TaskCompletion<T>, TryRecvError> {
         let chunks = self.chunks.read();
         let count = chunks.len();
-        let start = self.recv_hint.fetch_add(1, Ordering::Relaxed);
+        let start = next.take().unwrap_or_else(|| self.recv_hint.fetch_add(1, Ordering::Relaxed));
         for offset in 0..count {
-            let chunk = &chunks[(start + offset) % count];
+            let index = start.wrapping_add(offset) % count;
+            let chunk = &chunks[index];
             loop {
                 match chunk.queue.try_pop_wait_free() {
                     Ok(value) => {
                         let returned = chunk.available.fetch_add(1, Ordering::Release) + 1;
+                        *next = Some(index + usize::from(returned == chunk.capacity));
                         if returned == chunk.capacity && self.closed.load(Ordering::Acquire) {
                             drop(chunks);
                             self.wake_all();
@@ -329,7 +385,7 @@ impl<P: Platform, T: Send + 'static> CompletionPermit<T> for PortPermit<P, T> {
                 }
             }
         }
-        self.consumed = true;
+        self.credits = 0;
         fence(Ordering::SeqCst);
         self.port.async_waiters.notify_all();
         if !self.port.waiters.is_empty() {
@@ -340,8 +396,8 @@ impl<P: Platform, T: Send + 'static> CompletionPermit<T> for PortPermit<P, T> {
 
 impl<P: Platform, T> Drop for PortPermit<P, T> {
     fn drop(&mut self) {
-        if !self.consumed {
-            self.chunk.available.fetch_add(1, Ordering::SeqCst);
+        if self.credits != 0 {
+            self.chunk.available.fetch_add(self.credits, Ordering::SeqCst);
             if self.port.closed.load(Ordering::SeqCst) {
                 self.port.wake_all();
             }

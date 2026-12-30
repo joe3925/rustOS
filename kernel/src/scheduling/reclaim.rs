@@ -5,7 +5,7 @@ use super::scheduler::wake_reaper;
 
 #[derive(Debug)]
 #[repr(C)]
-pub(super) struct ReclaimNode {
+pub(crate) struct ReclaimNode {
     next: AtomicPtr<ReclaimNode>,
     reclaim: unsafe fn(*mut ReclaimNode),
 }
@@ -14,7 +14,7 @@ static PENDING: AtomicPtr<ReclaimNode> = AtomicPtr::new(null_mut());
 static DRAIN_LOCK: Mutex<()> = Mutex::new(());
 
 impl ReclaimNode {
-    pub(super) const fn new(reclaim: unsafe fn(*mut ReclaimNode)) -> Self {
+    pub(crate) const fn new(reclaim: unsafe fn(*mut ReclaimNode)) -> Self {
         Self {
             next: AtomicPtr::new(null_mut()),
             reclaim,
@@ -24,7 +24,7 @@ impl ReclaimNode {
 
 #[cold]
 #[inline(never)]
-pub(super) unsafe fn enqueue(node: NonNull<ReclaimNode>) {
+pub(crate) unsafe fn enqueue(node: NonNull<ReclaimNode>) {
     let mut head = PENDING.load(Ordering::Relaxed);
     loop {
         unsafe { node.as_ref().next.store(head, Ordering::Relaxed) };

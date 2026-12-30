@@ -144,7 +144,7 @@ pub async fn bench_c_drive_io(
 
     println!("[disk-bench] setup: opening/creating file");
     let open_timer = Stopwatch::start();
-    let mut file = match File::open(
+    let (file, info) = match File::open_with_info(
         &dir_path,
         if write_through {
             &[
@@ -171,15 +171,15 @@ pub async fn bench_c_drive_io(
     println!(
         "[disk-bench] setup: file open/create took {:.3} ms, size={} bytes",
         open_ns as f64 / 1_000_000.0,
-        file.size
+        info.size
     );
 
     let bench_len = bytes_per_pass as u64;
-    let initialize = file.size != bench_len;
+    let initialize = info.size != bench_len;
     if initialize {
         println!(
             "[disk-bench] setup: resizing file from {} to {} bytes",
-            file.size, bench_len
+            info.size, bench_len
         );
         let resize_timer = Stopwatch::start();
         if let Err(e) = file.set_len(bench_len).await {

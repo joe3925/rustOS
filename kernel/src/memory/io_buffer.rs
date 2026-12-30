@@ -1,4 +1,3 @@
-use alloc::sync::Arc;
 use core::fmt;
 use core::fmt::{Debug, Formatter};
 use crate::memory::paging::address_space::kernel_address_space_root;
@@ -11,8 +10,7 @@ use crate::memory::paging::virt_tracker::reserve_auto_kernel_range;
 use crate::memory::user_pins::UserRangePin;
 use kernel_types::arch::{PageFlags, PhysAddr};
 use kernel_types::dma::{
-    FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig,
-    IoBufferError, ToDevice,
+    IoBufferBacking, IoBufferBackingConfig, IoBufferError, OwnedIoBufferBacking,
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::status::PageMapError;
@@ -81,7 +79,7 @@ impl KernelIoMapping {
 }
 
 pub struct MappedIoBufferBacking {
-    backing: Arc<IoBufferBacking<'static>>,
+    pub(crate) backing: OwnedIoBufferBacking,
     access: UserBufferAccess,
 }
 
@@ -126,25 +124,6 @@ impl MappedIoBufferBacking {
             )?
         };
         Ok(Self { backing, access })
-    }
-
-    pub fn create_to_device(
-        self: Arc<Self>,
-        offset: usize,
-        len: usize,
-    ) -> Result<IoBuffer<'static, 'static, ToDevice>, IoBufferError> {
-        self.backing.lease_to_device(offset, len)
-    }
-
-    pub fn create_from_device(
-        self: Arc<Self>,
-        offset: usize,
-        len: usize,
-    ) -> Result<IoBuffer<'static, 'static, FromDevice>, IoBufferError> {
-        if self.access != UserBufferAccess::ReadWrite {
-            return Err(IoBufferError::InvalidBackingKind);
-        }
-        self.backing.lease_from_device(offset, len)
     }
 
     pub fn len(&self) -> usize {

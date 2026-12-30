@@ -111,6 +111,7 @@ impl ExecutorPlatform for KernelExecutorPlatform {
         DRIVER.get().expect("driver domain not initialized").as_ref()
     }
 
+    #[inline(always)]
     fn with_executor_local<R>(f: impl FnOnce(&ExecutorThreadLocal<Self>) -> R) -> R {
         f(&EXECUTOR_CONTEXT)
     }

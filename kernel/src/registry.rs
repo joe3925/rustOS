@@ -31,7 +31,6 @@ const MIN_CHECKPOINT_BYTES: u64 = 256 * 1024;
 struct RegistryState {
     registry: Arc<Registry>,
     wal_seq: u64,
-    wal_bytes: u64,
     snapshot_slot: usize,
 }
 
@@ -45,7 +44,8 @@ struct RegistryIo {
     pending: Vec<u8>,
     read_only: bool,
     wal: Option<File>,
-    truncate_before_append: Option<u64>,
+    wal_bytes: u64,
+    truncate_before_append: bool,
 }
 
 static REGISTRY: Once<RegistryStore> = Once::new();
@@ -159,9 +159,6 @@ impl RegistryStore {
         let previous = {
             let mut state = self.state.write();
             state.wal_seq = sequence;
-            if let Some(file) = &io.wal {
-                state.wal_bytes = file.size;
-            }
             replace(&mut state.registry, registry)
         };
         drop(previous);
@@ -172,13 +169,13 @@ impl RegistryStore {
     async fn checkpoint_if_needed(&self, io: &mut RegistryIo) {
         let (bytes, slot) = {
             let state = self.state.read();
-            if io.initial.is_some() || io.read_only || state.wal_bytes < MIN_CHECKPOINT_BYTES {
+            if io.initial.is_some() || io.read_only || io.wal_bytes < MIN_CHECKPOINT_BYTES {
                 return;
             }
             let Ok(bytes) = encode_snapshot(&state) else {
                 return;
             };
-            if state.wal_bytes <= (bytes.len() as u64).max(MIN_CHECKPOINT_BYTES) {
+            if io.wal_bytes <= (bytes.len() as u64).max(MIN_CHECKPOINT_BYTES) {
                 return;
             }
             (bytes, 1 - state.snapshot_slot)
@@ -192,12 +189,9 @@ impl RegistryStore {
         // Publish the new slot before clearing the log. Either log state can
         // be replayed with this durable snapshot after an interrupted clear.
         self.state.write().snapshot_slot = slot;
-        io.truncate_before_append = Some(0);
-        if io.repair_wal().await.is_err() {
-            return;
-        }
-        let mut state = self.state.write();
-        state.wal_bytes = 0;
+        io.wal_bytes = 0;
+        io.truncate_before_append = true;
+        let _ = io.prepare_wal().await;
     }
 }
 
@@ -218,20 +212,20 @@ fn walk<'a>(registry: &'a Registry, path: &str) -> Option<&'a Key> {
 }
 
 async fn read_file(path: &str) -> Result<Vec<u8>, KernelError> {
-    let file = File::open(
+    let (file, info) = File::open_with_info(
         &Path::from_string(path)?,
         &[OpenFlags::Open, OpenFlags::ReadOnly],
     )
     .await?;
 
-    if file.size > 256 * 1024 * 1024 {
+    if info.size > 256 * 1024 * 1024 {
         return Err(close_preserving_error(
             file,
             error(RegistryErrorKind::EncodingFailed),
             "registry file exceeds the boot limit",
         ).await);
     }
-    let mut bytes = vec![0; file.size as usize];
+    let mut bytes = vec![0; info.size as usize];
 
     let mut offset = 0;
     while offset < bytes.len() {
@@ -266,7 +260,7 @@ async fn close_preserving_error(file: File, error: KernelError, context: &str) -
 }
 
 async fn persist_snapshot_at(path: &str, bytes: &[u8]) -> Result<(), KernelError> {
-    let mut file = match File::open(
+    let file = match File::open(
         &Path::from_string(path)?,
         &[OpenFlags::Create, OpenFlags::WriteThrough],
     )
@@ -331,62 +325,63 @@ fn missing(error: &KernelError) -> bool {
         == ErrorKind::File(FileErrorKind::PathNotFound)
 }
 
-async fn open_wal() -> Result<File, KernelError> {
-    let path = Path::from_string(WAL_PATH)?;
-    match File::open(
-        &path,
-        &[
-            OpenFlags::Open,
-            OpenFlags::ReadWrite,
-            OpenFlags::WriteThrough,
-        ],
-    )
-    .await
-    {
-        Ok(file) => Ok(file),
-        Err(error) if missing(&error) => {
-            File::open(
-                &path,
-                &[OpenFlags::Create, OpenFlags::WriteThrough],
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    }
-}
-
 impl RegistryIo {
-    async fn repair_wal(&mut self) -> Result<(), KernelError> {
-        if let Some(len) = self.truncate_before_append {
-            let file = self.wal.as_mut().ok_or_else(|| error(RegistryErrorKind::PersistenceFailed))?;
-            file.set_len(len).await?;
+    async fn prepare_wal(&mut self) -> Result<(), KernelError> {
+        if self.wal.is_none() {
+            let path = Path::from_string(WAL_PATH)?;
+            let (file, info) = match File::open_with_info(
+                &path,
+                &[OpenFlags::Open, OpenFlags::ReadWrite, OpenFlags::WriteThrough],
+            ).await {
+                Ok(opened) => opened,
+                Err(error) if missing(&error) => {
+                    File::open_with_info(&path, &[OpenFlags::Create, OpenFlags::WriteThrough]).await?
+                }
+                Err(error) => return Err(error),
+            };
+            if !self.truncate_before_append {
+                self.wal_bytes = info.size;
+            }
+            self.wal = Some(file);
+        }
+        if self.truncate_before_append {
+            let file = self.wal.as_ref().unwrap();
+            file.set_len(self.wal_bytes).await?;
             file.flush().await?;
-            self.truncate_before_append = None;
+            self.truncate_before_append = false;
         }
         Ok(())
     }
 }
 
 async fn append_wal(io: &mut RegistryIo, record: &[u8]) -> Result<(), KernelError> {
-    if io.wal.is_none() {
-        io.wal = Some(open_wal().await?);
-    }
-    io.repair_wal().await?;
-    let file = io.wal.as_mut().unwrap();
-    io.truncate_before_append = Some(file.size);
-    let result = match file.append(record).await {
-        Ok(n) if n == record.len() => file.flush().await,
-        Ok(_) => Err(error(RegistryErrorKind::PersistenceFailed).with_context("short WAL append")),
-        Err(failure) => Err(failure.error),
-    };
-    if let Err(error) = result {
-        if let Err(rollback) = io.repair_wal().await {
-            return Err(error.with_related_error("truncating the failed WAL append", rollback));
+    io.prepare_wal().await?;
+    let file = io.wal.as_ref().unwrap();
+    io.truncate_before_append = true;
+    let result = async {
+        let outcome = file.append(record).await?;
+        if let Some(error) = outcome.transfer.error {
+            return Err(error);
         }
-        return Err(error);
+        if outcome.transfer.bytes_transferred != record.len() {
+            return Err(error(RegistryErrorKind::PersistenceFailed).with_context("short WAL append"));
+        }
+        file.flush().await?;
+        Ok(outcome.new_size)
+    }.await;
+    match result {
+        Ok(size) => {
+            io.wal_bytes = size;
+            io.truncate_before_append = false;
+            Ok(())
+        }
+        Err(error) => {
+            if let Err(rollback) = io.prepare_wal().await {
+                return Err(error.with_related_error("truncating the failed WAL append", rollback));
+            }
+            Err(error)
+        }
     }
-    io.truncate_before_append = None;
-    Ok(())
 }
 
 fn encode_snapshot(state: &RegistryState) -> Result<Vec<u8>, KernelError> {
@@ -409,7 +404,6 @@ pub fn init(snapshots: [&[u8]; 2], wal: &[u8], read_only: bool) -> Result<(), Ke
         state: RwLock::new(RegistryState {
             registry: registry.clone(),
             wal_seq: replay.sequence,
-            wal_bytes: replay.valid_len as u64,
             snapshot_slot: recovered.slot,
         }),
         io: AsyncMutex::new(RegistryIo {
@@ -417,7 +411,8 @@ pub fn init(snapshots: [&[u8]; 2], wal: &[u8], read_only: bool) -> Result<(), Ke
             pending: Vec::new(),
             read_only,
             wal: None,
-            truncate_before_append: None,
+            wal_bytes: replay.valid_len as u64,
+            truncate_before_append: false,
         }),
     });
     Ok(())
@@ -571,13 +566,13 @@ pub async fn attach_volume(read_only: bool) -> Result<bool, KernelError> {
         #[cfg(feature = "kernel-bench")]
         let _commit = bench_span_guard("registry.commit");
         io.read_only |= read_only;
+        io.wal_bytes = current.replay.valid_len as u64;
         if io.read_only {
             io.pending = Vec::new();
         } else {
             if current.replay.valid_len < files[2].len() {
-                io.wal = Some(open_wal().await?);
-                io.truncate_before_append = Some(current.replay.valid_len as u64);
-                io.repair_wal().await?;
+                io.truncate_before_append = true;
+                io.prepare_wal().await?;
             }
             if !io.pending.is_empty() {
                 let pending = replace(&mut io.pending, Vec::new());
@@ -587,11 +582,7 @@ pub async fn attach_volume(read_only: bool) -> Result<bool, KernelError> {
                 }
             }
         }
-        {
-            let mut state = store.state.write();
-            state.snapshot_slot = current.slot;
-            state.wal_bytes = io.wal.as_ref().map_or(current.replay.valid_len as u64, |f| f.size);
-        }
+        store.state.write().snapshot_slot = current.slot;
         io.initial = None;
         store.checkpoint_if_needed(&mut io).await;
         Ok(true)

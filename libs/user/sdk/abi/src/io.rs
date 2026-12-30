@@ -162,9 +162,12 @@ unsafe fn read(
     raw: UserHandle,
     buffer: *mut u8,
     length: usize,
-    offset: Option<u64>,
+    position: *mut u64,
     transferred: *mut usize,
 ) -> u64 {
+    if position.is_null() || !position.is_aligned() || position == transferred.cast() {
+        return IO_STATUS_INVALID_PARAMETER;
+    }
     unsafe {
         output(transferred, || {
             let queue = queue_mut(queue)?;
@@ -172,26 +175,36 @@ unsafe fn read(
             if length == 0 {
                 return Ok(0);
             }
+            let offset = position.read();
             let registration = Registration::new(buffer, length, UserBufferAccess::ReadWrite)?;
-            let completion =
-                queue.execute(Operation::read(file, &registration, 0..length, offset)?)?;
-            if completion.result > length as u64 {
+            let result = queue.execute(Operation::read(file, &registration, 0..length, offset)?);
+            let count = match &result {
+                Ok(completion) => completion.result,
+                Err(Error::Io { result, .. }) => *result,
+                Err(error) => return Err(*error),
+            };
+            if count > length as u64 {
                 return Err(Error::InvalidData);
             }
-            Ok(completion.result as usize)
+            position.write(offset + count);
+            if result.is_err() {
+                transferred.write(count as usize);
+            }
+            result.map(|_| count as usize)
         })
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_file_read(
+unsafe extern "C" fn user_file_cursor_read(
     queue: *mut UserBlockingQueue,
     raw: UserHandle,
+    position: *mut u64,
     buffer: *mut u8,
     length: usize,
     transferred: *mut usize,
 ) -> u64 {
-    unsafe { read(queue, raw, buffer, length, None, transferred) }
+    unsafe { read(queue, raw, buffer, length, position, transferred) }
 }
 
 #[unsafe(no_mangle)]
@@ -203,22 +216,67 @@ unsafe extern "C" fn user_file_read_at(
     offset: u64,
     transferred: *mut usize,
 ) -> u64 {
-    unsafe { read(queue, raw, buffer, length, Some(offset), transferred) }
+    let mut position = offset;
+    unsafe { read(queue, raw, buffer, length, &mut position, transferred) }
+}
+
+unsafe fn write_cursor(
+    queue: *mut UserBlockingQueue,
+    raw: UserHandle,
+    position: *mut u64,
+    buffer: *const u8,
+    length: usize,
+    transferred: *mut usize,
+    append: bool,
+) -> u64 {
+    if position.is_null() || !position.is_aligned() || position == transferred.cast() {
+        return IO_STATUS_INVALID_PARAMETER;
+    }
+    unsafe {
+        output(transferred, || {
+            let queue = queue_mut(queue)?;
+            let mut file = file(raw)?;
+            let input = input_bytes(buffer, length)?;
+            file.seek(queue, SeekFrom::Start(position.read()))?;
+            let result = if append {
+                file.append(queue, input)
+            } else {
+                file.write(queue, input)
+            };
+            position.write(file.position());
+            if let Err(Error::Io { result: count, .. }) = result {
+                if count > length as u64 {
+                    return Err(Error::InvalidData);
+                }
+                transferred.write(count as usize);
+            }
+            result
+        })
+    }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_file_write(
+unsafe extern "C" fn user_file_cursor_write(
     queue: *mut UserBlockingQueue,
     raw: UserHandle,
+    position: *mut u64,
     buffer: *const u8,
     length: usize,
     transferred: *mut usize,
 ) -> u64 {
-    unsafe {
-        output(transferred, || {
-            file(raw)?.write(queue_mut(queue)?, input_bytes(buffer, length)?)
-        })
-    }
+    unsafe { write_cursor(queue, raw, position, buffer, length, transferred, false) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn user_file_cursor_append(
+    queue: *mut UserBlockingQueue,
+    raw: UserHandle,
+    position: *mut u64,
+    buffer: *const u8,
+    length: usize,
+    transferred: *mut usize,
+) -> u64 {
+    unsafe { write_cursor(queue, raw, position, buffer, length, transferred, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -230,11 +288,8 @@ unsafe extern "C" fn user_file_write_at(
     offset: u64,
     transferred: *mut usize,
 ) -> u64 {
-    unsafe {
-        output(transferred, || {
-            file(raw)?.write_at(queue_mut(queue)?, input_bytes(buffer, length)?, offset)
-        })
-    }
+    let mut position = offset;
+    unsafe { write_cursor(queue, raw, &mut position, buffer, length, transferred, false) }
 }
 
 #[unsafe(no_mangle)]
@@ -245,11 +300,8 @@ unsafe extern "C" fn user_file_append(
     length: usize,
     transferred: *mut usize,
 ) -> u64 {
-    unsafe {
-        output(transferred, || {
-            file(raw)?.append(queue_mut(queue)?, input_bytes(buffer, length)?)
-        })
-    }
+    let mut position = 0;
+    unsafe { write_cursor(queue, raw, &mut position, buffer, length, transferred, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -285,12 +337,12 @@ unsafe extern "C" fn user_thread_wait(queue: *mut UserBlockingQueue, raw: UserHa
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_file_seek(
+unsafe extern "C" fn user_file_cursor_seek(
     queue: *mut UserBlockingQueue,
-    file: UserHandle,
+    raw: UserHandle,
+    position: *mut u64,
     origin: u32,
     offset: i64,
-    position: *mut u64,
 ) -> u64 {
     let from = match origin {
         SEEK_START if offset >= 0 => SeekFrom::Start(offset as u64),
@@ -300,9 +352,12 @@ unsafe extern "C" fn user_file_seek(
     };
     unsafe {
         output(position, || {
-            Ok(queue_mut(queue)?
-                .execute(Operation::seek(borrow(&file)?, from))?
-                .result)
+            let queue = queue_mut(queue)?;
+            let mut file = file(raw)?;
+            if origin == SEEK_CURRENT {
+                file.seek(queue, SeekFrom::Start(position.read()))?;
+            }
+            file.seek(queue, from)
         })
     }
 }

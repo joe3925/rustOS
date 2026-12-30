@@ -55,7 +55,7 @@ macro_rules! scalar {
 scalar!((), bool, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, IrqIsrFn, IrqSoftFn);
 
 unsafe impl<A: IoBufferAccess> ProtocolType for OwnedIoBuffer<A> {
-    const SCHEMA: Schema = Schema::of::<Self>().name(type_name::<A>()).number(1);
+    const SCHEMA: Schema = Schema::of::<Self>().name(type_name::<A>()).number(3);
 }
 
 unsafe impl<T: ProtocolType> ProtocolType for CompletionHandle<T> {

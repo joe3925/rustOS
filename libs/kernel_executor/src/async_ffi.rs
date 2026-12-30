@@ -5,7 +5,7 @@ use core::mem::{MaybeUninit, align_of, size_of};
 use core::pin::Pin;
 use core::ptr::{NonNull, drop_in_place, null_mut};
 use core::task::{Context, Poll};
-use crate::future_allocation::FutureAllocation;
+use crate::future_allocation::{FutureAllocation, FutureStorage};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -68,10 +68,10 @@ impl<T> AbiFuture<'_, T> {
             (self.drop_fn)(self.allocation.ptr);
             FutureAllocation {
                 ptr: NonNull::new_unchecked(self.allocation.ptr),
-                layout: Layout::from_size_align_unchecked(
+                storage: FutureStorage::Heap(Layout::from_size_align_unchecked(
                     self.allocation.capacity as usize,
                     self.allocation.align as usize,
-                ),
+                )),
             }.release();
         }
     }

@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -7,12 +8,15 @@ use core::any::Any;
 use core::hash::{BuildHasherDefault, Hasher};
 use core::mem::take;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use crate::drivers::drive::vfs::VFS;
 use crate::executable::program::{PROGRAM_MANAGER, Program, ProgramHandle};
+use crate::file_system::file::File;
 use crate::structs::io_request::message::MessageQueue;
 use crate::memory::io_buffer::MappedIoBufferBacking;
 use crate::memory::section::MemorySection;
 use crate::security::{INITIAL_IDENTITY, Principal, SecurityContext, SecurityDescriptor};
 use crate::memory::user_pins::UserView;
+use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::UserThread;
 use user_types::startup::{ExitReason, ProcessExitStatus};
@@ -21,6 +25,7 @@ use crate::structs::executor_domain::UserExecutorDomain;
 use crate::structs::io_request::request::{FileObject, IoRequestOutput};
 use hashbrown::HashMap;
 use kernel_executor::global_async::ExecutorDomainState;
+use kernel_executor::runtime::spawn_detached;
 use kernel_types::device::{DevNode, DeviceObject, ModuleHandle};
 use kernel_types::io::{IoRoute, IoTarget};
 use kernel_types::object_manager::OmError;
@@ -132,10 +137,10 @@ pub enum ObjectPayload {
     Thread(Arc<UserThread>),
     Queue(Arc<MessageQueue>),
     CompletionQueue(Arc<CompletionQueue>),
-    File(Arc<FileObject>),
+    File(Box<FileObject>),
     Module(ModuleHandle),
     Device(DeviceBinding),
-    IoBufferBacking(Arc<MappedIoBufferBacking>),
+    IoBufferBacking(MappedIoBufferBacking),
     ExecutorDomain(Arc<UserExecutorDomain>),
     MemorySection(Arc<MemorySection>),
     MappingTarget(Arc<UserView>),
@@ -167,7 +172,7 @@ impl Object {
         }
     }
 
-    pub fn user_handle_closed(&self, rights: ObjectRights) {
+    pub fn user_handle_closed(self: &Arc<Self>, rights: ObjectRights) {
         if let ObjectPayload::Queue(queue) = &self.payload
             && !queue.system && rights.contains(ObjectRights::CONSUME)
             && queue.receivers.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -289,6 +294,18 @@ impl Object {
         Self::create(OBJECT_MANAGER.alloc_id(), descriptor, ObjectPayload::Directory(DirectoryBody::new()))
     }
 
+    #[inline]
+    pub(crate) fn io_buffer(&self) -> &MappedIoBufferBacking {
+        let ObjectPayload::IoBufferBacking(buffer) = &self.payload else { unreachable!() };
+        buffer
+    }
+
+    #[inline]
+    pub(crate) fn file(&self) -> &File {
+        let ObjectPayload::File(file) = &self.payload else { unreachable!() };
+        &file.file
+    }
+
     pub fn downcast_arc<T: Any + Send + Sync>(self: &Arc<Self>) -> Option<Arc<T>> {
         match &self.payload {
             ObjectPayload::Generic(inner) => {
@@ -309,7 +326,7 @@ impl Object {
             ObjectPayload::Thread(body) => body,
             ObjectPayload::Queue(body) => body,
             ObjectPayload::CompletionQueue(body) => body,
-            ObjectPayload::File(body) => body,
+            ObjectPayload::File(body) => body.as_ref(),
             ObjectPayload::Module(body) => body,
             ObjectPayload::Device(body) => body,
             ObjectPayload::IoBufferBacking(body) => body,
@@ -336,12 +353,7 @@ impl Object {
                 queue.shutdown();
                 IoRequestOutput::success(0, 0)
             }
-            ObjectPayload::File(file) => {
-                if let Ok(file) = file.take().await {
-                    file.close();
-                }
-                IoRequestOutput::success(0, 0)
-            }
+            ObjectPayload::File(_) => IoRequestOutput::success(0, 0),
             ObjectPayload::Program(program) => {
                 let pid = program.read().pid;
                 match PROGRAM_MANAGER.kill_program(pid, ProcessExitStatus { code: 0, reason: ExitReason::Terminated }).await {
@@ -381,9 +393,14 @@ impl Object {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn has_live_state(&self) -> bool {
+        self.state.load(Ordering::Acquire) == OBJECT_ALIVE
+    }
+
     #[inline]
     pub fn is_alive(&self) -> bool {
-        self.state.load(Ordering::Acquire) == OBJECT_ALIVE
+        self.has_live_state()
             && match &self.payload {
                 ObjectPayload::Device(binding) => {
                     binding.user.as_ref().is_none_or(|target| target.resolve().is_ok())
@@ -393,13 +410,26 @@ impl Object {
     }
 
     #[inline]
-    pub fn mark_dead(&self) {
+    pub fn mark_dead(self: &Arc<Self>) {
         let namespace = OBJECT_MANAGER.namespace.write();
+        match &self.payload {
+            ObjectPayload::IoBufferBacking(buffer) => buffer.backing.close_leases(),
+            ObjectPayload::File(file) => file.file.closed.store(true, Ordering::Release),
+            _ => {}
+        }
         if self.state.swap(OBJECT_DEAD, Ordering::AcqRel) == OBJECT_DEAD {
             return;
         }
         let symlinks = take(&mut *self.symlinks.lock());
         drop(namespace);
+        if matches!(self.payload, ObjectPayload::File(_)) {
+            let object = self.clone();
+            spawn_detached::<KernelExecutorPlatform, _>(async move {
+                if let Err(error) = VFS.close(object.file().handle()).await {
+                    crate::println!("failed to close destroyed file: {error}");
+                }
+            });
+        }
         for symlink in symlinks {
             if let Some(symlink) = symlink.upgrade() {
                 let _ = OBJECT_MANAGER.unlink_object(&symlink);
@@ -523,7 +553,7 @@ impl ObjectBehavior for Arc<UserExecutorDomain> {
     }
 }
 
-impl ObjectBehavior for Arc<MappedIoBufferBacking> {
+impl ObjectBehavior for MappedIoBufferBacking {
     fn class(&self) -> ObjectTag {
         ObjectTag::IoBufferBacking
     }
@@ -587,7 +617,7 @@ impl ObjectBehavior for Arc<CompletionQueue> {
     }
 }
 
-impl ObjectBehavior for Arc<FileObject> {
+impl ObjectBehavior for FileObject {
     fn class(&self) -> ObjectTag {
         ObjectTag::File
     }

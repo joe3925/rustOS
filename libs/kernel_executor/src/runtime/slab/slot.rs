@@ -2,7 +2,6 @@ use super::queued::QueuedLink;
 use kernel_sync::completion::TaskToken;
 use core::cell::UnsafeCell;
 use core::future::Future;
-use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::ptr::drop_in_place;
@@ -11,7 +10,7 @@ use crate::future_allocation::FutureAllocation;
 use crate::global_async::{ExecutorDomainId, GlobalAsyncExecutor, Yield};
 use crate::platform::{
     CurrentExecutorContext, CurrentExecutorContextGuard, ExecutorPlatform, POLL_NOTIFIED,
-    PollContextGuard, with_executor_local,
+    PollContext, PollContextGuard, with_executor_local,
 };
 use crate::sync::spin_loop;
 use crate::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -72,13 +71,15 @@ fn write_drop_fn(c: &UnsafeCell<Option<TaskDropFn>>, v: Option<TaskDropFn>) {
     unsafe { *c.get() = v }
 }
 
-#[repr(C, align(64))]
+#[repr(C)]
 pub struct TaskSlot {
     pub(super) gen_ref: AtomicU64,
     pub(crate) state: AtomicU8,
     pub(super) control: AtomicU8,
     pub(super) waker_state: AtomicU8,
     pub(crate) task_id: AtomicU64,
+    pub(crate) port_owner: AtomicUsize,
+    pub(crate) port_key: AtomicU64,
     pub(super) poll_fn: UnsafeCell<Option<TaskPollFn>>,
     pub(super) future: UnsafeCell<Option<FutureAllocation>>,
     pub(crate) ready_next: QueuedLink,
@@ -103,6 +104,8 @@ impl TaskSlot {
             ready_next: QueuedLink::new(),
             retired_next: AtomicUsize::new(0),
             task_id: AtomicU64::new(0),
+            port_owner: AtomicUsize::new(0),
+            port_key: AtomicU64::new(0),
             domain_id: AtomicU64::new(0),
             cancellation_guards: AtomicUsize::new(0),
             future: UnsafeCell::new(None),
@@ -158,7 +161,7 @@ impl TaskSlot {
         unsafe {
             self.result_ptr
                 .store(result_ptr as usize, Ordering::Release);
-            self.init_internal::<F, T, true>(domain_id, allocation, poll_joinable::<F, T>);
+            self.init_internal::<F, T, true>(Some(domain_id), allocation, poll_joinable::<F, T>);
         }
     }
 
@@ -167,7 +170,7 @@ impl TaskSlot {
         id.is_valid().then_some(id)
     }
 
-    pub unsafe fn init_detached<F>(&self, domain_id: ExecutorDomainId, allocation: FutureAllocation)
+    pub unsafe fn init_detached<F>(&self, domain_id: Option<ExecutorDomainId>, allocation: FutureAllocation)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -178,7 +181,7 @@ impl TaskSlot {
 
     unsafe fn init_internal<F, T, const OWNED: bool>(
         &self,
-        domain_id: ExecutorDomainId,
+        domain_id: Option<ExecutorDomainId>,
         allocation: FutureAllocation,
         poll_fn: TaskPollFn,
     ) where
@@ -191,8 +194,10 @@ impl TaskSlot {
             write_drop_fn(&self.drop_fn, Some(drop_future::<F>));
             *self.cancel_fn.get() = Some(cancel_future::<F, T, OWNED>);
 
-            self.state.store(STATE_QUEUED, Ordering::Release);
-            self.domain_id.store(domain_id.raw(), Ordering::Release);
+            if let Some(domain_id) = domain_id {
+                self.state.store(STATE_QUEUED, Ordering::Release);
+                self.domain_id.store(domain_id.raw(), Ordering::Release);
+            }
         }
     }
 
@@ -228,34 +233,12 @@ impl TaskSlot {
             task_id: encode_slab_task_ptr(shard_idx as u8, local_idx as u32, generation),
             domain_id: domain_id.raw(),
         };
-        let _context_guard = with_executor_local::<E, _>(|tls| PollContextGuard::<E> {
-            previous: tls.current.replace(Some(context)),
-            previous_wake: tls.current_wake.replace(context.task_id),
-            _platform: PhantomData,
-        });
-        if self.cancellation_requested() && self.cancellation_guards.load(Ordering::Acquire) == 0 {
-            unsafe {
-                self.cancel_owned::<E>(encode_slab_task_ptr(
-                    shard_idx as u8,
-                    local_idx as u32,
-                    generation,
-                ));
-            }
-            return PollResult::Completed;
-        }
-        let is_ready = unsafe { poll_fn(self, &mut cx) };
-
-        if is_ready {
-            write_poll_fn(&self.poll_fn, None);
-            self.state.store(STATE_COMPLETED, Ordering::Release);
-            if self.result_ptr.load(Ordering::Acquire) != RESULT_ABANDONED {
-                self.wake_join_handle();
-            }
-            PollResult::Completed
-        } else {
-            let notified = with_executor_local::<E, _>(|tls| {
-                tls.current_wake.replace(0) & POLL_NOTIFIED != 0
-            });
+        with_executor_local::<E, _>(|local| {
+            let _context_guard = PollContextGuard {
+                local,
+                previous: local.current.replace(Some(PollContext::Task(context))),
+                previous_wake: local.current_wake.replace(context.task_id),
+            };
             if self.cancellation_requested() && self.cancellation_guards.load(Ordering::Acquire) == 0 {
                 unsafe {
                     self.cancel_owned::<E>(encode_slab_task_ptr(
@@ -266,25 +249,53 @@ impl TaskSlot {
                 }
                 return PollResult::Completed;
             }
-            let prev = if notified {
-                Err(STATE_NOTIFIED)
+            let is_ready = unsafe { poll_fn(self, &mut cx) };
+
+            if is_ready {
+                write_poll_fn(&self.poll_fn, None);
+                self.state.store(STATE_COMPLETED, Ordering::Release);
+                if self.result_ptr.load(Ordering::Acquire) != RESULT_ABANDONED {
+                    self.wake_join_handle();
+                }
+                PollResult::Completed
             } else {
-                self.state.compare_exchange(
-                    STATE_POLLING,
-                    STATE_IDLE,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-            };
-            if let Err(STATE_NOTIFIED) = prev {
-                self.state.store(STATE_QUEUED, Ordering::Release);
-                let encoded = encode_slab_task_ptr(shard_idx as u8, local_idx as u32, generation);
-                GlobalAsyncExecutor::<E>::global()
-                    .enqueue_task_to_executor_domain::<Yield>(domain_id, TaskToken::from_raw(encoded).expect("invalid task token"), self);
-                return PollResult::Requeued;
+                self.finish_pending::<E>(domain_id, context.task_id)
             }
-            PollResult::Pending
+        })
+    }
+
+    #[inline]
+    pub(crate) fn finish_pending<E: ExecutorPlatform>(
+        &'static self,
+        domain_id: ExecutorDomainId,
+        token: usize,
+    ) -> PollResult {
+        let notified = with_executor_local::<E, _>(|tls| {
+            tls.current_wake.replace(0) & POLL_NOTIFIED != 0
+        });
+        if self.cancellation_requested() && self.cancellation_guards.load(Ordering::Acquire) == 0 {
+            unsafe {
+                self.cancel_owned::<E>(token);
+            }
+            return PollResult::Completed;
         }
+        let prev = if notified {
+            Err(STATE_NOTIFIED)
+        } else {
+            self.state.compare_exchange(
+                STATE_POLLING,
+                STATE_IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+        };
+        if let Err(STATE_NOTIFIED) = prev {
+            self.state.store(STATE_QUEUED, Ordering::Release);
+            GlobalAsyncExecutor::<E>::global()
+                .enqueue_task_to_executor_domain::<Yield>(domain_id, TaskToken::from_raw(token).expect("invalid task token"), self);
+            return PollResult::Requeued;
+        }
+        PollResult::Pending
     }
 
     pub(crate) unsafe fn cancel_owned<E: ExecutorPlatform>(&self, token: usize) {
