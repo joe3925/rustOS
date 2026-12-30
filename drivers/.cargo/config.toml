@@ -1,5 +1,5 @@
 [build]
-target = "x86_64-rustos-driver.json"
+target = "x86_64-leeward-driver.json"
 target-dir = "target"
 
 [unstable]

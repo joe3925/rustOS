@@ -1,5 +1,5 @@
-#ifndef RUSTOS_ERRNO_H
-#define RUSTOS_ERRNO_H
+#ifndef LEEWARD_ERRNO_H
+#define LEEWARD_ERRNO_H
 
 extern _Thread_local int errno;
 

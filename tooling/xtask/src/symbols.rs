@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use tempfile::{NamedTempFile, tempdir_in};
 use uuid::Uuid;
 
-const SCHEMA: &str = "rustos.benchpack.symbols.v1";
+const SCHEMA: &str = "leeward.benchpack.symbols.v1";
 const MAX_INDEX: u64 = 1024 * 1024;
 const MAX_FILE: u64 = 512 * 1024 * 1024;
 const MAX_TOTAL: u64 = 2 * 1024 * 1024 * 1024;

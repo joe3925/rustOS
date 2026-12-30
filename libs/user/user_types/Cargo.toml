@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared RustOS userspace ABI records, status codes and syscall signatures"
+description = "Shared Leeward userspace ABI records, status codes and syscall signatures"
 
 [dependencies]
 bitflags = { version = "2.6.0", default-features = false }

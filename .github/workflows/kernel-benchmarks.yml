@@ -15,7 +15,7 @@ permissions:
   actions: read
 
 env:
-  BENCH_ENV_VERSION: "5"
+  BENCH_ENV_VERSION: "6"
 
 jobs:
   benchmark:
@@ -50,8 +50,8 @@ jobs:
       - name: Check disk capacity
         shell: bash
         run: |
-          find "$RUNNER_TEMP" -maxdepth 1 -type d \( -name 'rustos-baselines-*' -o -name 'rustos-benchmark-source.*' \) -exec rm -rf -- {} +
-          rm -f -- "$RUNNER_TEMP/rustos-ci-seed.img"
+          find "$RUNNER_TEMP" -maxdepth 1 -type d \( -name 'leeward-baselines-*' -o -name 'leeward-benchmark-source.*' \) -exec rm -rf -- {} +
+          rm -f -- "$RUNNER_TEMP/leeward-ci-seed.img"
           available="$(df -B1 --output=avail "$GITHUB_WORKSPACE" | tail -1)"
           if (( available < 10 * 1024 * 1024 * 1024 )); then
             echo "::error::Benchmarks require at least 10 GiB of free disk space before the build."
@@ -128,12 +128,12 @@ jobs:
             --launch qemu-x86_64-q35-ci --tag ci --cpus 4 --max-repetitions 1 \
             --pgo --merge --pgo-output target/bench/training/profiles \
             --output target/bench/training/results.json
-          RUSTOS_BENCH_TAGS=ci cargo run --release -p xtask -- build --pgo \
+          LEEWARD_BENCH_TAGS=ci cargo run --release -p xtask -- build --pgo \
             --platform x86_64-uefi --release --kernel-feature kernel-bench \
             --pgo-profile target/bench/training/profiles
           python3 .github/scripts/benchmark-artifacts.py create target/bench/head "$GITHUB_SHA" \
             --profiles target/bench/training/profiles \
-            --image target/rustos/x86_64-uefi/release/image/boot.img
+            --image target/leeward/x86_64-uefi/release/image/boot.img
 
       - name: Save PGO profiles and image for proposed commit
         uses: actions/upload-artifact@v4
@@ -177,8 +177,8 @@ jobs:
 
       - name: Benchmark existing images at 1, 2, and 4 vCPUs
         env:
-          RUSTOS_DISK: ${{ runner.temp }}/rustos-ci-seed.img
-          RUSTOS_DISK_FORMAT: raw
+          LEEWARD_DISK: ${{ runner.temp }}/leeward-ci-seed.img
+          LEEWARD_DISK_FORMAT: raw
           TRUSTED_AVAILABLE: ${{ steps.baselines.outputs.trusted_available == 'true' || steps.main-baseline.outputs.available == 'true' }}
           PREVIOUS_AVAILABLE: ${{ steps.baselines.outputs.previous_available }}
         run: |
@@ -332,8 +332,8 @@ jobs:
         if: always()
         shell: bash
         run: |
-          find "$RUNNER_TEMP" -maxdepth 1 -type d \( -name 'rustos-baselines-*' -o -name 'rustos-benchmark-source.*' \) -exec rm -rf -- {} +
-          rm -f -- "$RUNNER_TEMP/rustos-ci-seed.img"
+          find "$RUNNER_TEMP" -maxdepth 1 -type d \( -name 'leeward-baselines-*' -o -name 'leeward-benchmark-source.*' \) -exec rm -rf -- {} +
+          rm -f -- "$RUNNER_TEMP/leeward-ci-seed.img"
           if [[ -d target/bench ]]; then
             find target/bench -type f -name 'system-*cpu.img' -delete
           fi

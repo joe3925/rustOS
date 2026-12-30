@@ -59,7 +59,7 @@ def validate_source(directory, commit, environment):
 
 def validate_report(directory):
     report = read_json(directory / "results.json")
-    if (report.get("schema") != "rustos.bench-run.v1" or report.get("protocol_version") != 1
+    if (report.get("schema") != "leeward.bench-run.v1" or report.get("protocol_version") != 1
             or not report.get("runs") or any(run.get("complete") is not True
             or run.get("status") != "passed" for run in report["runs"])):
         raise ValueError("Benchmark report is incomplete or failed")

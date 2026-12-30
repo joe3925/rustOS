@@ -3,7 +3,7 @@
 #ifdef __cplusplus
 extern "C"
 #endif
-#ifdef KERNELNAME_BUILD_DLL
+#ifdef LEEWARD_BUILD_DLL
 __declspec(dllexport)
 #endif
 void @LIBRARY_NAME@_init(void) {}

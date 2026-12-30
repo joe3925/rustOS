@@ -529,8 +529,8 @@ static inline mi_segment_t* _mi_ptr_segment(const void* p) {
   mi_segment_t* const segment = (mi_segment_t*)(((uintptr_t)p - 1) & ~MI_SEGMENT_MASK);
   #if MI_INTPTR_SIZE <= 4
   return (p==NULL ? NULL : segment);
-  #elif defined(MI_RUSTOS_HIGH_HALF)
-  // rustOS keeps mimalloc segments in the high-half kernel address space.
+  #elif defined(MI_LEEWARD_HIGH_HALF)
+  // Leeward keeps mimalloc segments in the high-half kernel address space.
   return (p==NULL ? NULL : segment);
   #else
   return ((intptr_t)segment <= 0 ? NULL : segment);
@@ -571,7 +571,7 @@ static inline mi_page_t* _mi_segment_page_of(const mi_segment_t* segment, const 
   size_t idx = (size_t)diff >> MI_SEGMENT_SLICE_SHIFT;
   mi_assert_internal(idx <= segment->slice_entries);
   mi_slice_t* slice0 = (mi_slice_t*)&segment->slices[idx];
-  #if defined(MI_RUSTOS_HIGH_HALF)
+  #if defined(MI_LEEWARD_HIGH_HALF)
   if mi_likely(slice0->slice_offset == 0) return mi_slice_to_page(slice0);
   #endif
   mi_slice_t* slice = mi_slice_first(slice0);  // adjust to the block that holds the page data

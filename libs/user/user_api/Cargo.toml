@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "RustOS userspace handles, memory, messaging and I/O"
+description = "Leeward userspace handles, memory, messaging and I/O"
 
 [dependencies]
 user_types.workspace = true
@@ -17,4 +17,4 @@ alloc = ["dep:spin"]
 no_alloc = []
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustos)', 'cfg(target_os, values("rustos"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(leeward)', 'cfg(target_os, values("leeward"))'] }

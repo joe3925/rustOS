@@ -1,15 +1,15 @@
 <VSTemplate Version="3.0.0" Type="Project" xmlns="http://schemas.microsoft.com/developer/vstemplate/2005">
   <TemplateData>
-    <Name>KernelName @TITLE@</Name>
+    <Name>Leeward @TITLE@</Name>
     <Description>@DESCRIPTION@</Description>
-    <Icon>KernelName.ico</Icon>
+    <Icon>Leeward.ico</Icon>
     <ProjectType>VC</ProjectType>
-    <TemplateID>KernelName.@ID@</TemplateID>
-    <DefaultName>KernelName@TYPE@</DefaultName>
+    <TemplateID>Leeward.@ID@</TemplateID>
+    <DefaultName>Leeward@TYPE@</DefaultName>
     <CreateNewFolder>true</CreateNewFolder>
     <ProvideDefaultName>true</ProvideDefaultName>
     <LanguageTag>cpp</LanguageTag>
-    <PlatformTag>KernelName</PlatformTag>
+    <PlatformTag>Leeward</PlatformTag>
     <ProjectTypeTag>@TAG@</ProjectTypeTag>
   </TemplateData>
   <TemplateContent PreferedSolutionConfiguration="Debug|x64">

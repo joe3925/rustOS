@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package rustos.registry;
+package leeward.registry;
 
 message Registry {
   uint32 schema_version = 1;

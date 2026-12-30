@@ -5,18 +5,18 @@ id = "x86_64-uefi"
 manifest = "../kernel/Cargo.toml"
 package = "kernel"
 binary = "kernel"
-target = "../x86_64-rustos-kernel.json"
+target = "../x86_64-leeward-kernel.json"
 import_library_machine = "X64"
 
 [drivers]
-target = "../drivers/x86_64-rustos-driver.json"
+target = "../drivers/x86_64-leeward-driver.json"
 
 package_catalog = "common/drivers.toml"
 package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "ide", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "i8042", "virtio"]
 
 [bootloader]
 manifest = "../boot/bootloader/Cargo.toml"
-package = "rustos-bootloader"
-binary = "rustos-bootloader"
+package = "leeward-bootloader"
+binary = "leeward-bootloader"
 target = "x86_64-unknown-uefi"
 output = "boot.img"

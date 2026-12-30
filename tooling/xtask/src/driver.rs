@@ -85,15 +85,15 @@ impl ResolvedComponent {
     }
 
     pub fn configure_simd(&self, command: &mut Command) -> Result<(), String> {
-        let Some(target @ ("x86_64-rustos-kernel" | "x86_64-rustos-driver" | "x86_64-pc-windows-msvc")) =
+        let Some(target @ ("x86_64-leeward-kernel" | "x86_64-leeward-driver" | "x86_64-pc-windows-msvc")) =
             Path::new(&self.target).file_stem().and_then(OsStr::to_str)
         else {
             return Ok(());
         };
-        let flags: &[&str] = match var("RUSTOS_X86_SIMD").as_deref() {
+        let flags: &[&str] = match var("LEEWARD_X86_SIMD").as_deref() {
             Err(VarError::NotPresent) if target == "x86_64-pc-windows-msvc" => &["-Ctarget-cpu=x86-64-v3"],
             Err(VarError::NotPresent) => return Ok(()),
-            Err(error) => return Err(format!("Invalid RUSTOS_X86_SIMD: {error}")),
+            Err(error) => return Err(format!("Invalid LEEWARD_X86_SIMD: {error}")),
             Ok("x86-64-v2") => &["-Ctarget-cpu=x86-64-v2"],
             Ok("x86-64-v3") => &["-Ctarget-cpu=x86-64-v3"],
             Ok("x86-64-v4") => &["-Ctarget-cpu=x86-64-v4"],
@@ -103,7 +103,7 @@ impl ResolvedComponent {
                 "-Ctarget-cpu=x86-64",
                 "-Ctarget-feature=+avx2,+fma,+f16c,+popcnt,+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl",
             ],
-            Ok(value) => return Err(format!("Invalid RUSTOS_X86_SIMD={value}. Select x86-64-v2, x86-64-v3, x86-64-v4, sse3, avx2 or avx512.")),
+            Ok(value) => return Err(format!("Invalid LEEWARD_X86_SIMD={value}. Select x86-64-v2, x86-64-v3, x86-64-v4, sse3, avx2 or avx512.")),
         };
         let encoded = command.get_envs()
             .find(|(key, _)| *key == "CARGO_ENCODED_RUSTFLAGS")
@@ -272,7 +272,7 @@ fn build_cargo_driver(
         .and_then(|meta| meta.driver.as_ref())
         .ok_or_else(|| {
             format!(
-                "driver package `{}` is missing [package.metadata.rustos-driver]",
+                "driver package `{}` is missing [package.metadata.leeward-driver]",
                 package.info.name
             )
         })?;
@@ -281,7 +281,7 @@ fn build_cargo_driver(
         .as_deref()
         .ok_or_else(|| {
             format!(
-                "driver package `{}` is missing rustos-driver.configuration",
+                "driver package `{}` is missing leeward-driver.configuration",
                 package.info.name
             )
         })?;
@@ -296,7 +296,7 @@ fn build_cargo_driver(
     if context.release_symbols {
         command.env("CARGO_PROFILE_RELEASE_DEBUG", "2");
     }
-    command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
+    command.env("LEEWARD_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
     command.arg("--jobs").arg(jobs.to_string())
         .args(["--message-format", "json-render-diagnostics", "--color", "always"]);
     configure(&mut command, &context.pgo, &component.target_name, &plan.drivers.target)?;
@@ -615,7 +615,7 @@ pub(super) fn checkout_git(
     repository.hash(&mut hasher);
     let repository_key = format!("{:016x}", hasher.finish());
     let revision_key = revision.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let parent = root.join("target/rustos/sources/git").join(repository_key);
+    let parent = root.join("target/leeward/sources/git").join(repository_key);
     let checkout = parent.join(revision_key);
     if checkout.exists() {
         verify_checkout(&checkout, repository, revision)?;

@@ -1,6 +1,6 @@
 set -euo pipefail
 
-baseline_cache="$(mktemp -d "$RUNNER_TEMP/rustos-baselines-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.XXXXXX")"
+baseline_cache="$(mktemp -d "$RUNNER_TEMP/leeward-baselines-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.XXXXXX")"
 trap 'rm -rf -- "$baseline_cache"' EXIT
 mkdir -p "$baseline_cache" target/bench
 

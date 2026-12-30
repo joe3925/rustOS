@@ -81,6 +81,6 @@ If there is a * it must be completed before user space is started
 4. [ ] Plan the structure. 
 5. [ ] Figure out if i will have the User Space DLL also have a small internal manager for the proc registered IoBuffers. 
 ## User Space Runtime (USR)
-1. [ ] Figure out if I want an actual native runtime or maybe I can do something to support a RustOSRuntime crate or maybe neither.
+1. [ ] Figure out if I want an actual native runtime or maybe I can do something to support a LeewardRuntime crate or maybe neither.
 ## Window management (WIM)
 1. [ ] Plan Window management

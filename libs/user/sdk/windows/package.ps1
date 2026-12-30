@@ -7,7 +7,7 @@ if ($major -notmatch '^\d+$') {
     throw 'A valid SDK_MAJOR is required.'
 }
 
-function Write-KernelNameArchive([string]$source, [string]$destination, [switch]$Project) {
+function Write-LeewardArchive([string]$source, [string]$destination, [switch]$Project) {
     $destination = [IO.Path]::GetFullPath($destination)
     if ($destination.StartsWith("$stage\", [StringComparison]::OrdinalIgnoreCase)) {
         throw "The output must be outside the SDK staging directory. $destination"
@@ -21,7 +21,7 @@ function Write-KernelNameArchive([string]$source, [string]$destination, [switch]
         $archive = [IO.Compression.ZipFile]::Open($temporary, [IO.Compression.ZipArchiveMode]::Create)
         try {
             if ($Project) {
-                $stream = $archive.CreateEntry('KernelName.ico').Open()
+                $stream = $archive.CreateEntry('Leeward.ico').Open()
                 try { [Drawing.SystemIcons]::Application.Save($stream) }
                 finally { $stream.Dispose() }
             }
@@ -44,7 +44,7 @@ function Write-KernelNameArchive([string]$source, [string]$destination, [switch]
 }
 
 foreach ($template in Get-ChildItem -LiteralPath "$stage\build\$major\visualstudio\templates" -Directory) {
-    $output = Join-Path $env:SDK_TEMPLATES "KernelName-$($template.Name).zip"
-    Write-KernelNameArchive $template.FullName $output -Project
+    $output = Join-Path $env:SDK_TEMPLATES "Leeward-$($template.Name).zip"
+    Write-LeewardArchive $template.FullName $output -Project
 }
-Write-KernelNameArchive $stage $env:SDK_ARCHIVE
+Write-LeewardArchive $stage $env:SDK_ARCHIVE

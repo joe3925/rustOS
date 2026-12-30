@@ -6,7 +6,7 @@ use embedded_graphics::prelude::{OriginDimensions, Point};
 use kernel_abi::layout::boot_virtual_layout;
 use std::io;
 use std::env::{var, var_os};
-use rustos_build_support::find_tool_in_augmented_path;
+use leeward_build_support::find_tool_in_augmented_path;
 use std::error::Error;
 use std::fs::write;
 use std::path::{Path, PathBuf};
@@ -36,13 +36,13 @@ fn compile_mimalloc(
 
     println!("cargo:rerun-if-changed=src/arch/tls_constants.rs");
     write(
-        out_dir.join("rustos_tls.h"),
+        out_dir.join("leeward_tls.h"),
         format!(
             concat!(
-                "#define RUSTOS_PERCPU_MIMALLOC_HEAP_OFFSET {}\n",
-                "#define RUSTOS_PERCPU_TLS_ARRAY_POINTER_OFFSET {}\n",
-                "#define RUSTOS_MIMALLOC_TLS_SLOT {}\n",
-                "#define RUSTOS_KERNEL_TLS_SLOT_COUNT {}\n",
+                "#define LEEWARD_PERCPU_MIMALLOC_HEAP_OFFSET {}\n",
+                "#define LEEWARD_PERCPU_TLS_ARRAY_POINTER_OFFSET {}\n",
+                "#define LEEWARD_MIMALLOC_TLS_SLOT {}\n",
+                "#define LEEWARD_KERNEL_TLS_SLOT_COUNT {}\n",
             ),
             tls_constants::PERCPU_MIMALLOC_HEAP_OFFSET,
             tls_constants::PERCPU_TLS_ARRAY_POINTER_OFFSET,
@@ -69,8 +69,8 @@ fn compile_mimalloc(
         .include(&include_dir)
         .include(&src_dir)
         .file(manifest_dir.join("c").join("mimalloc_static.c"))
-        .file(manifest_dir.join("c").join("mimalloc_rustos_platform.c"))
-        .file(manifest_dir.join("c").join("rustos_libc.c"))
+        .file(manifest_dir.join("c").join("mimalloc_leeward_platform.c"))
+        .file(manifest_dir.join("c").join("leeward_libc.c"))
         .flag(&clang_target_flag)
         .flag("-flto=full")
         .flag("-U_WIN32")
@@ -89,7 +89,7 @@ fn compile_mimalloc(
         .define("MI_SECURE", "0")
         .define("MI_STAT", "0")
         .define("MI_NO_GETENV", "1")
-        .define("MI_RUSTOS_HIGH_HALF", "1")
+        .define("MI_LEEWARD_HIGH_HALF", "1")
         .define("NDEBUG", "1")
         .define("MI_USE_BUILTIN_THREAD_POINTER", "0");
 
@@ -98,11 +98,11 @@ fn compile_mimalloc(
     }
 
     let objects = build.compile_intermediates();
-    let lib_out = out_dir.join("rustos_mimalloc.lib");
+    let lib_out = out_dir.join("leeward_mimalloc.lib");
     archive_msvc_static_library(&objects, &lib_out)?;
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=rustos_mimalloc");
+    println!("cargo:rustc-link-lib=static=leeward_mimalloc");
 
     Ok(())
 }
@@ -122,7 +122,7 @@ fn archive_msvc_static_library(
         }
     }
 
-    Err(format!("failed to archive rustos_mimalloc: {}", errors.join("; ")).into())
+    Err(format!("failed to archive leeward_mimalloc: {}", errors.join("; ")).into())
 }
 
 #[derive(Clone, Copy)]
@@ -162,11 +162,11 @@ impl MsvcLibTool {
 }
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=RUSTOS_BENCH_SUITES");
-    println!("cargo:rerun-if-env-changed=RUSTOS_BENCH_TAGS");
-    println!("cargo:rerun-if-env-changed=RUSTOS_BENCH_AUTORUN");
-    println!("cargo:rerun-if-env-changed=RUSTOS_CORRECTNESS_SUITES");
-    println!("cargo:rerun-if-env-changed=RUSTOS_CORRECTNESS_TAGS");
+    println!("cargo:rerun-if-env-changed=LEEWARD_BENCH_SUITES");
+    println!("cargo:rerun-if-env-changed=LEEWARD_BENCH_TAGS");
+    println!("cargo:rerun-if-env-changed=LEEWARD_BENCH_AUTORUN");
+    println!("cargo:rerun-if-env-changed=LEEWARD_CORRECTNESS_SUITES");
+    println!("cargo:rerun-if-env-changed=LEEWARD_CORRECTNESS_TAGS");
     let manifest_dir = PathBuf::from(var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(var("OUT_DIR").unwrap());
     let font = FONT_9X18;
@@ -213,7 +213,7 @@ fn main() {
         _ => panic!("unsupported kernel target architecture: {target_arch}"),
     };
     let target = KernelTarget { arch: target_arch, fixed_image, flags };
-    println!("cargo:rustc-env=RUSTOS_KERNEL_ENTRY={entry}");
+    println!("cargo:rustc-env=LEEWARD_KERNEL_ENTRY={entry}");
     emit_kernel_pe_link_args(&target_os, &target);
     compile_mimalloc(&manifest_dir, &target, &out_dir)
         .expect("Failed to compile mimalloc");

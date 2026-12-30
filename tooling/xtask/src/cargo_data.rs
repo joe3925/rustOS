@@ -20,7 +20,7 @@ pub struct CargoPackage {
 
 #[derive(Deserialize)]
 pub struct PackageMetadata {
-    #[serde(rename = "rustos-driver")]
+    #[serde(rename = "leeward-driver")]
     pub driver: Option<DriverMetadata>,
 }
 

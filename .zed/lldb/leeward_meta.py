@@ -9,8 +9,8 @@ import threading
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 
-META_PREFIX = b"\x1eRUSTOS_META "
-META_HELLO = b"RUSTOS_META_HELLO version=1\n"
+META_PREFIX = b"\x1eLEEWARD_META "
+META_HELLO = b"LEEWARD_META_HELLO version=1\n"
 META_MUX_HELLO = META_PREFIX + META_HELLO
 
 HELLO_RETRY_SECONDS = 0.25
@@ -53,7 +53,7 @@ class _PendingModule:
 
 
 class _MetaProtocol:
-    ACK_PREFIX = "RUSTOS_META_HELLO_ACK"
+    ACK_PREFIX = "LEEWARD_META_HELLO_ACK"
 
     def __init__(
         self,
@@ -112,7 +112,7 @@ class _MetaProtocol:
 
         except Exception as exc:
             self._print(
-                f"[rustos-meta] WARNING: {exc!r}"
+                f"[leeward-meta] WARNING: {exc!r}"
             )
 
     def _process_line(
@@ -129,7 +129,7 @@ class _MetaProtocol:
                 self._hello_acked.set()
 
                 self._print(
-                    "[rustos-meta] "
+                    "[leeward-meta] "
                     "kernel acknowledged hello — "
                     "snapshot incoming"
                 )
@@ -137,17 +137,17 @@ class _MetaProtocol:
             return
 
         if line.startswith(
-            "RUSTOS_MODULE_BEGIN"
+            "LEEWARD_MODULE_BEGIN"
         ):
             self._handle_begin(line)
 
         elif line.startswith(
-            "RUSTOS_MODULE_SECTION"
+            "LEEWARD_MODULE_SECTION"
         ):
             self._handle_section(line)
 
         elif line.startswith(
-            "RUSTOS_MODULE_END"
+            "LEEWARD_MODULE_END"
         ):
             self._handle_end(line)
 
@@ -157,7 +157,7 @@ class _MetaProtocol:
     ) -> None:
         tokens = self._parse_kv(
             line,
-            "RUSTOS_MODULE_BEGIN",
+            "LEEWARD_MODULE_BEGIN",
         )
 
         if tokens is None:
@@ -190,7 +190,7 @@ class _MetaProtocol:
             ValueError,
         ) as exc:
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "WARNING: bad MODULE_BEGIN "
                 f"({exc!r}): {line!r}"
             )
@@ -213,7 +213,7 @@ class _MetaProtocol:
     ) -> None:
         tokens = self._parse_kv(
             line,
-            "RUSTOS_MODULE_SECTION",
+            "LEEWARD_MODULE_SECTION",
         )
 
         if tokens is None:
@@ -241,7 +241,7 @@ class _MetaProtocol:
             ValueError,
         ) as exc:
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "WARNING: bad MODULE_SECTION "
                 f"({exc!r}): {line!r}"
             )
@@ -269,7 +269,7 @@ class _MetaProtocol:
     ) -> None:
         tokens = self._parse_kv(
             line,
-            "RUSTOS_MODULE_END",
+            "LEEWARD_MODULE_END",
         )
 
         if tokens is None:
@@ -285,7 +285,7 @@ class _MetaProtocol:
             ValueError,
         ) as exc:
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "WARNING: bad MODULE_END "
                 f"({exc!r}): {line!r}"
             )
@@ -318,7 +318,7 @@ class _MetaProtocol:
 
         if abs_path is None:
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "ERROR: could not locate "
                 f"'{pending.name}' on host"
             )
@@ -338,7 +338,7 @@ class _MetaProtocol:
             import lldb
         except Exception as exc:
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "ERROR: could not import "
                 f"LLDB Python module: {exc!r}"
             )
@@ -351,7 +351,7 @@ class _MetaProtocol:
 
         if not target.IsValid():
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "ERROR: no valid LLDB target"
             )
             return False
@@ -360,7 +360,7 @@ class _MetaProtocol:
 
         if not process.IsValid():
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "ERROR: no valid LLDB process"
             )
             return False
@@ -377,7 +377,7 @@ class _MetaProtocol:
 
             if not stop_error.Success():
                 self._print(
-                    "[rustos-meta] ERROR: "
+                    "[leeward-meta] ERROR: "
                     "failed to stop target "
                     f"for '{module.name}': "
                     f"{stop_error.GetCString()}"
@@ -386,14 +386,14 @@ class _MetaProtocol:
 
             if process.GetState() != lldb.eStateStopped:
                 self._print(
-                    "[rustos-meta] ERROR: "
+                    "[leeward-meta] ERROR: "
                     "target did not stop for "
                     f"'{module.name}'"
                 )
                 return False
 
         self._print(
-            "[rustos-meta] loading "
+            "[leeward-meta] loading "
             f"'{module.name}' at "
             f"{module.loaded:#018x} "
             f"({len(module.sections)} sections)"
@@ -403,7 +403,7 @@ class _MetaProtocol:
             module
         ):
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "ERROR: failed to load "
                 f"symbols for '{module.name}'"
             )
@@ -414,7 +414,7 @@ class _MetaProtocol:
             module.id
         ):
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "ERROR: failed to acknowledge "
                 f"module {module.id} "
                 f"('{module.name}')"
@@ -427,7 +427,7 @@ class _MetaProtocol:
 
             if not continue_error.Success():
                 self._print(
-                    "[rustos-meta] ERROR: "
+                    "[leeward-meta] ERROR: "
                     "failed to resume target "
                     f"after '{module.name}': "
                     f"{continue_error.GetCString()}"
@@ -444,7 +444,7 @@ class _MetaProtocol:
 
         if sender is None:
             self._print(
-                "[rustos-meta] "
+                "[leeward-meta] "
                 "ERROR: metadata transport "
                 "has no READY sender"
             )
@@ -463,7 +463,7 @@ class _MetaProtocol:
             import lldb
         except Exception as exc:
             self._print(
-                "[rustos-meta] ERROR: "
+                "[leeward-meta] ERROR: "
                 "could not import LLDB "
                 f"Python module: {exc!r}"
             )
@@ -486,7 +486,7 @@ class _MetaProtocol:
 
             if not lldb_module.IsValid():
                 self._print(
-                    "[rustos-meta] ERROR: "
+                    "[leeward-meta] ERROR: "
                     "LLDB rejected module "
                     f"'{module.path}'"
                 )
@@ -503,7 +503,7 @@ class _MetaProtocol:
 
                 if not lldb_section.IsValid():
                     self._print(
-                        "[rustos-meta] ERROR: "
+                        "[leeward-meta] ERROR: "
                         "could not find section "
                         f"'{section.name}' in "
                         f"'{module.name}'"
@@ -520,7 +520,7 @@ class _MetaProtocol:
 
                 if not error.Success():
                     self._print(
-                        "[rustos-meta] ERROR: "
+                        "[leeward-meta] ERROR: "
                         "could not load section "
                         f"'{section.name}' for "
                         f"'{module.name}': "
@@ -691,7 +691,7 @@ class _SerialConnection:
         except OSError as exc:
             _write_codelldb_console(
                 self._debugger,
-                "[rustos-serial] ERROR: "
+                "[leeward-serial] ERROR: "
                 "could not connect to "
                 f"{self._host}:"
                 f"{self._port}: {exc}\n",
@@ -701,7 +701,7 @@ class _SerialConnection:
 
         self._thread = threading.Thread(
             target=self._reader_loop,
-            name="rustos-serial-reader",
+            name="leeward-serial-reader",
             daemon=True,
         )
 
@@ -710,7 +710,7 @@ class _SerialConnection:
         self._hello_thread = (
             threading.Thread(
                 target=self._hello_loop,
-                name="rustos-meta-uart0-hello",
+                name="leeward-meta-uart0-hello",
                 daemon=True,
             )
         )
@@ -719,7 +719,7 @@ class _SerialConnection:
 
         _write_codelldb_console(
             self._debugger,
-            "[rustos-serial] connected to "
+            "[leeward-serial] connected to "
             f"{self._host}:"
             f"{self._port}\n",
         )
@@ -785,7 +785,7 @@ class _SerialConnection:
         return self._send(
             META_PREFIX
             + (
-                "RUSTOS_MODULE_READY "
+                "LEEWARD_MODULE_READY "
                 f"id={module_id}\n"
             ).encode("ascii")
         )
@@ -988,7 +988,7 @@ _active_serial: Optional[
 ] = None
 
 
-class _RustosSerialConnectCommand:
+class _LeewardSerialConnectCommand:
     def __init__(
         self,
         debugger,
@@ -1012,7 +1012,7 @@ class _RustosSerialConnectCommand:
         if len(args) != 2:
             result.SetError(
                 "usage: "
-                "rustos-serial-connect "
+                "leeward-serial-connect "
                 "HOST PORT"
             )
 
@@ -1066,7 +1066,7 @@ class _RustosSerialConnectCommand:
         self,
     ) -> str:
         return (
-            "Connect to the RustOS "
+            "Connect to the Leeward "
             "primary serial socket"
         )
 
@@ -1074,12 +1074,12 @@ class _RustosSerialConnectCommand:
         self,
     ) -> str:
         return (
-            "rustos-serial-connect "
+            "leeward-serial-connect "
             "HOST PORT"
         )
 
 
-class _RustosMetaConnectCommand:
+class _LeewardMetaConnectCommand:
     def __init__(
         self,
         debugger,
@@ -1103,7 +1103,7 @@ class _RustosMetaConnectCommand:
         if len(args) != 1:
             result.SetError(
                 "usage: "
-                "rustos-meta-connect "
+                "leeward-meta-connect "
                 "DRIVER_DIR"
             )
 
@@ -1111,7 +1111,7 @@ class _RustosMetaConnectCommand:
 
         if _active_serial is None:
             result.SetError(
-                "rustos-serial-connect "
+                "leeward-serial-connect "
                 "must run first"
             )
             return
@@ -1135,7 +1135,7 @@ class _RustosMetaConnectCommand:
 
         _write_codelldb_console(
             debugger,
-            "[rustos-meta] attached "
+            "[leeward-meta] attached "
             "to primary serial, "
             "driver dir: "
             f"{protocol.driver_dir}\n",
@@ -1147,7 +1147,7 @@ class _RustosMetaConnectCommand:
         self,
     ) -> str:
         return (
-            "Enable RustOS dynamic "
+            "Enable Leeward dynamic "
             "driver symbol metadata"
         )
 
@@ -1155,7 +1155,7 @@ class _RustosMetaConnectCommand:
         self,
     ) -> str:
         return (
-            "rustos-meta-connect "
+            "leeward-meta-connect "
             "DRIVER_DIR"
         )
 
@@ -1167,23 +1167,23 @@ def __lldb_init_module(
     debugger.HandleCommand(
         "command script add "
         "-c "
-        "rustos_meta."
-        "_RustosSerialConnectCommand "
-        "rustos-serial-connect"
+        "leeward_meta."
+        "_LeewardSerialConnectCommand "
+        "leeward-serial-connect"
     )
 
     debugger.HandleCommand(
         "command script add "
         "-c "
-        "rustos_meta."
-        "_RustosMetaConnectCommand "
-        "rustos-meta-connect"
+        "leeward_meta."
+        "_LeewardMetaConnectCommand "
+        "leeward-meta-connect"
     )
 
     _write_codelldb_console(
         debugger,
-        "[rustos-meta] loaded — use "
-        "'rustos-meta-connect "
+        "[leeward-meta] loaded — use "
+        "'leeward-meta-connect "
         "DRIVER_DIR' "
         "to start\n",
     )

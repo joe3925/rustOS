@@ -4,9 +4,9 @@ use crate::debug_metadata::{host_hello_received, register_sink};
 use crate::platform::current_is_in_interrupt;
 use spin::Mutex;
 
-const META_PREFIX: &[u8] = b"\x1eRUSTOS_META ";
-const HELLO_COMMAND: &[u8] = b"RUSTOS_META_HELLO version=1";
-const MODULE_READY_PREFIX: &[u8] = b"RUSTOS_MODULE_READY id=";
+const META_PREFIX: &[u8] = b"\x1eLEEWARD_META ";
+const HELLO_COMMAND: &[u8] = b"LEEWARD_META_HELLO version=1";
+const MODULE_READY_PREFIX: &[u8] = b"LEEWARD_MODULE_READY id=";
 const RX_LINE_CAPACITY: usize = 128;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);

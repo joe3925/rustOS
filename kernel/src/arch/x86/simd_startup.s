@@ -115,7 +115,7 @@ ap_simd_entry:
     hlt
     jmp .Lhalt
 .Lsimd_message:
-    .asciz "rustOS: CPU does not support the SIMD profile of this kernel.\r\n"
+    .asciz "Leeward: CPU does not support the SIMD profile of this kernel.\r\n"
     .if {xstate_mask}
     .data
     .p2align 2

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, from_slice, json, to_vec_pretty};
 use std::str;
 use std::collections::{BTreeMap, BTreeSet};
-use rustos_build_support::CompilerInfo;
+use leeward_build_support::CompilerInfo;
 use std::fs::{File, copy, create_dir, create_dir_all, metadata, read, read_dir, rename, write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -90,7 +90,7 @@ pub fn configure(
         flags.push_str("\x1f--cfg\x1fportable_atomic_no_outline_atomics");
     }
     if generate {
-        flags.push_str("\x1f-Cprofile-generate=rustos.profraw\x1f-Zno-profiler-runtime\x1f-Cllvm-args=-instrprof-atomic-counter-update-all");
+        flags.push_str("\x1f-Cprofile-generate=leeward.profraw\x1f-Zno-profiler-runtime\x1f-Cllvm-args=-instrprof-atomic-counter-update-all");
     } else if let Some(path) = profile {
         let path = canonicalize(&path)
             .map_err(|error| format!("Cannot read PGO profile {}: {error}", path.display()))?;
@@ -202,7 +202,7 @@ pub fn collect(
     create_dir_all(output).map_err(|error| error.to_string())?;
     let output = canonicalize(output).map_err(|error| error.to_string())?;
     let profiles_dir = &output;
-    if report["schema"] != "rustos.bench-run.v1" || report["protocol_version"] != 1 {
+    if report["schema"] != "leeward.bench-run.v1" || report["protocol_version"] != 1 {
         return Err("Unsupported training report format".to_string());
     }
     let runs = report["runs"]
@@ -391,7 +391,7 @@ pub fn collect(
 
 pub fn default_output(root: &Path, plan: &BuildPlan, release: bool) -> Result<PathBuf, String> {
     Ok(root
-        .join("target/rustos")
+        .join("target/leeward")
         .join(&plan.id)
         .join(crate::profile(release))
         .join("pgo")
@@ -482,7 +482,7 @@ pub fn execute(
         to_vec_pretty(&state).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    let parent = root.join("target/rustos").join(&plan.id);
+    let parent = root.join("target/leeward").join(&plan.id);
     create_dir_all(&parent).map_err(|error| error.to_string())?;
     let parent = canonicalize(parent).map_err(|error| error.to_string())?;
     let workspace = canonicalize(root).map_err(|error| error.to_string())?;
@@ -518,7 +518,7 @@ pub fn execute(
     write(
         output.join("results.json"),
         to_vec_pretty(&json!({
-            "schema": "rustos.pgo-build.v1", "complete": true, "platform": plan.id,
+            "schema": "leeward.pgo-build.v1", "complete": true, "platform": plan.id,
             "profile": crate::profile(release), "profiles": state.profiles, "published": published,
             "backup": if had_previous { Some(&backup) } else { None },
         }))

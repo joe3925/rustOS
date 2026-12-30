@@ -214,7 +214,7 @@ impl Capture<'_> {
         }
         let trace: Trace = from_slice(&bytes)?;
         drop(bytes);
-        if trace.schema != "rustos.bench-trace.v1"
+        if trace.schema != "leeward.bench-trace.v1"
             || trace.output_id != self.output_id
             || trace.suite != self.suite
             || trace.run_id == 0
@@ -310,7 +310,7 @@ impl Capture<'_> {
             }
             let quality = &region.quality;
             let commit = json!({
-                "schema": "rustos.benchpack.persist.v2",
+                "schema": "leeward.benchpack.persist.v2",
                 "window": window, "run_id": run, "persist_id": id,
                 "start_ns": region.start_ns, "to_ns": region.to_ns, "ncores": self.cpus,
                 "disable_per_core": true, "log_samples": true, "log_spans": true,
@@ -399,7 +399,7 @@ impl Capture<'_> {
                 }
             }
             let commit = json!({
-                "schema": "rustos.benchpack.persist.v2", "purpose": "symbols",
+                "schema": "leeward.benchpack.persist.v2", "purpose": "symbols",
                 "window": "region_000001", "run_id": run, "persist_id": id,
                 "start_ns": first.start_ns, "to_ns": first.to_ns, "ncores": self.cpus,
                 "data_record_count": archive.sequence - previous,

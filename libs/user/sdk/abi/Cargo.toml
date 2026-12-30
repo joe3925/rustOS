@@ -1,13 +1,13 @@
 [workspace]
 
 [package]
-name = "kernelname-api"
+name = "leeward-api"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [lib]
-name = "kernelname_api"
+name = "leeward_api"
 crate-type = ["staticlib"]
 
 [dependencies]

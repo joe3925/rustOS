@@ -1,7 +1,7 @@
 set -euo pipefail
 
-image="$RUNNER_TEMP/rustos-ci-seed.img"
-mount_dir="$RUNNER_TEMP/rustos-ci-mount"
+image="$RUNNER_TEMP/leeward-ci-seed.img"
+mount_dir="$RUNNER_TEMP/leeward-ci-mount"
 loop_device=""
 image_size=2G
 cluster_options=()
@@ -22,7 +22,7 @@ trap cleanup EXIT
 
 truncate -s 0 "$image"
 truncate -s "$image_size" "$image"
-sgdisk --new=1:2048:0 --typecode=1:0700 --change-name=1:rustOS "$image"
+sgdisk --new=1:2048:0 --typecode=1:0700 --change-name=1:Leeward "$image"
 
 loop_device="$(sudo losetup --find --show --partscan "$image")"
 partition="${loop_device}p1"
@@ -32,7 +32,7 @@ for _ in {1..10}; do
 done
 [[ -b "$partition" ]]
 
-sudo mkfs.vfat -F 32 "${cluster_options[@]}" -n RUSTOS "$partition"
+sudo mkfs.vfat -F 32 "${cluster_options[@]}" -n LEEWARD "$partition"
 mkdir -p "$mount_dir"
 sudo mount "$partition" "$mount_dir"
 sudo mkdir -p \

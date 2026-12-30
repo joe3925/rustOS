@@ -1,7 +1,0 @@
-<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <PropertyGroup>
-    <KernelNameSdkVersionOptions>$(KernelNameSdkVersionOptions);@MAJOR@.x</KernelNameSdkVersionOptions>
-    <KernelNameSdkMajor Condition="'$(KernelNameSdkVersion)'=='@MAJOR@.x'">@MAJOR@</KernelNameSdkMajor>
-    <KernelNameLatestSdkMajor Condition="'$(KernelNameLatestSdkMajor)'=='' or '@MAJOR@' &gt; '$(KernelNameLatestSdkMajor)'">@MAJOR@</KernelNameLatestSdkMajor>
-  </PropertyGroup>
-</Project>

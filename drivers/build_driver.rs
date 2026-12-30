@@ -2,9 +2,9 @@ use std::env::var_os;
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=RUSTOS_KERNEL_IMPORT_LIBRARY");
+    println!("cargo:rerun-if-env-changed=LEEWARD_KERNEL_IMPORT_LIBRARY");
     println!("cargo:rerun-if-changed=../build_driver.rs");
-    let Some(kernel_lib) = var_os("RUSTOS_KERNEL_IMPORT_LIBRARY").map(PathBuf::from) else {
+    let Some(kernel_lib) = var_os("LEEWARD_KERNEL_IMPORT_LIBRARY").map(PathBuf::from) else {
         return;
     };
     let kernel_lib_dir = kernel_lib

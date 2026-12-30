@@ -2,7 +2,7 @@
 <Rule Name="ConfigurationGeneral" DisplayName="General" PageTemplate="generic"
       xmlns="http://schemas.microsoft.com/build/2009/properties">
   <Rule.Categories>
-    <Category Name="Platform" DisplayName="KernelName" />
+    <Category Name="Platform" DisplayName="Leeward" />
     <Category Name="Output" DisplayName="Output" />
   </Rule.Categories>
   <Rule.DataSource>
@@ -15,7 +15,7 @@
       <DataSource Persistence="ProjectFile" Label="Globals" HasConfigurationCondition="false" SourceOfDefaultValue="AfterContext" />
     </StringProperty.DataSource>
   </StringProperty>
-  <StringProperty Name="KernelNameTarget" DisplayName="Target Triple" Category="Platform" ReadOnly="true"
+  <StringProperty Name="LeewardTarget" DisplayName="Target Triple" Category="Platform" ReadOnly="true"
                   Description="Select x64 or ARM64 in the Platform list to change the compiler target.">
     <StringProperty.DataSource>
       <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />
@@ -30,18 +30,18 @@
   </EnumProperty>
   <EnumProperty Name="PlatformToolset" DisplayName="Platform Toolset" Category="Platform"
                 Description="The compiler and linker for the selected platform.">
-    <EnumValue Name="KernelName" DisplayName="KernelName LLVM" />
+    <EnumValue Name="Leeward" DisplayName="Leeward LLVM" />
   </EnumProperty>
-  <DynamicEnumProperty Name="KernelNameSdkVersion" DisplayName="KernelName SDK Version" Category="Platform"
+  <DynamicEnumProperty Name="LeewardSdkVersion" DisplayName="Leeward SDK Version" Category="Platform"
                        EnumProvider="ProjectExpression" Description="Latest selects the highest installed major. A pinned major uses its installed release, including after a downgrade. If that major is missing, the project requires it to be installed.">
     <DynamicEnumProperty.DataSource>
       <DataSource Persistence="ProjectFile" Label="Globals" HasConfigurationCondition="false" SourceOfDefaultValue="AfterContext" />
     </DynamicEnumProperty.DataSource>
     <DynamicEnumProperty.ProviderSettings>
-      <NameValuePair Name="Include" Value="$(KernelNameSdkVersionOptions)" />
+      <NameValuePair Name="Include" Value="$(LeewardSdkVersionOptions)" />
     </DynamicEnumProperty.ProviderSettings>
   </DynamicEnumProperty>
-  <StringProperty Name="KernelNameInstalledSdkVersion" DisplayName="Resolved SDK Version" Category="Platform" ReadOnly="true"
+  <StringProperty Name="LeewardInstalledSdkVersion" DisplayName="Resolved SDK Version" Category="Platform" ReadOnly="true"
                   Description="The installed SDK release used for this build.">
     <StringProperty.DataSource>
       <DataSource Persistence="ProjectFile" Label="" SourceOfDefaultValue="AfterContext" />

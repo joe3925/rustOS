@@ -12,8 +12,8 @@ use disk::SystemDisk;
 use dunce::canonicalize;
 use pgo::{configure, execute, PgoMode};
 use std::collections::BTreeMap;
-use rustos_boot_image::{ImageRequest, create_uefi_image};
-use rustos_build_support::{CompilerInfo, path_with_rust_linkers, find_tool_in_augmented_path};
+use leeward_boot_image::{ImageRequest, create_uefi_image};
+use leeward_build_support::{CompilerInfo, path_with_rust_linkers, find_tool_in_augmented_path};
 use serde_json::{from_str, json, to_vec_pretty};
 use std::{env, fs};
 use std::env::{split_paths, var, var_os};
@@ -78,7 +78,7 @@ fn try_main() -> Result<(), String> {
                 let image = output.join("image").join(&plan.bootloader.output);
                 context.reuse_boot_image = canonicalize(&image).is_ok_and(|path| path == disk.path);
                 if options.pgo && canonicalize(&output).is_ok_and(|dir| disk.path.starts_with(dir)) {
-                    return Err("RUSTOS_DISK is inside the directory that the PGO build replaces".into());
+                    return Err("LEEWARD_DISK is inside the directory that the PGO build replaces".into());
                 }
             }
             if options.pgo {
@@ -108,7 +108,7 @@ fn try_main() -> Result<(), String> {
             let output = root.join("target/irq-check").join(&plan.id).join(profile(options.release));
             create_dir_all(&output)
                 .map_err(|error| format!("failed to create {}: {error}", output.display()))?;
-            write(output.join("results.json"), b"{\"schema\":\"rustos.irq-check.v1\",\"complete\":false,\"results\":[]}")
+            write(output.join("results.json"), b"{\"schema\":\"leeward.irq-check.v1\",\"complete\":false,\"results\":[]}")
                 .map_err(|error| format!("failed to initialize IRQ results: {error}"))?;
             let checker = probe_irq_check()?;
             let (mut kernel, _) = kernel_command(
@@ -123,7 +123,7 @@ fn try_main() -> Result<(), String> {
                     driver::cargo_target_dir(&root, &plan.id, &manifest), TargetKind::Driver, options.offline)?;
                 let mut command = component.command(&root, "check", options.release, options.offline);
                 component.configure_simd(&mut command)?;
-                command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
+                command.env("LEEWARD_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                 configure_irq_check(&mut command, &root, &plan, "drivers", &checker)?;
                 checks.push((component.package.info.name.clone(), plan.drivers.target.clone(), command));
             }
@@ -187,7 +187,7 @@ fn try_main() -> Result<(), String> {
                     "seconds": started.elapsed().as_secs_f64(),
                 }));
                 let report = json!({
-                    "schema": "rustos.irq-check.v1", "platform": plan.id,
+                    "schema": "leeward.irq-check.v1", "platform": plan.id,
                     "profile": profile(options.release), "complete": results.len() == total,
                     "passed": results.len() == total && failed == 0, "results": results,
                 });
@@ -235,7 +235,7 @@ fn try_main() -> Result<(), String> {
                             driver::cargo_target_dir(&root, &plan.id, &manifest), TargetKind::Driver, offline)?;
                         let mut command = component.command(&root, &options.args[0], release, offline);
                         component.configure_simd(&mut command)?;
-                        command.env("RUSTOS_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
+                        command.env("LEEWARD_KERNEL_IMPORT_LIBRARY", &sdk.import_library);
                         command.args(options.args.iter().skip(1).filter(|arg| *arg != "--release" && *arg != "--offline"));
                         run(
                             command,
@@ -507,31 +507,31 @@ fn usage() -> String {
         "  --symbols linked (default) stores shared symbols next to the packs",
         "  --symbols embedded includes binaries and debug data in each pack. Use --symbols none for raw addresses.",
         "  Linked and embedded release builds enable debug information unless CARGO_PROFILE_RELEASE_DEBUG is set.",
-        "  RUSTOS_BENCH_C_DRIVE_CASE selects buffered, cached or write-through for io.c-drive.",
-        "  build --kernel-feature kernel-bench creates a benchmark image; RUSTOS_BENCH_TAGS and RUSTOS_BENCH_SUITES select its benchmarks",
+        "  LEEWARD_BENCH_C_DRIVE_CASE selects buffered, cached or write-through for io.c-drive.",
+        "  build --kernel-feature kernel-bench creates a benchmark image; LEEWARD_BENCH_TAGS and LEEWARD_BENCH_SUITES select its benchmarks",
         "",
         "  build --pgo applies the latest merged profiles for the selected platform and build profile",
         "  bench --pgo builds an instrumented image and writes raw profiles; add --merge to merge them",
         "  PGO defaults to one boot with 4 CPUs; --cpus and --max-repetitions override this",
         "environment:",
-        "  RUSTOS_X86_SIMD   x86 kernel and drivers. Select x86-64-v2, x86-64-v3 (default), x86-64-v4, sse3, avx2 or avx512.",
+        "  LEEWARD_X86_SIMD   x86 kernel and drivers. Select x86-64-v2, x86-64-v3 (default), x86-64-v4, sse3, avx2 or avx512.",
         "                    ARM64 uses NEON and ignores this variable.",
-        "  RUSTOS_QEMU       QEMU executable name or path; overrides launch and host discovery",
-        "  RUSTOS_FIRMWARE   direct firmware path; bypasses candidate discovery",
-        "  RUSTOS_FIRMWARE_CANDIDATES path-list prepended to host firmware discovery",
-        "  RUSTOS_FIRMWARE_FILES_FROM_QEMU path-list overriding launch firmware filenames",
-        "  RUSTOS_DISK       build reformats the entire EFI partition of this GPT image",
+        "  LEEWARD_QEMU       QEMU executable name or path; overrides launch and host discovery",
+        "  LEEWARD_FIRMWARE   direct firmware path; bypasses candidate discovery",
+        "  LEEWARD_FIRMWARE_CANDIDATES path-list prepended to host firmware discovery",
+        "  LEEWARD_FIRMWARE_FILES_FROM_QEMU path-list overriding launch firmware filenames",
+        "  LEEWARD_DISK       build reformats the entire EFI partition of this GPT image",
         "                    and erases all EFI files. The OS partition is unchanged.",
         "                    qemu boots this disk instead of the generated image.",
-        "  RUSTOS_DISK_FORMAT disk format for RUSTOS_DISK, e.g. raw or vhdx",
-        "  RUSTOS_QEMU_MEMORY QEMU memory size, overrides launch defaults",
-        "  RUSTOS_QEMU_SMP   QEMU CPU count",
-        "  RUSTOS_QEMU_SERIAL QEMU serial backend override used unless --console-serial is passed",
+        "  LEEWARD_DISK_FORMAT disk format for LEEWARD_DISK, e.g. raw or vhdx",
+        "  LEEWARD_QEMU_MEMORY QEMU memory size, overrides launch defaults",
+        "  LEEWARD_QEMU_SMP   QEMU CPU count",
+        "  LEEWARD_QEMU_SERIAL QEMU serial backend override used unless --console-serial is passed",
         "",
         "serial ports:",
         "  COM1/UART0  kernel logs and debugger metadata; debug sessions stream to LLDB on TCP port 4321",
         "                --file-serial PATH additionally records COM1 at PATH",
-        "                other runs use RUSTOS_QEMU_SERIAL and default to no output",
+        "                other runs use LEEWARD_QEMU_SERIAL and default to no output",
         "                --lldb-meta enables structured debugger metadata",
     ]
     .join("\n")
@@ -731,7 +731,7 @@ fn build_platform(
 }
 fn artifact_root(root: &Path, plan: &BuildPlan, release: bool, context: &BuildContext) -> PathBuf {
     context.artifact_base.clone()
-        .unwrap_or_else(|| root.join("target/rustos"))
+        .unwrap_or_else(|| root.join("target/leeward"))
         .join(&plan.id)
         .join(profile(release))
 }
@@ -762,7 +762,7 @@ fn kernel_command(
         && configure(&mut kernel, &context.pgo, "kernel", &plan.kernel.target)?
     {
         features.push("kernel-pgo".to_string());
-        kernel.env("RUSTOS_BENCH_AUTORUN", if extra_features.iter().any(|feature| feature == "kernel-bench") { "1" } else { "0" });
+        kernel.env("LEEWARD_BENCH_AUTORUN", if extra_features.iter().any(|feature| feature == "kernel-bench") { "1" } else { "0" });
     }
     for feature in extra_features {
         if !features.contains(feature) {
@@ -1012,7 +1012,7 @@ fn cargo(dir: &Path) -> Command {
 
 fn probe_irq_check() -> Result<OsString, String> {
     let executable = var_os("IRQ_CHECK").unwrap_or_else(|| "irq-check".into());
-    let instructions = format!("Install the interrupt checker from the rustOS repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev {} --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.", include_str!("../../../.github/irq-check-revision").trim());
+    let instructions = format!("Install the interrupt checker from the Leeward repository root with the compiler selected by rust-toolchain.toml:\n  rustup component add rustc-dev llvm-tools-preview\n  cargo install --locked --force --git https://github.com/joe3925/irq-check.git --rev {} --bins irq-check\nAdd the Cargo bin directory to PATH, or set IRQ_CHECK to the full path of irq-check.", include_str!("../../../.github/irq-check-revision").trim());
     let output = Command::new(&executable)
         .arg("--version")
         .output()
@@ -1326,11 +1326,11 @@ fn resolve_artifact_manifest(
 
 fn find_qemu(launch: &LaunchPlan, host: &HostPlan) -> Result<PathBuf, String> {
     if let Some(executable) =
-        var_os("RUSTOS_QEMU").filter(|value| !value.as_os_str().is_empty())
+        var_os("LEEWARD_QEMU").filter(|value| !value.as_os_str().is_empty())
     {
         let executable = executable.to_string_lossy();
         return find_in_path(&executable)
-            .ok_or_else(|| format!("RUSTOS_QEMU executable was not found: {executable}"));
+            .ok_or_else(|| format!("LEEWARD_QEMU executable was not found: {executable}"));
     }
 
     if let Some(path) = find_in_path(&launch.executable) {
@@ -1348,19 +1348,19 @@ fn find_qemu(launch: &LaunchPlan, host: &HostPlan) -> Result<PathBuf, String> {
     }
 
     Err(format!(
-        "could not find QEMU executable `{}` for launch `{}` on host `{}`; set RUSTOS_QEMU",
+        "could not find QEMU executable `{}` for launch `{}` on host `{}`; set LEEWARD_QEMU",
         launch.executable, launch.id, host.id
     ))
 }
 
 fn find_firmware(launch: &LaunchPlan, host: &HostPlan, qemu: &Path) -> Result<PathBuf, String> {
-    if let Some(path) = env_path("RUSTOS_FIRMWARE") {
-        return require_file(path, "RUSTOS_FIRMWARE");
+    if let Some(path) = env_path("LEEWARD_FIRMWARE") {
+        return require_file(path, "LEEWARD_FIRMWARE");
     }
 
-    let firmware_files = env_path_list("RUSTOS_FIRMWARE_FILES_FROM_QEMU")
+    let firmware_files = env_path_list("LEEWARD_FIRMWARE_FILES_FROM_QEMU")
         .unwrap_or_else(|| launch.firmware_files.clone());
-    let mut candidates = env_path_list("RUSTOS_FIRMWARE_CANDIDATES").unwrap_or_default();
+    let mut candidates = env_path_list("LEEWARD_FIRMWARE_CANDIDATES").unwrap_or_default();
     for directory in &host.data_directories {
         for file in &firmware_files {
             candidates.push(directory.join(file));
@@ -1371,7 +1371,7 @@ fn find_firmware(launch: &LaunchPlan, host: &HostPlan, qemu: &Path) -> Result<Pa
     candidates
         .into_iter()
         .find(|path| path.is_file())
-        .ok_or_else(|| "could not find configured firmware; set RUSTOS_FIRMWARE".to_string())
+        .ok_or_else(|| "could not find configured firmware; set LEEWARD_FIRMWARE".to_string())
 }
 
 fn firmware_paths_from_qemu(qemu: &Path, files: &[PathBuf]) -> Vec<PathBuf> {
@@ -1432,9 +1432,9 @@ fn qemu_args(
     cpus_override: Option<usize>,
     serial_override: Option<&str>,
 ) -> Result<Vec<OsString>, String> {
-    let memory = var("RUSTOS_QEMU_MEMORY").unwrap_or_else(|_| launch.defaults.memory.clone());
+    let memory = var("LEEWARD_QEMU_MEMORY").unwrap_or_else(|_| launch.defaults.memory.clone());
     let cpus = cpus_override.map(|cpus| cpus.to_string())
-        .unwrap_or_else(|| var("RUSTOS_QEMU_SMP").unwrap_or_else(|_| launch.defaults.cpus.clone()));
+        .unwrap_or_else(|| var("LEEWARD_QEMU_SMP").unwrap_or_else(|_| launch.defaults.cpus.clone()));
     let serial = match serial_override {
         Some(primary) => QemuSerialConfig { primary: primary.to_string(), prefix_args: Vec::new() },
         None => qemu_serial_config(root, options, file_serial)?,
@@ -1504,11 +1504,11 @@ fn qemu_serial_config(
 
         if let Some(file_log) = file_log {
             return Ok(QemuSerialConfig {
-                primary: "chardev:rustos_com1".to_string(),
+                primary: "chardev:leeward_com1".to_string(),
                 prefix_args: vec![
                     "-chardev".to_string(),
                     format!(
-                        "file,id=rustos_com1,path={console_log},logfile={file_log},logappend=off"
+                        "file,id=leeward_com1,path={console_log},logfile={file_log},logappend=off"
                     ),
                 ],
             });
@@ -1523,11 +1523,11 @@ fn qemu_serial_config(
     if options.debug {
         if let Some(file_log) = file_log {
             return Ok(QemuSerialConfig {
-                primary: "chardev:rustos_com1".to_string(),
+                primary: "chardev:leeward_com1".to_string(),
                 prefix_args: vec![
                     "-chardev".to_string(),
                     format!(
-                        "socket,id=rustos_com1,host=127.0.0.1,port={DEFAULT_SERIAL_PORT},server=on,wait=off,nodelay=on,logfile={file_log},logappend=off"
+                        "socket,id=leeward_com1,host=127.0.0.1,port={DEFAULT_SERIAL_PORT},server=on,wait=off,nodelay=on,logfile={file_log},logappend=off"
                     ),
                 ],
             });
@@ -1547,7 +1547,7 @@ fn qemu_serial_config(
     }
 
     Ok(QemuSerialConfig {
-        primary: var("RUSTOS_QEMU_SERIAL").unwrap_or_else(|_| "null".to_string()),
+        primary: var("LEEWARD_QEMU_SERIAL").unwrap_or_else(|_| "null".to_string()),
         prefix_args: Vec::new(),
     })
 }
@@ -1571,7 +1571,7 @@ fn write_lldb_commands(
     let driver_dir = artifacts.debug_search_paths.first().ok_or_else(|| {
         "artifact manifest does not contain a driver debug search path".to_string()
     })?;
-    let metadata_script = root.join(".zed").join("lldb").join("rustos_meta.py");
+    let metadata_script = root.join(".zed").join("lldb").join("leeward_meta.py");
 
     assert_exists(&metadata_script, "LLDB integration script")?;
 
@@ -1606,18 +1606,18 @@ fn write_lldb_commands(
 
     if !options.console_serial {
         commands.push(format!(
-            "rustos-serial-connect 127.0.0.1 {DEFAULT_SERIAL_PORT}"
+            "leeward-serial-connect 127.0.0.1 {DEFAULT_SERIAL_PORT}"
         ));
     }
 
     if options.lldb_meta {
         commands.push(format!(
-            "rustos-meta-connect {}",
+            "leeward-meta-connect {}",
             lldb_quote_path(&driver_dir)?
         ));
     }
 
-    let output = root.join("target").join("rustos").join("debug.lldb");
+    let output = root.join("target").join("leeward").join("debug.lldb");
     let parent = output
         .parent()
         .ok_or_else(|| format!("LLDB command file has no parent: {}", output.display()))?;

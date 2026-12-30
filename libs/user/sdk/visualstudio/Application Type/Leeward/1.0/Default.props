@@ -1,20 +1,20 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <TargetPlatformIdentifier>KernelName</TargetPlatformIdentifier>
+    <TargetPlatformIdentifier>Leeward</TargetPlatformIdentifier>
     <TargetPlatformVersion>$(ApplicationTypeRevision)</TargetPlatformVersion>
-    <TargetOS>KernelName</TargetOS>
-    <KernelNameInstalledSdkVersion>@VERSION@</KernelNameInstalledSdkVersion>
-    <TargetOSAndVersion>KernelName $(KernelNameInstalledSdkVersion)</TargetOSAndVersion>
-    <DefaultPlatformToolset>KernelName</DefaultPlatformToolset>
+    <TargetOS>Leeward</TargetOS>
+    <LeewardInstalledSdkVersion>@VERSION@</LeewardInstalledSdkVersion>
+    <TargetOSAndVersion>Leeward $(LeewardInstalledSdkVersion)</TargetOSAndVersion>
+    <DefaultPlatformToolset>Leeward</DefaultPlatformToolset>
     <PlatformArchitecture>64</PlatformArchitecture>
     <PlatformTarget>$(Platform)</PlatformTarget>
     <PlatformShortName Condition="'$(Platform)'=='x64'">x86_64</PlatformShortName>
     <PlatformShortName Condition="'$(Platform)'=='ARM64'">aarch64</PlatformShortName>
     <PlatformNativeArch>$(PlatformShortName)</PlatformNativeArch>
-    <KernelNameArchitecture>$(Platform.ToLowerInvariant())</KernelNameArchitecture>
-    <KernelNameTarget Condition="'$(Platform)'=='x64'">x86_64-unknown-kernelname</KernelNameTarget>
-    <KernelNameTarget Condition="'$(Platform)'=='ARM64'">aarch64-unknown-kernelname</KernelNameTarget>
-    <PlatformTriplet>$(KernelNameTarget)</PlatformTriplet>
+    <LeewardArchitecture>$(Platform.ToLowerInvariant())</LeewardArchitecture>
+    <LeewardTarget Condition="'$(Platform)'=='x64'">x86_64-unknown-leeward</LeewardTarget>
+    <LeewardTarget Condition="'$(Platform)'=='ARM64'">aarch64-unknown-leeward</LeewardTarget>
+    <PlatformTriplet>$(LeewardTarget)</PlatformTriplet>
     <ToolsetISenseIdentifier>Clang</ToolsetISenseIdentifier>
     <ISensePlatform>$(PlatformShortName)</ISensePlatform>
     <UseVCTools>false</UseVCTools>

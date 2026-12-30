@@ -5,7 +5,7 @@
   </Rule.Categories>
 
   <BoolProperty Name="NoEntryPoint" DisplayName="No Entry Point" Category="DynamicLibrary" ReadOnly="true"
-                Switch="NOENTRY" Description="KernelName DLLs export symbols without an application startup routine." />
+                Switch="NOENTRY" Description="Leeward DLLs export symbols without an application startup routine." />
   <StringProperty Name="ModuleDefinitionFile" DisplayName="Module Definition File" Category="DynamicLibrary"
                   Subtype="file" Switch="DEF" Separator=":" Description="Use a .def file to specify the symbols that the DLL exports." />
   <StringProperty Name="ImportLibrary" DisplayName="Import Library" Category="DynamicLibrary"

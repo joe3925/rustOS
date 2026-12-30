@@ -32,13 +32,13 @@
     </BoolProperty.DataSource>
   </BoolProperty>
 
-  <EnumProperty Name="KernelNameCStandard" DisplayName="C Language Standard" Category="Language" Default="c17"
+  <EnumProperty Name="LeewardCStandard" DisplayName="C Language Standard" Category="Language" Default="c17"
                 Description="The language standard for C source files.">
     <EnumValue Name="c11" DisplayName="C11" />
     <EnumValue Name="c17" DisplayName="C17" />
     <EnumValue Name="c23" DisplayName="C23" />
   </EnumProperty>
-  <EnumProperty Name="KernelNameCppStandard" DisplayName="C++ Language Standard" Category="Language" Default="c++17"
+  <EnumProperty Name="LeewardCppStandard" DisplayName="C++ Language Standard" Category="Language" Default="c++17"
                 Description="The language standard for C++ source files.">
     <EnumValue Name="c++17" DisplayName="C++17" />
     <EnumValue Name="c++20" DisplayName="C++20" />

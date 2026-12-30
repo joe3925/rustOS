@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: kernelname-xcode <new-directory> [c|cpp] [application|dynamic|static|utility] [--reference <project>]..." >&2
+    echo "Usage: leeward-xcode <new-directory> [c|cpp] [application|dynamic|static|utility] [--reference <project>]..." >&2
     exit 1
 }
 
@@ -48,15 +48,15 @@ while [[ $# -gt 0 ]]; do
         echo "Unsupported CMake reference path $relative" >&2
         exit 1
     fi
-    references+=$'\n'"kernelname_reference([==[${relative%/}]==])"
+    references+=$'\n'"leeward_reference([==[${relative%/}]==])"
 done
 
 bin=$(cd "$(dirname "$0")" && pwd)
 template="$bin/../../build/$(basename "$bin")/Xcode"
 mkdir "$project"
 mkdir "$project/Sources"
-/usr/bin/ditto "$template/KernelName.xcodeproj" "$project/KernelName.xcodeproj"
-cp "$template/KernelName.xcconfig" "$template/KernelNameReferences.cmake" "$project/"
+/usr/bin/ditto "$template/Leeward.xcodeproj" "$project/Leeward.xcodeproj"
+cp "$template/Leeward.xcconfig" "$template/LeewardReferences.cmake" "$project/"
 sed -e "s/@PROJECT_NAME@/$name/g" -e "s/@PROJECT_TYPE@/$kind/g" \
     "$template/CMakeLists.txt" > "$project/CMakeLists.txt"
 printf '%s\n' "$references" >> "$project/CMakeLists.txt"
@@ -68,4 +68,4 @@ case $kind in
         sed "s/@LIBRARY_NAME@/$name/g" "$template/user_library.in" > "$project/Sources/$name.$language"
         ;;
 esac
-printf 'Created %s/KernelName.xcodeproj\n' "$project"
+printf 'Created %s/Leeward.xcodeproj\n' "$project"

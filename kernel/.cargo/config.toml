@@ -1,5 +1,5 @@
 [build]
-target = "../x86_64-rustos-kernel.json"
+target = "../x86_64-leeward-kernel.json"
 
 [profile.release]
 rustflags = ["-C", "panic=abort"]

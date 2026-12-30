@@ -3,7 +3,7 @@ set -euo pipefail
 
 export PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin:/Applications/CMake.app/Contents/bin"
 if ! command -v cmake >/dev/null || ! command -v ninja >/dev/null; then
-    echo "error: KernelName Xcode projects require CMake and Ninja. Run brew install cmake ninja." >&2
+    echo "error: Leeward Xcode projects require CMake and Ninja. Run brew install cmake ninja." >&2
     exit 1
 fi
 
@@ -22,7 +22,7 @@ fi
 
 sdk=$(cd "$(dirname "$0")/.." && pwd)
 cmake -S . -B "$build" -G Ninja \
-    --toolchain "$sdk/kernelname.cmake" \
-    -DKERNELNAME_ARCH="$arch" \
+    --toolchain "$sdk/leeward.cmake" \
+    -DLEEWARD_ARCH="$arch" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 cmake --build "$build"

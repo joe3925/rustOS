@@ -1,6 +1,6 @@
 Rust FAT FS
 ===========
-A FAT filesystem library implemented in Rust. Modified to integrate with RustOS.
+A FAT filesystem library implemented in Rust. Modified to integrate with Leeward.
 
 Features:
 * read/write file using standard Read/Write traits

@@ -12,7 +12,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib"]
 test = false
 
-[package.metadata.rustos-driver]
+[package.metadata.leeward-driver]
 configuration = "src/partmgr.toml"
 
 [dependencies]

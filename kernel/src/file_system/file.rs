@@ -398,7 +398,7 @@ pub async fn attach_system_volume(read_only: bool) -> Result<(), KernelError> {
         secs, used_mib, heap_mib
     );
     #[cfg(any(feature = "kernel-bench", feature = "kernel-correctness"))]
-    if option_env!("RUSTOS_BENCH_AUTORUN") != Some("0") {
+    if option_env!("LEEWARD_BENCH_AUTORUN") != Some("0") {
         spawn_detached::<KernelExecutorPlatform, _>(async {
             register_builtin_suites();
             let passed = run_configured_suites().await;

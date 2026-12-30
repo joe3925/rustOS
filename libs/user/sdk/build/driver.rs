@@ -16,22 +16,22 @@ struct Target {
 
 const X64: Target = Target {
     arch: "x64",
-    sdk: "x86_64-unknown-kernelname",
+    sdk: "x86_64-unknown-leeward",
     llvm: "x86_64-pc-windows-msvc",
 };
 
 const ARM64: Target = Target {
     arch: "arm64",
-    sdk: "aarch64-unknown-kernelname",
+    sdk: "aarch64-unknown-leeward",
     llvm: "aarch64-pc-windows-msvc",
 };
 
 fn target(value: &str) -> Result<Target, String> {
     match value {
-        "x64" | "x86_64" | "x86_64-unknown-kernelname" => Ok(X64),
-        "arm64" | "aarch64" | "aarch64-unknown-kernelname" => Ok(ARM64),
+        "x64" | "x86_64" | "x86_64-unknown-leeward" => Ok(X64),
+        "arm64" | "aarch64" | "aarch64-unknown-leeward" => Ok(ARM64),
         _ => Err(format!(
-            "Unsupported KernelName target {value:?}. Use --arch x64 or --arch arm64."
+            "Unsupported Leeward target {value:?}. Use --arch x64 or --arch arm64."
         )),
     }
 }
@@ -159,7 +159,7 @@ impl Invocation {
                     && previous != choice
                 {
                     return Err(format!(
-                        "Conflicting KernelName targets {} and {}",
+                        "Conflicting Leeward targets {} and {}",
                         previous.sdk, choice.sdk
                     ));
                 }
@@ -183,7 +183,7 @@ impl Invocation {
                     self.omit_startup = true;
                     self.omit_api = true;
                 }
-                "-m32" | "-mx32" => return Err("KernelName requires a 64-bit target".into()),
+                "-m32" | "-mx32" => return Err("Leeward requires a 64-bit target".into()),
                 _ if flag.starts_with("-print-") || flag.starts_with("--print-") => {
                     self.compile_only = true
                 }
@@ -205,7 +205,7 @@ fn main() -> Result<ExitCode, String> {
     let major = bin.file_name().unwrap();
     let root = bin.parent().unwrap().parent().unwrap();
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let archive = name == "kernelname-ar";
+    let archive = name == "leeward-ar";
     let mut invocation = Invocation::default();
     let windows = args
         .iter()
@@ -223,7 +223,7 @@ fn main() -> Result<ExitCode, String> {
     }
     let selected = match invocation.target {
         Some(choice) => choice,
-        None => match env::var("KERNELNAME_ARCH") {
+        None => match env::var("LEEWARD_ARCH") {
             Ok(arch) => target(&arch)?,
             Err(_) if cfg!(target_arch = "aarch64") => ARM64,
             Err(_) => X64,
@@ -240,7 +240,7 @@ fn main() -> Result<ExitCode, String> {
     let compiler_dir = if cfg!(windows) {
         bundle
     } else {
-        env::var_os("KERNELNAME_LLVM_BIN")
+        env::var_os("LEEWARD_LLVM_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/opt/homebrew/opt/llvm/bin"))
     };
@@ -282,13 +282,13 @@ fn main() -> Result<ExitCode, String> {
             ));
         }
         let clang = String::from_utf8_lossy(&info.stdout);
-        println!("KernelName {} (clang version {})", name, clang.trim());
+        println!("Leeward {} (clang version {})", name, clang.trim());
         println!("Target: {sdk}");
-        println!("SDK: {}", env!("KERNELNAME_SDK_VERSION"));
+        println!("SDK: {}", env!("LEEWARD_SDK_VERSION"));
         println!("LLVM backend: {llvm}");
         return Ok(ExitCode::SUCCESS);
     } else {
-        if name == "kernelname-c++" {
+        if name == "leeward-c++" {
             command.arg("--driver-mode=g++");
         }
         command.arg(format!("--target={llvm}")).args([
@@ -311,7 +311,7 @@ fn main() -> Result<ExitCode, String> {
             "-fno-exceptions",
             "-fno-rtti",
             "-fno-threadsafe-statics",
-            "-D__KERNELNAME__=1",
+            "-D__LEEWARD__=1",
         ]);
         for directory in ["shared", "um", "clang"] {
             command.arg("-isystem").arg(headers.join(directory));
@@ -361,7 +361,7 @@ fn main() -> Result<ExitCode, String> {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let file = env::temp_dir().join(format!("kernelname-{}-{stamp}.rsp", id()));
+            let file = env::temp_dir().join(format!("leeward-{}-{stamp}.rsp", id()));
             let mut output =
                 File::create_new(&file).map_err(|error| format!("{}: {error}", file.display()))?;
             response = ResponseFile(file);

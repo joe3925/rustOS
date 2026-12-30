@@ -15,5 +15,5 @@ test = false
 [dependencies]
 kernel_api = { workspace = true }
 
-[package.metadata.rustos-driver]
+[package.metadata.leeward-driver]
 configuration = "src/BASE.toml"

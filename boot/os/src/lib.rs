@@ -246,7 +246,7 @@ pub fn format_efi_partition(
         system.part_guid
     );
     write_image_entry(&fs.root_dir(), fallback, File::open(loader)?)?;
-    write_image_entry(&fs.root_dir(), "EFI/rustOS/boot.toml", config.as_bytes())?;
+    write_image_entry(&fs.root_dir(), "EFI/Leeward/boot.toml", config.as_bytes())?;
     fs.unmount()?;
     Ok(())
 }
@@ -269,7 +269,7 @@ pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, Box<dyn E
         .create_from_device(Box::new(&mut *disk), None)?;
     table.update_partitions(Default::default())?;
     let esp = table.add_partition("EFI", esp_size, EFI, 0, Some(2048))?;
-    let os = table.add_partition("rustOS", os_size, BASIC, 0, Some(2048))?;
+    let os = table.add_partition("Leeward", os_size, BASIC, 0, Some(2048))?;
     let system = table.partitions()[&os].clone();
     let esp_start = table.partitions()[&esp].bytes_start(block)?;
     let os_start = table.partitions()[&os].bytes_start(block)?;

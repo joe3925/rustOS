@@ -2,7 +2,7 @@
 <project version="4">
   <component name="ProjectModuleManager">
     <modules>
-      <module fileurl="file://$PROJECT_DIR$/.idea/RustOS.iml" filepath="$PROJECT_DIR$/.idea/RustOS.iml" />
+      <module fileurl="file://$PROJECT_DIR$/.idea/Leeward.iml" filepath="$PROJECT_DIR$/.idea/Leeward.iml" />
     </modules>
   </component>
 </project>

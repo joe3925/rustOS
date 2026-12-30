@@ -6,7 +6,7 @@ payload=$1
 version=$2
 output=$3
 if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then
-    echo "Building the KernelName macOS installer requires an Apple Silicon Mac." >&2
+    echo "Building the Leeward macOS installer requires an Apple Silicon Mac." >&2
     exit 1
 fi
 if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-][0-9A-Za-z.-]+)?$ ]]; then
@@ -15,12 +15,12 @@ if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-][0-9A-Za-z.-]+)?$ ]]; then
 fi
 
 source_dir=$(cd "$(dirname "$0")" && pwd)
-work=$(mktemp -d "${TMPDIR:-/tmp}/kernelname-sdk.XXXXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/leeward-sdk.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-install_root=/Library/Developer/KernelName/SDKs
-identifier=org.kernelname.sdk
+install_root=/Library/Developer/Leeward/SDKs
+identifier=org.leeward.sdk
 major=${version%%.*}
-for driver in kernelname-cc kernelname-c++; do
+for driver in leeward-cc leeward-c++; do
     if [[ ! -x "$payload/bin/$major/$driver" ]]; then
         echo "Missing executable SDK driver $driver" >&2
         exit 1
@@ -28,17 +28,17 @@ for driver in kernelname-cc kernelname-c++; do
 done
 
 mkdir "$work/path" "$work/scripts" "$work/apps"
-printf '%s/bin/%s\n' "$install_root" "$major" > "$work/path/kernelname-sdk-$major"
+printf '%s/bin/%s\n' "$install_root" "$major" > "$work/path/leeward-sdk-$major"
 
 templates="$work/xcode/build/$major/Xcode"
-mkdir -p "$work/xcode/bin/$major" "$templates/KernelName.xcodeproj"
-install -m 755 "$source_dir/kernelname-xcode" "$work/xcode/bin/$major/kernelname-xcode"
-install -m 755 "$source_dir/xcode-build.sh" "$templates/kernelname-build"
-install -m 644 "$source_dir/project.pbxproj" "$templates/KernelName.xcodeproj/project.pbxproj"
+mkdir -p "$work/xcode/bin/$major" "$templates/Leeward.xcodeproj"
+install -m 755 "$source_dir/leeward-xcode" "$work/xcode/bin/$major/leeward-xcode"
+install -m 755 "$source_dir/xcode-build.sh" "$templates/leeward-build"
+install -m 644 "$source_dir/project.pbxproj" "$templates/Leeward.xcodeproj/project.pbxproj"
 install -m 644 "$source_dir/../user_main.in" "$source_dir/../user_library.in" \
-    "$source_dir/CMakeLists.txt" "$source_dir/KernelNameReferences.cmake" "$templates/"
+    "$source_dir/CMakeLists.txt" "$source_dir/LeewardReferences.cmake" "$templates/"
 sed -e "s|@SDK_ROOT@|$install_root|g" -e "s/@MAJOR@/$major/g" \
-    "$source_dir/KernelName.xcconfig" > "$templates/KernelName.xcconfig"
+    "$source_dir/Leeward.xcconfig" > "$templates/Leeward.xcconfig"
 
 render() {
     sed -e "s/@VERSION@/$version/g" -e "s/@MAJOR@/$major/g" \
@@ -50,7 +50,7 @@ render manage.sh | sed 's/@MODE@/upgrade/g' > "$work/scripts/preinstall"
 chmod 755 "$payload/build/$major/uninstall" "$work/scripts/preinstall"
 (cd "$payload" && find . -print) | sed 's|^\./||' | LC_ALL=C sort > "$work/scripts/api-files"
 
-app="$work/apps/Uninstall KernelName SDK $major.app"
+app="$work/apps/Uninstall Leeward SDK $major.app"
 render Uninstall.applescript | osacompile -o "$app"
 for key in CFBundleIdentifier CFBundleVersion CFBundleShortVersionString; do
     case $key in
@@ -79,5 +79,5 @@ pkgbuild --identifier "$identifier.uninstall.$major" --version "$version" \
     --component-plist "$work/components.plist" "$work/uninstall.pkg"
 
 render Distribution.xml > "$work/Distribution.xml"
-productbuild --distribution "$work/Distribution.xml" --package-path "$work" "$work/KernelName.pkg"
-install -m 644 "$work/KernelName.pkg" "$output"
+productbuild --distribution "$work/Distribution.xml" --package-path "$work" "$work/Leeward.pkg"
+install -m 644 "$work/Leeward.pkg" "$output"

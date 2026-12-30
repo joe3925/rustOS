@@ -640,10 +640,10 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
         .filter(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "RUSTOS_PGO_ARTIFACT_ROOT"
-                    | "RUSTOS_BENCH_AUTORUN"
-                    | "RUSTOS_DISK"
-                    | "RUSTOS_DISK_FORMAT"
+                "LEEWARD_PGO_ARTIFACT_ROOT"
+                    | "LEEWARD_BENCH_AUTORUN"
+                    | "LEEWARD_DISK"
+                    | "LEEWARD_DISK_FORMAT"
                     | "CARGO_MAKEFLAGS"
                     | "CARGO_MANIFEST_DIR"
                     | "CARGO_MANIFEST_PATH"
@@ -801,7 +801,7 @@ pub fn refresh(root: &Path, offline: bool, observations: &[CargoOutput]) -> Resu
         }
         contexts.push(Context {
             manifest: root.join("Cargo.toml"),
-            packages: vec!["rustos_boot_image".into(), "xtask".into()],
+            packages: vec!["leeward_boot_image".into(), "xtask".into()],
             target: host.clone(),
             binary: None,
             no_default_features: false,

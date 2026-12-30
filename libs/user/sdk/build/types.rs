@@ -334,7 +334,7 @@ pub fn generate(types_src: &Path, output: &Path) {
     raw.push_str("uint64_t user_sys_io_submit(UserHandle domain, UserHandle queue, const UserIoOp *op);\n");
     raw.push_str("uint64_t user_sys_io_execute(UserHandle queue, const UserIoOp *op, UserIoCompletion *out);\n");
     let mut out = String::from(
-        "#ifndef KERNELNAME_USER_TYPES_H\n#define KERNELNAME_USER_TYPES_H\n#include <stddef.h>\n#include <stdint.h>\n\n",
+        "#ifndef LEEWARD_USER_TYPES_H\n#define LEEWARD_USER_TYPES_H\n#include <stddef.h>\n#include <stdint.h>\n\n",
     );
     out.push_str(&header.declarations);
     out.push_str("\n#pragma pack(push, 8)\n");

@@ -3,12 +3,12 @@ set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 
 if [[ $EUID != 0 || ( "@MODE@" == upgrade && ${3:-} != / ) ]]; then
-    echo "KernelName SDK requires administrator access to the startup volume." >&2
+    echo "Leeward SDK requires administrator access to the startup volume." >&2
     exit 1
 fi
 
 sdk=@SDK_ROOT@
-app="Uninstall KernelName SDK @MAJOR@.app"
+app="Uninstall Leeward SDK @MAJOR@.app"
 features=(path xcode api)
 if [[ "@MODE@" == uninstall ]]; then
     features+=(uninstall)
@@ -34,8 +34,8 @@ for feature in "${features[@]}"; do
             */../*|*/./*|*//*) continue ;;
         esac
         case "$feature:$entry" in
-            path:kernelname-sdk-@MAJOR@) ;;
-            xcode:bin/@MAJOR@/kernelname-xcode|xcode:build/@MAJOR@/Xcode|xcode:build/@MAJOR@/Xcode/*) ;;
+            path:leeward-sdk-@MAJOR@) ;;
+            xcode:bin/@MAJOR@/leeward-xcode|xcode:build/@MAJOR@/Xcode|xcode:build/@MAJOR@/Xcode/*) ;;
             api:Include/@MAJOR@/*|api:Lib/@MAJOR@/*|api:bin/@MAJOR@/*|api:build/@MAJOR@/*) ;;
             api:Include/@MAJOR@|api:Lib/@MAJOR@|api:bin/@MAJOR@|api:build/@MAJOR@) ;;
             uninstall:"$app"|uninstall:"$app"/*) ;;

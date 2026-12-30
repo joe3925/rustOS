@@ -1,0 +1,7 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <LeewardSdkVersionOptions>$(LeewardSdkVersionOptions);@MAJOR@.x</LeewardSdkVersionOptions>
+    <LeewardSdkMajor Condition="'$(LeewardSdkVersion)'=='@MAJOR@.x'">@MAJOR@</LeewardSdkMajor>
+    <LeewardLatestSdkMajor Condition="'$(LeewardLatestSdkMajor)'=='' or '@MAJOR@' &gt; '$(LeewardLatestSdkMajor)'">@MAJOR@</LeewardLatestSdkMajor>
+  </PropertyGroup>
+</Project>

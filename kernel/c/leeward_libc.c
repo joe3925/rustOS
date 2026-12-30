@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include "rustos_platform.h"
+#include "leeward_platform.h"
 
 _Thread_local int errno;
 
@@ -70,7 +70,7 @@ size_t wcslen(const wchar_t* s) {
   return n;
 }
 
-static unsigned int rustos_digit(unsigned char value) {
+static unsigned int leeward_digit(unsigned char value) {
   if (value >= '0' && value <= '9') {
     return value - '0';
   }
@@ -101,7 +101,7 @@ long strtol(const char* nptr, char** endptr, int base) {
     p++;
   }
   if ((base == 0 || base == 16) && p[0] == '0'
-      && (p[1] == 'x' || p[1] == 'X') && rustos_digit((unsigned char)p[2]) < 16) {
+      && (p[1] == 'x' || p[1] == 'X') && leeward_digit((unsigned char)p[2]) < 16) {
     base = 16;
     p += 2;
   } else if (base == 0) {
@@ -115,7 +115,7 @@ long strtol(const char* nptr, char** endptr, int base) {
   unsigned long value = 0;
   int overflow = 0;
   for (;;) {
-    const unsigned int digit = rustos_digit((unsigned char)*p);
+    const unsigned int digit = leeward_digit((unsigned char)*p);
     if (digit >= (unsigned int)base) {
       break;
     }
@@ -189,7 +189,7 @@ int pthread_mutex_trylock(pthread_mutex_t* mutex) {
 
 int pthread_mutex_lock(pthread_mutex_t* mutex) {
   while (pthread_mutex_trylock(mutex) != 0) {
-    rustos_cpu_relax();
+    leeward_cpu_relax();
   }
 
   return 0;

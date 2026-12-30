@@ -6,25 +6,25 @@
 #include "mimalloc.h"
 #include "mimalloc/prim.h"
 
-static size_t rustos_page_size;
+static size_t leeward_page_size;
 
-extern void* rustos_mi_os_alloc(size_t size, size_t alignment);
-extern void rustos_mi_os_free(void* addr, size_t size);
-extern bool rustos_mi_os_commit(void* addr, size_t size);
-extern bool rustos_mi_os_decommit(void* addr, size_t size);
-extern bool rustos_mi_is_precommitted(void* addr, size_t size);
-extern size_t rustos_mi_physical_memory_kib(void);
-extern void rustos_mi_memory_geometry(size_t* page_size, size_t* address_bits);
-extern uint64_t rustos_mi_clock_now(void);
-extern bool rustos_mi_random_buf(void* buf, size_t len);
-extern void rustos_mi_out_stderr(const char* msg);
-extern void rustos_mi_thread_yield(void);
+extern void* leeward_mi_os_alloc(size_t size, size_t alignment);
+extern void leeward_mi_os_free(void* addr, size_t size);
+extern bool leeward_mi_os_commit(void* addr, size_t size);
+extern bool leeward_mi_os_decommit(void* addr, size_t size);
+extern bool leeward_mi_is_precommitted(void* addr, size_t size);
+extern size_t leeward_mi_physical_memory_kib(void);
+extern void leeward_mi_memory_geometry(size_t* page_size, size_t* address_bits);
+extern uint64_t leeward_mi_clock_now(void);
+extern bool leeward_mi_random_buf(void* buf, size_t len);
+extern void leeward_mi_out_stderr(const char* msg);
+extern void leeward_mi_thread_yield(void);
 
-bool rustos_mi_manage_arena(void* start, size_t size) {
+bool leeward_mi_manage_arena(void* start, size_t size) {
   return mi_manage_os_memory(start, size, false, false, false, -1);
 }
 
-static size_t rustos_max_size(size_t a, size_t b) {
+static size_t leeward_max_size(size_t a, size_t b) {
   return a > b ? a : b;
 }
 
@@ -34,11 +34,11 @@ void _mi_prim_mem_init(mi_os_mem_config_t* config) {
   }
 
   size_t address_bits;
-  rustos_mi_memory_geometry(&rustos_page_size, &address_bits);
-  config->page_size = rustos_page_size;
+  leeward_mi_memory_geometry(&leeward_page_size, &address_bits);
+  config->page_size = leeward_page_size;
   config->large_page_size = 0;
-  config->alloc_granularity = rustos_page_size;
-  config->physical_memory_in_kib = rustos_mi_physical_memory_kib();
+  config->alloc_granularity = leeward_page_size;
+  config->physical_memory_in_kib = leeward_mi_physical_memory_kib();
   config->virtual_address_bits = address_bits;
   config->has_overcommit = false;
   config->has_partial_free = false;
@@ -71,8 +71,8 @@ int _mi_prim_alloc(
     return ENOMEM;
   }
 
-  const size_t alignment = rustos_max_size(try_alignment, rustos_page_size);
-  void* p = rustos_mi_os_alloc(size, alignment);
+  const size_t alignment = leeward_max_size(try_alignment, leeward_page_size);
+  void* p = leeward_mi_os_alloc(size, alignment);
 
   *addr = p;
 
@@ -80,12 +80,12 @@ int _mi_prim_alloc(
 }
 
 int _mi_prim_free(void* addr, size_t size) {
-  rustos_mi_os_free(addr, size);
+  leeward_mi_os_free(addr, size);
   return 0;
 }
 
 int _mi_prim_commit(void* addr, size_t size, bool* is_zero) {
-  if (!rustos_mi_is_precommitted(addr, size) && !rustos_mi_os_commit(addr, size)) {
+  if (!leeward_mi_is_precommitted(addr, size) && !leeward_mi_os_commit(addr, size)) {
     return ENOMEM;
   }
 
@@ -97,8 +97,8 @@ int _mi_prim_commit(void* addr, size_t size, bool* is_zero) {
 }
 
 int _mi_prim_decommit(void* addr, size_t size, bool* needs_recommit) {
-  const bool precommitted = rustos_mi_is_precommitted(addr, size);
-  if (!precommitted && !rustos_mi_os_decommit(addr, size)) {
+  const bool precommitted = leeward_mi_is_precommitted(addr, size);
+  if (!precommitted && !leeward_mi_os_decommit(addr, size)) {
     return ENOMEM;
   }
 
@@ -147,7 +147,7 @@ int _mi_prim_alloc_huge_os_pages(
     *addr = NULL;
   }
 
-  rustos_mi_out_stderr("MIMALLOC ALLOC_HUGE FAILED: reason=Not supported in rustOS platform\n");
+  leeward_mi_out_stderr("MIMALLOC ALLOC_HUGE FAILED: reason=Not supported in Leeward platform\n");
 
   return ENOMEM;
 }
@@ -161,7 +161,7 @@ size_t _mi_prim_numa_node_count(void) {
 }
 
 mi_msecs_t _mi_prim_clock_now(void) {
-  return (mi_msecs_t)rustos_mi_clock_now();
+  return (mi_msecs_t)leeward_mi_clock_now();
 }
 
 void _mi_prim_process_info(mi_process_info_t* pinfo) {
@@ -169,7 +169,7 @@ void _mi_prim_process_info(mi_process_info_t* pinfo) {
     return;
   }
 
-  pinfo->elapsed = rustos_mi_clock_now();
+  pinfo->elapsed = leeward_mi_clock_now();
   pinfo->utime = 0;
   pinfo->stime = 0;
   pinfo->current_rss = 0;
@@ -180,7 +180,7 @@ void _mi_prim_process_info(mi_process_info_t* pinfo) {
 }
 
 void _mi_prim_out_stderr(const char* msg) {
-  rustos_mi_out_stderr(msg);
+  leeward_mi_out_stderr(msg);
 }
 
 bool _mi_prim_getenv(const char* name, char* result, size_t result_size) {
@@ -194,7 +194,7 @@ bool _mi_prim_getenv(const char* name, char* result, size_t result_size) {
 }
 
 bool _mi_prim_random_buf(void* buf, size_t buf_len) {
-  return rustos_mi_random_buf(buf, buf_len);
+  return leeward_mi_random_buf(buf, buf_len);
 }
 
 void _mi_prim_thread_init_auto_done(void) {}
@@ -206,7 +206,7 @@ void _mi_prim_thread_associate_default_heap(mi_heap_t* heap) {
 }
 
 void _mi_prim_thread_yield(void) {
-  rustos_mi_thread_yield();
+  leeward_mi_thread_yield();
 }
 
 bool _mi_is_redirected(void) {

@@ -11,7 +11,7 @@ pub use object::Handle;
 pub use user_sys;
 pub use user_types;
 
-#[cfg(any(target_os = "rustos", rustos))]
+#[cfg(any(target_os = "leeward", leeward))]
 mod crt;
 
 pub mod fs;

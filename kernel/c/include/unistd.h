@@ -1,5 +1,5 @@
-#ifndef RUSTOS_UNISTD_H
-#define RUSTOS_UNISTD_H
+#ifndef LEEWARD_UNISTD_H
+#define LEEWARD_UNISTD_H
 
 #define _PC_PATH_MAX 4
 

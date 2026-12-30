@@ -6,32 +6,32 @@
     <ProjectTools Include="Link" Condition="'$(LinkCompiled)'=='true'" />
     <ProjectTools Include="Lib" Condition="'$(LibCompiled)'=='true'" />
     <PropertyPageSchema Remove="$(VCTargetsPath)$(LangID)\clang.xml" />
-    <PropertyPageSchema Include="$(KernelNameTargetsPath)rules\General.xml">
+    <PropertyPageSchema Include="$(LeewardTargetsPath)rules\General.xml">
       <Context>Project</Context>
     </PropertyPageSchema>
-    <PropertyPageSchema Include="$(KernelNameTargetsPath)rules\GeneralBuild.xml" Condition="'$(ConfigurationType)'!='Utility'">
+    <PropertyPageSchema Include="$(LeewardTargetsPath)rules\GeneralBuild.xml" Condition="'$(ConfigurationType)'!='Utility'">
       <Context>Project</Context>
     </PropertyPageSchema>
-    <PropertyPageSchema Include="$(KernelNameTargetsPath)rules\CL.xml" Condition="'$(ConfigurationType)'!='Utility'" />
-    <PropertyPageSchema Include="$(KernelNameTargetsPath)rules\Link.xml;$(KernelNameTargetsPath)rules\Link$(ConfigurationType).xml" Condition="'$(LinkCompiled)'=='true'" />
-    <PropertyPageSchema Include="$(KernelNameTargetsPath)rules\Lib.xml" Condition="'$(LibCompiled)'=='true'" />
+    <PropertyPageSchema Include="$(LeewardTargetsPath)rules\CL.xml" Condition="'$(ConfigurationType)'!='Utility'" />
+    <PropertyPageSchema Include="$(LeewardTargetsPath)rules\Link.xml;$(LeewardTargetsPath)rules\Link$(ConfigurationType).xml" Condition="'$(LinkCompiled)'=='true'" />
+    <PropertyPageSchema Include="$(LeewardTargetsPath)rules\Lib.xml" Condition="'$(LibCompiled)'=='true'" />
     <PropertyPageSchema Include="$(CurrentVCTargetsPath)$(LangID)\ProjectItemsSchema.xml;$(CurrentVCTargetsPath)$(LangID)\build_events.xml;$(CurrentVCTargetsPath)$(LangID)\custom_build_tool.xml;$(CurrentVCTargetsPath)$(LangID)\custom_build_step.xml" />
     <PropertyPageSchema Include="$(CurrentVCTargetsPath)$(LangID)\general_file.xml">
       <Context>File</Context>
     </PropertyPageSchema>
   </ItemGroup>
-  <Target Name="KernelNameRuntimeDependencies" BeforeTargets="CopyLocalNativeReference"
+  <Target Name="LeewardRuntimeDependencies" BeforeTargets="CopyLocalNativeReference"
           Condition="'$(CopyLocalProjectReference)'=='true'">
     <ItemGroup>
       <NativeReferenceCopyLocalPaths Remove="@(NativeReferenceCopyLocalPaths)"
           Condition="'%(NativeReferenceCopyLocalPaths.Extension)'!='.dll' and '%(NativeReferenceCopyLocalPaths.Extension)'!='.pdb'" />
     </ItemGroup>
   </Target>
-  <Target Name="KernelNameCompileOptions" AfterTargets="FixupCLCompileOptions">
+  <Target Name="LeewardCompileOptions" AfterTargets="FixupCLCompileOptions">
     <ItemGroup>
       <ClCompile>
-        <AdditionalOptions Condition="'%(ClCompile.CompileAs)'=='CompileAsC'">-std=$(KernelNameCStandard) %(ClCompile.AdditionalOptions)</AdditionalOptions>
-        <AdditionalOptions Condition="'%(ClCompile.CompileAs)'=='CompileAsCpp'">-std=$(KernelNameCppStandard) %(ClCompile.AdditionalOptions)</AdditionalOptions>
+        <AdditionalOptions Condition="'%(ClCompile.CompileAs)'=='CompileAsC'">-std=$(LeewardCStandard) %(ClCompile.AdditionalOptions)</AdditionalOptions>
+        <AdditionalOptions Condition="'%(ClCompile.CompileAs)'=='CompileAsCpp'">-std=$(LeewardCppStandard) %(ClCompile.AdditionalOptions)</AdditionalOptions>
       </ClCompile>
     </ItemGroup>
   </Target>

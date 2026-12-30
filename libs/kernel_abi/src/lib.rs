@@ -11,7 +11,7 @@ pub mod arch;
 mod exports;
 pub mod layout;
 
-pub const RUSTOS_BOOT_INFO_MAGIC: u64 = 0x5255_5354_4F53_5045;
+pub const LEEWARD_BOOT_INFO_MAGIC: u64 = 0x5255_5354_4F53_5045;
 
 pub const MAX_BOOT_MEMORY_REGIONS: usize = 512;
 pub const BOOT_ABI_VERSION: u32 = 4;
@@ -67,7 +67,7 @@ pub struct BootInfo<A: BootArchInfo = EmptyArchInfo> {
 impl<A: BootArchInfo> BootInfo<A> {
     pub const fn empty() -> Self {
         Self {
-            magic: RUSTOS_BOOT_INFO_MAGIC,
+            magic: LEEWARD_BOOT_INFO_MAGIC,
             version: BOOT_ABI_VERSION,
             flags: 0,
             rsdp_addr: Optional::None,

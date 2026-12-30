@@ -1,4 +1,4 @@
-name: KernelName SDK release
+name: Leeward SDK release
 
 on:
   push:
@@ -75,7 +75,7 @@ jobs:
     timeout-minutes: 45
     env:
       VERSION: ${{ needs.version.outputs.version }}
-      INSTALLER: libs/user/target/release/KernelNameSDK-${{ needs.version.outputs.version }}-${{ matrix.host }}.${{ matrix.extension }}
+      INSTALLER: libs/user/target/release/LeewardSDK-${{ needs.version.outputs.version }}-${{ matrix.host }}.${{ matrix.extension }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -109,7 +109,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           $msi = (Resolve-Path -LiteralPath $env:INSTALLER).Path
-          $root = Join-Path $env:RUNNER_TEMP 'KernelName Kits'
+          $root = Join-Path $env:RUNNER_TEMP 'Leeward Kits'
           $arguments = '/i "{0}" /qn /norestart INSTALLFOLDER="{1}"' -f $msi, $root
           $setup = Start-Process -FilePath msiexec.exe -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
           if ($setup.ExitCode -notin 0, 3010) { throw "Windows Installer failed with exit code $($setup.ExitCode)" }
@@ -120,7 +120,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           sudo /usr/sbin/installer -pkg "$INSTALLER" -target /
-          echo "SDK_ROOT=/Library/Developer/KernelName/SDKs" >> "$GITHUB_ENV"
+          echo "SDK_ROOT=/Library/Developer/Leeward/SDKs" >> "$GITHUB_ENV"
 
       - name: Build installed Visual Studio projects
         if: runner.os == 'Windows'
@@ -132,13 +132,13 @@ jobs:
           New-Item -ItemType Directory -Path out | Out-Null
           foreach ($language in 'C','Cpp') {
             $project = Join-Path $PWD "out/$($language.ToLowerInvariant())"
-            Expand-Archive -LiteralPath "$templates/KernelName-$language.zip" -DestinationPath $project
+            Expand-Archive -LiteralPath "$templates/Leeward-$language.zip" -DestinationPath $project
             $file = Join-Path $project 'Project.vcxproj'
-            $xml = [IO.File]::ReadAllText($file).Replace('$guid1$', [guid]::NewGuid().ToString()).Replace('$safeprojectname$', 'KernelName')
+            $xml = [IO.File]::ReadAllText($file).Replace('$guid1$', [guid]::NewGuid().ToString()).Replace('$safeprojectname$', 'Leeward')
             [IO.File]::WriteAllText($file, $xml)
             foreach ($platform in 'x64','ARM64') {
               $out = Join-Path $project "build/$($platform.ToLowerInvariant())"
-              & $msbuild $file /nologo /p:Configuration=Release "/p:Platform=$platform" "/p:OutDir=$out/" /p:TargetName=KernelName
+              & $msbuild $file /nologo /p:Configuration=Release "/p:Platform=$platform" "/p:OutDir=$out/" /p:TargetName=Leeward
               if ($LASTEXITCODE) { exit $LASTEXITCODE }
             }
           }
@@ -147,14 +147,14 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           major=${VERSION%%.*}
-          grep -Fx "$SDK_ROOT/bin/$major" "/etc/paths.d/kernelname-sdk-$major"
+          grep -Fx "$SDK_ROOT/bin/$major" "/etc/paths.d/leeward-sdk-$major"
           mkdir -p out
           for language in c cpp; do
             project="$PWD/out/$language"
-            "$SDK_ROOT/bin/$major/kernelname-xcode" "$project" "$language"
+            "$SDK_ROOT/bin/$major/leeward-xcode" "$project" "$language"
             for arch in arm64 x64; do
-              xcodebuild -project "$project/KernelName.xcodeproj" -target KernelName -configuration "$arch"
-              test -s "$project/build/$arch/KernelName.exe"
+              xcodebuild -project "$project/Leeward.xcodeproj" -target Leeward -configuration "$arch"
+              test -s "$project/build/$arch/Leeward.exe"
             done
           done
 
@@ -164,7 +164,7 @@ jobs:
           for arch in x64 arm64; do
             machine=ARM64
             if [[ "$arch" == x64 ]]; then machine=AMD64; fi
-            for image in out/{c,cpp}/build/"$arch"/KernelName.exe; do
+            for image in out/{c,cpp}/build/"$arch"/Leeward.exe; do
               headers=$(llvm-readobj --file-headers --coff-imports "$image")
               grep -F "Machine: IMAGE_FILE_MACHINE_$machine " <<< "$headers"
               grep -F "Subsystem: IMAGE_SUBSYSTEM_NATIVE " <<< "$headers"
@@ -189,7 +189,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: sdk-windows-x64-portable
-          path: libs/user/target/release/KernelNameSDK-${{ env.VERSION }}-windows-x64.zip
+          path: libs/user/target/release/LeewardSDK-${{ env.VERSION }}-windows-x64.zip
           compression-level: 0
           if-no-files-found: error
 
@@ -215,16 +215,16 @@ jobs:
           merge-multiple: true
           path: installers
 
-      - name: Publish KernelName SDK release
+      - name: Publish Leeward SDK release
         working-directory: installers
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          files=("KernelNameSDK-$VERSION-windows-x64.msi" "KernelNameSDK-$VERSION-windows-x64.zip" "KernelNameSDK-$VERSION-macos-arm64.pkg")
+          files=("LeewardSDK-$VERSION-windows-x64.msi" "LeewardSDK-$VERSION-windows-x64.zip" "LeewardSDK-$VERSION-macos-arm64.pkg")
           sha256sum "${files[@]}" > SHA256SUMS
           flags=(--latest=false)
           if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
           gh release create "sdk-v$VERSION" "${files[@]}" SHA256SUMS "${flags[@]}" \
-            --target "$GITHUB_SHA" --title "KernelName SDK $VERSION" \
-            --notes "Choose the Windows x64 MSI, the portable Windows x64 ZIP, or the Apple Silicon macOS package. Each includes the KernelName user API for x64 and ARM64 kernel targets."
+            --target "$GITHUB_SHA" --title "Leeward SDK $VERSION" \
+            --notes "Choose the Windows x64 MSI, the portable Windows x64 ZIP, or the Apple Silicon macOS package. Each includes the Leeward user API for x64 and ARM64 kernel targets."

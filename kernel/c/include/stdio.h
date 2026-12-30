@@ -1,7 +1,7 @@
-#ifndef RUSTOS_STDIO_H
-#define RUSTOS_STDIO_H
+#ifndef LEEWARD_STDIO_H
+#define LEEWARD_STDIO_H
 
-typedef struct rustos_file FILE;
+typedef struct leeward_file FILE;
 
 #define stdin ((FILE*)0)
 #define stdout ((FILE*)0)

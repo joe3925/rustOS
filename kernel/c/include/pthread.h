@@ -1,5 +1,5 @@
-#ifndef RUSTOS_PTHREAD_H
-#define RUSTOS_PTHREAD_H
+#ifndef LEEWARD_PTHREAD_H
+#define LEEWARD_PTHREAD_H
 
 #include <stdatomic.h>
 #include <stdint.h>

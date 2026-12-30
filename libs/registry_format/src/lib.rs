@@ -9,7 +9,7 @@ use reconcile::{Replay, decode_snapshot, replay};
 
 extern crate alloc;
 
-include!(concat!(env!("OUT_DIR"), "/rustos.registry.rs"));
+include!(concat!(env!("OUT_DIR"), "/leeward.registry.rs"));
 
 pub const WAL_VERSION: u32 = 2;
 pub const SNAPSHOT_VERSION: u32 = 2;

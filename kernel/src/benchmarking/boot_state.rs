@@ -13,17 +13,17 @@ const STATE_PATH: &str = "C:\\bench\\runner-state";
 
 pub(super) fn host_benchpack() -> bool {
     static REQUEST: Once<bool> = Once::new();
-    *REQUEST.call_once(|| host_file(b"opt/rustos/bench-pack", 2)
+    *REQUEST.call_once(|| host_file(b"opt/leeward/bench-pack", 2)
         .is_some_and(|value| value == b"1\0" || value == b"1"))
 }
 
 pub(super) fn host_suites() -> Option<&'static [u8]> {
     static SUITES: Once<Option<Vec<u8>>> = Once::new();
-    SUITES.call_once(|| host_file(b"opt/rustos/bench-suites", 4096)).as_deref()
+    SUITES.call_once(|| host_file(b"opt/leeward/bench-suites", 4096)).as_deref()
 }
 
 pub(super) fn host_repetition() -> Option<usize> {
-    let bytes = host_file(b"opt/rustos/bench-repetition", 32)?;
+    let bytes = host_file(b"opt/leeward/bench-repetition", 32)?;
     str::from_utf8(&bytes).ok()?.trim_end_matches('\0').parse::<usize>().ok()
         .filter(|&value| value > 0)
 }

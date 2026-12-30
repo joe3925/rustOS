@@ -3,7 +3,7 @@ set -euo pipefail
 commit="$1"
 destination="$2"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-download="$(mktemp -d "$RUNNER_TEMP/rustos-benchmark-source.XXXXXX")"
+download="$(mktemp -d "$RUNNER_TEMP/leeward-benchmark-source.XXXXXX")"
 trap 'rm -rf -- "$download"' EXIT
 artifact_name="kernel-benchmark-source-v${BENCH_ENV_VERSION}-${commit}"
 gh api --paginate \

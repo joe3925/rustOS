@@ -1,5 +1,5 @@
 #![no_std]
-#![cfg_attr(rustos_kernel_runtime, feature(portable_simd))]
+#![cfg_attr(leeward_kernel_runtime, feature(portable_simd))]
 #![feature(const_type_name)]
 #![allow(static_mut_refs)]
 #![feature(generic_const_exprs)]
@@ -44,9 +44,9 @@ pub mod fs;
 pub mod io;
 pub mod irq;
 pub mod memory;
-#[cfg(rustos_kernel_runtime)]
+#[cfg(leeward_kernel_runtime)]
 mod memcmp;
-#[cfg(rustos_kernel_runtime)]
+#[cfg(leeward_kernel_runtime)]
 mod memset;
 pub mod mmio;
 pub mod object_manager;

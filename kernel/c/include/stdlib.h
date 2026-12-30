@@ -1,5 +1,5 @@
-#ifndef RUSTOS_STDLIB_H
-#define RUSTOS_STDLIB_H
+#ifndef LEEWARD_STDLIB_H
+#define LEEWARD_STDLIB_H
 
 #include <stddef.h>
 

@@ -945,7 +945,7 @@ pub(super) async fn stage_trace(
         }
         file.flush().await.map_err(|error| format!("Cannot flush trace payload: {error:?}"))?;
         let mut report = json!({
-            "schema": "rustos.bench-trace.v1", "output_id": output_id, "suite": suite,
+            "schema": "leeward.bench-trace.v1", "output_id": output_id, "suite": suite,
             "run_id": run_id, "cpus": ncores, "repetition": repetition, "debug": debug_record
         });
         report["regions"] = Value::Array(regions);

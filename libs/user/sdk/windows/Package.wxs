@@ -1,7 +1,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <?define Key="Software\KernelName\SDKs\$(env.SDK_MAJOR)" ?>
-  <Package Name="KernelName SDK $(env.SDK_VERSION)" Manufacturer="KernelName"
+  <?define Key="Software\Leeward\SDKs\$(env.SDK_MAJOR)" ?>
+  <Package Name="Leeward SDK $(env.SDK_VERSION)" Manufacturer="Leeward"
            ProductCode="$(env.SDK_PRODUCT)" UpgradeCode="$(env.SDK_UPGRADE)"
            Version="$(env.SDK_MSI_VERSION)" Scope="perUser" Language="1033" InstallerVersion="500">
     <MajorUpgrade Schedule="afterInstallInitialize" MigrateFeatures="yes" AllowDowngrades="yes" />
@@ -9,12 +9,12 @@
     <ui:WixUI Id="WixUI_FeatureTree" />
     <WixVariable Id="WixUILicenseRtf" Value="$(env.SDK_INPUTS)\license.rtf" />
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" Sequence="execute" />
-    <Property Id="ARPCOMMENTS" Value="KernelName API SDK $(env.SDK_MAJOR).x for x64 and ARM64. Change optional components or uninstall this SDK." />
+    <Property Id="ARPCOMMENTS" Value="Leeward API SDK $(env.SDK_MAJOR).x for x64 and ARM64. Change optional components or uninstall this SDK." />
     <Property Id="INSTALLFOLDER" Secure="yes">
       <RegistrySearch Id="ExistingSdk" Root="HKCU" Key="$(var.Key)" Name="InstallationFolder" Type="raw" />
     </Property>
 
-    <Feature Id="Core" Title="KernelName API SDK" Level="1" AllowAbsent="no" AllowAdvertise="no"
+    <Feature Id="Core" Title="Leeward API SDK" Level="1" AllowAbsent="no" AllowAdvertise="no"
              ConfigurableDirectory="INSTALLFOLDER"
              Description="Install the compiler tools, headers and libraries for x64 and ARM64 kernels." />
     <Feature Id="VS2022" Title="Visual Studio 2022" Level="1" AllowAdvertise="no"
@@ -25,12 +25,12 @@
              Description="Add the SDK tools to your PATH and set $(env.SDK_VARIABLE)." />
 
     <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="Kits" Name="KernelName Kits">
+      <Directory Id="Kits" Name="Leeward Kits">
         <Directory Id="MSBuild" Name="MSBuild">
           <Directory Id="SdkCatalog" Name="sdks">
             <Component Id="Catalog" Guid="$(env.SDK_CATALOG_GUID)" Feature="Core">
               <RegistryValue Root="HKCU" Key="$(var.Key)" Name="MSBuild" Value="1" Type="integer" KeyPath="yes" />
-              <File Id="SdkVersion" Name="KernelName-$(env.SDK_MAJOR).props" Source="$(env.SDK_STAGE)\build\$(env.SDK_MAJOR)\KernelName.props" />
+              <File Id="SdkVersion" Name="Leeward-$(env.SDK_MAJOR).props" Source="$(env.SDK_STAGE)\build\$(env.SDK_MAJOR)\Leeward.props" />
               <RemoveFolder Id="RemoveCatalog" On="uninstall" />
               <RemoveFolder Id="RemoveMSBuild" Directory="MSBuild" On="uninstall" />
             </Component>

@@ -1,5 +1,5 @@
-#ifndef RUSTOS_STRING_H
-#define RUSTOS_STRING_H
+#ifndef LEEWARD_STRING_H
+#define LEEWARD_STRING_H
 
 #include <stddef.h>
 

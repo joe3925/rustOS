@@ -8,7 +8,7 @@ use gpt::disk::LogicalBlockSize;
 use gpt::header::{Header, read_header_from_arbitrary_device};
 use gpt::partition::file_read_partitions;
 use gpt::partition_types::{BASIC, EFI};
-use rustos_boot_image::format_efi_partition;
+use leeward_boot_image::format_efi_partition;
 use serde_json::{Value, from_slice};
 use std::collections::BTreeSet;
 use std::env::consts::{EXE_SUFFIX, OS};
@@ -106,16 +106,16 @@ impl Image {
 
 impl SystemDisk {
     pub fn configured() -> Result<Option<Self>, String> {
-        let Some(path) = env_path("RUSTOS_DISK") else {
+        let Some(path) = env_path("LEEWARD_DISK") else {
             return Ok(None);
         };
         if !path.is_file() {
             return Err(format!(
-                "RUSTOS_DISK must be an existing disk image file: {}",
+                "LEEWARD_DISK must be an existing disk image file: {}",
                 path.display()
             ));
         }
-        let format = var("RUSTOS_DISK_FORMAT").unwrap_or_else(|_| {
+        let format = var("LEEWARD_DISK_FORMAT").unwrap_or_else(|_| {
             match path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -129,7 +129,7 @@ impl SystemDisk {
             }
         });
         let path =
-            canonicalize(&path).map_err(|err| format!("RUSTOS_DISK {}: {err}", path.display()))?;
+            canonicalize(&path).map_err(|err| format!("LEEWARD_DISK {}: {err}", path.display()))?;
         Ok(Some(Self { path, format }))
     }
 
@@ -152,7 +152,7 @@ impl SystemDisk {
             }
             "vhdx" | "qcow2" => {
                 let host = load_host(root, OS)?;
-                let tool = env_path("RUSTOS_QEMU")
+                let tool = env_path("LEEWARD_QEMU")
                     .map(|path| path.with_file_name(format!("qemu-img{EXE_SUFFIX}")))
                     .filter(|path| path.is_file())
                     .or_else(|| find_in_path("qemu-img"))
@@ -193,7 +193,7 @@ impl SystemDisk {
             }
             format => {
                 return Err(format!(
-                    "unsupported RUSTOS_DISK_FORMAT for EFI replacement: {format}"
+                    "unsupported LEEWARD_DISK_FORMAT for EFI replacement: {format}"
                 )
                 .into());
             }
@@ -280,7 +280,7 @@ impl SystemDisk {
             .ok()?;
             let mut text = String::new();
             fs.root_dir()
-                .open_file("EFI/rustOS/boot.toml")
+                .open_file("EFI/Leeward/boot.toml")
                 .ok()?
                 .take(65536)
                 .read_to_string(&mut text)
@@ -298,7 +298,7 @@ impl SystemDisk {
         })();
         let mut named = parts
             .values()
-            .filter(|p| p.name.eq_ignore_ascii_case("rustOS") && p.part_type_guid != EFI);
+            .filter(|p| p.name.eq_ignore_ascii_case("Leeward") && p.part_type_guid != EFI);
         let mut basic = parts.values().filter(|p| p.part_type_guid == BASIC);
         let system = configured
             .or_else(|| match (named.next(), named.next()) {
@@ -306,7 +306,7 @@ impl SystemDisk {
                 (None, None) => basic.next().filter(|_| basic.next().is_none()),
                 _ => None,
             })
-            .ok_or("cannot identify a unique rustOS system partition")?;
+            .ok_or("cannot identify a unique Leeward system partition")?;
 
         let mut staged = NamedTempFile::new()?;
         staged.as_file().set_len(size)?;

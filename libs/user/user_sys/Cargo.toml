@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Raw RustOS system calls for x86-64 and AArch64"
+description = "Raw Leeward system calls for x86-64 and AArch64"
 
 [dependencies]
 user_types.workspace = true
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustos)', 'cfg(target_os, values("rustos"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(leeward)', 'cfg(target_os, values("leeward"))'] }

@@ -23,7 +23,7 @@ use kernel_abi::{
     BOOT_ABI_VERSION, BootInfo, BootPayload, FrameBuffer, KernelSection, KernelSections, KernelSymbol, KernelSymbolString,
     KernelSymbols, MAX_BOOT_MEMORY_REGIONS, MAX_KERNEL_EXPORT_SYMBOLS, MAX_KERNEL_IMPORT_SYMBOLS,
     MAX_KERNEL_SECTIONS, MAX_KERNEL_SYMBOL_STRING_BYTES, MemoryRegion, MemoryRegions, Optional,
-    RUSTOS_BOOT_INFO_MAGIC,
+    LEEWARD_BOOT_INFO_MAGIC,
 };
 use lazy_static::lazy_static;
 use spin::{Mutex, Once};
@@ -88,7 +88,7 @@ static BOOT_PAYLOAD: Mutex<Option<PendingBootPayload>> = Mutex::new(None);
 fn panic(info: &PanicInfo) -> ! {
     panic_common(MOD_NAME, info)
 }
-#[unsafe(export_name = env!("RUSTOS_KERNEL_ENTRY"))]
+#[unsafe(export_name = env!("LEEWARD_KERNEL_ENTRY"))]
 pub extern "C" fn kernel_pe_entry(boot_info: *const ActiveBootInfo) -> ! {
     #[cfg(feature = "kernel-bench")]
     Phase::Entry.mark();
@@ -98,7 +98,7 @@ pub extern "C" fn kernel_pe_entry(boot_info: *const ActiveBootInfo) -> ! {
     }
 
     let boot_info = unsafe { &*boot_info };
-    if boot_info.magic != RUSTOS_BOOT_INFO_MAGIC || boot_info.version != BOOT_ABI_VERSION {
+    if boot_info.magic != LEEWARD_BOOT_INFO_MAGIC || boot_info.version != BOOT_ABI_VERSION {
         panic!("kernel_pe_entry received an invalid boot info block");
     }
     unsafe {

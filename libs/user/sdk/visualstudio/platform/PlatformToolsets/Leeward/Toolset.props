@@ -1,28 +1,28 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
-    <KernelNameBin>$([MSBuild]::NormalizeDirectory('$(KernelNameSdkRoot)', 'bin', '$(KernelNameSdkMajor)'))</KernelNameBin>
-    <KernelNameInclude>$([MSBuild]::NormalizeDirectory('$(KernelNameSdkRoot)', 'Include', '$(KernelNameSdkMajor)'))</KernelNameInclude>
-    <KernelNameLib>$([MSBuild]::NormalizeDirectory('$(KernelNameSdkRoot)', 'Lib', '$(KernelNameSdkMajor)', 'um', '$(KernelNameArchitecture)'))</KernelNameLib>
-    <ExecutablePath>$(KernelNameBin);$(KernelNameBin)llvm;$(Path)</ExecutablePath>
-    <IncludePath>$(KernelNameInclude)shared;$(KernelNameInclude)um;$(KernelNameInclude)clang</IncludePath>
-    <LibraryPath>$(KernelNameLib)</LibraryPath>
-    <ClangToolPath>$(KernelNameBin)</ClangToolPath>
-    <ClangToolExe>kernelname-cc.exe</ClangToolExe>
-    <ClangTarget>$(KernelNameTarget)</ClangTarget>
+    <LeewardBin>$([MSBuild]::NormalizeDirectory('$(LeewardSdkRoot)', 'bin', '$(LeewardSdkMajor)'))</LeewardBin>
+    <LeewardInclude>$([MSBuild]::NormalizeDirectory('$(LeewardSdkRoot)', 'Include', '$(LeewardSdkMajor)'))</LeewardInclude>
+    <LeewardLib>$([MSBuild]::NormalizeDirectory('$(LeewardSdkRoot)', 'Lib', '$(LeewardSdkMajor)', 'um', '$(LeewardArchitecture)'))</LeewardLib>
+    <ExecutablePath>$(LeewardBin);$(LeewardBin)llvm;$(Path)</ExecutablePath>
+    <IncludePath>$(LeewardInclude)shared;$(LeewardInclude)um;$(LeewardInclude)clang</IncludePath>
+    <LibraryPath>$(LeewardLib)</LibraryPath>
+    <ClangToolPath>$(LeewardBin)</ClangToolPath>
+    <ClangToolExe>leeward-cc.exe</ClangToolExe>
+    <ClangTarget>$(LeewardTarget)</ClangTarget>
     <CLToolPath>$(ClangToolPath)</CLToolPath>
     <CLToolExe>$(ClangToolExe)</CLToolExe>
-    <LinkToolPath>$(KernelNameBin)llvm</LinkToolPath>
+    <LinkToolPath>$(LeewardBin)llvm</LinkToolPath>
     <LinkToolExe>lld-link.exe</LinkToolExe>
-    <LIBToolPath>$(KernelNameBin)llvm</LIBToolPath>
+    <LIBToolPath>$(LeewardBin)llvm</LIBToolPath>
     <LIBToolExe>llvm-lib.exe</LIBToolExe>
     <VCToolArchitecture>Native64Bit</VCToolArchitecture>
     <UseEnv Condition="'$(DesignTimeBuild)'!='true'">true</UseEnv>
     <IncludeVCDefaultReferenceCapabilities>false</IncludeVCDefaultReferenceCapabilities>
     <AlwaysResolveReferencesDesignTime>true</AlwaysResolveReferencesDesignTime>
-    <KernelNameMachine Condition="'$(Platform)'=='x64'">MachineX64</KernelNameMachine>
-    <KernelNameMachine Condition="'$(Platform)'=='ARM64'">MachineARM64</KernelNameMachine>
-    <KernelNameCStandard Condition="'$(KernelNameCStandard)'==''">c17</KernelNameCStandard>
-    <KernelNameCppStandard Condition="'$(KernelNameCppStandard)'==''">c++17</KernelNameCppStandard>
+    <LeewardMachine Condition="'$(Platform)'=='x64'">MachineX64</LeewardMachine>
+    <LeewardMachine Condition="'$(Platform)'=='ARM64'">MachineARM64</LeewardMachine>
+    <LeewardCStandard Condition="'$(LeewardCStandard)'==''">c17</LeewardCStandard>
+    <LeewardCppStandard Condition="'$(LeewardCppStandard)'==''">c++17</LeewardCppStandard>
     <OutDir Condition="'$(OutDir)'==''">$(ProjectDir)bin\$(Platform)\$(Configuration)\</OutDir>
     <IntDir Condition="'$(IntDir)'==''">$(ProjectDir)obj\$(Platform)\$(Configuration)\</IntDir>
     <TargetName Condition="'$(TargetName)'==''">$(MSBuildProjectName)</TargetName>
@@ -65,8 +65,8 @@
       <Private>true</Private>
     </ProjectReference>
     <ClCompile Condition="'$(ConfigurationType)'!='Utility'">
-      <PreprocessorDefinitions Condition="'$(ConfigurationType)'=='DynamicLibrary'">KERNELNAME_BUILD_DLL=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <PreprocessorDefinitions Condition="'$(DesignTimeBuild)'=='true'">__KERNELNAME__=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(ConfigurationType)'=='DynamicLibrary'">LEEWARD_BUILD_DLL=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions Condition="'$(DesignTimeBuild)'=='true'">__LEEWARD__=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <UndefinePreprocessorDefinitions Condition="'$(DesignTimeBuild)'=='true'">_WIN32;_WIN64;WIN32;WIN64;_MSC_VER;_MSC_FULL_VER;_MSC_BUILD;_MSC_EXTENSIONS;_MSVC_LANG;_MSVC_CONSTEXPR_ATTRIBUTE;_MSVC_EXECUTION_CHARACTER_SET;%(UndefinePreprocessorDefinitions)</UndefinePreprocessorDefinitions>
       <BufferSecurityCheck>false</BufferSecurityCheck>
       <ExceptionHandling>Disabled</ExceptionHandling>
@@ -78,24 +78,24 @@
     <Lib Condition="'$(LibCompiled)'=='true'">
       <TrackerLogDirectory>$(TLogLocation)</TrackerLogDirectory>
       <OutputFile>$(OutDir)$(TargetName)$(TargetExt)</OutputFile>
-      <TargetMachine>$(KernelNameMachine)</TargetMachine>
+      <TargetMachine>$(LeewardMachine)</TargetMachine>
       <MinimalRebuildFromTracking>true</MinimalRebuildFromTracking>
     </Lib>
     <Link Condition="'$(LinkCompiled)'=='true'">
       <TrackerLogDirectory>$(TLogLocation)</TrackerLogDirectory>
       <AdditionalOptions>/lldignoreenv %(AdditionalOptions)</AdditionalOptions>
       <OutputFile>$(OutDir)$(TargetName)$(TargetExt)</OutputFile>
-      <TargetMachine>$(KernelNameMachine)</TargetMachine>
+      <TargetMachine>$(LeewardMachine)</TargetMachine>
       <SubSystem>Native</SubSystem>
       <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <FixedBaseAddress>false</FixedBaseAddress>
       <GenerateDebugInformation Condition="'$(UseDebugLibraries)'=='true'">true</GenerateDebugInformation>
-      <AdditionalDependencies>$(KernelNameLib)user_api.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(LeewardLib)user_api.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Link Condition="'$(ConfigurationType)'=='Application'">
       <EntryPointSymbol>user_start</EntryPointSymbol>
-      <AdditionalDependencies>$(KernelNameLib)user_start.obj;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(LeewardLib)user_start.obj;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Link Condition="'$(ConfigurationType)'=='DynamicLibrary'">
       <LinkDLL>true</LinkDLL>

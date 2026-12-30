@@ -358,9 +358,9 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         "benchmark"
     };
     let protocol_prefix = if options.correctness {
-        "RUSTOS_CORRECTNESS\t"
+        "LEEWARD_CORRECTNESS\t"
     } else {
-        "RUSTOS_BENCH\t"
+        "LEEWARD_BENCH\t"
     };
     let platform = load_platform(root, &options.platform)?;
     if options.merge {
@@ -435,7 +435,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     let (boot_image, manifest) = if let Some(path) = &options.boot_image {
         (resolve(root, path), None)
     } else {
-        let prefix = if options.correctness { "RUSTOS_CORRECTNESS" } else { "RUSTOS_BENCH" };
+        let prefix = if options.correctness { "LEEWARD_CORRECTNESS" } else { "LEEWARD_BENCH" };
         let mut context = BuildContext {
             pgo: if options.pgo { PgoMode::Generate } else { PgoMode::Disabled },
             artifact_base: options.benchpack.as_ref().map(|_| bench_dir.join("build")),
@@ -447,7 +447,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
         context.kernel_environment.insert(format!("{prefix}_SUITES"), options.suites.join(","));
         context.kernel_environment.insert(format!("{prefix}_TAGS"), options.tags.join(","));
         if !options.correctness {
-            context.kernel_environment.insert("RUSTOS_BENCH_AUTORUN".into(), "1".into());
+            context.kernel_environment.insert("LEEWARD_BENCH_AUTORUN".into(), "1".into());
         }
         let feature = if options.correctness { "kernel-correctness" } else { "kernel-bench" };
         let built = build_platform(root, &platform, &context, options.release, options.offline, &[feature.to_string()])?;
@@ -484,7 +484,7 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
     let seed_disk = if unified {
         SystemDisk { path: boot_image.clone(), format: "raw".to_string() }
     } else {
-        SystemDisk::configured()?.ok_or("A legacy boot image requires RUSTOS_DISK")?
+        SystemDisk::configured()?.ok_or("A legacy boot image requires LEEWARD_DISK")?
     };
     let image_tool = if options.correctness || unified {
         None
@@ -635,9 +635,9 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
 
     let report = BenchReport {
         schema: if options.correctness {
-            "rustos.correctness-run.v1"
+            "leeward.correctness-run.v1"
         } else {
-            "rustos.bench-run.v1"
+            "leeward.bench-run.v1"
         }
         .to_string(),
         protocol_version: 1,
@@ -739,18 +739,18 @@ fn run_topology(
     let request = symbols.map(|symbols| benchpack::Capture {
         output_id: &output_id, suite: &suite_names[0], cpus, repetition, symbols,
     });
-    if protocol_prefix == "RUSTOS_BENCH\t" {
+    if protocol_prefix == "LEEWARD_BENCH\t" {
         args.push("-fw_cfg".into());
-        args.push(format!("name=opt/rustos/bench-output,string={output_id}").into());
+        args.push(format!("name=opt/leeward/bench-output,string={output_id}").into());
         args.push("-fw_cfg".into());
-        args.push(format!("name=opt/rustos/bench-repetition,string={repetition}").into());
+        args.push(format!("name=opt/leeward/bench-repetition,string={repetition}").into());
         if request.is_some() {
             args.push("-fw_cfg".into());
-            args.push("name=opt/rustos/bench-pack,string=1".into());
+            args.push("name=opt/leeward/bench-pack,string=1".into());
         }
         if pgo {
             args.push("-fw_cfg".into());
-            args.push("name=opt/rustos/bench-pgo,string=1".into());
+            args.push("name=opt/leeward/bench-pgo,string=1".into());
         }
         if !suite_names.is_empty() || !tags.is_empty() {
             for (key, values) in [("bench-suites", suite_names), ("bench-tags", tags)] {
@@ -758,12 +758,12 @@ fn run_topology(
                 // QEMU rejects string= with no value. A separator encodes an
                 // empty selection while still overriding the image defaults.
                 let selection = if values.is_empty() { ";".to_string() } else { values.join(";") };
-                args.push(format!("name=opt/rustos/{key},string={selection}").into());
+                args.push(format!("name=opt/leeward/{key},string={selection}").into());
             }
         }
     }
 
-    let qmp = if protocol_prefix == "RUSTOS_BENCH\t" && suite_names == ["boot"] {
+    let qmp = if protocol_prefix == "LEEWARD_BENCH\t" && suite_names == ["boot"] {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|e| format!("Cannot bind QMP listener: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -882,7 +882,7 @@ fn run_topology(
                 capture.record(&line, protocol_prefix, request.as_ref())?;
             }
 
-            if protocol_prefix == "RUSTOS_BENCH\t" && (!suite_names.is_empty() || !tags.is_empty()) && capture.benchmark_started {
+            if protocol_prefix == "LEEWARD_BENCH\t" && (!suite_names.is_empty() || !tags.is_empty()) && capture.benchmark_started {
                 if let Some(start) = capture.events.iter().find(|event| event.kind == "run_start") {
                     if start.payload.get("requested_suites") != Some(&json!(suite_names))
                         || start.payload.get("requested_tags") != Some(&json!(tags))
@@ -1180,7 +1180,7 @@ fn read_disk_output(
         }
         let report: DiskReport = from_slice(&encoded)
             .map_err(|error| format!("Invalid disk report: {error}"))?;
-        if report.schema != "rustos.bench-disk.v1" || report.output_id != output_id {
+        if report.schema != "leeward.bench-disk.v1" || report.output_id != output_id {
             return Err("The disk report does not match this boot".to_string());
         }
         let mut events = report.events;
@@ -1360,7 +1360,7 @@ impl RunCapture {
 
 fn is_panic_start(line: &str) -> bool {
     line.contains("=== KERNEL PANIC [")
-        || line.contains("rustOS boot error:")
+        || line.contains("Leeward boot error:")
         || line.contains("kernel_stub panic:")
         || line.contains("panicked at ")
 }
@@ -1415,7 +1415,7 @@ fn annotate_error(title: &str, message: &str) {
 fn reserve_action_annotation() -> bool {
     let counter_path = var_os("RUNNER_TEMP")
         .map(PathBuf::from)
-        .map(|dir| dir.join("rustos-bench-annotation-count"));
+        .map(|dir| dir.join("leeward-bench-annotation-count"));
     let persisted = counter_path
         .as_deref()
         .and_then(|path| read_to_string(path).ok())
@@ -1539,8 +1539,8 @@ fn compare(root: &Path, options: CompareOptions) -> Result<(), String> {
             .map_err(|err| format!("failed to read {}: {err}", head_path.display()))?,
     )
     .map_err(|err| format!("failed to parse {}: {err}", head_path.display()))?;
-    if base.schema != "rustos.bench-run.v1" || head.schema != "rustos.bench-run.v1" {
-        return Err("bench compare only supports rustos.bench-run.v1".to_string());
+    if base.schema != "leeward.bench-run.v1" || head.schema != "leeward.bench-run.v1" {
+        return Err("bench compare only supports leeward.bench-run.v1".to_string());
     }
 
     for report in [&base, &head] {
@@ -2063,14 +2063,14 @@ mod image_tests {
     #[test]
     fn existing_image_uses_platform_and_profile_without_building() {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
-        let root = temp_dir().join(format!("rustos-bench-test-{}-{}", id(),
+        let root = temp_dir().join(format!("leeward-bench-test-{}-{}", id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         for platform in ["aarch64-uefi", "x86_64-uefi"] {
             let plan = load_platform(repository, platform).unwrap();
             for release in [false, true] {
                 // A missing build must fail without creating any build output.
                 assert!(load_artifact_manifest(&root, &plan, release).is_err());
-                let directory = root.join("target/rustos").join(platform).join(profile(release));
+                let directory = root.join("target/leeward").join(platform).join(profile(release));
                 assert!(!directory.exists());
                 create_dir_all(&directory).unwrap();
                 for name in ["kernel.exe", "boot.img", "kernel.def", "kernel.lib", "stub"] {

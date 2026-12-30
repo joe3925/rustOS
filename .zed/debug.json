@@ -6,16 +6,16 @@
     "cwd": "$ZED_WORKTREE_ROOT",
 
     "targetCreateCommands": [
-      "target create \"$ZED_WORKTREE_ROOT/target/rustos/x86_64-uefi/debug/kernel/kernel.exe\"",
+      "target create \"$ZED_WORKTREE_ROOT/target/leeward/x86_64-uefi/debug/kernel/kernel.exe\"",
     ],
 
     "processCreateCommands": [
-      "platform shell cargo run -p xtask -- qemu --platform x86_64-uefi --launch qemu-x86_64-q35-whpx --debug --detach --lldb-meta --file-serial target/rustos/x86_64-uefi/debug/qemu-com1.log",
+      "platform shell cargo run -p xtask -- qemu --platform x86_64-uefi --launch qemu-x86_64-q35-whpx --debug --detach --lldb-meta --file-serial target/leeward/x86_64-uefi/debug/qemu-com1.log",
       "gdb-remote localhost:1234"
     ],
 
     "postRunCommands": [
-      "command source \"$ZED_WORKTREE_ROOT/target/rustos/debug.lldb\""
+      "command source \"$ZED_WORKTREE_ROOT/target/leeward/debug.lldb\""
     ],
 
     "stopOnEntry": true,
@@ -30,16 +30,16 @@
 
     "targetCreateCommands": [
       "settings set plugin.process.gdb-remote.packet-timeout 10000",
-      "target create \"$ZED_WORKTREE_ROOT/target/rustos/aarch64-uefi/debug/kernel/kernel.exe\"",
+      "target create \"$ZED_WORKTREE_ROOT/target/leeward/aarch64-uefi/debug/kernel/kernel.exe\"",
     ],
 
     "processCreateCommands": [
-      "platform shell cargo run -p xtask -- qemu --platform aarch64-uefi --launch qemu-aarch64-virt-hvf --debug --detach --lldb-meta --file-serial target/rustos/aarch64-uefi/debug/qemu-com1.log",
+      "platform shell cargo run -p xtask -- qemu --platform aarch64-uefi --launch qemu-aarch64-virt-hvf --debug --detach --lldb-meta --file-serial target/leeward/aarch64-uefi/debug/qemu-com1.log",
       "gdb-remote localhost:1234"
     ],
 
     "postRunCommands": [
-      "command source \"$ZED_WORKTREE_ROOT/target/rustos/debug.lldb\""
+      "command source \"$ZED_WORKTREE_ROOT/target/leeward/debug.lldb\""
     ],
 
     "stopOnEntry": true,
@@ -47,11 +47,11 @@
   },
 
     {
-      "label": "Attach RustOS to existing QEMU",
+      "label": "Attach Leeward to existing QEMU",
       "adapter": "CodeLLDB",
       "request": "attach",
 
-      "program": "$ZED_WORKTREE_ROOT/target/rustos/x86_64-uefi/debug/kernel/kernel.exe",
+      "program": "$ZED_WORKTREE_ROOT/target/leeward/x86_64-uefi/debug/kernel/kernel.exe",
 
       "initCommands": [
         "settings set plugin.process.gdb-remote.packet-timeout 10000",

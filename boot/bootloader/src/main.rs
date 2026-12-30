@@ -155,7 +155,7 @@ fn init() -> Result<Infallible, &'static str> {
             boot::get_image_file_system(boot::image_handle()).map_err(|_| "EFI filesystem")?;
         let bytes = read(
             &mut esp.open_volume().map_err(|_| "ESP")?,
-            "/EFI/rustOS/boot.toml",
+            "/EFI/Leeward/boot.toml",
             false,
         )?;
         from_str(from_utf8(&bytes).map_err(|_| "boot.toml encoding")?)
@@ -198,7 +198,7 @@ fn init() -> Result<Infallible, &'static str> {
     .map_err(|_| "OS volume media")?
     .media()
     .is_read_only();
-    println!("rustOS: system volume {guid}, read-only={}", info.read_only);
+    println!("Leeward: system volume {guid}, read-only={}", info.read_only);
     with_config_table(|entries| {
         for entry in entries {
             match entry.guid {
@@ -218,14 +218,14 @@ fn init() -> Result<Infallible, &'static str> {
     info.framebuffer = match framebuffer::framebuffer(&config.framebuffer) {
         Ok(fb) => {
             println!(
-                "rustOS: framebuffer {}x{}",
+                "Leeward: framebuffer {}x{}",
                 fb.info().width,
                 fb.info().height
             );
             Optional::Some(fb)
         }
         Err(reason) => {
-            println!("rustOS: no framebuffer ({reason:?})");
+            println!("Leeward: no framebuffer ({reason:?})");
             Optional::None
         }
     };
@@ -368,7 +368,7 @@ fn init() -> Result<Infallible, &'static str> {
             drivers: unsafe { BootSlice::from_raw_parts(virt as *const BootDriverInfo, count) },
         };
         println!(
-            "rustOS: loaded {count} boot drivers, {size} bytes including registry and metadata"
+            "Leeward: loaded {count} boot drivers, {size} bytes including registry and metadata"
         );
         segments
     };
@@ -463,7 +463,7 @@ fn main() -> Status {
     }
     match init() {
         Err(error) => {
-            println!("rustOS boot error: {error}");
+            println!("Leeward boot error: {error}");
             Status::LOAD_ERROR
         }
         Ok(never) => match never {},

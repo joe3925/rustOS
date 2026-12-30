@@ -73,7 +73,7 @@ pub fn generate(source: &Path, output: &Path) {
         }
     }
     let mut out = String::from(
-        "#ifndef KERNELNAME_USER_API_H\n#define KERNELNAME_USER_API_H\n#include <user_types.h>\n\ntypedef uint64_t UserStatus;\n#define USER_OK UINT64_C(0)\n",
+        "#ifndef LEEWARD_USER_API_H\n#define LEEWARD_USER_API_H\n#include <user_types.h>\n\ntypedef uint64_t UserStatus;\n#define USER_OK UINT64_C(0)\n",
     );
     out.push_str(&header.declarations);
     out.push_str("\n#pragma pack(push, 8)\n");

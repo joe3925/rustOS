@@ -67,7 +67,7 @@ pub fn host_hello_received() {
         return;
     }
 
-    let _ = sink_write(b"RUSTOS_META_HELLO_ACK version=1\n");
+    let _ = sink_write(b"LEEWARD_META_HELLO_ACK version=1\n");
 
     replay_snapshot();
 }
@@ -110,7 +110,7 @@ fn emit_module<'a>(
     let _emit_guard = MODULE_EMIT_LOCK.lock();
     {
         let mut buf = ArrayFmt::<512>::new();
-        write!(&mut buf, "RUSTOS_MODULE_BEGIN id={} name=", id)?;
+        write!(&mut buf, "LEEWARD_MODULE_BEGIN id={} name=", id)?;
         write_quoted(&mut buf, module.name)?;
         buf.write_str(" path=")?;
         write_quoted(&mut buf, module.path.unwrap_or(""))?;
@@ -120,13 +120,13 @@ fn emit_module<'a>(
     }
     for section in sections {
         let mut buf = ArrayFmt::<256>::new();
-        write!(&mut buf, "RUSTOS_MODULE_SECTION id={} name=", id)?;
+        write!(&mut buf, "LEEWARD_MODULE_SECTION id={} name=", id)?;
         write_quoted(&mut buf, section.name)?;
         write!(&mut buf, " addr={:#018x} size={:#018x}\n", section.runtime_addr, section.size)?;
         sink_write(buf.as_bytes())?;
     }
     let mut buf = ArrayFmt::<64>::new();
-    write!(&mut buf, "RUSTOS_MODULE_END id={}\n", id)?;
+    write!(&mut buf, "LEEWARD_MODULE_END id={}\n", id)?;
     sink_write(buf.as_bytes())
 }
 

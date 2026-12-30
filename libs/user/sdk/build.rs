@@ -105,13 +105,13 @@ fn main() {
         .unwrap()
         .parent()
         .unwrap();
-    let root = profile.join("kernelname-sdk");
+    let root = profile.join("leeward-sdk");
     let suffix = if windows {
         "windows-x64.msi"
     } else {
         "macos-arm64.pkg"
     };
-    let installer = profile.join(format!("KernelNameSDK-{version}-{suffix}"));
+    let installer = profile.join(format!("LeewardSDK-{version}-{suffix}"));
     for src in [
         "build.rs",
         "build",
@@ -139,8 +139,8 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={src}");
     }
-    println!("cargo:rerun-if-env-changed=KERNELNAME_LLVM_BIN");
-    let mut search: Vec<PathBuf> = env::var_os("KERNELNAME_LLVM_BIN")
+    println!("cargo:rerun-if-env-changed=LEEWARD_LLVM_BIN");
+    let mut search: Vec<PathBuf> = env::var_os("LEEWARD_LLVM_BIN")
         .map(PathBuf::from)
         .into_iter()
         .collect();
@@ -152,7 +152,7 @@ fn main() {
         .find(|dir| dir.join(if windows { "clang.exe" } else { "clang" }).is_file()
             && dir.join(if windows { "llvm-ar.exe" } else { "llvm-ar" }).is_file()
             && (!windows || (dir.join("lld-link.exe").is_file() && dir.join("llvm-lib.exe").is_file())))
-        .expect("Install LLVM with clang, llvm-ar, lld-link and the Windows llvm-lib tool or set KERNELNAME_LLVM_BIN to its bin directory");
+        .expect("Install LLVM with clang, llvm-ar, lld-link and the Windows llvm-lib tool or set LEEWARD_LLVM_BIN to its bin directory");
     let clang = llvm.join(if windows { "clang.exe" } else { "clang" });
     let resources = Command::new(&clang)
         .arg("-print-resource-dir")
@@ -170,15 +170,15 @@ fn main() {
     let libs = root.join("Lib").join(major).join("um");
     if root.exists() {
         let path = root.canonicalize().unwrap();
-        assert_eq!(path, profile.canonicalize().unwrap().join("kernelname-sdk"));
+        assert_eq!(path, profile.canonicalize().unwrap().join("leeward-sdk"));
         assert!(
-            profile.join(".kernelname-staging").is_file(),
+            profile.join(".leeward-staging").is_file(),
             "Unrecognized SDK staging directory"
         );
         fs::remove_dir_all(&path).unwrap();
     }
     fs::create_dir_all(&root).unwrap();
-    fs::write(profile.join(".kernelname-staging"), version).unwrap();
+    fs::write(profile.join(".leeward-staging"), version).unwrap();
     for dir in [
         includes.join("shared"),
         includes.join("um"),
@@ -211,11 +211,11 @@ fn main() {
             );
         }
         fs::copy(
-            "visualstudio/KernelName.Platform.props",
-            visualstudio.join("KernelName.Platform.props"),
+            "visualstudio/Leeward.Platform.props",
+            visualstudio.join("Leeward.Platform.props"),
         )
         .unwrap();
-        let platforms = visualstudio.join("Application Type/KernelName/1.0/Platforms");
+        let platforms = visualstudio.join("Application Type/Leeward/1.0/Platforms");
         for arch in ["x64", "ARM64"] {
             copy_tree(Path::new("visualstudio/platform"), &platforms.join(arch));
         }
@@ -239,17 +239,17 @@ fn main() {
                 "Application" => (
                     format!("{language} Application"),
                     "console",
-                    "Build a freestanding executable for KernelName on x64 or ARM64.",
+                    "Build a freestanding executable for Leeward on x64 or ARM64.",
                 ),
                 "DynamicLibrary" => (
                     format!("{language} Dynamic Library"),
                     "library",
-                    "Build a KernelName DLL and its import library for x64 or ARM64.",
+                    "Build a Leeward DLL and its import library for x64 or ARM64.",
                 ),
                 "StaticLibrary" => (
                     format!("{language} Static Library"),
                     "library",
-                    "Build a static library for KernelName on x64 or ARM64.",
+                    "Build a static library for Leeward on x64 or ARM64.",
                 ),
                 _ => (
                     String::from("Utility"),
@@ -303,12 +303,12 @@ fn main() {
         }
     }
     let driver = tools.join(if windows {
-        "kernelname-cc.exe"
+        "leeward-cc.exe"
     } else {
-        "kernelname-cc"
+        "leeward-cc"
     });
     let mut rustc = Command::new(env::var_os("RUSTC").unwrap());
-    rustc.env("KERNELNAME_SDK_VERSION", version);
+    rustc.env("LEEWARD_SDK_VERSION", version);
     rustc.args([
         "--edition=2024",
         "-O",
@@ -321,7 +321,7 @@ fn main() {
         rustc.args(["-C", "target-feature=+crt-static"]);
     }
     run(rustc.arg("build/driver.rs").arg("-o").arg(&driver));
-    for name in ["kernelname-c++", "kernelname-ar"] {
+    for name in ["leeward-c++", "leeward-ar"] {
         fs::copy(
             &driver,
             tools.join(name).with_extension(env::consts::EXE_EXTENSION),
@@ -338,7 +338,7 @@ fn main() {
         let mut cargo = Command::new(env::var_os("CARGO").unwrap());
         cargo
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env("RUSTFLAGS", "--cfg rustos")
+            .env("RUSTFLAGS", "--cfg leeward")
             .args([
                 "build",
                 "--release",
@@ -358,12 +358,12 @@ fn main() {
         }
         run(&mut cargo);
         fs::copy(
-            cargo_out.join(rust).join("release/libkernelname_api.a"),
+            cargo_out.join(rust).join("release/libleeward_api.a"),
             dest.join("user_api.lib"),
         )
         .unwrap();
         run(Command::new(&driver)
-            .env("KERNELNAME_LLVM_BIN", &llvm)
+            .env("LEEWARD_LLVM_BIN", &llvm)
             .args([
                 "--arch",
                 arch,
@@ -377,7 +377,7 @@ fn main() {
             .arg(dest.join("user_start.obj")));
     }
     fs::write(support.join("sdk.json"),format!(
-        r#"{{"name":"KernelName API SDK","version":"{version}","host":"{host}","targets":["x64","arm64"],"startupVersion":{}}}"#,
+        r#"{{"name":"Leeward API SDK","version":"{version}","host":"{host}","targets":["x64","arm64"],"startupVersion":{}}}"#,
         user_types::startup::PROCESS_STARTUP_VERSION)).unwrap();
     #[cfg(windows)]
     {
@@ -386,16 +386,16 @@ fn main() {
         fs::create_dir_all(&templates).unwrap();
         let product = Uuid::new_v5(
             &Uuid::NAMESPACE_DNS,
-            format!("kernelname.sdk.windows.x64.{version}").as_bytes(),
+            format!("leeward.sdk.windows.x64.{version}").as_bytes(),
         );
         let family = Uuid::new_v5(
             &Uuid::NAMESPACE_DNS,
-            format!("kernelname.sdk.windows.x64.major.{major}").as_bytes(),
+            format!("leeward.sdk.windows.x64.major.{major}").as_bytes(),
         );
         let mut xml = String::from("<Include xmlns=\"http://wixtoolset.org/schemas/v4/wxs\">\n");
         fs::write(
-            support.join("KernelName.props"),
-            include_str!("windows/KernelName.props.in").replace("@MAJOR@", major),
+            support.join("Leeward.props"),
+            include_str!("windows/Leeward.props.in").replace("@MAJOR@", major),
         )
         .unwrap();
         wix_payload(&mut xml, &root, &root, family);
@@ -434,11 +434,11 @@ fn main() {
             for id in &ids {
                 let guid = Uuid::new_v5(
                     &Uuid::NAMESPACE_DNS,
-                    format!("kernelname.sdk.vs.{year}.template.{id}").as_bytes(),
+                    format!("leeward.sdk.vs.{year}.template.{id}").as_bytes(),
                 );
                 writeln!(xml, r#"<Component Id="Template{year}{id}" Guid="{guid}" Feature="VS{year}">
-  <RegistryValue Root="HKCU" Key="Software\KernelName\VisualStudio\{year}\Templates" Name="{id}" Value="1" Type="integer" KeyPath="yes" />
-  <File Id="Zip{year}{id}" Source="$(env.SDK_TEMPLATES)\KernelName-{id}.zip" />
+  <RegistryValue Root="HKCU" Key="Software\Leeward\VisualStudio\{year}\Templates" Name="{id}" Value="1" Type="integer" KeyPath="yes" />
+  <File Id="Zip{year}{id}" Source="$(env.SDK_TEMPLATES)\Leeward-{id}.zip" />
 </Component>"#).unwrap();
             }
             xml.push_str("</Include>\n");
@@ -447,7 +447,7 @@ fn main() {
         run(Command::new("dotnet")
             .args([
                 "build",
-                "windows/KernelName.wixproj",
+                "windows/Leeward.wixproj",
                 "-c",
                 "Release",
                 "--nologo",
@@ -470,8 +470,8 @@ fn main() {
             .env("SDK_MAJOR", major)
             .env("SDK_VERSION", version)
             .env("SDK_MSI_VERSION", version.split(['-', '+']).next().unwrap())
-            .env("SDK_VARIABLE", format!("KERNELNAME_SDK_{major}")));
-        fs::copy(inputs.join("KernelName.msi"), &installer).unwrap();
+            .env("SDK_VARIABLE", format!("LEEWARD_SDK_{major}")));
+        fs::copy(inputs.join("Leeward.msi"), &installer).unwrap();
     }
     #[cfg(target_os = "macos")]
     {
@@ -482,8 +482,8 @@ fn main() {
             .arg(&installer));
     }
     println!(
-        "cargo:rustc-env=KERNELNAME_INSTALLER={}",
+        "cargo:rustc-env=LEEWARD_INSTALLER={}",
         installer.display()
     );
-    println!("cargo:rustc-env=KERNELNAME_SDK_ROOT={}", root.display());
+    println!("cargo:rustc-env=LEEWARD_SDK_ROOT={}", root.display());
 }

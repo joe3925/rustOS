@@ -1,1 +1,1 @@
-command source target/rustos/debug.lldb
+command source target/leeward/debug.lldb

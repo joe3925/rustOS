@@ -1,6 +1,0 @@
-<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <PropertyGroup>
-    <KernelNameTargetsPath>$(MSBuildThisFileDirectory)</KernelNameTargetsPath>
-    <AdditionalVCTargetsPath>$(KernelNameTargetsPath);$(AdditionalVCTargetsPath)</AdditionalVCTargetsPath>
-  </PropertyGroup>
-</Project>

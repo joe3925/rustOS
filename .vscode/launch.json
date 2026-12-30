@@ -5,15 +5,15 @@
             "name": "LLDB Rust Kernel x86_64",
             "type": "lldb",
             "request": "custom",
-            "preLaunchTask": "Launch rustOS debugger",
+            "preLaunchTask": "Launch Leeward debugger",
             "targetCreateCommands": [
-                "target create --no-dependents --arch x86_64 \"${workspaceFolder}/target/rustos/x86_64-uefi/debug/kernel/kernel.exe\""
+                "target create --no-dependents --arch x86_64 \"${workspaceFolder}/target/leeward/x86_64-uefi/debug/kernel/kernel.exe\""
             ],
             "processCreateCommands": [
                 "gdb-remote localhost:1234"
             ],
             "postRunCommands": [
-                "command source \"${workspaceFolder}/target/rustos/debug.lldb\""
+                "command source \"${workspaceFolder}/target/leeward/debug.lldb\""
             ],
             "sourceLanguages": [
                 "rust"

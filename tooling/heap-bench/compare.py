@@ -19,13 +19,13 @@ def pairs_per_second(pairs, wall_ns):
     return pairs * 1e9 / wall_ns
 
 
-parser = argparse.ArgumentParser(description="Compare parallel mimalloc throughput on Windows and rustOS.")
+parser = argparse.ArgumentParser(description="Compare parallel mimalloc throughput on Windows and Leeward.")
 parser.add_argument("--cpus", default="1,2,4", help="worker counts and matching guest CPU counts")
 parser.add_argument("--output", type=Path, default=Path("target/heap-bench/run"))
 parser.add_argument("--affinity", type=lambda value: int(value, 0),
                     help="Windows processor mask for the runner and its child processes")
 parser.add_argument("--kernel-report", type=Path, help="use a completed heap.mimalloc report from this build")
-parser.add_argument("--offline", action="store_true", help="build rustOS with the local Cargo cache")
+parser.add_argument("--offline", action="store_true", help="build Leeward with the local Cargo cache")
 args = parser.parse_args()
 if os.name != "nt" or platform.machine().lower() not in ("amd64", "x86_64"):
     parser.error("run this comparison on x64 Windows")
@@ -58,7 +58,7 @@ kernel_path = args.kernel_report or out / "kernel.json"
 if args.kernel_report is None:
     offline = ["--offline"] if args.offline else []
     profiles = out / f"pgo-{time.time_ns()}"
-    bench_env = {**os.environ, "RUSTOS_BENCH_SUITES": "heap.mimalloc", "RUSTOS_BENCH_TAGS": ""}
+    bench_env = {**os.environ, "LEEWARD_BENCH_SUITES": "heap.mimalloc", "LEEWARD_BENCH_TAGS": ""}
     subprocess.run(["cargo", "run", *offline, "-p", "xtask", "--", "bench",
                     "--launch", "qemu-x86_64-q35-whpx", "--cpus", args.cpus, "--max-repetitions", "1",
                     "--suite", "heap.mimalloc", "--pgo", "--merge", "--pgo-output", profiles, "--output", out / "training.json", *offline],
@@ -68,11 +68,11 @@ if args.kernel_report is None:
                     "--pgo-profile", profiles, *offline], cwd=root, check=True, env=bench_env)
     subprocess.run(["cargo", "run", *offline, "-p", "xtask", "--", "bench",
                     "--launch", "qemu-x86_64-q35-whpx", "--cpus", args.cpus,
-                    "--boot-image", root / "target/rustos/x86_64-uefi/release/image/boot.img", "--output", kernel_path],
+                    "--boot-image", root / "target/leeward/x86_64-uefi/release/image/boot.img", "--output", kernel_path],
                    cwd=root, check=True)
 
 report = json.loads(kernel_path.read_text())
-if report["schema"] != "rustos.bench-run.v1":
+if report["schema"] != "leeward.bench-run.v1":
     raise ValueError("unexpected kernel report format")
 windows_runs = []
 comparison = []

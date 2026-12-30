@@ -211,9 +211,9 @@ unsafe extern "C" {
     #[cfg_attr(irq_check, irq::forbidden)]
     fn mi_free_size(ptr: *mut c_void, size: usize);
     #[cfg_attr(irq_check, irq::forbidden)]
-    fn rustos_mi_configure_options() -> usize;
+    fn leeward_mi_configure_options() -> usize;
     #[cfg_attr(irq_check, irq::forbidden)]
-    fn rustos_mi_manage_arena(start: *mut c_void, size: usize) -> bool;
+    fn leeward_mi_manage_arena(start: *mut c_void, size: usize) -> bool;
 }
 
 static MIMALLOC_OS_ALLOCATOR: Mutex<RangeAllocator> = Mutex::new(RangeAllocator::new(0, 0));
@@ -223,7 +223,7 @@ pub unsafe fn enable_mimalloc_impl() {
         let arena_start = mimalloc_arena_start();
         let heap_start = heap_range_start().as_u64() as usize;
         let window = heap_range_end().as_u64() as usize - heap_start;
-        let segment_size = rustos_mi_configure_options();
+        let segment_size = leeward_mi_configure_options();
         let reserved = (heap_capacity_bytes() as usize)
             .saturating_mul(segment_size.div_ceil(MIMALLOC_COMMIT_GRANULARITY))
             .min(window);
@@ -245,8 +245,8 @@ pub unsafe fn enable_mimalloc_impl() {
 
         mi_process_init();
         init_mimalloc_diagnostics();
-        if !rustos_mi_manage_arena(arena_start as *mut c_void, arena_size) {
-            panic!("failed to register rustOS mimalloc arena");
+        if !leeward_mi_manage_arena(arena_start as *mut c_void, arena_size) {
+            panic!("failed to register Leeward mimalloc arena");
         }
         #[cfg(feature = "kernel-bench")]
         MIMALLOC_INITIAL_COMMITTED.store(committed_heap_bytes(), Ordering::Release);
@@ -686,14 +686,14 @@ pub fn init_mimalloc_diagnostics() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rustos_mi_is_precommitted(addr: *mut c_void, size: usize) -> bool {
+pub extern "C" fn leeward_mi_is_precommitted(addr: *mut c_void, size: usize) -> bool {
     let start = addr.addr();
     let end = mimalloc_arena_start();
     (mimalloc_heap_start()..end).contains(&start) && size <= end - start
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> bool {
+pub unsafe extern "C" fn leeward_mi_os_commit(addr: *mut c_void, size: usize) -> bool {
     unsafe {
         #[cfg(debug_assertions)]
         let _duration = CommitDuration(mimalloc_stats_start());
@@ -769,7 +769,7 @@ pub unsafe extern "C" fn rustos_mi_os_commit(addr: *mut c_void, size: usize) -> 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustos_mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
+pub unsafe extern "C" fn leeward_mi_os_decommit(addr: *mut c_void, size: usize) -> bool {
     if addr.is_null() || size == 0 {
         return true;
     }
@@ -840,7 +840,7 @@ impl Drop for CommitDuration {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustos_mi_memory_geometry(
+pub unsafe extern "C" fn leeward_mi_memory_geometry(
     page_size: *mut usize,
     address_bits: *mut usize,
 ) {
@@ -852,7 +852,7 @@ pub unsafe extern "C" fn rustos_mi_memory_geometry(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *mut c_void {
+pub unsafe extern "C" fn leeward_mi_os_alloc(size: usize, alignment: usize) -> *mut c_void {
     unsafe {
         let ptr = MIMALLOC_OS_ALLOCATOR
             .lock()
@@ -871,7 +871,7 @@ pub unsafe extern "C" fn rustos_mi_os_alloc(size: usize, alignment: usize) -> *m
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustos_mi_os_free(addr: *mut c_void, size: usize) {
+pub unsafe extern "C" fn leeward_mi_os_free(addr: *mut c_void, size: usize) {
     unsafe {
         if !addr.is_null() {
             MIMALLOC_OS_ALLOCATOR.lock().free(addr.cast::<u8>(), size);
@@ -880,7 +880,7 @@ pub unsafe extern "C" fn rustos_mi_os_free(addr: *mut c_void, size: usize) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rustos_mi_physical_memory_kib() -> usize {
+pub extern "C" fn leeward_mi_physical_memory_kib() -> usize {
     let bytes = boot_info()
         .memory_regions
         .iter()
@@ -893,7 +893,7 @@ pub extern "C" fn rustos_mi_physical_memory_kib() -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rustos_mi_clock_now() -> u64 {
+pub extern "C" fn leeward_mi_clock_now() -> u64 {
     let cycles = ActivePlatform::cycle_counter();
     let hz = ActivePlatform::cycle_counter_frequency_hz();
     if hz == 0 {
@@ -904,7 +904,7 @@ pub extern "C" fn rustos_mi_clock_now() -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustos_mi_random_buf(buf: *mut c_void, len: usize) -> bool {
+pub unsafe extern "C" fn leeward_mi_random_buf(buf: *mut c_void, len: usize) -> bool {
     unsafe {
         if buf.is_null() {
             return false;
@@ -923,10 +923,10 @@ pub unsafe extern "C" fn rustos_mi_random_buf(buf: *mut c_void, len: usize) -> b
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rustos_mi_out_stderr(_msg: *const i8) {}
+pub unsafe extern "C" fn leeward_mi_out_stderr(_msg: *const i8) {}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rustos_mi_thread_yield() {
+pub extern "C" fn leeward_mi_thread_yield() {
     if ActivePlatform::interrupts_enabled() {
         ActivePlatform::enable_interrupts_and_halt();
     } else {

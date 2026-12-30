@@ -1,23 +1,23 @@
 #![no_std]
 
-#[cfg(any(target_os = "rustos", rustos))]
+#[cfg(any(target_os = "leeward", leeward))]
 use core::arch::asm;
 use core::ptr::{from_ref, null_mut};
 use user_types::io::{IO_BATCH_DESCRIPTOR, IoOpcode, UserIoBatch, UserIoCompletion, UserIoOp};
 use user_types::object::UserHandle;
 use user_types::status::{CommonErr, SyscallError, is_err};
 use user_types::syscall::{ARGUMENT_COUNT, IO_SUBMIT_DESCRIPTOR, IO_SUBMIT_QUEUE};
-#[cfg(not(all(any(target_os = "rustos", rustos), target_arch = "x86_64")))]
+#[cfg(not(all(any(target_os = "leeward", leeward), target_arch = "x86_64")))]
 use user_types::syscall::SYS_IO_SUBMIT;
-#[cfg(all(any(target_os = "rustos", rustos), target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "leeward", leeward), target_arch = "x86_64"))]
 use user_types::syscall::SYS_IO_SUBMIT_VOLATILE_FPU;
 use user_types::user_syscalls;
 
-#[cfg(any(target_os = "rustos", rustos))]
+#[cfg(any(target_os = "leeward", leeward))]
 #[inline(always)]
 unsafe fn invoke(number: u64, [a, b, c, d]: [u64; ARGUMENT_COUNT]) -> u64 {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    compile_error!("RustOS syscalls require x86-64 or AArch64");
+    compile_error!("Leeward syscalls require x86-64 or AArch64");
 
     let result;
     #[cfg(target_arch = "x86_64")]
@@ -49,13 +49,13 @@ unsafe fn invoke(number: u64, [a, b, c, d]: [u64; ARGUMENT_COUNT]) -> u64 {
     result
 }
 
-#[cfg(not(any(target_os = "rustos", rustos)))]
+#[cfg(not(any(target_os = "leeward", leeward)))]
 #[inline(always)]
 unsafe fn invoke(number: u64, _: [u64; ARGUMENT_COUNT]) -> u64 {
     SyscallError::Common(CommonErr::NotImplemented, number as u32).encode()
 }
 
-#[cfg(any(target_os = "rustos", rustos))]
+#[cfg(any(target_os = "leeward", leeward))]
 #[inline(always)]
 unsafe fn invoke_io(queue: UserHandle, [kind, target, buffer, length, offset, extra0]: [u64; 6]) -> [u64; 4] {
     let (id, status, result, extra);
@@ -91,7 +91,7 @@ unsafe fn invoke_io(queue: UserHandle, [kind, target, buffer, length, offset, ex
     [id, status, result, extra]
 }
 
-#[cfg(not(any(target_os = "rustos", rustos)))]
+#[cfg(not(any(target_os = "leeward", leeward)))]
 #[inline(always)]
 unsafe fn invoke_io(_: UserHandle, _: [u64; 6]) -> [u64; 4] {
     [SyscallError::Common(CommonErr::NotImplemented, SYS_IO_SUBMIT as u32).encode(), 0, 0, 0]

@@ -224,9 +224,9 @@ fn emit(kind: &str, payload: Value) {
         }
     }
     let prefix = if cfg!(feature = "kernel-correctness") {
-        "RUSTOS_CORRECTNESS"
+        "LEEWARD_CORRECTNESS"
     } else {
-        "RUSTOS_BENCH"
+        "LEEWARD_BENCH"
     };
     let record = format!("{}\t{}\t{}\t{}\n", prefix, PROTOCOL_VERSION, kind, payload);
     _print_atomic(&record);
@@ -471,7 +471,7 @@ async fn persist_output(output_id: &str, profiles: Vec<(String, Vec<u8>)>, passe
         let events = OUTPUT_EVENTS.lock().take().unwrap_or_default();
         let report = {
             let mut report = json!({
-                "schema": "rustos.bench-disk.v1",
+                "schema": "leeward.bench-disk.v1",
                 "output_id": output_id,
             });
             report["events"] = Value::Array(events);
@@ -510,7 +510,7 @@ async fn run_selected_suites_for_repetition(
     let _guard = RunnerGuard { close_registry: persist_repetition };
     #[cfg(feature = "kernel-bench")]
     let output_id = {
-        let id = match host_file(b"opt/rustos/bench-output", 129) {
+        let id = match host_file(b"opt/leeward/bench-output", 129) {
             Some(bytes) => String::from_utf8(bytes).unwrap_or_default().trim_end_matches('\0').to_string(),
             None if benchpack => {
                 emit("trace_error", json!({ "reason": "Capture requires a host output ID" }));
@@ -730,7 +730,7 @@ async fn run_selected_suites_for_repetition(
                 let (component, capture) = {
                     let module = module.read();
                     let Some(vaddr) = module.exports.iter()
-                        .find(|e| e.name == "RustosPgoCapture")
+                        .find(|e| e.name == "LeewardPgoCapture")
                         .map(|e| e.vaddr)
                     else {
                         continue;
@@ -760,9 +760,9 @@ async fn run_selected_suites_for_repetition(
 
 pub async fn run_configured_suites() -> bool {
     let mut names = if cfg!(feature = "kernel-correctness") {
-        option_env!("RUSTOS_CORRECTNESS_SUITES")
+        option_env!("LEEWARD_CORRECTNESS_SUITES")
     } else {
-        option_env!("RUSTOS_BENCH_SUITES")
+        option_env!("LEEWARD_BENCH_SUITES")
     }
     .unwrap_or("")
     .split(',')
@@ -770,9 +770,9 @@ pub async fn run_configured_suites() -> bool {
     .map(ToString::to_string)
     .collect::<Vec<_>>();
     let mut tags = if cfg!(feature = "kernel-correctness") {
-        option_env!("RUSTOS_CORRECTNESS_TAGS")
+        option_env!("LEEWARD_CORRECTNESS_TAGS")
     } else {
-        option_env!("RUSTOS_BENCH_TAGS")
+        option_env!("LEEWARD_BENCH_TAGS")
     }
     .unwrap_or("")
     .split(',')
@@ -794,7 +794,7 @@ pub async fn run_configured_suites() -> bool {
             names = selection.trim_end_matches('\0').split(';')
                 .filter(|name| !name.is_empty()).map(ToString::to_string).collect();
             tags.clear();
-            if let Some(bytes) = host_file(b"opt/rustos/bench-tags", 4096) {
+            if let Some(bytes) = host_file(b"opt/leeward/bench-tags", 4096) {
                 let Ok(selection) = str::from_utf8(&bytes) else {
                     emit("run_end", json!({ "status": "failed" }));
                     return false;
@@ -817,7 +817,7 @@ pub async fn run_configured_suites() -> bool {
         } else {
             current_repetition().await
         };
-        let capture_profiles = host_file(b"opt/rustos/bench-pgo", 2)
+        let capture_profiles = host_file(b"opt/leeward/bench-pgo", 2)
             .is_some_and(|value| value == b"1\0" || value == b"1");
         run_selected_suites_for_repetition(&names, &tags, repetition, true, capture_profiles, benchpack).await
     }

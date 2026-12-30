@@ -1,5 +1,5 @@
 [package]
-name = "rustos_build_support"
+name = "leeward_build_support"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"

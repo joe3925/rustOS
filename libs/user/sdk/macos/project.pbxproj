@@ -27,15 +27,15 @@
         };
         A00000000000000000000004 = {
             isa = PBXLegacyTarget;
-            buildArgumentsString = "$(KERNELNAME_ARCH) $(ACTION)";
+            buildArgumentsString = "$(LEEWARD_ARCH) $(ACTION)";
             buildConfigurationList = A00000000000000000000009;
             buildPhases = ();
-            buildToolPath = "$(KERNELNAME_ROOT)/build/$(KERNELNAME_VERSION)/Xcode/kernelname-build";
+            buildToolPath = "$(LEEWARD_ROOT)/build/$(LEEWARD_VERSION)/Xcode/leeward-build";
             buildWorkingDirectory = "$(SRCROOT)";
             dependencies = ();
-            name = KernelName;
+            name = Leeward;
             passBuildSettingsInEnvironment = 0;
-            productName = KernelName;
+            productName = Leeward;
         };
         A00000000000000000000005 = {
             isa = XCBuildConfiguration;
@@ -58,7 +58,7 @@
         A00000000000000000000008 = {
             isa = PBXFileReference;
             lastKnownFileType = text.xcconfig;
-            path = KernelName.xcconfig;
+            path = Leeward.xcconfig;
             sourceTree = "<group>";
         };
         A00000000000000000000009 = {
@@ -86,7 +86,7 @@
         A0000000000000000000000D = {
             isa = PBXFileReference;
             lastKnownFileType = text;
-            path = KernelNameReferences.cmake;
+            path = LeewardReferences.cmake;
             sourceTree = "<group>";
         };
     };

@@ -41,7 +41,7 @@ const IOBUFFER_LEASE_OPS: usize = 20_000;
 const IOBUFFER_SPLIT_OPS: usize = 1_000;
 
 pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
-    let heap_boots = if option_env!("RUSTOS_BENCH_TAGS")
+    let heap_boots = if option_env!("LEEWARD_BENCH_TAGS")
         .unwrap_or_default()
         .split(',')
         .any(|tag| tag == "ci")
@@ -448,7 +448,7 @@ extern "C" fn c_drive_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchS
         ];
         let mode_count = modes.len();
         modes.rotate_left(repetition.saturating_sub(1) as usize % mode_count);
-        let selected = match option_env!("RUSTOS_BENCH_C_DRIVE_CASE") {
+        let selected = match option_env!("LEEWARD_BENCH_C_DRIVE_CASE") {
             Some("write-through") => Some("read-write"),
             allowed @ (None | Some("buffered" | "cached" | "read-write")) => allowed,
             Some(unknown) => {

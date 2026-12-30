@@ -10,7 +10,7 @@ pub extern crate alloc;
 #[cfg(feature = "driver-pgo")]
 #[unsafe(no_mangle)]
 #[allow(improper_ctypes_definitions)]
-pub unsafe extern "C" fn RustosPgoCapture(profile: &mut Vec<u8>) -> bool {
+pub unsafe extern "C" fn LeewardPgoCapture(profile: &mut Vec<u8>) -> bool {
     coverage_enabled() && unsafe { capture_coverage(profile).is_ok() }
 }
 
