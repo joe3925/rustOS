@@ -894,9 +894,9 @@ impl<'backing, 'data, Access: IoBufferAccess> Drop for IoBuffer<'backing, 'data,
     fn drop(&mut self) {
         match &mut self.source {
             IoBufferSource::Virt(virt) => {
-                if let Some(details) = virt.details.take() {
+                if virt.details.is_some() {
                     cold_path();
-                    drop(details);
+                    drop(virt.details.take());
                 }
             }
             IoBufferSource::Backing { backing: LeaseBacking::Borrowed(backing), lease } => {

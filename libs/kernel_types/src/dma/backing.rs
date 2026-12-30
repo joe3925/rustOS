@@ -216,7 +216,8 @@ pub struct IoBufferBacking<'data> {
     byte_len: usize,
     pub(super) extents: Vec<IoBufferExtent>,
     pub(super) frames: Vec<PhysicalFrameExtent>,
-    lease_capacity: usize,
+    lease_capacity: u32,
+    prefer_inline: AtomicBool,
     lease_state: AtomicU64,
     dma_records: Box<[DmaRecord]>,
     dma_alloc_cursor: AtomicUsize,
@@ -499,7 +500,8 @@ impl<'data> IoBufferBacking<'data> {
             byte_len,
             extents,
             frames,
-            lease_capacity,
+            lease_capacity: lease_capacity as u32,
+            prefer_inline: AtomicBool::new(lease_capacity != 0),
             lease_state: AtomicU64::new(0),
             dma_records: dma_records.into_boxed_slice(),
             dma_alloc_cursor: AtomicUsize::new(0),
@@ -521,7 +523,7 @@ impl<'data> IoBufferBacking<'data> {
         unsafe {
             let mut extents = read(&this.extents);
             let mut frames = read(&this.frames);
-            let lease_capacity = this.lease_capacity;
+            let lease_capacity = this.lease_capacity as usize;
             let dma_records = read(&this.dma_records);
             let overlap = read(&this.overlap);
 
@@ -547,7 +549,7 @@ impl<'data> IoBufferBacking<'data> {
     }
 
     pub fn lease_capacity(&self) -> usize {
-        self.lease_capacity
+        self.lease_capacity as usize
     }
 
     pub fn active_lease_count(&self) -> usize {
@@ -681,20 +683,33 @@ impl<'data> IoBufferBacking<'data> {
     fn create_lease(&self, start: usize, len: usize) -> Result<LeaseHandle, IoBufferError> {
         self.ensure_available()?;
         let range = LeaseChunkRange::checked(start, len, self.byte_len, self.overlap_granularity)?;
-        if self.lease_capacity != 0 && range.count != 0
-            && (range.first | range.count) <= u16::MAX as usize
-        {
-            let primary = (range.count as u64) << PRIMARY_START_BITS | range.first as u64;
-            if self.lease_state.compare_exchange(0, primary, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                return Ok(LeaseHandle { range: INLINE_LEASE | primary, dma_record: NO_DMA_RECORD });
+        let state = 'shared: {
+            if range.count == 0 || (range.first | range.count) > u16::MAX as usize {
+                break 'shared self.lease_state.load(Ordering::Acquire);
             }
-        }
+            if !self.prefer_inline.load(Ordering::Relaxed) {
+                cold_path();
+                let state = self.lease_state.load(Ordering::Acquire);
+                if state != 0 || self.lease_capacity == 0 {
+                    break 'shared state;
+                }
+                self.prefer_inline.store(true, Ordering::Relaxed);
+            }
+            let primary = (range.count as u64) << PRIMARY_START_BITS | range.first as u64;
+            match self.lease_state.compare_exchange(0, primary, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(LeaseHandle { range: INLINE_LEASE | primary, dma_record: NO_DMA_RECORD }),
+                Err(state) => {
+                    self.prefer_inline.store(false, Ordering::Relaxed);
+                    state
+                }
+            }
+        };
 
         cold_path();
         if range.count as u64 >= INLINE_LEASE {
             return Err(IoBufferError::LengthOverflow);
         }
-        self.reserve_shared(Some(range))?;
+        self.reserve_shared(state, Some(range))?;
         self.claim_chunks(range)?;
         Ok(LeaseHandle { range: range.count as u64, dma_record: NO_DMA_RECORD })
     }
@@ -713,8 +728,7 @@ impl<'data> IoBufferBacking<'data> {
     }
 
     #[inline]
-    fn reserve_shared(&self, request: Option<LeaseChunkRange>) -> Result<(), IoBufferError> {
-        let mut state = self.lease_state.load(Ordering::Acquire);
+    fn reserve_shared(&self, mut state: u64, request: Option<LeaseChunkRange>) -> Result<(), IoBufferError> {
         loop {
             if let Some(range) = request {
                 if state & LEASES_CLOSED != 0 {
@@ -728,7 +742,7 @@ impl<'data> IoBufferBacking<'data> {
             }
             let active = (state & SHARED_COUNT) / SHARED_LEASE + u64::from(state & PRIMARY_RANGE != 0);
             if active >= self.lease_capacity as u64 {
-                return Err(IoBufferError::LeaseCapacityExceeded { capacity: self.lease_capacity });
+                return Err(IoBufferError::LeaseCapacityExceeded { capacity: self.lease_capacity() });
             }
             match self.lease_state.compare_exchange_weak(
                 state, state + SHARED_LEASE, Ordering::AcqRel, Ordering::Acquire,
@@ -760,7 +774,7 @@ impl<'data> IoBufferBacking<'data> {
         } else {
             None
         };
-        self.reserve_shared(None)?;
+        self.reserve_shared(self.lease_state.load(Ordering::Acquire), None)?;
         if primary != 0 {
             self.claim_chunks(range)?;
         }

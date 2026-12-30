@@ -142,16 +142,52 @@ pub fn descriptors() -> Vec<BenchSuiteDescriptor> {
     suites
 }
 
+fn measure_lease_create_drop(
+    handle: BenchRunHandle,
+    backing: &IoBufferBacking<'_>,
+    warmup_len: usize,
+    ranges: &[(usize, usize, &'static str)],
+) {
+    for _ in 0..1_000 {
+        drop(black_box(backing.create_to_device(0, warmup_len).unwrap()));
+    }
+
+    for trial in 0..IOBUFFER_TRIALS {
+        for &(offset, len, metric) in ranges {
+            let region = bench_region(handle, metric, trial);
+            let timer = Stopwatch::start();
+            for _ in 0..IOBUFFER_LEASE_OPS {
+                drop(black_box(
+                    backing
+                        .create_to_device(black_box(offset), black_box(len))
+                        .unwrap(),
+                ));
+            }
+            let elapsed = timer.elapsed_nanos();
+            drop(region);
+            bench_measure_with_tolerance(
+                handle,
+                metric.to_string(),
+                elapsed as f64 / IOBUFFER_LEASE_OPS as f64,
+                BenchMetricUnit::Nanoseconds,
+                BenchMetricDirection::LowerIsBetter,
+                Some(IOBUFFER_TOLERANCE_PERCENT),
+            );
+        }
+    }
+}
+
 extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, BenchSuiteStatus> {
     async move {
         if !bench_case_start(handle, "lease-create-drop".to_string()) {
             return BenchSuiteStatus::Failed;
         }
 
-        let mut bytes = vec![0u8; 2 * 1024 * 1024];
+        let mib = 1024 * 1024;
+        let mut bytes = vec![0u8; 2 * mib];
         let backing = match IoBufferBacking::new(
             IoBufferBackingDesc::SliceMut(&mut bytes),
-            IoBufferBackingConfig::worst_case_for_len(2 * 1024 * 1024),
+            IoBufferBackingConfig::worst_case_for_len(2 * mib),
         ) {
             Ok(backing) => backing,
             Err(error) => {
@@ -164,47 +200,34 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
             }
         };
 
-        for _ in 0..1_000 {
-            drop(black_box(backing.create_to_device(0, 16 * 1024).unwrap()));
-        }
+        let ranges: &[(usize, usize, &str)] = &[
+            (0, 1024, "create_drop.1k"),
+            (0, 16 * 1024, "create_drop.16k"),
+            (0, 64 * 1024, "create_drop.64k"),
+            (0, 256 * 1024, "create_drop.256k"),
+            (0, 2 * mib, "create_drop.2m"),
+            (128, 64 * 1024, "create_drop.unaligned_64k"),
+        ];
+        let empty = backing.create_to_device(backing.len(), 0).unwrap();
+        measure_lease_create_drop(handle, &backing, 16 * 1024, ranges);
+        drop(empty);
+        bench_case_end(handle);
 
-        for trial in 0..IOBUFFER_TRIALS {
-            for (offset, len, metric) in [
-                (0, 1024, "create_drop.1k"),
-                (0, 16 * 1024, "create_drop.16k"),
-                (0, 64 * 1024, "create_drop.64k"),
-                (0, 256 * 1024, "create_drop.256k"),
-                (0, 2 * 1024 * 1024, "create_drop.2m"),
-                (128, 64 * 1024, "create_drop.unaligned_64k"),
-            ] {
-                let region = bench_region(handle, metric, trial);
-                let timer = Stopwatch::start();
-                for _ in 0..IOBUFFER_LEASE_OPS {
-                    drop(black_box(
-                        backing
-                            .create_to_device(black_box(offset), black_box(len))
-                            .unwrap(),
-                    ));
-                }
-                let elapsed = timer.elapsed_nanos();
-                drop(region);
-                bench_measure_with_tolerance(
-                    handle,
-                    metric.to_string(),
-                    elapsed as f64 / IOBUFFER_LEASE_OPS as f64,
-                    BenchMetricUnit::Nanoseconds,
-                    BenchMetricDirection::LowerIsBetter,
-                    Some(IOBUFFER_TOLERANCE_PERCENT),
-                );
-            }
+        if !bench_case_start(handle, "lease-create-drop-inline".to_string()) {
+            return BenchSuiteStatus::Failed;
         }
+        measure_lease_create_drop(handle, &backing, 16 * 1024, &[
+            (0, 1024, "create_drop.1k"),
+            (128, 64 * 1024, "create_drop.unaligned_64k"),
+            (0, 2 * mib, "create_drop.2m"),
+        ]);
         bench_case_end(handle);
 
         if !bench_case_start(handle, "split-drop".to_string()) {
             return BenchSuiteStatus::Failed;
         }
         for _ in 0..100 {
-            let mut tail = backing.create_to_device(0, 2 * 1024 * 1024).unwrap();
+            let mut tail = backing.create_to_device(0, 2 * mib).unwrap();
             while tail.len() > 64 * 1024 {
                 let (piece, rest) = tail.split_at(64 * 1024).unwrap();
                 drop(piece);
@@ -216,7 +239,7 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
             let region = bench_region(handle, "split", trial);
             let timer = Stopwatch::start();
             for _ in 0..IOBUFFER_SPLIT_OPS {
-                let mut tail = backing.create_to_device(0, 2 * 1024 * 1024).unwrap();
+                let mut tail = backing.create_to_device(0, 2 * mib).unwrap();
                 while tail.len() > 64 * 1024 {
                     let (piece, rest) = tail.split_at(black_box(64 * 1024)).unwrap();
                     drop(black_box(piece));
@@ -314,6 +337,26 @@ extern "C" fn iobuffer_suite(handle: BenchRunHandle) -> AbiFuture<'static, Bench
             );
         }
         bench_case_end(handle);
+
+        let whole: &[(usize, usize, &str)] = &[(0, 8 * mib, "create_drop.8m")];
+        for (case, size, held_offset, warmup_len, requests) in [
+            ("lease-create-drop-shared", 4 * mib, Some(2 * mib), 16 * 1024, ranges),
+            ("lease-create-drop-whole", 8 * mib, None, 8 * mib, whole),
+        ] {
+            if !bench_case_start(handle, case.to_string()) {
+                return BenchSuiteStatus::Failed;
+            }
+            bytes.resize(size, 0);
+            let backing = IoBufferBacking::new(
+                IoBufferBackingDesc::SliceMut(&mut bytes),
+                IoBufferBackingConfig::worst_case_for_len(size),
+            )
+            .unwrap();
+            let in_flight = held_offset.map(|offset| backing.create_to_device(offset, 1024).unwrap());
+            measure_lease_create_drop(handle, &backing, warmup_len, requests);
+            drop(in_flight);
+            bench_case_end(handle);
+        }
         BenchSuiteStatus::Passed
     }
     .into_abi()
