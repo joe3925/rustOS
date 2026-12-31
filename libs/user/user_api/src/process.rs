@@ -4,11 +4,13 @@ use crate::{Error, Handle, check};
 #[cfg(all(feature = "alloc", not(feature = "no_alloc")))]
 use alloc::{string::String, vec::Vec};
 use core::ffi::CStr;
+use core::fmt::NumBuffer;
 use core::marker::PhantomData;
 use core::slice::from_raw_parts;
 use core::str::from_utf8;
 use user_sys::{sys_get_working_dir, sys_image_path, sys_process_exit, sys_process_id};
-use user_types::io::{IoOpcode, UserPathDescriptor};
+use user_types::io::{IoOpcode, PathDescriptor};
+use user_types::object::{DIRECTORY_RIGHTS, ObjectTag};
 pub use user_types::startup::{
     ExitReason, ProcessExitStatus, ProcessStartup, STARTUP_INITIAL, STDERR, STDIN, STDOUT,
 };
@@ -107,6 +109,21 @@ pub fn id() -> Result<u64, Error> {
     check(unsafe { sys_process_id() })
 }
 
+pub fn objects() -> Result<Handle, Error> {
+    const PREFIX: &[u8] = br"\Process\";
+    const SUFFIX: &[u8] = br"\Objects";
+    const PID_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+    let mut path = [0; PREFIX.len() + PID_DIGITS + SUFFIX.len()];
+    let mut digits = NumBuffer::new();
+    let mut len = 0;
+    for part in [PREFIX, id()?.format_into(&mut digits).as_bytes(), SUFFIX] {
+        path[len..len + part.len()].copy_from_slice(part);
+        len += part.len();
+    }
+    let path = from_utf8(&path[..len]).map_err(|_| Error::InvalidData)?;
+    Handle::open(path, ObjectTag::Directory, DIRECTORY_RIGHTS)
+}
+
 pub fn exit(code: u32) -> ! {
     let result = unsafe { sys_process_exit(code) };
     panic!("SYS_PROCESS_EXIT returned {result:#x}")
@@ -168,11 +185,11 @@ pub fn working_directory(process: Option<&Handle>) -> Result<String, Error> {
     owned_path(|output| working_directory_into(process, output))
 }
 
-pub(crate) fn path_descriptor(path: &str) -> Result<UserPathDescriptor, Error> {
+pub(crate) fn path_descriptor(path: &str) -> Result<PathDescriptor, Error> {
     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
         return Err(Error::InvalidArgument);
     }
-    Ok(UserPathDescriptor {
+    Ok(PathDescriptor {
         address: path.as_ptr() as u64,
         length: path.len() as u64,
     })

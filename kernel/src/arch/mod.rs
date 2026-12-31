@@ -5,6 +5,11 @@ pub(crate) mod debug_transport;
 pub(crate) mod tls;
 
 #[cfg(target_arch = "x86_64")]
+pub(crate) use x86::exception_handlers;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use aarch64::exception_handlers;
+
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod x86;
 
 #[cfg(target_arch = "aarch64")]

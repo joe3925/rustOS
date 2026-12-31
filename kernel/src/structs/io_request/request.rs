@@ -1,9 +1,8 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use async_lock::OnceCell;
 use core::fmt::{self, Debug, Formatter};
-use crate::executable::program::{PROGRAM_MANAGER, Program, ProgramHandle};
+use crate::executable::program::{PROGRAM_MANAGER, ProcessExit, Program, ProgramHandle};
 use crate::executable::pe_loadable::PELoader;
 use crate::security::Launch;
 use crate::file_system::file::{File, FileTransferError};
@@ -18,7 +17,7 @@ use kernel_types::fs::{FsCreateParams, Path};
 use crate::drivers::drive::vfs::VFS;
 use user_types::fs::{FILE_DIRECTORY, OpenFlags, OpenFlagsMask};
 use user_types::io::IoOpcode;
-use user_types::object::{ObjectRights, UserHandle};
+use user_types::object::{ObjectRights, RawHandle as UserHandle};
 use user_types::status::{
     FileStatus, IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IO_STATUS_DEVICE_ERROR,
     IO_STATUS_FILE_ERROR_BASE, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
@@ -198,7 +197,7 @@ pub enum KernelIoOp {
     },
     ThreadWait { thread: Arc<UserThread> },
     ProcessWait {
-        exited: Arc<OnceCell<ProcessExitStatus>>,
+        exited: Arc<ProcessExit>,
     },
     Ioctl {
         target: IoTarget,
@@ -389,7 +388,7 @@ impl KernelIoOp {
                 IoRequestOutput::success(0, 0)
             }
             Self::ProcessWait { exited } => {
-                let status = exited.wait().await;
+                let status = exited.completed.wait().await;
                 IoRequestOutput::success(u64::from(status.code), status.reason as u64)
             }
             Self::ThreadWait { thread } => {

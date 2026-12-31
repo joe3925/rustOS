@@ -1,5 +1,5 @@
 use super::{
-    Completion, CompletionQueue, IoBuffer, IoDomain, Operation, RequestId, UserIoCompletion,
+    Completion, CompletionQueue, IoBuffer, IoDomain, Operation, RequestId, IoCompletion,
 };
 use crate::{Error, Handle};
 use alloc::sync::Arc;
@@ -12,7 +12,7 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use spin::Mutex;
-use user_types::io::UserIoOp;
+use user_types::io::IoOp;
 
 struct Pending {
     id: RequestId,
@@ -96,23 +96,23 @@ impl Driver {
                 return Err(table.failure.unwrap_or(Error::Closed));
             }
         }
-        let mut batch = [UserIoCompletion::default(); 16];
+        let mut batch = [IoCompletion::default(); 16];
         let count = self.shared.queue.wait(&mut batch, timeout)?;
         let mut wakes = [const { None }; 16];
         let mut invalid = false;
         for (mut raw, wake) in batch.into_iter().zip(&mut wakes).take(count) {
-            let index = raw.user_token as u32 as usize;
+            let index = raw.token as u32 as usize;
             let mut table = self.shared.table.lock();
             let Some(entry) = table.slots.get_mut(index).and_then(Option::as_mut) else {
                 invalid = true;
                 continue;
             };
-            if entry.token != raw.user_token || entry.id != raw.request_id || entry.result.is_some()
+            if entry.token != raw.token || entry.id != raw.request_id || entry.result.is_some()
             {
                 invalid = true;
                 continue;
             }
-            raw.user_token = entry.original;
+            raw.token = entry.original;
             entry.result = Some(unsafe { Completion::from_raw(raw) });
             *wake = entry.waker.take();
             let abandoned = entry.abandoned;
@@ -189,7 +189,7 @@ impl Drop for Driver {
 }
 
 impl Submitter {
-    fn start<B>(&self, mut wire: UserIoOp, buffer: Option<IoBuffer>) -> Result<Request<B>, Error> {
+    fn start<B>(&self, mut wire: IoOp, buffer: Option<IoBuffer>) -> Result<Request<B>, Error> {
         let mut table = self.shared.table.lock();
         if table.closed {
             return Err(Error::Closed);
@@ -207,8 +207,8 @@ impl Submitter {
         }
         table.generation = table.generation.wrapping_add(1);
         let token = (u64::from(table.generation) << 32) | u64::from(slot);
-        let original = wire.user_token;
-        wire.user_token = token;
+        let original = wire.token;
+        wire.token = token;
         let id = self
             .shared
             .queue

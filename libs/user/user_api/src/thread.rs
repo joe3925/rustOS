@@ -2,8 +2,8 @@ use crate::{Error, Handle, check, timeout_ns};
 use core::sync::atomic::AtomicU32;
 use core::time::Duration;
 use user_sys::{
-    sys_create_task, sys_destroy_task, sys_get_thread, sys_thread_exit, sys_wait_on_address,
-    sys_wake_by_address, sys_yield,
+    sys_create_task, sys_destroy_task, sys_get_thread, sys_thread_exit, sys_thread_exit_code,
+    sys_wait_on_address, sys_wake_by_address, sys_yield,
 };
 use user_types::status::{WAIT_CHANGED, WAIT_TIMEOUT, WAIT_WOKEN};
 
@@ -19,8 +19,7 @@ pub fn current() -> Result<Handle, Error> {
 }
 
 pub unsafe fn create(
-    #[cfg(target_arch = "x86_64")] entry: unsafe extern "win64" fn(usize) -> !,
-    #[cfg(not(target_arch = "x86_64"))] entry: unsafe extern "C" fn(usize) -> !,
+    entry: unsafe extern "C" fn(usize) -> !,
     context: usize,
     stack_reserve: u64,
     stack_commit: u64,
@@ -43,6 +42,11 @@ pub unsafe fn terminate(thread: &Handle) -> Result<(), Error> {
 pub unsafe fn exit() -> ! {
     let result = unsafe { sys_thread_exit() };
     panic!("SYS_THREAD_EXIT returned {result:#x}")
+}
+
+pub unsafe fn exit_code(code: u32) -> ! {
+    let result = unsafe { sys_thread_exit_code(code) };
+    panic!("SYS_THREAD_EXIT_CODE returned {result:#x}")
 }
 
 pub fn yield_now() -> Result<(), Error> {

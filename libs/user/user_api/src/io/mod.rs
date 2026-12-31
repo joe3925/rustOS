@@ -4,6 +4,7 @@ mod buffer;
 mod driver;
 mod operation;
 
+use crate::memory::Section;
 use crate::{Error, Handle, check, timeout_ns};
 use core::mem::size_of;
 use core::ptr::null_mut;
@@ -14,31 +15,32 @@ use user_sys::{
     sys_io_cancel, sys_io_enqueue_batch, sys_io_enqueue_many, sys_io_submit, try_submit_registers,
 };
 use user_types::executor::{
-    USER_EXECUTOR_UPDATE_WEIGHT, UserExecutorDomainCreate, UserExecutorDomainUpdate,
+    EXECUTOR_UPDATE_WEIGHT, ExecutorDomainCreate, ExecutorDomainUpdate,
 };
-use user_types::io::{IO_BATCH_INDIRECT, MAX_QUEUE_CAPACITY, UserIoBatch, UserIoOp};
+use user_types::io::{IO_BATCH_INDIRECT, MAX_QUEUE_CAPACITY, IoBatch, IoOp};
 use user_types::object::ObjectRights;
-use user_types::status::IO_STATUS_SUCCESS;
+use user_types::status::{IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_SUCCESS};
 
 #[cfg(all(feature = "alloc", not(feature = "no_alloc")))]
 pub use buffer::{BufferPool, IoBuffer};
 #[cfg(all(feature = "alloc", not(feature = "no_alloc")))]
 pub use driver::{Driver, Request, Submitter};
-pub use operation::{Operation, SeekFrom};
-pub use user_types::io::{IoOpcode, RequestId, UserBufferAccess, UserIoCompletion};
+pub use operation::Operation;
+pub use user_types::fs::{OpenFlags, OpenFlagsMask};
+pub use user_types::io::{IoOpcode, RequestId, BufferAccess, IoCompletion};
 
 #[derive(Debug)]
 pub struct Registration {
     handle: Handle,
     len: usize,
-    access: UserBufferAccess,
+    access: BufferAccess,
 }
 
 impl Registration {
     pub unsafe fn new(
         address: *mut u8,
         length: usize,
-        access: UserBufferAccess,
+        access: BufferAccess,
     ) -> Result<Self, Error> {
         if address.is_null() || length == 0 {
             return Err(Error::InvalidArgument);
@@ -69,7 +71,7 @@ impl Registration {
         self.len == 0
     }
 
-    pub fn access(&self) -> UserBufferAccess {
+    pub fn access(&self) -> BufferAccess {
         self.access
     }
 }
@@ -81,7 +83,7 @@ pub struct IoDomain {
 
 impl IoDomain {
     pub fn new(weight: u64) -> Result<Self, Error> {
-        let config = UserExecutorDomainCreate { weight };
+        let config = ExecutorDomainCreate { weight };
         let handle = unsafe { Handle::from_result(sys_executor_domain_create(&config))? };
         Ok(Self { handle })
     }
@@ -91,8 +93,8 @@ impl IoDomain {
     }
 
     pub fn set_weight(&self, weight: u64) -> Result<(), Error> {
-        let update = UserExecutorDomainUpdate {
-            fields: USER_EXECUTOR_UPDATE_WEIGHT,
+        let update = ExecutorDomainUpdate {
+            fields: EXECUTOR_UPDATE_WEIGHT,
             weight,
         };
         check(unsafe { sys_executor_domain_configure(self.handle.as_raw(), &update) })?;
@@ -209,10 +211,10 @@ impl CompletionQueue {
             ids.as_mut_ptr()
         };
         let queue = self.handle.as_raw();
-        let accepted = check(if flags == 0 && stride == size_of::<UserIoOp>() {
+        let accepted = check(if flags == 0 && stride == size_of::<IoOp>() {
             unsafe { sys_io_enqueue_many(queue, base.cast(), count, output) }
         } else {
-            let batch = UserIoBatch {
+            let batch = IoBatch {
                 base: base as u64,
                 count: count as u64,
                 stride: stride as u64,
@@ -234,7 +236,7 @@ impl CompletionQueue {
 
     pub fn wait(
         &self,
-        batch: &mut [UserIoCompletion],
+        batch: &mut [IoCompletion],
         timeout: Option<Duration>,
     ) -> Result<usize, Error> {
         let count = check(unsafe {
@@ -259,7 +261,7 @@ impl CompletionQueue {
 #[derive(Debug)]
 pub struct Completion {
     pub request_id: RequestId,
-    pub user_token: u64,
+    pub token: u64,
     pub opcode: IoOpcode,
     pub result: u64,
     pub extra: u64,
@@ -268,7 +270,7 @@ pub struct Completion {
 
 impl Completion {
     #[inline(always)]
-    fn check_status(raw: &UserIoCompletion) -> Result<(), Error> {
+    fn check_status(raw: &IoCompletion) -> Result<(), Error> {
         if raw.status != IO_STATUS_SUCCESS {
             return Err(Error::Io {
                 status: raw.status,
@@ -280,7 +282,7 @@ impl Completion {
     }
 
     #[inline(always)]
-    pub unsafe fn from_raw(raw: UserIoCompletion) -> Result<Self, Error> {
+    pub unsafe fn from_raw(raw: IoCompletion) -> Result<Self, Error> {
         Self::check_status(&raw)?;
         let opcode = IoOpcode::from_raw(raw.opcode).ok_or(Error::InvalidData)?;
         let handle = match opcode {
@@ -292,7 +294,7 @@ impl Completion {
         };
         Ok(Self {
             request_id: raw.request_id,
-            user_token: raw.user_token,
+            token: raw.token,
             opcode,
             result: raw.result,
             extra: raw.extra,
@@ -336,7 +338,7 @@ impl BlockingQueue {
                 Completion::check_status(&raw)?;
                 Ok(Completion {
                     request_id: raw.request_id,
-                    user_token: raw.user_token,
+                    token: raw.token,
                     opcode,
                     result: raw.result,
                     extra: raw.extra,
@@ -344,5 +346,34 @@ impl BlockingQueue {
                 })
             },
         )
+    }
+}
+
+pub fn ioctl(
+    queue: &mut BlockingQueue,
+    device: &Handle,
+    code: u32,
+    input: &[u8],
+    output: &mut [u8],
+) -> Result<(usize, Option<Section>), Error> {
+    let len = output.len();
+    let buffer = if len == 0 {
+        None
+    } else {
+        Some(unsafe { Registration::new(output.as_mut_ptr(), len, BufferAccess::ReadWrite)? })
+    };
+    let op = Operation::ioctl(device, code, input, buffer.as_ref().map(|b| (b, 0..len)))?;
+    match queue.execute(op) {
+        Ok(mut completion) if completion.result <= len as u64 => Ok((
+            completion.result as usize,
+            completion.take_handle().map(Section::from_handle),
+        )),
+        Ok(_) => Err(Error::InvalidData),
+        Err(Error::Io {
+            status: IO_STATUS_BUFFER_TOO_SMALL,
+            result,
+            ..
+        }) => Err(Error::BufferTooSmall(result as usize)),
+        Err(error) => Err(error),
     }
 }

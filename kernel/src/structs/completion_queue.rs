@@ -21,7 +21,7 @@ use kernel_executor::runtime::{
 };
 use kernel_sync::channels::mpmc::TryRecvError;
 use kernel_sync::completion::{CompletionPermit, PortPermits, PortReserveError, PortResizeError, TaskCompletion, TaskOutcome};
-use user_types::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId, UserIoCompletion};
+use user_types::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId, IoCompletion as UserIoCompletion};
 use user_types::status::IO_STATUS_CANCELLED;
 use super::io_request::request::{
     IoRequestOutput, KernelIoOp, run_file_read, run_file_write,
@@ -545,9 +545,10 @@ impl CompletionQueue<u64> {
                     extra: error.extra,
                 },
             };
+            let user_token = completed.context;
             out[count] = UserIoCompletion {
                 request_id,
-                user_token: completed.context,
+                token: user_token,
                 opcode: completed.opcode as u32,
                 reserved: 0,
                 status: output.status,

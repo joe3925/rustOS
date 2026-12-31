@@ -18,7 +18,10 @@ use x86_64::registers::rflags::RFlags;
 pub fn syscall_init() {
     let gdt = PER_CPU_GDT.lock();
     unsafe { Efer::update(|e| e.set(EferFlags::SYSTEM_CALL_EXTENSIONS, true)) };
-    SFMask::write(RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG | RFlags::ALIGNMENT_CHECK);
+    SFMask::write(
+        RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG
+            | RFlags::ALIGNMENT_CHECK | RFlags::NESTED_TASK,
+    );
     LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
     let id = platform_cpu_id() as usize;
     let selectors = unsafe { gdt.selectors_per_cpu.get_by_id(id) };
@@ -62,6 +65,7 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         "vstmxcsr [rsp + 32]",
         "vzeroupper",
         "mov rdx, rbx",
+        "xor r9d, r9d",
         "call {handler}",
         "vxorps xmm0, xmm0, xmm0",
         "vxorps xmm1, xmm1, xmm1",
@@ -90,6 +94,7 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         "2:",
         x86_stack_fpu_save!(),
         "mov rdx, rbx",
+        "lea r9, [rsp + {fpu_state_offset}]",
         "call {handler}",
         "mov r8, rax",
         x86_stack_fpu_restore!(),

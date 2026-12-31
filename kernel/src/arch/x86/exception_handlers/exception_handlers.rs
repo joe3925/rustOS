@@ -4,32 +4,64 @@ use core::sync::atomic::Ordering;
 use crate::panic_exception;
 use crate::scheduling::state::State;
 use crate::scheduling::task::{
-    KernelStackFaultResolution, UserFault, raise_user_fatal, resolve_current_kernel_stack_fault,
+    KernelStackFaultResolution, deliver_user_exception, resolve_current_kernel_stack_fault,
     resolve_current_user_stack_fault,
 };
 use crate::util::PANIC_ACTIVE;
+use super::super::cpu::current_percpu;
 use super::super::memory::paging::tables::kernel_cr3;
+use user_types::exception::{
+    ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, EXCEPTION_ACCESS_VIOLATION,
+    EXCEPTION_ARRAY_BOUNDS_EXCEEDED, EXCEPTION_BREAKPOINT, EXCEPTION_DATATYPE_MISALIGNMENT,
+    EXCEPTION_FLT_DENORMAL_OPERAND, EXCEPTION_FLT_DIVIDE_BY_ZERO, EXCEPTION_FLT_INEXACT_RESULT,
+    EXCEPTION_FLT_INVALID_OPERATION, EXCEPTION_FLT_OVERFLOW, EXCEPTION_FLT_STACK_CHECK,
+    EXCEPTION_FLT_UNDERFLOW, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_INT_DIVIDE_BY_ZERO,
+    EXCEPTION_INT_OVERFLOW, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, ExceptionRecord,
+};
 use x86_64::registers::control::{Cr2, Cr3};
-use x86_64::structures::idt::{InterruptStackFrame, PageFaultErrorCode};
+use x86_64::structures::idt::PageFaultErrorCode;
 
-fn user_exception(state: &mut State, reason: &'static str, code: u64) -> bool {
+fn user_exception(state: &mut State, code: u32, vector: u64, error: u64) -> bool {
     if state.cs & 3 != 3 {
         return false;
     }
-    let fault = UserFault {
-        reason,
-        instruction: state.rip,
-        address: None,
-        code,
-    };
-    raise_user_fatal(state, fault);
+    let instruction = state.rip.saturating_sub(u64::from(code == EXCEPTION_BREAKPOINT));
+    deliver_user_exception(state, ExceptionRecord::new(code, instruction), vector, error);
     true
+}
+
+fn user_float_exception(state: &mut State, vector: u64) -> bool {
+    if state.cs & 3 != 3 {
+        return false;
+    }
+    let area = current_percpu().active_exception_fpu.load(Ordering::Relaxed) as *const u8;
+    if area.is_null() {
+        return user_exception(state, EXCEPTION_FLT_INVALID_OPERATION, vector, 0);
+    }
+    let (status, control) = unsafe {
+        if vector == 19 {
+            let mxcsr = area.add(24).cast::<u32>().read();
+            (mxcsr, mxcsr >> 7)
+        } else {
+            (u32::from(area.add(2).cast::<u16>().read()), u32::from(area.cast::<u16>().read()))
+        }
+    };
+    let code = match (status & !control & 0x3f).trailing_zeros() {
+        0 if vector == 16 && status & 0x40 != 0 => EXCEPTION_FLT_STACK_CHECK,
+        1 => EXCEPTION_FLT_DENORMAL_OPERAND,
+        2 => EXCEPTION_FLT_DIVIDE_BY_ZERO,
+        3 => EXCEPTION_FLT_OVERFLOW,
+        4 => EXCEPTION_FLT_UNDERFLOW,
+        5 => EXCEPTION_FLT_INEXACT_RESULT,
+        _ => EXCEPTION_FLT_INVALID_OPERATION,
+    };
+    user_exception(state, code, vector, 0)
 }
 
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn divide_by_zero_fault(stack_frame: &mut State) {
-    if user_exception(stack_frame, "divide by zero", 0) {
+    if user_exception(stack_frame, EXCEPTION_INT_DIVIDE_BY_ZERO, 0, 0) {
         return;
     }
     panic_exception!(
@@ -42,7 +74,7 @@ pub(crate) fn divide_by_zero_fault(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn debug_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "debug exception", 0) {
+    if user_exception(stack_frame, EXCEPTION_SINGLE_STEP, 1, 0) {
         return;
     }
     panic_exception!(
@@ -63,7 +95,7 @@ pub(crate) fn non_maskable_interrupt(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn breakpoint_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "breakpoint", 0) {
+    if user_exception(stack_frame, EXCEPTION_BREAKPOINT, 3, 0) {
         return;
     }
     if cfg!(debug_assertions) {
@@ -80,7 +112,7 @@ pub(crate) fn breakpoint_exception(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn overflow_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "integer overflow", 0) {
+    if user_exception(stack_frame, EXCEPTION_INT_OVERFLOW, 4, 0) {
         return;
     }
     panic_exception!(
@@ -93,7 +125,7 @@ pub(crate) fn overflow_exception(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn bound_range_exceeded_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "bound range exceeded", 0) {
+    if user_exception(stack_frame, EXCEPTION_ARRAY_BOUNDS_EXCEEDED, 5, 0) {
         return;
     }
     panic_exception!(
@@ -106,7 +138,7 @@ pub(crate) fn bound_range_exceeded_exception(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn invalid_opcode_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "illegal instruction", 0) {
+    if user_exception(stack_frame, EXCEPTION_ILLEGAL_INSTRUCTION, 6, 0) {
         return;
     }
     panic_exception!(
@@ -119,7 +151,7 @@ pub(crate) fn invalid_opcode_exception(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn device_not_available_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "device not available", 0) {
+    if user_exception(stack_frame, EXCEPTION_ILLEGAL_INSTRUCTION, 7, 0) {
         return;
     }
     panic_exception!(
@@ -141,7 +173,10 @@ pub(crate) fn double_fault(stack_frame: &mut State, _error_code: u64) -> ! {
 
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
-pub(crate) fn invalid_tss_exception(stack_frame: &mut State, _error_code: u64) {
+pub(crate) fn invalid_tss_exception(stack_frame: &mut State, error_code: u64) {
+    if user_exception(stack_frame, EXCEPTION_ACCESS_VIOLATION, 10, error_code) {
+        return;
+    }
     panic_exception!(
         stack_frame,
         "EXCEPTION: INVALID TSS\n{:#?}",
@@ -152,7 +187,7 @@ pub(crate) fn invalid_tss_exception(stack_frame: &mut State, _error_code: u64) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn segment_not_present_exception(stack_frame: &mut State, error_code: u64) {
-    if user_exception(stack_frame, "segment not present", error_code) {
+    if user_exception(stack_frame, EXCEPTION_ACCESS_VIOLATION, 11, error_code) {
         return;
     }
     panic_exception!(
@@ -165,7 +200,7 @@ pub(crate) fn segment_not_present_exception(stack_frame: &mut State, error_code:
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn stack_segment_fault(stack_frame: &mut State, error_code: u64) {
-    if user_exception(stack_frame, "stack segment fault", error_code) {
+    if user_exception(stack_frame, EXCEPTION_ACCESS_VIOLATION, 12, error_code) {
         return;
     }
     panic_exception!(
@@ -178,7 +213,7 @@ pub(crate) fn stack_segment_fault(stack_frame: &mut State, error_code: u64) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn general_protection_fault(stack_frame: &mut State, error_code: u64) {
-    if user_exception(stack_frame, "general protection fault", error_code) {
+    if user_exception(stack_frame, EXCEPTION_ACCESS_VIOLATION, 13, error_code) {
         return;
     }
     let decoded = decode_gpf_error_code(error_code);
@@ -199,23 +234,21 @@ pub(crate) fn page_fault(stack_frame: &mut State, error_code: PageFaultErrorCode
     let is_protection = error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION);
     let is_user = error_code.contains(PageFaultErrorCode::USER_MODE);
     if stack_frame.cs & 3 == 3 && is_user && !error_code.contains(PageFaultErrorCode::MALFORMED_TABLE) {
-        let reason = if error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
-            "instruction access violation"
-        } else if is_protection {
-            "data access violation"
+        let access = if error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH) {
+            ACCESS_EXECUTE
+        } else if error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE) {
+            ACCESS_WRITE
         } else {
+            ACCESS_READ
+        };
+        let mut record = ExceptionRecord::access_violation(stack_frame.rip, fault, access);
+        if !is_protection && access != ACCESS_EXECUTE {
             match resolve_current_user_stack_fault(stack_frame, fault) {
                 Ok(()) => return,
-                Err(reason) => reason,
+                Err(code) => record.code = code,
             }
-        };
-        let fault_info = UserFault {
-            reason,
-            instruction: stack_frame.rip,
-            address: Some(fault),
-            code: error_code.bits(),
-        };
-        return raise_user_fatal(stack_frame, fault_info);
+        }
+        return deliver_user_exception(stack_frame, record, 14, error_code.bits());
     }
     if !is_protection && !is_user && stack_frame.cs & 3 == 0 {
         match resolve_current_kernel_stack_fault(fault, stack_frame.rsp) {
@@ -259,7 +292,7 @@ pub(crate) fn page_fault(stack_frame: &mut State, error_code: PageFaultErrorCode
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn x87_floating_point_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "x87 floating point exception", 0) {
+    if user_float_exception(stack_frame, 16) {
         return;
     }
     panic_exception!(
@@ -272,7 +305,7 @@ pub(crate) fn x87_floating_point_exception(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn alignment_check_exception(stack_frame: &mut State, error_code: u64) {
-    if user_exception(stack_frame, "alignment fault", error_code) {
+    if user_exception(stack_frame, EXCEPTION_DATATYPE_MISALIGNMENT, 17, error_code) {
         return;
     }
     panic_exception!(
@@ -295,7 +328,7 @@ pub(crate) fn machine_check_exception(stack_frame: &mut State) -> ! {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn simd_floating_point_exception(stack_frame: &mut State) {
-    if user_exception(stack_frame, "SIMD floating point exception", 0) {
+    if user_float_exception(stack_frame, 19) {
         return;
     }
     panic_exception!(
@@ -308,6 +341,9 @@ pub(crate) fn simd_floating_point_exception(stack_frame: &mut State) {
 #[kernel_macros::exception_handler]
 #[unsafe(no_mangle)]
 pub(crate) fn virtualization_exception(stack_frame: &mut State) {
+    if user_exception(stack_frame, EXCEPTION_PRIV_INSTRUCTION, 20, 0) {
+        return;
+    }
     panic_exception!(
         stack_frame,
         "EXCEPTION: VIRTUALIZATION\n{:#?}",

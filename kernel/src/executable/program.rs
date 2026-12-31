@@ -8,9 +8,9 @@ use crate::executable::pe_loadable::PELoader;
 use crate::executable::tls::TlsTemplate;
 use crate::memory::paging::address_space::{AddressSpaceRoot, kernel_address_space_root};
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
-use crate::memory::user_pins::{MappedImage, UserMemoryPins};
+use crate::memory::user_pins::{MappedImage, UserMemoryPins, UserRangePin};
 use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
-use crate::object_manager::namespace::{PROCESS_ROOT, resource_path};
+use crate::object_manager::namespace::{PROCESS_ROOT, USER_ROOT, resource_path};
 use crate::platform::{ActivePlatform, PagingPlatform};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::scheduling::scheduler::scheduler;
@@ -28,11 +28,11 @@ use alloc::{format, vec};
 use async_lock::OnceCell;
 use core::future::Future;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use user_types::startup::ProcessExitStatus;
 use kernel_executor::runtime::{CallerFrame, TaskOutcome, spawn};
 use crate::structs::io_request::message::{MessageQueue, MessageReceipt, Packet};
-use crate::security::Security;
+use crate::security::{Principal, Security};
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::fs::Path;
@@ -41,7 +41,7 @@ use kernel_types::memory::Export;
 use kernel_types::memory::{PeInfo, RangeManager};
 use kernel_types::object_manager::OmError;
 use user_types::message::SYSTEM_PROCESS_EXIT;
-use user_types::object::{ObjectRights, UserHandle};
+use user_types::object::{ObjectRights, RawHandle as UserHandle};
 use kernel_types::status::LoadError::NoSuchSymbol;
 use kernel_types::status::{LoadError, PageMapError};
 use lazy_static::lazy_static;
@@ -272,7 +272,7 @@ impl HandleWriter<'_> {
         let immediate = match &object.payload {
             ObjectPayload::IoBufferBacking(_) | ObjectPayload::MemorySection(_)
             | ObjectPayload::MappingTarget(_) => true,
-            ObjectPayload::Generic(value) => value.is::<MessageReceipt>(),
+            ObjectPayload::Generic(value) => value.is::<MessageReceipt>() || value.is::<UserRangePin>(),
             _ => false,
         };
         let entry = if immediate {
@@ -365,19 +365,27 @@ impl Drop for HandleWriter<'_> {
 }
 
 #[derive(Debug)]
+pub struct ProcessExit {
+    pub(crate) running: AtomicUsize,
+    pub(crate) requested: AtomicBool,
+    pub(crate) fault: Once<ProcessExitStatus>,
+    pub(crate) completed: OnceCell<ProcessExitStatus>,
+}
+
+#[derive(Debug)]
 pub struct Program {
     pub title: String,
     pub image_path: Path,
     pub pid: u64,
     pub image_base: VirtAddr,
     pub pe_info: Option<PeInfo>,
-    pub main_thread: Option<TaskHandle>,
-    pub managed_threads: Arc<Mutex<Vec<TaskHandle>>>,
+    pub threads: Arc<Mutex<Vec<TaskHandle>>>,
     pub(crate) address_waiters: Arc<Mutex<Vec<(u64, TaskHandle)>>>,
     pub(super) tls_templates: Vec<Option<TlsTemplate>>,
     pub(crate) tls_entry: Option<usize>,
+    pub(crate) exception_dispatcher: Option<u64>,
     pub terminating: bool,
-    pub(crate) exited: Arc<OnceCell<ProcessExitStatus>>,
+    pub(crate) exited: Arc<ProcessExit>,
     pub modules: RwLock<Vec<ModuleHandle>>,
     pub address_space_root: AddressSpaceRoot,
     pub tracker: Arc<RangeManager>,
@@ -408,13 +416,18 @@ impl Program {
             pid: 0,
             image_base,
             pe_info: None,
-            main_thread: None,
-            managed_threads: Arc::new(Mutex::new(Vec::new())),
+            threads: Arc::new(Mutex::new(Vec::new())),
             address_waiters: Arc::new(Mutex::new(Vec::new())),
             tls_templates: Vec::new(),
             tls_entry: None,
+            exception_dispatcher: None,
             terminating: false,
-            exited: Arc::new(OnceCell::new()),
+            exited: Arc::new(ProcessExit {
+                running: AtomicUsize::new(0),
+                requested: AtomicBool::new(false),
+                fault: Once::new(),
+                completed: OnceCell::new(),
+            }),
             modules: RwLock::new(Vec::new()),
             exports: Vec::new(),
             // TODO: consider getting rid of this and having usermemory provide it
@@ -906,14 +919,20 @@ impl ProgramManager {
         }
         prog.pid = pid;
         prog.handle_table.owner_pid.store(pid, Ordering::Release);
-        let main = prog.main_thread.clone();
-        if let Some(task) = &main {
+        let entry = prog.threads.lock().first().cloned();
+        if let Some(task) = &entry {
             task.inner.write().parent_pid = pid;
         }
         let handle = Arc::new(RwLock::new(prog));
         let mut entries = vec![
             (format!(r"{PROCESS_ROOT}\{pid}\Program"), Object::owned(pid, ObjectPayload::Program(handle.clone()))),
         ];
+        if pid != 0 {
+            entries.push((
+                format!(r"{PROCESS_ROOT}\{pid}{USER_ROOT}"),
+                Object::user_directory(Principal::Process(pid)),
+            ));
+        }
         for module in handle.read().modules.read().iter() {
             module.write().parent_pid = pid;
             let name = guid_to_string(&generate_guid());
@@ -941,9 +960,11 @@ impl ProgramManager {
             programs.insert(pid, handle.clone());
             Ok(handle.clone())
         };
-        if let Some(task) = main {
+        if let Some(task) = entry {
             scheduler().try_add_task_on(task.clone(), None, || OmError::OutOfMemory, |id| {
-                publish(Some((id, task)))
+                let published = publish(Some((id, task)))?;
+                program.exited.running.store(1, Ordering::Release);
+                Ok(published)
             })
         } else {
             publish(None)
@@ -979,9 +1000,8 @@ impl ProgramManager {
                 if program.terminating {
                     return Err(LoadError::TerminationPending);
                 }
-                let main = program.main_thread.as_ref().ok_or(LoadError::NoMainThread)?;
-                let mut tasks = program.managed_threads.lock().clone();
-                tasks.push(main.clone());
+                program.exited.requested.store(true, Ordering::Release);
+                let tasks = program.threads.lock().clone();
                 let handles = program.handle_table.write();
                 program.handle_table.owner_pid.store(u64::MAX, Ordering::Release);
                 handles.invalidate_transfers();
@@ -993,11 +1013,12 @@ impl ProgramManager {
                 task.terminate();
             }
             for task in &tasks {
-                task.user_thread().ok_or(LoadError::NoMainThread)?.wait().await;
+                if let Some(thread) = task.user_thread() {
+                    thread.wait().await;
+                }
             }
             {
-                let mut program = handle.write();
-                program.main_thread.take();
+                let program = handle.write();
                 if let Some(queue) = program.system_queue.lock().take() {
                     queue.shutdown();
                 }
@@ -1013,7 +1034,8 @@ impl ProgramManager {
                 let program = handle.read();
                 (program.parent.upgrade(), program.exited.clone())
             };
-            let _ = exited.set(status).await;
+            let status = exited.fault.get().copied().unwrap_or(status);
+            let _ = exited.completed.set(status).await;
             if let Some(queue) = parent {
                 let _ = queue.post(Packet {
                     sender: 0, kind: SYSTEM_PROCESS_EXIT, data: pid.to_le_bytes().to_vec(), handles: Vec::new(), delivery: None,

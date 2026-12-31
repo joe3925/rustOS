@@ -109,7 +109,8 @@ pub fn execute(root: &Path, command: BenchCommand) -> Result<(), String> {
     let result = match command {
         BenchCommand::Run(options) => run(root, options),
         BenchCommand::TrainAndBuild(mut options) => {
-            let plan = load_platform(root, &options.platform)?;
+            let mut plan = load_platform(root, &options.platform)?;
+            plan.configure_initial_process()?;
             if options.boot_image.is_some() {
                 return Err("train-and-build must build its training image".into());
             }
@@ -450,7 +451,8 @@ fn run(root: &Path, options: BenchOptions) -> Result<(), String> {
             context.kernel_environment.insert("LEEWARD_BENCH_AUTORUN".into(), "1".into());
         }
         let feature = if options.correctness { "kernel-correctness" } else { "kernel-bench" };
-        let built = build_platform(root, &platform, &context, options.release, options.offline, &[feature.to_string()])?;
+        let built = build_platform(root, &platform, &context, options.release, options.offline, &[feature.to_string()])?
+            .ok_or("Expected a disk image for the benchmark")?;
         (built.image, Some(built.manifest))
     };
     let qemu = find_qemu(&launch, &host)?;

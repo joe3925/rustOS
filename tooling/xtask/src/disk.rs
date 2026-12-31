@@ -138,6 +138,7 @@ impl SystemDisk {
         root: &Path,
         target: &str,
         loader: &Path,
+        initial_process: &str,
     ) -> Result<(), Box<dyn Error>> {
         let (mut image, bytes) = match self.format.as_str() {
             "raw" => {
@@ -310,7 +311,7 @@ impl SystemDisk {
 
         let mut staged = NamedTempFile::new()?;
         staged.as_file().set_len(size)?;
-        format_efi_partition(staged.as_file_mut(), sector as u16, target, loader, system)?;
+        format_efi_partition(staged.as_file_mut(), sector as u16, target, loader, system, initial_process, None)?;
         staged.as_file().sync_all()?;
         println!(
             "==> formatting EFI partition {} as FAT32, system partition {}",

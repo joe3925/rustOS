@@ -14,7 +14,7 @@ use kernel_types::dma::{
 };
 use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use kernel_types::status::PageMapError;
-use user_types::io::UserBufferAccess;
+use user_types::io::BufferAccess as UserBufferAccess;
 
 #[derive(Debug)]
 pub struct KernelIoMapping {

@@ -3,7 +3,7 @@ use crate::{Error, Handle};
 use user_sys::sys_security_context_create;
 use user_types::object::DEVICE_RIGHTS;
 pub use user_types::object::{DeviceInterfaceId, ObjectRights};
-use user_types::security::{DeviceGrant, MAX_GROUPS, SecurityContextCreate};
+use user_types::security::{DeviceGrant, MAX_DEVICE_GRANTS, MAX_GROUPS, SecurityContextCreate};
 pub use user_types::security::{Privileges, SecurityContextInfo};
 
 pub fn create_context(
@@ -12,15 +12,15 @@ pub fn create_context(
     devices: &[(DeviceInterfaceId, ObjectRights)],
     groups: &[&Handle],
 ) -> Result<Handle, Error> {
-    if devices.len() > DeviceInterfaceId::ALL.len() || groups.len() > MAX_GROUPS {
+    if devices.len() > MAX_DEVICE_GRANTS || groups.len() > MAX_GROUPS {
         return Err(Error::InvalidArgument);
     }
-    let mut grants = [DeviceGrant::default(); DeviceInterfaceId::ALL.len()];
+    let mut grants = [DeviceGrant::default(); MAX_DEVICE_GRANTS];
     for (grant, &(id, rights)) in grants.iter_mut().zip(devices) {
-        if rights.is_empty() || !DEVICE_RIGHTS.contains(rights) {
+        if id.as_str().is_empty() || rights.is_empty() || !DEVICE_RIGHTS.contains(rights) {
             return Err(Error::InvalidArgument);
         }
-        grant.interface = id as u32;
+        grant.interface_id = id;
         grant.rights = rights.bits();
     }
     let mut handles = [0; MAX_GROUPS];

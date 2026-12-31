@@ -101,6 +101,18 @@ syscall_errors! {
         InvalidRange = 3,
         RangePinned = 4,
     }
+    Exception = 0x0007 => ExceptionErr {
+        Inactive = 1,
+        InvalidContext = 2,
+        UnsupportedVersion = 3,
+        Noncontinuable = 4,
+        InvalidRecord = 5,
+    }
+    Registry = 0x0008 => RegistryErr {
+        InvalidData = 1,
+        KeyAlreadyExists = 2,
+        PersistenceFailed = 3,
+    }
 }
 
 #[repr(u64)]

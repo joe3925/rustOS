@@ -6,46 +6,39 @@ use core::mem::size_of;
 use core::ops::Range;
 use core::ptr::from_ref;
 use user_types::fs::OpenFlagsMask;
-use user_types::io::{IoOpcode, MAX_IOCTL_INPUT, UserBufferAccess, UserIoOp, UserPathDescriptor};
+use user_types::io::{IoOpcode, MAX_IOCTL_INPUT, BufferAccess, IoOp, PathDescriptor};
 use user_types::startup::ProcessLaunch;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeekFrom {
-    Start(u64),
-    Current(i64),
-    End(i64),
-}
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy)]
 pub struct Operation<'a> {
-    op: UserIoOp,
+    op: IoOp,
     borrow: PhantomData<&'a Registration>,
 }
 
 impl<'a> Operation<'a> {
-    pub unsafe fn from_raw(op: UserIoOp) -> Self {
+    pub unsafe fn from_raw(op: IoOp) -> Self {
         Self {
             op,
             borrow: PhantomData,
         }
     }
 
-    pub fn wire(&self) -> &UserIoOp {
+    pub fn wire(&self) -> &IoOp {
         &self.op
     }
 
     #[must_use]
     pub fn with_token(mut self, token: u64) -> Self {
-        self.op.user_token = token;
+        self.op.token = token;
         self
     }
 
     fn new(opcode: IoOpcode) -> Self {
         Self {
-            op: UserIoOp {
+            op: IoOp {
                 opcode: opcode as u32,
-                ..UserIoOp::default()
+                ..IoOp::default()
             },
             borrow: PhantomData,
         }
@@ -74,7 +67,7 @@ impl<'a> Operation<'a> {
     ) -> Result<(), Error> {
         if range.start > range.end
             || range.end > buffer.len()
-            || writable && buffer.access() != UserBufferAccess::ReadWrite
+            || writable && buffer.access() != BufferAccess::ReadWrite
         {
             return Err(Error::InvalidArgument);
         }
@@ -220,7 +213,7 @@ impl<'a> Operation<'a> {
 
     pub unsafe fn module_load(
         path: &'a str,
-        directories: &'a [UserPathDescriptor],
+        directories: &'a [PathDescriptor],
     ) -> Result<Self, Error> {
         let mut request = Self::path(IoOpcode::ModuleLoad, path)?;
         if !directories.is_empty() {

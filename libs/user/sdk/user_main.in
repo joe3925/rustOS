@@ -1,6 +1,8 @@
 #include <user_api.h>
 
-uint32_t user_main(const UserProcessStartup *startup) {
-    (void)startup;
-    return 0;
+void start(const ProcessStartup *startup) {
+    if (!startup || startup->version != PROCESS_STARTUP_VERSION) {
+        process_exit(1);
+    }
+    thread_exit();
 }

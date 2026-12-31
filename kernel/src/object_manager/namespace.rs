@@ -4,7 +4,7 @@ use alloc::string::String;
 use core::fmt::Display;
 use user_types::object::DeviceInterfaceId;
 
-pub(super) const USER_ROOT: &str = r"\Objects";
+pub(crate) const USER_ROOT: &str = r"\Objects";
 pub(crate) const PROCESS_ROOT: &str = r"\Process";
 pub(super) const DEVICE_LINK_ROOT: &str = r"\Links\Devices";
 pub(crate) const MODULE_ROOT: &str = r"\Modules";
@@ -43,13 +43,7 @@ pub(crate) fn device_link_path_if_public(path: &str) -> Cow<'_, str> {
 }
 
 pub(crate) fn interface_path(id: DeviceInterfaceId, instance: Option<&str>) -> String {
-    let name = match id {
-        DeviceInterfaceId::MonitorManager => "MonitorManager",
-        DeviceInterfaceId::MountManager => "MountMgr",
-        DeviceInterfaceId::Disk => "Disk",
-        DeviceInterfaceId::InputManager => "InputManager",
-        DeviceInterfaceId::NetworkAdapter => "NetworkAdapter",
-    };
+    let name = id.as_str();
     match instance {
         Some(instance) => format!(r"{DEVICE_LINK_ROOT}\{name}\{instance}"),
         None => format!(r"{DEVICE_LINK_ROOT}\{name}"),

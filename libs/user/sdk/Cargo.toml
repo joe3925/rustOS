@@ -6,6 +6,10 @@ license.workspace = true
 publish = false
 build = "build.rs"
 
+[features]
+default = ["installer"]
+installer = []
+
 [lib]
 path = "src/lib.rs"
 

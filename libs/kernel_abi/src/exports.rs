@@ -12,6 +12,8 @@ macro_rules! kernel_exports {
     fn random_number() -> u64;
     fn wait_duration(time: ::core::time::Duration) -> ();
     fn get_system_partition() -> &'static [u8; 16];
+    fn system_volume_read_only() -> bool;
+    fn is_setup_boot() -> bool;
     fn get_rsdp() -> u64;
     fn get_boot_framebuffer() -> Option<(u64, ::user_types::device::display::DisplayMode)>;
     fn release_boot_framebuffer() -> Option<u64>;

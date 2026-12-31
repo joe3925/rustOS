@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_types::fs::Path;
 use kernel_types::object_manager::OmError;
-use user_types::object::{DeviceInterfaceId, ObjectRights};
+use user_types::device::storage::PHYSICAL_DISK_INTERFACE;
+use user_types::object::{DEVICE_RIGHTS, DeviceInterfaceId, ObjectRights};
 use user_types::security::Privileges;
 
 pub const INITIAL_IDENTITY: u64 = 1;
@@ -41,8 +42,8 @@ impl SecurityDescriptor {
     }
 
     pub fn rights_for(&self, pid: u64, security: &Security) -> ObjectRights {
-        if let Some(id) = self.interface {
-            return security.devices.get(&id).copied().unwrap_or_default();
+        if let Some(id) = &self.interface {
+            return security.device_rights(id);
         }
         let mut rights = ObjectRights::empty();
         for (principal, grant) in &self.grants {
@@ -88,6 +89,16 @@ pub struct Launch {
 }
 
 impl Security {
+    pub(crate) fn device_rights(&self, id: &DeviceInterfaceId) -> ObjectRights {
+        if self.identity == INITIAL_IDENTITY {
+            DEVICE_RIGHTS
+        } else if id.as_str() == PHYSICAL_DISK_INTERFACE {
+            ObjectRights::empty()
+        } else {
+            self.devices.get(id).copied().unwrap_or_default()
+        }
+    }
+
     pub fn child(
         &self,
         image: &Path,
@@ -96,9 +107,7 @@ impl Security {
         devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
     ) -> Result<Arc<Self>, OmError> {
         if !self.privileges.contains(Privileges::LAUNCH | privileges)
-            || devices.iter().any(|(id, rights)| {
-                !self.devices.get(id).is_some_and(|allowed| allowed.contains(*rights))
-            })
+            || devices.iter().any(|(id, rights)| !self.device_rights(id).contains(*rights))
         {
             return Err(OmError::AccessDenied);
         }

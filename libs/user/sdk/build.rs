@@ -115,11 +115,11 @@ fn main() {
     for src in [
         "build.rs",
         "build",
+        "targets",
         "integration",
         "licenses",
         "user_main.in",
         "user_library.in",
-        "startup.c",
         "Cargo.toml",
         "abi/Cargo.toml",
         "abi/src",
@@ -127,6 +127,8 @@ fn main() {
         "../user_types/src",
         "../user_sys/src",
         "../user_api/src",
+        "../../pe_unwind/src",
+        "../../pe_unwind/Cargo.toml",
         "../user_types/Cargo.toml",
         "../user_sys/Cargo.toml",
         "../user_api/Cargo.toml",
@@ -194,6 +196,7 @@ fn main() {
     abi_header::generate(Path::new("abi"), &includes.join("um/user_api.h"));
     copy_tree(&resources, &includes.join("clang"));
     copy_tree(Path::new("integration"), &support);
+    copy_tree(Path::new("targets"), &support.join("targets"));
     copy_tree(Path::new("licenses"), &support.join("licenses"));
     for name in ["LICENSE", "NOTICE"] {
         fs::copy(
@@ -302,11 +305,9 @@ fn main() {
             fs::copy(&path, dest.join(name)).unwrap();
         }
     }
-    let driver = tools.join(if windows {
-        "leeward-cc.exe"
-    } else {
-        "leeward-cc"
-    });
+    let driver = output
+        .join("leeward-cc")
+        .with_extension(env::consts::EXE_EXTENSION);
     let mut rustc = Command::new(env::var_os("RUSTC").unwrap());
     rustc.env("LEEWARD_SDK_VERSION", version);
     rustc.args([
@@ -321,7 +322,13 @@ fn main() {
         rustc.args(["-C", "target-feature=+crt-static"]);
     }
     run(rustc.arg("build/driver.rs").arg("-o").arg(&driver));
-    for name in ["leeward-c++", "leeward-ar"] {
+    for name in [
+        "leeward-cc",
+        "leeward-c++",
+        "leeward-ar",
+        "leeward-cargo",
+        "leeward-ld",
+    ] {
         fs::copy(
             &driver,
             tools.join(name).with_extension(env::consts::EXE_EXTENSION),
@@ -338,10 +345,11 @@ fn main() {
         let mut cargo = Command::new(env::var_os("CARGO").unwrap());
         cargo
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
-            .env("RUSTFLAGS", "--cfg leeward")
+            .env("RUSTFLAGS", "--cfg leeward -Cforce-unwind-tables=yes")
             .args([
                 "build",
                 "--release",
+                "-Zbuild-std=core,compiler_builtins",
                 "--manifest-path",
                 "abi/Cargo.toml",
                 "--target",
@@ -349,36 +357,20 @@ fn main() {
             ])
             .arg("--target-dir")
             .arg(&cargo_out);
-        let libdir = Command::new(env::var_os("RUSTC").unwrap())
-            .args(["--print", "target-libdir", "--target", rust])
-            .output()
-            .unwrap();
-        if !Path::new(String::from_utf8(libdir.stdout).unwrap().trim()).is_dir() {
-            cargo.arg("-Zbuild-std=core,compiler_builtins");
-        }
         run(&mut cargo);
         fs::copy(
             cargo_out.join(rust).join("release/libleeward_api.a"),
             dest.join("user_api.lib"),
         )
         .unwrap();
-        run(Command::new(&driver)
-            .env("LEEWARD_LLVM_BIN", &llvm)
-            .args([
-                "--arch",
-                arch,
-                "-std=c11",
-                "-O2",
-                "-Werror",
-                "-c",
-                "startup.c",
-                "-o",
-            ])
-            .arg(dest.join("user_start.obj")));
     }
     fs::write(support.join("sdk.json"),format!(
-        r#"{{"name":"Leeward API SDK","version":"{version}","host":"{host}","targets":["x64","arm64"],"startupVersion":{}}}"#,
+        r#"{{"name":"Leeward API SDK","version":"{version}","host":"{host}","targets":["x64","arm64"],"runtimes":["api"],"defaultRuntime":"api","startupVersion":{}}}"#,
         user_types::startup::PROCESS_STARTUP_VERSION)).unwrap();
+    println!("cargo:rustc-env=LEEWARD_SDK_ROOT={}", root.display());
+    if !cfg!(feature = "installer") {
+        return;
+    }
     #[cfg(windows)]
     {
         let inputs = output.join("msi");
@@ -481,9 +473,5 @@ fn main() {
             .arg(version)
             .arg(&installer));
     }
-    println!(
-        "cargo:rustc-env=LEEWARD_INSTALLER={}",
-        installer.display()
-    );
-    println!("cargo:rustc-env=LEEWARD_SDK_ROOT={}", root.display());
+    println!("cargo:rustc-env=LEEWARD_INSTALLER={}", installer.display());
 }

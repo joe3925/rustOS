@@ -1,6 +1,7 @@
 #![no_std]
 
 pub mod device;
+pub mod exception;
 pub mod executor;
 pub mod fs;
 pub mod io;

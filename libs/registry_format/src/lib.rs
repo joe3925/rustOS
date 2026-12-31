@@ -4,7 +4,8 @@ use alloc::string::String;
 
 use alloc::vec::Vec;
 use crc32c_hw::compute;
-use prost::{EncodeError, Message};
+use prost::EncodeError;
+pub use prost::Message;
 use reconcile::{Replay, decode_snapshot, replay};
 
 extern crate alloc;

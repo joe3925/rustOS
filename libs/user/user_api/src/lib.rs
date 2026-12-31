@@ -14,7 +14,7 @@ pub use user_types;
 #[cfg(any(target_os = "leeward", leeward))]
 mod crt;
 
-pub mod fs;
+pub mod exception;
 pub mod io;
 pub mod memory;
 pub mod message;

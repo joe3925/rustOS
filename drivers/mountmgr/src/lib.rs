@@ -20,9 +20,9 @@ use kernel_api::fs::{
 };
 use kernel_api::kernel_types::device::DevNodeState;
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
-use user_types::object::{DeviceInterfaceId, ObjectRights};
+use user_types::object::ObjectRights;
 use user_types::device::storage::{
-    IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC,
+    IOCTL_MOUNTMGR_LIST_FS, IOCTL_MOUNTMGR_QUERY, IOCTL_MOUNTMGR_RESYNC, MOUNT_INTERFACE,
 };
 use kernel_api::kernel_types::pnp::{DeviceEvent, PnpOps, RemovalCause, RemovalError};
 use kernel_api::protocol::volmgr::{VolumeClient, VolumeProtocol};
@@ -240,7 +240,7 @@ pub extern "C" fn DriverEntry(_driver: &Arc<DriverObject>) -> Result<(), KernelE
     init.ops.register::<DeviceControlOp, MountMgrControl>();
     init
         .publish_interface(
-            DeviceInterfaceId::MountManager,
+            MOUNT_INTERFACE,
             &[
                 (IOCTL_MOUNTMGR_QUERY, ObjectRights::OBSERVE),
                 (IOCTL_MOUNTMGR_LIST_FS, ObjectRights::OBSERVE),

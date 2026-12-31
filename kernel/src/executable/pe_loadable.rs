@@ -10,7 +10,7 @@ use crate::memory::paging::address_space::{create_user_address_space, kernel_add
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::user_pins::image::ImagePage;
 use crate::memory::user_pins::{MappedImage, PrivateMemory, UserMemoryPins};
-use crate::platform::{ActivePlatform, PagingPlatform};
+use crate::platform::{ActivePlatform, PagingPlatform, resolve_mapping_in_root};
 use crate::scheduling::task::Task;
 use crate::util::nul_position;
 use alloc::borrow::Cow;
@@ -42,6 +42,21 @@ use kernel_types::memory::{
 };
 use kernel_types::status::LoadError;
 use spin::rwlock::RwLock;
+
+const EXCEPTION_DISPATCHER: &str = "leeward_exception_dispatch_v1";
+
+pub(crate) fn executable_address(pe: &PeInfo, address: u64) -> bool {
+    let Some(rva) = address.checked_sub(pe.loaded_image_base.as_u64()) else {
+        return false;
+    };
+    address.is_multiple_of(INSTRUCTION_ALIGNMENT)
+        && rva < u64::from(pe.size_of_image)
+        && pe.sections.iter().any(|section| {
+            section.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
+                && rva.checked_sub(u64::from(section.virtual_address))
+                    .is_some_and(|offset| offset + INSTRUCTION_ALIGNMENT <= u64::from(section.raw_size))
+        })
+}
 
 pub(crate) enum ImageSource {
     File(Box<[u8]>),
@@ -82,25 +97,6 @@ impl Drop for PendingProcess {
     }
 }
 
-struct PeProcessLayout {
-    image_size: u64,
-    guard_size: u64,
-    stack_size: u64,
-    heap_reserve: u64,
-    heap_commit: u64,
-    total_size: u64,
-}
-
-impl PeProcessLayout {
-    fn stack_base(&self, image_base: VirtAddr) -> VirtAddr {
-        image_base + self.image_size + self.guard_size
-    }
-
-    fn stack_top(&self, image_base: VirtAddr) -> VirtAddr {
-        self.stack_base(image_base) + self.stack_size
-    }
-}
-
 impl PELoader {
     pub async fn new(path: &Path) -> Result<Self, LoadError> {
         let (file, info) = File::open_with_info(path, &[OpenFlags::Open, OpenFlags::ReadOnly]).await
@@ -135,8 +131,9 @@ impl PELoader {
         let image_size = opt_hdr.windows_fields.size_of_image;
         let tls = opt_hdr.data_directories.get_tls_table();
         let iat = opt_hdr.data_directories.get_import_address_table();
+        let exceptions = opt_hdr.data_directories.get_exception_table();
         if tls.is_some_and(|dir| dir.size < 40)
-            || [tls, iat].into_iter().flatten().any(|dir| {
+            || [tls, iat, exceptions].into_iter().flatten().any(|dir| {
                 dir.virtual_address.checked_add(dir.size).is_none_or(|end| end > image_size)
             })
         {
@@ -159,6 +156,27 @@ impl PELoader {
             || pe.exports.iter().any(|export| export.rva >= image_size as usize)
         {
             return Err(LoadError::MissingSections);
+        }
+        if let Some(dir) = exceptions {
+            let stride = if cfg!(target_arch = "x86_64") { 12 } else { 8 };
+            if dir.size == 0 || !dir.size.is_multiple_of(stride)
+                || !dir.virtual_address.is_multiple_of(4)
+                || !pe.sections.iter().any(|section| {
+                    dir.virtual_address.checked_sub(section.virtual_address)
+                        .and_then(|offset| offset.checked_add(dir.size))
+                        .is_some_and(|end| end <= section.size_of_raw_data)
+                })
+            {
+                return Err(LoadError::MissingSections);
+            }
+        }
+        if !pe.is_lib {
+            let mut entries = pe.exports.iter().filter(|export| export.name == Some(EXCEPTION_DISPATCHER));
+            if let Some(entry) = entries.next()
+                && (entry.rva == 0 || entry.reexport.is_some() || entries.next().is_some())
+            {
+                return Err(LoadError::NoEntryPoint);
+            }
         }
         let relocations = match opt_hdr.data_directories.get_base_relocation_table() {
             Some(directory) if directory.size != 0 => {
@@ -227,6 +245,8 @@ impl PELoader {
             stack_commit: windows.size_of_stack_commit,
             heap_reserve: windows.size_of_heap_reserve,
             heap_commit: windows.size_of_heap_commit,
+            exception_rva: exceptions.map_or(0, |dir| dir.virtual_address),
+            exception_size: exceptions.map_or(0, |dir| dir.size),
             aslr: windows.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE != 0,
             relocated: false,
             sections: pe
@@ -314,32 +334,6 @@ impl PELoader {
         align_up(self.pe.size_of_image as u64, base_page_size()).ok_or(LoadError::NoMemory)
     }
 
-    fn process_layout(&self) -> Result<PeProcessLayout, LoadError> {
-        let page_size = base_page_size();
-        let image_size = self.image_allocation_size()?;
-        let stack_size = align_up(self.pe.stack_reserve, page_size).ok_or(LoadError::NoMemory)?;
-        if self.pe.heap_commit > self.pe.heap_reserve {
-            return Err(LoadError::Parse("PE heap commit exceeds reserve".to_string()));
-        }
-        let heap_reserve = align_up(self.pe.heap_reserve, page_size).ok_or(LoadError::NoMemory)?;
-        let heap_commit = align_up(self.pe.heap_commit, page_size).ok_or(LoadError::NoMemory)?;
-        let guard_size = page_size;
-
-        let total_size = image_size
-            .checked_add(guard_size)
-            .and_then(|v| v.checked_add(stack_size))
-            .ok_or(LoadError::NoMemory)?;
-
-        Ok(PeProcessLayout {
-            image_size,
-            guard_size,
-            stack_size,
-            heap_reserve,
-            heap_commit,
-            total_size,
-        })
-    }
-
     pub(super) fn reserve_dll(
         &mut self,
         program: &mut Program,
@@ -403,16 +397,19 @@ impl PELoader {
             return Err(LoadError::NoEntryPoint);
         }
 
-        let layout = loader.process_layout()?;
+        if loader.pe.heap_commit > loader.pe.heap_reserve {
+            return Err(LoadError::Parse("PE heap commit exceeds reserve".to_string()));
+        }
+        let heap_reserve = align_up(loader.pe.heap_reserve, base_page_size()).ok_or(LoadError::NoMemory)?;
+        let heap_commit = align_up(loader.pe.heap_commit, base_page_size()).ok_or(LoadError::NoMemory)?;
         let range_tracker = Arc::new(RangeManager::new(RangeGeometry::new::<
             { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
             0x00007FFFFFFFFFFF,
             { <ActivePlatform as PagingPlatform>::BASE_PAGE_SIZE },
         >()));
 
-        let range = loader.reserve_image(&range_tracker, layout.total_size)?;
-        let stack_base = layout.stack_base(loader.pe.loaded_image_base);
-        let stack_top = layout.stack_top(loader.pe.loaded_image_base);
+        let image_size = loader.image_allocation_size()?;
+        let range = loader.reserve_image(&range_tracker, image_size)?;
 
         let title = loader.path.file_name().unwrap_or("unknown").to_string();
         if system_library(&title).is_some() {
@@ -440,14 +437,14 @@ impl PELoader {
         range.into_allocated_range();
         program.pe_info = Some(loader.pe.clone());
 
-        let heap_base = if layout.heap_reserve == 0 {
+        let heap_base = if heap_reserve == 0 {
             0
         } else {
             program.user_memory.lock().private_memory(
                 &program.tracker,
                 PrivateMemory::Reserve {
-                    bytes: layout.heap_reserve,
-                    commit: layout.heap_commit,
+                    bytes: heap_reserve,
+                    commit: heap_commit,
                 },
             )?
         };
@@ -471,10 +468,20 @@ impl PELoader {
             let pages = loader.user_pages(&program)?;
             program.user_memory.lock().map_image(program.image_base, &pages, None)?;
         }
+        if let Some(export) = program.exports.iter().find(|export| export.name == EXCEPTION_DISPATCHER) {
+            let entry = export.vaddr as u64;
+            if !executable_address(&loader.pe, entry)
+                || !resolve_mapping_in_root(program.address_space_root, VirtAddr::new(entry))
+                    .is_some_and(|mapping| mapping.user_executable)
+            {
+                return Err(LoadError::NoEntryPoint);
+            }
+            program.exception_dispatcher = Some(entry);
+        }
         program.install_tls(&loader)?;
         program.tls_entry = tls_entry::map(&program)?;
 
-        let queue = MessageQueue::create(&program.user_memory, &program.tracker, 128, 65536, true)?;
+        let queue = MessageQueue::create(&program.user_memory, &program.tracker, 128, 65536, None)?;
         let system = program.create_user_handle(
             Object::new(ObjectPayload::Queue(queue.clone())),
             ObjectRights::OBSERVE | ObjectRights::CONSUME,
@@ -515,8 +522,8 @@ impl PELoader {
             environment_length,
             page_size: base_page_size(),
             heap_base,
-            heap_reserve: layout.heap_reserve,
-            heap_commit: layout.heap_commit,
+            heap_reserve,
+            heap_commit,
         };
         let header = unsafe { from_raw_parts((&raw const startup).cast::<u8>(), size_of::<ProcessStartup>()) };
         {
@@ -533,7 +540,7 @@ impl PELoader {
         let thread = Task::new_user_mode(
             entry_addr as usize,
             address as usize,
-            stack_base.as_u64()..stack_top.as_u64(),
+            loader.pe.stack_reserve,
             loader.pe.stack_commit,
             &program,
             loader.path
@@ -543,7 +550,11 @@ impl PELoader {
             0,
         )?;
 
-        program.main_thread = Some(thread);
+        {
+            let mut threads = program.threads.lock();
+            threads.try_reserve(1).map_err(|_| LoadError::NoMemory)?;
+            threads.push(thread);
+        }
 
         let child = PROGRAM_MANAGER.add_program(program).map_err(LoadError::Publish)?;
         pending.tracker = None;

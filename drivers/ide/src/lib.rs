@@ -16,34 +16,36 @@ use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
 use dev_ext::{ControllerState, DevExt, Ports};
-use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
-use kernel_api::error::{DriverErrorKind, ErrorKind, KernelError, ResultErrorContext, error};
+use kernel_api::device::{
+    DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol,
+};
+use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::irq::{
-    HardwareInterruptId, InterruptTrigger, IrqAction, IrqHandle, IrqHandleExt, IrqHandleRef, IrqHandler,
-    bind_wired_interrupt, irq_wait_ok,
+    HardwareInterruptId, InterruptTrigger, IrqAction, IrqHandle, IrqHandleExt, IrqHandleRef,
+    IrqHandler, bind_wired_interrupt, irq_wait_ok,
 };
 use kernel_api::kernel_types::dma::{FromDevice, IoBuffer, IoBufferAccess, ToDevice};
 use kernel_api::kernel_types::io::{
     DeviceFlush, DeviceFlushOp, DeviceRead, DeviceReadOp, DeviceWrite, DeviceWriteOp, DiskInfo,
 };
 use kernel_api::kernel_types::irq::{IrqFrame, IrqMeta};
-use kernel_api::kernel_types::pci::BarKind;
+use kernel_api::kernel_types::pci::{BarKind, PciConfigWidth};
 use kernel_api::kernel_types::pnp::{DeviceIds, RemovalCause, RemovalError};
-use kernel_api::lifecycle_handler;
 use kernel_api::kernel_types::port::Port;
-use kernel_api::protocol::disk::DiskInfoClient;
-use kernel_api::protocol::pci::{PciClient, PciProtocol};
-use kernel_api::pnp::pnp::send_next_lower;
+use kernel_api::lifecycle_handler;
 use kernel_api::pnp::{
     DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations, QueryId,
-    QueryIdType, QueryResources, RegisterDmaBacking, ResourceKind, ResourceSet, StartDevice, create_child_with_init,
+    QueryIdType, RegisterDmaBacking, StartDevice, create_child_with_init,
 };
+use kernel_api::protocol::disk::DiskInfoClient;
+use kernel_api::protocol::pci::{PciClient, PciProtocol};
 use kernel_api::request::{Flush, Read, Write};
 use kernel_api::request_handler;
 use kernel_api::runtime::KernelStopwatch;
 #[cfg(not(test))]
 use kernel_api::util::panic_common;
 use kernel_api::util::wait_duration;
+use kernel_sync::locks::AsyncMutex;
 
 extern crate alloc;
 
@@ -220,6 +222,7 @@ extern "C" fn ide_signal_interrupt(
 #[repr(C)]
 pub struct ChildExt {
     pub parent_device: Weak<DeviceObject>,
+    pub channel: usize,
     pub dh: AtomicU8,
     pub present: AtomicBool,
     pub disk_info: DiskInfo,
@@ -394,9 +397,8 @@ impl DeviceRead for IdePdoIo {
         }
 
         let dh = cdx.dh.load(Ordering::Acquire);
-        let irq = dx.irq();
-
-        let mut ctrl = dx.controller.lock().await;
+        let (controller, irq) = dx.channel(cdx.channel)?;
+        let mut ctrl = controller.lock().await;
         for entry in req.iter_mut() {
             let Some((lba, sectors)) = ide_lba_sectors(entry.offset, entry.len)
                 .map_err(|validation| error(validation.kind))?
@@ -436,6 +438,11 @@ impl DeviceWrite for IdePdoIo {
         if !cdx.present.load(Ordering::Acquire) {
             return Err(error(DriverErrorKind::NoSuchDevice))
                 .with_context(|| "writing to an IDE disk that is no longer present");
+        }
+
+        if cdx.disk_info.read_only {
+            return Err(error(DriverErrorKind::DeviceError))
+                .with_context(|| "writing to a disk that exceeds the IDE LBA28 address range");
         }
 
         let parent = match cdx.parent_device.upgrade() {
@@ -482,9 +489,8 @@ impl DeviceWrite for IdePdoIo {
         }
 
         let dh = cdx.dh.load(Ordering::Acquire);
-        let irq = dx.irq();
-
-        let mut ctrl = dx.controller.lock().await;
+        let (controller, irq) = dx.channel(cdx.channel)?;
+        let mut ctrl = controller.lock().await;
         for entry in req.iter_mut() {
             let Some((lba, sectors)) = ide_lba_sectors(entry.offset, entry.len)
                 .map_err(|validation| error(validation.kind))?
@@ -542,8 +548,8 @@ impl DeviceFlush for IdePdoIo {
             }
         };
 
-        let irq = dx.irq();
-        let mut ctrl = dx.controller.lock().await;
+        let (controller, irq) = dx.channel(cdx.channel)?;
+        let mut ctrl = controller.lock().await;
         let dh = cdx.dh.load(Ordering::Acquire);
         if !wait_status_async(&mut ctrl.ports, irq, AtaCondition::Selectable).await {
             return Err(error(DriverErrorKind::DeviceError));
@@ -584,7 +590,7 @@ pub extern "C" fn ide_device_add(
     let init = DeviceInit::with_pnp(Some(vt));
     *dev_init = init;
 
-    dev_init.set_dev_ext_from(DevExt::new(0x1F0, 0x3F4));
+    dev_init.set_dev_ext_from(DevExt::new());
 
     Ok(DriverStep::Complete)
 }
@@ -603,76 +609,67 @@ async fn ide_init_complete<'req, 'data, 'b>(
         }
     };
 
-    let use_pci_resources = if proto.is_some() {
-        true
-    } else {
-        match send_next_lower(
-            Arc::clone(dev),
-            &mut QueryResources {
-                resources: ResourceSet::default(),
-            },
-        )
-        .await
-        {
-            Ok(_) => true,
-            Err(err) if err.kind() == ErrorKind::Driver(DriverErrorKind::NoSuchDevice) => false,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| "querying resources from the next lower IDE device");
+    let dx = dev.try_devext::<DevExt>().expect("ide: FDO DevExt missing");
+    let mut channels = [Some((0x1f0, 0x3f6)), Some((0x170, 0x376))];
+    let mut primary_irq = None;
+    if let Some(pci) = proto {
+        let prog_if = pci.read_config(9, PciConfigWidth::Byte)?;
+        for (index, channel) in channels.iter_mut().enumerate() {
+            let bar = 2 * index as u8;
+            if prog_if & (1 << bar) == 0 {
+                continue;
             }
+            *channel = match (pci.get_bar(bar)?, pci.get_bar(bar + 1)?) {
+                (Some(cmd), Some(ctl))
+                    if cmd.kind == BarKind::Io
+                        && ctl.kind == BarKind::Io
+                        && (1..=0xfff8).contains(&cmd.base)
+                        && (1..=0xfffc).contains(&ctl.base)
+                        && cmd.size >= 8
+                        && ctl.size >= 4 =>
+                {
+                    Some((cmd.base as u16, ctl.base as u16 + 2))
+                }
+                _ => None,
+            };
         }
-    };
-
-    if use_pci_resources {
-        let bars = parse_ide_bars(proto.as_ref())?;
-
-        let dx = dev.try_devext::<DevExt>().expect("ide: FDO DevExt missing");
-
-        let cb = bars.cmd;
-        let ctl = bars.ctl;
-        let alt = ctl.wrapping_add(2);
-
-        {
-            let mut ctrl = dx.controller.lock().await;
-            ctrl.ports = Ports::new(cb, alt);
+        if prog_if & 1 != 0 {
+            primary_irq = pci.get_gsi()?;
         }
-
-        let irq_handle = if let Some(gsi) = bars.gsi {
-            bind_wired_interrupt(
-                HardwareInterruptId(gsi),
-                InterruptTrigger::Level,
-                IrqHandler::Split {
-                    hard: ide_isr,
-                    soft: ide_signal_interrupt,
-                },
-                cb as usize,
-            )
-        } else {
-            None
-        };
-
-        if let Some(handle) = irq_handle {
-            if let Err(kind) = handle.set_device(dev) {
-                handle.unregister();
-                return Err(error(kind));
-            }
-            dx.irq_handle.call_once(|| handle);
+        let command = pci.read_config(4, PciConfigWidth::Word)?;
+        if command & 1 == 0 {
+            pci.write_config(4, PciConfigWidth::Word, command | 1)?;
         }
-
-        {
-            let mut ctrl = dx.controller.lock().await;
-            unsafe {
-                ctrl.ports.control.write(0x00);
-            }
-        }
-
-        dx.present.store(true, Ordering::Release);
-        dx.enumerated.store(false, Ordering::Release);
-    } else {
-        let dx = dev.try_devext::<DevExt>().expect("ide: FDO DevExt missing");
-        dx.present.store(true, Ordering::Release);
-        dx.enumerated.store(false, Ordering::Release);
     }
+
+    if let (Some((base, _)), Some(gsi)) = (channels[0], primary_irq)
+        && let Some(handle) = bind_wired_interrupt(
+            HardwareInterruptId(u32::from(gsi)),
+            InterruptTrigger::Level,
+            IrqHandler::Split {
+                hard: ide_isr,
+                soft: ide_signal_interrupt,
+            },
+            base as usize,
+        )
+    {
+        if let Err(kind) = handle.set_device(dev) {
+            handle.unregister();
+            return Err(error(kind));
+        }
+        dx.irq_handle.call_once(|| handle);
+    }
+
+    for (index, channel) in channels.into_iter().enumerate() {
+        if let Some((base, control)) = channel {
+            let mut ports = Ports::new(base, control);
+            let polling = index != 0 || dx.irq_handle.get().is_none();
+            unsafe { ports.control.write(if polling { 2 } else { 0 }) };
+            dx.channels[index].call_once(|| AsyncMutex::new(ControllerState { ports }));
+        }
+    }
+    dx.present.store(true, Ordering::Release);
+    dx.enumerated.store(false, Ordering::Release);
 
     Ok(DriverStep::Continue)
 }
@@ -701,24 +698,32 @@ async fn ide_enumerate_bus(parent: &Arc<DeviceObject>) -> Result<(), KernelError
         return Ok(());
     }
 
-    let mut ctrl = dx.controller.lock_blocking();
-    let master_words = ata_identify_words_sync(&mut ctrl.ports, 0xE0);
-    let slave_words = ata_identify_words_sync(&mut ctrl.ports, 0xF0);
-    drop(ctrl);
-
-    if let Some(words) = master_words {
-        create_child_pdo(parent, 0, 0, words).await?;
-    }
-
-    if let Some(words) = slave_words {
-        create_child_pdo(parent, 0, 1, words).await?;
+    for (channel, slot) in dx.channels.iter().enumerate() {
+        let Some(controller) = slot.get() else {
+            continue;
+        };
+        let drives = {
+            let mut ctrl = controller.lock().await;
+            [0xe0, 0xf0].map(|dh| ata_identify_words_sync(&mut ctrl.ports, dh))
+        };
+        for (drive, words) in drives.into_iter().enumerate() {
+            if let Some(words) = words {
+                create_child_pdo(parent, channel, drive, words).await?;
+            }
+        }
     }
 
     dx.enumerated.store(true, Ordering::Release);
     Ok(())
 }
 
-async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, words: [u16; 256]) -> Result<(), KernelError> {
+async fn create_child_pdo(
+    parent: &Arc<DeviceObject>,
+    channel: usize,
+    drive: usize,
+    words: [u16; 256],
+) -> Result<(), KernelError> {
+    let slot = 2 * channel + drive;
     let dh = if drive == 0 { 0xE0 } else { 0xF0 };
 
     let (hardware, compatible) = {
@@ -733,13 +738,12 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, wo
             hw.push(format!("IDE\\Disk{model}"));
         }
 
-        hw.push(format!("IDE\\Disk&DRV_{:02}", drive));
+        hw.push(format!("IDE\\Disk&DRV_{:02}", slot));
 
         (hw, vec!["IDE\\Disk".into(), "GenDisk".into()])
     };
 
     let class = Some("disk".to_string());
-    let parent_dn = parent.devnode().unwrap();
 
     let ids = DeviceIds {
         hardware,
@@ -747,33 +751,39 @@ async fn create_child_pdo(parent: &Arc<DeviceObject>, channel: u8, drive: u8, wo
     };
 
     let short_name = format!("IDE_Disk_{}_{}", channel, drive);
-    let instance = format!("{}\\IDE\\DRV_{:02}", parent.devnode().ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?.instance_path, drive);
+    let instance = format!(
+        "{}\\IDE\\DRV_{:02}",
+        parent
+            .devnode()
+            .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?
+            .instance_path,
+        slot
+    );
 
-    create_child_with_init(
-        parent, short_name, instance, ids, class,
-        async {
-            let mut pvt = PnpOps::new();
-            pvt.remove = Some(ide_remove);
-            pvt.force_remove = Some(ide_force_remove);
-            pvt.query_id = Some(ide_pdo_query_id);
-            pvt.start_device = Some(ide_pdo_start);
-            pvt.register_dma_backing = Some(ide_pdo_register_dma_backing);
+    create_child_with_init(parent, short_name, instance, ids, class, async {
+        let mut pvt = PnpOps::new();
+        pvt.remove = Some(ide_remove);
+        pvt.force_remove = Some(ide_force_remove);
+        pvt.query_id = Some(ide_pdo_query_id);
+        pvt.start_device = Some(ide_pdo_start);
+        pvt.register_dma_backing = Some(ide_pdo_register_dma_backing);
 
-            let mut child_init = DeviceInit::with_pnp(Some(pvt));
+        let mut child_init = DeviceInit::with_pnp(Some(pvt));
 
-            child_init.ops.register::<DeviceReadOp, IdePdoIo>();
-            child_init.ops.register::<DeviceWriteOp, IdePdoIo>();
-            child_init.ops.register::<DeviceFlushOp, IdePdoIo>();
+        child_init.ops.register::<DeviceReadOp, IdePdoIo>();
+        child_init.ops.register::<DeviceWriteOp, IdePdoIo>();
+        child_init.ops.register::<DeviceFlushOp, IdePdoIo>();
 
-            child_init.set_dev_ext_from(ChildExt {
-                parent_device: Arc::downgrade(parent),
-                dh: AtomicU8::new(dh),
-                present: AtomicBool::new(true),
-                disk_info: disk_info_from_identify(&words),
-            });
-            Ok(child_init)
-        },
-    ).await?;
+        child_init.set_dev_ext_from(ChildExt {
+            parent_device: Arc::downgrade(parent),
+            channel,
+            dh: AtomicU8::new(dh),
+            present: AtomicBool::new(true),
+            disk_info: disk_info_from_identify(&words),
+        });
+        Ok(child_init)
+    })
+    .await?;
     Ok(())
 }
 
@@ -782,53 +792,16 @@ async fn ide_pdo_register_dma_backing<'req, 'data, 'b>(
     dev: &Arc<DeviceObject>,
     req: &'b mut RegisterDmaBacking<'data>,
 ) -> Result<DriverStep, KernelError> {
-    let child = dev.try_devext::<ChildExt>().map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
+    let child = dev
+        .try_devext::<ChildExt>()
+        .map_err(|_| error(DriverErrorKind::NoSuchDevice))?;
     if !child.present.load(Ordering::Acquire) {
         return Err(error(DriverErrorKind::NoSuchDevice));
     }
-    req.backing.ensure_available()
+    req.backing
+        .ensure_available()
         .map_err(|_| error(DriverErrorKind::InvalidParameter))?;
     Ok(DriverStep::Complete)
-}
-
-#[derive(Default, Clone, Copy)]
-struct IdeBars {
-    cmd: u16,
-    ctl: u16,
-    gsi: Option<u32>,
-}
-
-fn parse_ide_bars(proto: Option<&PciClient>) -> Result<IdeBars, KernelError> {
-    let mut bars = IdeBars::default();
-
-    if let Some(proto) = proto {
-        for i in 0..6 {
-            if let Some(b) = proto.get_bar(i)? {
-                if b.kind != BarKind::Io {
-                    continue;
-                }
-                match i {
-                    0 => bars.cmd = b.base as u16,
-                    1 => bars.ctl = b.base as u16,
-                    4 => {}
-                    _ => {
-                        if bars.cmd == 0 && (b.size == 8 || b.size == 16) {
-                            bars.cmd = b.base as u16;
-                        } else if bars.ctl == 0 && (b.size == 4 || b.size == 2) {
-                            bars.ctl = b.base as u16;
-                        }
-                    }
-                }
-            }
-        }
-        bars.gsi = proto.get_gsi()?.map(|x| x as u32);
-    }
-
-    if bars.cmd == 0 {
-        bars.cmd = 0x1F0;
-        bars.ctl = 0x3F4;
-    }
-    Ok(bars)
 }
 
 fn id_string(words: &[u16]) -> String {
@@ -1035,7 +1008,8 @@ fn disk_info_from_identify(words: &[u16; 256]) -> DiskInfo {
         | ((words[101] as u64) << 16)
         | (words[100] as u64);
     let lba28: u64 = ((words[61] as u64) << 16) | (words[60] as u64);
-    let total_lbas = (if lba48 != 0 { lba48 } else { lba28 }).min(1 << 28);
+    let reported_lbas = if lba48 != 0 { lba48 } else { lba28 };
+    let total_lbas = reported_lbas.min(1 << 28);
     let logical = 512u32;
     let total_bytes = total_lbas.saturating_mul(logical as u64);
 
@@ -1045,7 +1019,7 @@ fn disk_info_from_identify(words: &[u16; 256]) -> DiskInfo {
         total_logical_blocks: total_lbas,
         total_bytes_low: total_bytes,
         total_bytes_high: 0,
-        read_only: false,
+        read_only: reported_lbas > total_lbas,
     }
 }
 
@@ -1146,12 +1120,7 @@ pub async fn ide_pdo_query_id<'req, 'data, 'b>(
             req.ids.push("IDE\\Disk".into());
         }
         QueryIdType::InstanceId => {
-            req.ids.push(
-                pdo.devnode()
-                    .unwrap()
-                    .instance_path
-                    .clone(),
-            );
+            req.ids.push(pdo.devnode().unwrap().instance_path.clone());
         }
     }
 
@@ -1178,9 +1147,15 @@ pub async fn ide_pdo_start<'req, 'data, 'b>(
 #[lifecycle_handler]
 async fn ide_remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
     if let Ok(extension) = device.try_devext::<DevExt>() {
-        let mut controller = extension.controller.lock().await;
-        unsafe { controller.ports.control.write(2); }
-        if let Some(handle) = extension.irq() { handle.unregister(); }
+        for channel in &extension.channels {
+            if let Some(controller) = channel.get() {
+                let mut ctrl = controller.lock().await;
+                unsafe { ctrl.ports.control.write(2) };
+            }
+        }
+        if let Some(handle) = extension.irq_handle.get() {
+            handle.unregister();
+        }
         extension.present.store(false, Ordering::Release);
     } else if let Ok(extension) = device.try_devext::<ChildExt>() {
         extension.present.store(false, Ordering::Release);
@@ -1189,10 +1164,15 @@ async fn ide_remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
 }
 
 #[lifecycle_handler]
-async fn ide_force_remove(device: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+async fn ide_force_remove(
+    device: &Arc<DeviceObject>,
+    _cause: &RemovalCause,
+) -> Result<(), KernelError> {
     if let Ok(extension) = device.try_devext::<DevExt>() {
         extension.present.store(false, Ordering::Release);
-        if let Some(handle) = extension.irq() { handle.unregister(); }
+        if let Some(handle) = extension.irq_handle.get() {
+            handle.unregister();
+        }
     } else if let Ok(extension) = device.try_devext::<ChildExt>() {
         extension.present.store(false, Ordering::Release);
     }

@@ -1,4 +1,4 @@
-use crate::object::UserHandle;
+use crate::object::RawHandle;
 
 pub type RequestId = u64;
 pub const MAX_IOCTL_INPUT: u64 = 65536;
@@ -8,12 +8,12 @@ pub const IO_BATCH_INDIRECT: u64 = 1;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserBufferAccess {
+pub enum BufferAccess {
     Read = 0,
     ReadWrite = 1,
 }
 
-impl UserBufferAccess {
+impl BufferAccess {
     pub fn from_raw(raw: u32) -> Option<Self> {
         match raw {
             0 => Some(Self::Read),
@@ -89,11 +89,11 @@ impl IoOpcode {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserIoOp {
+pub struct IoOp {
     pub opcode: u32,
     pub flags: u32,
-    pub target_handle: UserHandle,
-    pub user_token: u64,
+    pub target_handle: RawHandle,
+    pub token: u64,
     pub buffer: u64,
     pub length: u64,
     pub offset: u64,
@@ -103,7 +103,7 @@ pub struct UserIoOp {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserIoBatch {
+pub struct IoBatch {
     pub base: u64,
     pub count: u64,
     pub stride: u64,
@@ -113,16 +113,16 @@ pub struct UserIoBatch {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserPathDescriptor {
+pub struct PathDescriptor {
     pub address: u64,
     pub length: u64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserIoCompletion {
+pub struct IoCompletion {
     pub request_id: RequestId,
-    pub user_token: u64,
+    pub token: u64,
     pub opcode: u32,
     pub reserved: u32,
     pub status: u64,

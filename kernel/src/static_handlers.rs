@@ -12,7 +12,7 @@ use crate::drivers::pnp::tasks::{BlockingTaskOwner, CodeTask, DeviceTask};
 use crate::error::error;
 use crate::console::{CONSOLE, FIRMWARE_DISPLAY};
 use crate::memory::section::{register_region, revoke_region};
-use kernel_abi::PixelFormat;
+use kernel_abi::{BOOT_SETUP, PixelFormat};
 use kernel_types::protocol::display::BOOT_DISPLAY;
 use user_types::device::display::{DisplayMode, FORMAT_BGR, FORMAT_CUSTOM, FORMAT_RGB, FORMAT_U8};
 use crate::executable::program::PROGRAM_MANAGER;
@@ -536,6 +536,14 @@ pub extern "C" fn revoke_device_memory(id: u64) {
 
 pub extern "C" fn get_system_partition() -> &'static [u8; 16] {
     &boot_info().system_partition
+}
+
+pub extern "C" fn system_volume_read_only() -> bool {
+    boot_info().read_only
+}
+
+pub extern "C" fn is_setup_boot() -> bool {
+    boot_info().flags & BOOT_SETUP != 0
 }
 
 pub extern "C" fn get_rsdp() -> u64 {

@@ -174,7 +174,6 @@ pub extern "C" fn kernel_main(ctx: usize) {
         Arc::new(Security::default()),
     );
     program.exports = EXPORTS.to_vec();
-    program.main_thread = None;
     program.pe_info = Some(kernel_pe_info());
 
     PROGRAM_MANAGER.add_program(program).expect("kernel process publication failed");

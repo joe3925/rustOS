@@ -507,18 +507,18 @@ impl FileSystem for Fat32Fs {
         let result = async {
             let _namespace = vdx.namespace.write().await;
             let path = req.payload.params.path.as_str();
-            let file = match vdx.resolve_file(path).await {
-                Ok(file) => Some(file),
-                Err(fatfs::Error::NotFound | fatfs::Error::InvalidInput) => {
-                    let _metadata = vdx.metadata.write().await;
-                    vdx.fs
-                        .root_dir()
-                        .open_dir(path)
-                        .await
-                        .map_err(map_fatfs_err)?;
-                    None
+            let file = if path.is_empty() {
+                None
+            } else {
+                match vdx.resolve_file(path).await {
+                    Ok(file) => Some(file),
+                    Err(fatfs::Error::NotFound | fatfs::Error::InvalidInput) => {
+                        let _metadata = vdx.metadata.write().await;
+                        vdx.fs.root_dir().open_dir(path).await.map_err(map_fatfs_err)?;
+                        None
+                    }
+                    Err(err) => return Err(map_fatfs_err(err)),
                 }
-                Err(err) => return Err(map_fatfs_err(err)),
             };
             let size = if let Some(file) = &file {
                 let state = file.state.read().await;
@@ -858,11 +858,13 @@ impl FileSystem for Fat32Fs {
         let result = async {
             let _namespace = vdx.namespace.read().await;
             let _metadata = vdx.metadata.write().await;
-            let dir = vdx
-                .fs
-                .root_dir()
-                .open_dir(req.payload.params.path.as_str())
-                .await?;
+            let path = req.payload.params.path.as_str();
+            let root = vdx.fs.root_dir();
+            let dir = if path.is_empty() {
+                root
+            } else {
+                root.open_dir(path).await?
+            };
             let mut names = Vec::<String>::new();
             let mut entries = dir.iter();
             while let Some(entry) = entries.next().await {

@@ -1,5 +1,6 @@
 #![no_std]
 
+mod exception;
 mod io;
 
 use core::ffi::{c_char, c_void};
@@ -11,13 +12,13 @@ use core::str::from_utf8;
 use user_api::memory::Reservation;
 use user_api::object::{ObjectRights, ObjectTag};
 use user_api::system::{SystemInfo, WallTime};
-use user_api::user_types::io::{UserIoBatch, UserIoCompletion, UserIoOp};
-use user_api::user_types::object::UserHandle;
+use user_api::user_types::io::{IoBatch, IoCompletion, IoOp};
+use user_api::user_types::object::RawHandle;
 use user_api::user_types::status::{
     CommonErr, IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
     IO_STATUS_NO_MEMORY, IO_STATUS_SUCCESS, SyscallError, is_err,
 };
-use user_api::user_types::user_syscalls;
+use user_api::user_types::syscalls;
 use user_api::{Error, Handle, check, process, system, thread, user_sys};
 
 #[panic_handler]
@@ -31,38 +32,38 @@ fn panic(_: &PanicInfo<'_>) -> ! {
 macro_rules! export_syscalls {
     ($($id:ident = $number:literal => $name:ident($($arg:ident: $ty:ty),*);)*) => {
         $(
-            #[unsafe(export_name = concat!("user_", stringify!($name)))]
+            #[unsafe(no_mangle)]
             unsafe extern "C" fn $name($($arg: $ty),*) -> u64 {
                 unsafe { user_sys::$name($($arg),*) }
             }
         )*
 
-        #[unsafe(export_name = "user_sys_io_enqueue")]
-        unsafe extern "C" fn sys_io_enqueue(queue: UserHandle, op: *const UserIoOp) -> u64 {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn sys_io_enqueue(queue: RawHandle, op: *const IoOp) -> u64 {
             unsafe { user_sys::sys_io_enqueue(queue, op) }
         }
 
-        #[unsafe(export_name = "user_sys_io_enqueue_batch")]
-        unsafe extern "C" fn sys_io_enqueue_batch(queue: UserHandle, batch: *const UserIoBatch) -> u64 {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn sys_io_enqueue_batch(queue: RawHandle, batch: *const IoBatch) -> u64 {
             unsafe { user_sys::sys_io_enqueue_batch(queue, batch) }
         }
 
-        #[unsafe(export_name = "user_sys_io_submit")]
-        unsafe extern "C" fn sys_io_submit(domain: UserHandle, queue: UserHandle, op: *const UserIoOp) -> u64 {
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn sys_io_submit(domain: RawHandle, queue: RawHandle, op: *const IoOp) -> u64 {
             unsafe { user_sys::sys_io_submit(domain, queue, op) }
         }
 
-        #[unsafe(export_name = "user_sys_io_execute")]
+        #[unsafe(no_mangle)]
         unsafe extern "C" fn sys_io_execute(
-            queue: UserHandle,
-            op: *const UserIoOp,
-            out: *mut UserIoCompletion,
+            queue: RawHandle,
+            op: *const IoOp,
+            out: *mut IoCompletion,
         ) -> u64 {
             if op.is_null() || !op.is_aligned() || out.is_null() || !out.is_aligned() {
                 return SyscallError::Common(CommonErr::InvalidPtr, 0).encode();
             }
             let input = unsafe { op.read() };
-            let mut completion = UserIoCompletion::default();
+            let mut completion = IoCompletion::default();
             let id = unsafe { user_sys::sys_io_execute(queue, &input, &mut completion) };
             if !is_err(id) {
                 unsafe { out.write(completion) };
@@ -72,10 +73,10 @@ macro_rules! export_syscalls {
     };
 }
 
-user_syscalls!(export_syscalls);
+syscalls!(export_syscalls);
 
-pub const USER_E_INVALID_DATA: u64 = 0xc000_003e;
-pub const USER_E_OVERFLOW: u64 = 0xc000_0095;
+pub const E_INVALID_DATA: u64 = 0xc000_003e;
+pub const E_OVERFLOW: u64 = 0xc000_0095;
 
 fn status(error: Error) -> u64 {
     match error {
@@ -83,8 +84,8 @@ fn status(error: Error) -> u64 {
         Error::UnknownSyscall(raw) => raw,
         Error::Io { status, .. } => status,
         Error::InvalidArgument => IO_STATUS_INVALID_PARAMETER,
-        Error::InvalidData => USER_E_INVALID_DATA,
-        Error::Overflow => USER_E_OVERFLOW,
+        Error::InvalidData => E_INVALID_DATA,
+        Error::Overflow => E_OVERFLOW,
         Error::Allocation => IO_STATUS_NO_MEMORY,
         Error::BufferTooSmall(_) => IO_STATUS_BUFFER_TOO_SMALL,
         Error::Closed => IO_STATUS_INVALID_HANDLE,
@@ -129,7 +130,7 @@ unsafe fn text<'a>(ptr: *const c_char, length: usize) -> Result<&'a str, Error> 
     from_utf8(unsafe { input_bytes(ptr.cast(), length) }?).map_err(|_| Error::InvalidArgument)
 }
 
-fn borrow(raw: &UserHandle) -> Result<&Handle, Error> {
+fn borrow(raw: &RawHandle) -> Result<&Handle, Error> {
     if *raw == 0 || is_err(*raw) {
         return Err(Error::InvalidArgument);
     }
@@ -137,19 +138,19 @@ fn borrow(raw: &UserHandle) -> Result<&Handle, Error> {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_print(message: *const c_char, length: usize) -> u64 {
+unsafe extern "C" fn print(message: *const c_char, length: usize) -> u64 {
     unsafe { text(message, length) }
         .and_then(system::print)
         .map_or_else(status, |_| IO_STATUS_SUCCESS)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_system_info(info: *mut SystemInfo) -> u64 {
+unsafe extern "C" fn system_info(info: *mut SystemInfo) -> u64 {
     unsafe { output(info, system::info) }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_clock_monotonic(nanoseconds: *mut u64) -> u64 {
+unsafe extern "C" fn clock_monotonic(nanoseconds: *mut u64) -> u64 {
     unsafe {
         output(nanoseconds, || {
             system::monotonic().map(|value| value.as_nanos() as u64)
@@ -158,39 +159,44 @@ unsafe extern "C" fn user_clock_monotonic(nanoseconds: *mut u64) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_clock_realtime(time: *mut WallTime) -> u64 {
+unsafe extern "C" fn clock_realtime(time: *mut WallTime) -> u64 {
     unsafe { output(time, system::realtime) }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_random(buffer: *mut u8, length: usize) -> u64 {
+unsafe extern "C" fn random(buffer: *mut u8, length: usize) -> u64 {
     unsafe { output_bytes(buffer, length) }
         .and_then(system::random)
         .map_or_else(status, |_| IO_STATUS_SUCCESS)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_process_id(pid: *mut u64) -> u64 {
+unsafe extern "C" fn process_id(pid: *mut u64) -> u64 {
     unsafe { output(pid, process::id) }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn user_process_exit(code: u32) -> ! {
+extern "C" fn process_exit(code: u32) -> ! {
     process::exit(code)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_thread_current(out: *mut UserHandle) -> u64 {
+unsafe extern "C" fn thread_current(out: *mut RawHandle) -> u64 {
     unsafe { output(out, || thread::current().map(Handle::into_raw)) }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_thread_exit() -> ! {
+unsafe extern "C" fn thread_exit() -> ! {
     unsafe { thread::exit() }
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn user_thread_yield() -> u64 {
+unsafe extern "C" fn thread_exit_code(code: u32) -> ! {
+    unsafe { thread::exit_code(code) }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn thread_yield() -> u64 {
     thread::yield_now().map_or_else(status, |_| IO_STATUS_SUCCESS)
 }
 
@@ -217,17 +223,13 @@ unsafe fn path_into(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_image_path(
-    buffer: *mut c_char,
-    capacity: usize,
-    length: *mut usize,
-) -> u64 {
+unsafe extern "C" fn image_path(buffer: *mut c_char, capacity: usize, length: *mut usize) -> u64 {
     unsafe { path_into(buffer, capacity, length, process::image_path_into) }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_working_directory(
-    process: UserHandle,
+unsafe extern "C" fn working_directory(
+    process: RawHandle,
     buffer: *mut c_char,
     capacity: usize,
     length: *mut usize,
@@ -245,7 +247,7 @@ unsafe extern "C" fn user_working_directory(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_handle_close(raw: UserHandle) -> u64 {
+unsafe extern "C" fn handle_close(raw: RawHandle) -> u64 {
     if raw == 0 || is_err(raw) {
         return IO_STATUS_INVALID_HANDLE;
     }
@@ -255,11 +257,7 @@ unsafe extern "C" fn user_handle_close(raw: UserHandle) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_handle_duplicate(
-    raw: UserHandle,
-    rights: u64,
-    out: *mut UserHandle,
-) -> u64 {
+unsafe extern "C" fn handle_duplicate(raw: RawHandle, rights: u64, out: *mut RawHandle) -> u64 {
     unsafe {
         output(out, || {
             let rights = ObjectRights::from_bits(rights).ok_or(Error::InvalidArgument)?;
@@ -269,12 +267,12 @@ unsafe extern "C" fn user_handle_duplicate(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_object_open(
+unsafe extern "C" fn object_open(
     path: *const c_char,
     length: usize,
     tag: u32,
     rights: u64,
-    out: *mut UserHandle,
+    out: *mut RawHandle,
 ) -> u64 {
     unsafe {
         output(out, || {
@@ -286,11 +284,7 @@ unsafe extern "C" fn user_object_open(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_memory_reserve(
-    bytes: usize,
-    commit: usize,
-    base: *mut *mut c_void,
-) -> u64 {
+unsafe extern "C" fn memory_reserve(bytes: usize, commit: usize, base: *mut *mut c_void) -> u64 {
     unsafe {
         output(base, || {
             let (address, _) = Reservation::reserve(bytes, commit)?.into_raw();
@@ -300,19 +294,19 @@ unsafe extern "C" fn user_memory_reserve(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_memory_commit(address: *mut c_void, bytes: usize) -> u64 {
+unsafe extern "C" fn memory_commit(address: *mut c_void, bytes: usize) -> u64 {
     check(unsafe { user_sys::sys_memory_commit(address as u64, bytes as u64) })
         .map_or_else(status, |_| IO_STATUS_SUCCESS)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_memory_decommit(address: *mut c_void, bytes: usize) -> u64 {
+unsafe extern "C" fn memory_decommit(address: *mut c_void, bytes: usize) -> u64 {
     check(unsafe { user_sys::sys_memory_decommit(address as u64, bytes as u64) })
         .map_or_else(status, |_| IO_STATUS_SUCCESS)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn user_memory_release(base: *mut c_void) -> u64 {
+unsafe extern "C" fn memory_release(base: *mut c_void) -> u64 {
     check(unsafe { user_sys::sys_memory_release(base as u64) })
         .map_or_else(status, |_| IO_STATUS_SUCCESS)
 }

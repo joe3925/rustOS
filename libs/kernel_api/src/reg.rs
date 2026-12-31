@@ -1,4 +1,4 @@
-pub use kernel_sys::get_system_partition;
+pub use kernel_sys::{get_system_partition, is_setup_boot, system_volume_read_only};
 use alloc::string::String;
 use alloc::vec::Vec;
 use kernel_sys::{

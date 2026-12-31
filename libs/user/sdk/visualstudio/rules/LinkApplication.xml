@@ -5,7 +5,7 @@
   </Rule.Categories>
 
   <StringProperty Name="EntryPointSymbol" DisplayName="Entry Point" Category="System" ReadOnly="true"
-                  Switch="ENTRY" Separator=":" Description="The SDK startup code calls user_main." />
+                  Switch="ENTRY" Separator=":" Description="The application defines start and calls process_exit to exit." />
   <StringProperty Name="StackReserveSize" DisplayName="Stack Reserve Size (Bytes)" Category="System" Switch="STACK" Separator=":">
     <Argument Property="StackCommitSize" IsRequired="false" Separator="," />
   </StringProperty>

@@ -1,39 +1,52 @@
 use core::intrinsics::likely;
 use core::sync::atomic::Ordering;
+use crate::arch::exception_handlers::return_to_user;
 use crate::memory::user_pins::PrivateMemory;
 #[cfg(not(target_arch = "x86_64"))]
 use crate::platform::CpuPlatform;
 use crate::platform::{ActivePlatform, InterruptPlatform};
-#[cfg(target_arch = "x86_64")]
+use crate::scheduling::state::FpuState;
 use crate::scheduling::task::UserStack;
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::yield_terminated_task;
 use user_types::status::{CommonErr, SyscallError};
 use user_types::syscall::{
     ARGUMENT_COUNT, IO_ARGUMENT_COUNT, SYSCALL_COUNT, SYS_COMPLETION_WAIT, SYS_IO_SUBMIT,
-    SYS_OBJECT_CLOSE, SYS_WAIT_ON_ADDRESS,
+    SYS_EXCEPTION_CONTINUE, SYS_EXCEPTION_RAISE, SYS_OBJECT_CLOSE, SYS_REGISTRY_CREATE_KEY, SYS_WAIT_ON_ADDRESS,
 };
-use user_types::user_syscalls;
+use user_types::syscalls as user_syscalls;
 use syscall_impl::*;
 
 pub(crate) mod syscall_impl;
 
-type Handler = fn([u64; ARGUMENT_COUNT]) -> Result<u64, SyscallError>;
+type Handler = fn(&UserStack, Option<&mut FpuState>, [u64; ARGUMENT_COUNT]) -> Result<u64, SyscallError>;
 
 macro_rules! invoke {
-    (sys_memory_reserve, $bytes:expr, $commit:expr) => {
+    ($stack:ident, $fp:ident, sys_exception_raise, $record:expr, $context:expr) => {
+        sys_exception_raise($stack, $fp, $record, $context)
+    };
+    ($stack:ident, $fp:ident, sys_exception_continue, $id:expr, $context:expr) => {
+        sys_exception_continue($stack, $fp, $id, $context)
+    };
+    ($stack:ident, $fp:ident, sys_exception_unhandled, $id:expr) => {
+        sys_exception_unhandled($stack, $id)
+    };
+    ($stack:ident, $fp:ident, sys_exception_read, $id:expr, $out:expr, $capacity:expr) => {
+        sys_exception_read($stack, $id, $out, $capacity)
+    };
+    ($stack:ident, $fp:ident, sys_memory_reserve, $bytes:expr, $commit:expr) => {
         sys_private_memory(PrivateMemory::Reserve { bytes: $bytes, commit: $commit })
     };
-    (sys_memory_commit, $address:expr, $bytes:expr) => {
+    ($stack:ident, $fp:ident, sys_memory_commit, $address:expr, $bytes:expr) => {
         sys_private_memory(PrivateMemory::Commit { address: $address, bytes: $bytes })
     };
-    (sys_memory_decommit, $address:expr, $bytes:expr) => {
+    ($stack:ident, $fp:ident, sys_memory_decommit, $address:expr, $bytes:expr) => {
         sys_private_memory(PrivateMemory::Decommit { address: $address, bytes: $bytes })
     };
-    (sys_memory_release, $address:expr) => {
+    ($stack:ident, $fp:ident, sys_memory_release, $address:expr) => {
         sys_private_memory(PrivateMemory::Release { address: $address })
     };
-    ($handler:ident $(, $arg:expr)*) => {
+    ($stack:ident, $fp:ident, $handler:ident $(, $arg:expr)*) => {
         $handler($($arg),*)
     };
 }
@@ -44,7 +57,7 @@ macro_rules! syscall_table {
             let mut table: [Option<Handler>; SYSCALL_COUNT] = [None; SYSCALL_COUNT];
             $(
                 assert!($number != SYS_IO_SUBMIT && table[$number].is_none());
-                table[$number] = Some(|[$($arg,)* ..]| invoke!($name $(, $arg as $ty)*));
+                table[$number] = Some(|_stack, _fp, [$($arg,)* ..]| invoke!(_stack, _fp, $name $(, $arg as $ty)*));
             )*
             table
         };
@@ -58,6 +71,7 @@ pub(crate) extern "C" fn dispatch(
     num: usize,
     args: &mut [u64; IO_ARGUMENT_COUNT],
     #[cfg(target_arch = "x86_64")] current: *const UserStack,
+    mut saved_fpu: Option<&mut FpuState>,
 ) -> u64 {
     #[cfg(not(target_arch = "x86_64"))]
     let current = ActivePlatform::current_percpu().syscall_user_stack.load(Ordering::Acquire);
@@ -76,14 +90,14 @@ pub(crate) extern "C" fn dispatch(
             }
         } else {
             match num {
-                SYS_OBJECT_CLOSE => release_binding(),
+                SYS_OBJECT_CLOSE | SYS_REGISTRY_CREATE_KEY => release_binding(),
                 SYS_COMPLETION_WAIT if args[2] != 0 && args[3] != 0 => release_binding(),
                 SYS_WAIT_ON_ADDRESS if args[2] != 0 => release_binding(),
                 _ => {}
             }
             SYSCALL_TABLE.get(num).copied().flatten()
                 .ok_or(SyscallError::Common(CommonErr::NotImplemented, num as u32))
-                .and_then(|handler| handler([args[0], args[1], args[2], args[3]]))
+                .and_then(|handler| handler(stack, saved_fpu.as_deref_mut(), [args[0], args[1], args[2], args[3]]))
                 .unwrap_or_else(SyscallError::encode)
         };
         ActivePlatform::disable_interrupts();
@@ -94,6 +108,15 @@ pub(crate) extern "C" fn dispatch(
             syscall.evict.store(false, Ordering::Relaxed);
         }
         if !syscall.exit.load(Ordering::Acquire) {
+            if matches!(num, SYS_EXCEPTION_CONTINUE | SYS_EXCEPTION_RAISE)
+                && let Some(exceptions) = &stack.exceptions
+                && let Some(fpu) = saved_fpu
+            {
+                let pending = exceptions.lock().pending.take();
+                if let Some(state) = pending {
+                    unsafe { return_to_user(&state, fpu) };
+                }
+            }
             return result;
         }
     }

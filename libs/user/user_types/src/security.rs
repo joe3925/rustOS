@@ -1,6 +1,8 @@
-use crate::io::UserPathDescriptor;
+use crate::io::PathDescriptor;
+use crate::object::DeviceInterfaceId;
 use bitflags::bitflags;
 
+pub const MAX_DEVICE_GRANTS: usize = 32;
 pub const MAX_GROUPS: usize = 64;
 
 bitflags! {
@@ -15,15 +17,14 @@ bitflags! {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceGrant {
-    pub interface: u32,
-    pub reserved: u32,
+    pub interface_id: DeviceInterfaceId,
     pub rights: u64,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SecurityContextCreate {
-    pub image: UserPathDescriptor,
+    pub image: PathDescriptor,
     pub privileges: u32,
     pub device_count: u32,
     pub devices: u64,

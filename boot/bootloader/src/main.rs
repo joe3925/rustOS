@@ -18,16 +18,15 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::convert::Infallible;
-use core::iter::once;
 use core::mem::{forget, size_of};
 use core::ptr::addr_of_mut;
 use core::slice::from_raw_parts_mut;
 use core::str::from_utf8;
 use kernel_abi::{
-    BootByteSlice, BootDriverInfo, BootInfo, BootPayload, BootSlice, FdtHeader, MAX_BOOT_DRIVERS,
+    BOOT_SETUP, BootByteSlice, BootDriverInfo, BootInfo, BootPayload, BootSlice, FdtHeader, MAX_BOOT_DRIVERS,
     MAX_BOOT_MEMORY_REGIONS, MemoryRegion, MemoryRegionKind, MemoryRegions, Optional,
 };
-use registry_format::{SNAPSHOTS, WAL_PATH, recover};
+use registry_format::{Key, SNAPSHOTS, WAL_PATH, recover};
 use serde::Deserialize;
 use toml::from_str;
 use uefi::boot::{AllocateType, OpenProtocolAttributes, OpenProtocolParams};
@@ -76,6 +75,11 @@ struct UserLoader {
 #[serde(deny_unknown_fields)]
 struct System {
     partition: String,
+    boot_drivers: Option<Vec<String>>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    setup: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -185,7 +189,7 @@ fn init() -> Result<Infallible, &'static str> {
     let handle = selected.ok_or("OS partition not found")?;
     let info = unsafe { &mut *addr_of_mut!(INFO) };
     info.system_partition = guid.to_bytes();
-    info.read_only = unsafe {
+    let block = unsafe {
         boot::open_protocol::<BlockIO>(
             OpenProtocolParams {
                 handle,
@@ -195,9 +199,12 @@ fn init() -> Result<Infallible, &'static str> {
             OpenProtocolAttributes::GetProtocol,
         )
     }
-    .map_err(|_| "OS volume media")?
-    .media()
-    .is_read_only();
+    .map_err(|_| "OS volume media")?;
+    if config.system.setup {
+        info.flags |= BOOT_SETUP;
+    }
+    info.read_only = config.system.setup || config.system.read_only || block.media().is_read_only();
+    drop(block);
     println!("Leeward: system volume {guid}, read-only={}", info.read_only);
     with_config_table(|entries| {
         for entry in entries {
@@ -250,24 +257,16 @@ fn init() -> Result<Infallible, &'static str> {
         let mut initial_path = String::new();
         let mut initial_image = Vec::new();
         let mut library_paths = Vec::new();
-        if let Some(userspace) = config.userspace {
+        if let Some(userspace) = config.userspace.filter(|user| !user.initial_process.is_empty()) {
             initial_path = userspace.initial_process;
             let paths = userspace.loader.library_paths;
-            if paths.len() > 64 || !initial_path.to_ascii_lowercase().ends_with(".exe")
-                || !initial_path.get(3..).is_some_and(|p| p.contains(['/', '\\']))
-            {
+            if paths.len() > 64 || !BootPayload::valid_initial_process(&initial_path) {
                 return Err("invalid initial process or library count");
             }
-            for path in once(&initial_path).chain(&paths) {
-                if path.len() > 4096 || !(path.starts_with("C:/") || path.starts_with("C:\\"))
-                    || path[3..].split(['/', '\\']).any(|part| {
-                        part.is_empty() || part.ends_with([' ', '.']) || part.contains([':', '\0'])
-                    })
-                {
+            for path in paths {
+                if !BootPayload::valid_userspace_path(&path) {
                     return Err("invalid userspace boot path");
                 }
-            }
-            for path in paths {
                 library_paths.extend_from_slice(path.as_bytes());
                 library_paths.push(0);
             }
@@ -275,12 +274,23 @@ fn init() -> Result<Infallible, &'static str> {
         }
         let mut size = a.len() + b.len() + wal.len()
             + initial_path.len() + initial_image.len() + library_paths.len();
+        let is_boot_driver = |key: &Key| {
+            key.string("Type").is_none_or(|kind| kind == "Driver") && key.number("Start") == Some(0)
+        };
+        let drivers = config.system.boot_drivers.unwrap_or_else(|| {
+            services
+                .iter()
+                .filter(|(_, key)| is_boot_driver(key))
+                .map(|(name, _)| name.clone())
+                .collect()
+        });
+        if !(1..=MAX_BOOT_DRIVERS).contains(&drivers.len()) {
+            return Err("invalid boot driver count");
+        }
         let mut seen = BTreeSet::new();
-        for (name, key) in services {
-            if key.string("Type").is_some_and(|kind| kind != "Driver") || key.number("Start") != Some(0) {
-                continue;
-            }
-            if files.len() == MAX_BOOT_DRIVERS
+        for name in &drivers {
+            let key = services.get(name).ok_or("missing boot driver")?;
+            if !is_boot_driver(key)
                 || name.is_empty()
                 || name.contains(['/', '\\', '\0'])
                 || !seen.insert(name.to_ascii_lowercase())
@@ -318,9 +328,6 @@ fn init() -> Result<Infallible, &'static str> {
                 return Err("boot payload too large");
             }
             files.push((name, key, image, toml, dll, cfg));
-        }
-        if files.is_empty() {
-            return Err("no boot drivers");
         }
         let arena = pages(size)?;
         let phys = arena.as_ptr() as u64;

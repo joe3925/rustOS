@@ -30,11 +30,14 @@ use kernel_types::device::{DevNode, DeviceObject, ModuleHandle};
 use kernel_types::io::{IoRoute, IoTarget};
 use kernel_types::object_manager::OmError;
 use user_types::fs::OpenFlags;
-use user_types::executor::{DOMAIN_ACTIVE, DOMAIN_DEAD, DOMAIN_DRAINING, UserExecutorDomainInfo};
+use user_types::executor::{
+    DOMAIN_ACTIVE, DOMAIN_DEAD, DOMAIN_DRAINING, ExecutorDomainInfo as UserExecutorDomainInfo,
+};
 use user_types::object::{
-    DIRECTORY_RIGHTS, MAX_DIRECTORY_DEPTH, ObjectInformationClass, ObjectRights, ObjectTag,
-    UserDeviceInfo, UserHandle, UserIoBufferBackingInfo,
-    UserModuleInfo, UserObjectBasicInfo, UserProgramInfo, UserQueueInfo,
+    DIRECTORY_RIGHTS, DeviceInterfaceId, MAX_DIRECTORY_DEPTH, ObjectInformationClass, ObjectRights, ObjectTag,
+    DeviceInfo as UserDeviceInfo, RawHandle as UserHandle, IoBufferBackingInfo as UserIoBufferBackingInfo,
+    ModuleInfo as UserModuleInfo, ObjectBasicInfo as UserObjectBasicInfo,
+    ProgramInfo as UserProgramInfo, QueueInfo as UserQueueInfo, QueueOwner,
 };
 use user_types::security::SecurityContextInfo;
 use user_types::status::IO_STATUS_INVALID_PARAMETER;
@@ -50,6 +53,7 @@ unsafe impl ObjectQueryInfo for UserModuleInfo {}
 unsafe impl ObjectQueryInfo for UserExecutorDomainInfo {}
 unsafe impl ObjectQueryInfo for UserProgramInfo {}
 unsafe impl ObjectQueryInfo for UserQueueInfo {}
+unsafe impl ObjectQueryInfo for QueueOwner {}
 unsafe impl ObjectQueryInfo for UserIoBufferBackingInfo {}
 unsafe impl ObjectQueryInfo for UserDeviceInfo {}
 unsafe impl ObjectQueryInfo for SecurityContextInfo {}
@@ -161,7 +165,7 @@ pub struct Object {
 impl Object {
     pub fn user_handle_opened(&self, rights: ObjectRights) {
         if let ObjectPayload::Queue(queue) = &self.payload
-            && !queue.system && rights.contains(ObjectRights::CONSUME) {
+            && queue.owner_pid.is_some() && rights.contains(ObjectRights::CONSUME) {
             queue.receivers.fetch_add(1, Ordering::Relaxed);
         }
         if let ObjectPayload::CompletionQueue(queue) = &self.payload {
@@ -174,7 +178,7 @@ impl Object {
 
     pub fn user_handle_closed(self: &Arc<Self>, rights: ObjectRights) {
         if let ObjectPayload::Queue(queue) = &self.payload
-            && !queue.system && rights.contains(ObjectRights::CONSUME)
+            && queue.owner_pid.is_some() && rights.contains(ObjectRights::CONSUME)
             && queue.receivers.fetch_sub(1, Ordering::AcqRel) == 1 {
             queue.shutdown();
             self.mark_dead();
@@ -288,9 +292,9 @@ impl Object {
         Ok(())
     }
 
-    pub fn user_directory(owner: u64) -> Arc<Self> {
+    pub fn user_directory(owner: Principal) -> Arc<Self> {
         let mut descriptor = SecurityDescriptor::default();
-        descriptor.set(Principal::Identity(owner), DIRECTORY_RIGHTS);
+        descriptor.set(owner, DIRECTORY_RIGHTS);
         Self::create(OBJECT_MANAGER.alloc_id(), descriptor, ObjectPayload::Directory(DirectoryBody::new()))
     }
 
@@ -365,10 +369,6 @@ impl Object {
                 let Some(target) = scheduler().get_task_by_id(task.id.load(Ordering::Acquire)) else {
                     return IoRequestOutput::error(IO_STATUS_INVALID_PARAMETER);
                 };
-                if task.main {
-                    let pid = target.inner.read().parent_pid;
-                    drop(PROGRAM_MANAGER.kill_program(pid, ProcessExitStatus { code: 0, reason: ExitReason::Terminated }));
-                }
                 target.terminate();
                 IoRequestOutput::success(0, 0)
             }
@@ -600,6 +600,13 @@ impl ObjectBehavior for Arc<MessageQueue> {
         information_class: u32,
         output: &mut ObjectQueryBuffer,
     ) -> Result<(), ObjectQueryError> {
+        if information_class == ObjectInformationClass::QueueOwner as u32 {
+            let pid = self.owner_pid.ok_or(ObjectQueryError::InvalidObject)?;
+            if self.is_closed() {
+                return Err(ObjectQueryError::InvalidObject);
+            }
+            return output.write(&QueueOwner { pid });
+        }
         if information_class != ObjectInformationClass::Queue as u32 {
             return Err(ObjectQueryError::UnsupportedClass);
         }
@@ -653,7 +660,7 @@ impl ObjectBehavior for ProgramHandle {
         output.write(&UserProgramInfo {
             pid: program.pid,
             image_base: program.image_base.as_u64(),
-            managed_threads: program.managed_threads.lock().len() as u64,
+            managed_threads: program.exited.running.load(Ordering::Acquire) as u64,
             loaded_modules: program.modules.read().len() as u64,
         })
     }
@@ -685,7 +692,8 @@ impl ObjectBehavior for DeviceBinding {
             dispatch_tickets: device.active_dispatches().min(u32::MAX as usize) as u32,
             started: device.is_started() as u32,
             removed: device.is_removed() as u32,
-            interface_id: device.user_interface.as_ref().ok_or(ObjectQueryError::InvalidObject)?.id as u32,
+            reserved: 0,
+            interface_id: device.user_interface.as_ref().ok_or(ObjectQueryError::InvalidObject)?.id,
         })
     }
 }
@@ -738,6 +746,36 @@ impl ObjectManager {
         self.walk_borrowed(&self.root, &comps)
     }
 
+    fn resolve_user_object(
+        &self,
+        caller: &Program,
+        root: &[&str],
+        path: &[&str],
+    ) -> Result<(Arc<Object>, ObjectRights), OmError> {
+        let _namespace = self.namespace.read();
+        let mut entry = self.walk_borrowed(&self.root, root)?;
+        for component in path {
+            if !entry.descriptor.read().rights_for(caller.pid, &caller.security)
+                .contains(ObjectRights::TRAVERSE)
+            {
+                return Err(OmError::AccessDenied);
+            }
+            let child = Self::as_directory(&entry)?.children.read()
+                .get(normalize_component(component).as_str()).cloned().ok_or(OmError::NotFound)?;
+            entry = child;
+        }
+        let rights = entry.descriptor.read().rights_for(caller.pid, &caller.security);
+        match &entry.payload {
+            ObjectPayload::Directory(_) => Ok((entry, rights)),
+            ObjectPayload::Symlink(link) if matches!(&link.target.payload,
+                ObjectPayload::Queue(queue) if queue.owner_pid.is_some()) =>
+            {
+                Ok((link.target.clone(), rights & link.exposed))
+            }
+            _ => Err(OmError::AccessDenied),
+        }
+    }
+
     pub fn open_for(
         &self,
         caller: &Program,
@@ -757,34 +795,28 @@ impl ObjectManager {
         };
         let security = &caller.security;
         let (object, allowed) = match parts.as_slice() {
+            [root, pid, objects, rest @ ..] if root.eq_ignore_ascii_case(&PROCESS_ROOT[1..])
+                && objects.eq_ignore_ascii_case(&USER_ROOT[1..]) =>
+            {
+                if pid.parse::<u64>() != Ok(caller.pid) {
+                    return Err(OmError::AccessDenied);
+                }
+                self.resolve_user_object(caller, &parts[..3], rest)?
+            }
             _ if under(PROCESS_ROOT) => {
                 let entry = self.namespace_entry(&parts)?;
                 let rights = entry.descriptor.read().rights_for(caller.pid, security);
                 (entry, rights)
             }
-            [root, ..] if root.eq_ignore_ascii_case(&USER_ROOT[1..]) => {
-                let _namespace = self.namespace.read();
-                let mut entry = self.root.clone();
-                for (index, component) in parts.iter().enumerate() {
-                    if index != 0 && !entry.descriptor.read().rights_for(caller.pid, security)
-                        .contains(ObjectRights::TRAVERSE)
-                    {
-                        return Err(OmError::AccessDenied);
-                    }
-                    let child = Self::as_directory(&entry)?.children.read()
-                        .get(normalize_component(component).as_str()).cloned().ok_or(OmError::NotFound)?;
-                    entry = child;
+            [root, rest @ ..] if root.eq_ignore_ascii_case(&USER_ROOT[1..]) => {
+                self.resolve_user_object(caller, &parts[..1], rest)?
+            }
+            [_, _, name] if expected == ObjectTag::Directory && under(DEVICE_LINK_ROOT) => {
+                let id = DeviceInterfaceId::new(&name.to_ascii_lowercase()).ok_or(OmError::NotFound)?;
+                if !security.device_rights(&id).contains(ObjectRights::OBSERVE) {
+                    return Err(OmError::AccessDenied);
                 }
-                let rights = entry.descriptor.read().rights_for(caller.pid, security);
-                match &entry.payload {
-                    ObjectPayload::Directory(_) => (entry, rights),
-                    ObjectPayload::Symlink(link) if matches!(&link.target.payload,
-                        ObjectPayload::Queue(queue) if !queue.system) =>
-                    {
-                        (link.target.clone(), rights & link.exposed)
-                    }
-                    _ => return Err(OmError::AccessDenied),
-                }
+                (self.namespace_entry(&parts)?, ObjectRights::ENUMERATE)
             }
             _ if under(DEVICE_LINK_ROOT) => {
                 let entry = self.namespace_entry(&parts)?;
@@ -1042,7 +1074,7 @@ impl ObjectManager {
     pub fn ensure_standard_roots(&self) -> Result<(), OmError> {
         self.mkdir_p(PROCESS_ROOT)?;
         self.mkdir_p(DEVICE_LINK_ROOT)?;
-        let root = Object::user_directory(INITIAL_IDENTITY);
+        let root = Object::user_directory(Principal::Identity(INITIAL_IDENTITY));
         root.set_access(Principal::Everyone, ObjectRights::TRAVERSE)?;
         self.link(USER_ROOT, &root)?;
         Ok(())

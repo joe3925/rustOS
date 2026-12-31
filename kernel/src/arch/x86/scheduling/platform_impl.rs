@@ -18,7 +18,7 @@ const C_SHADOW_SPACE_BYTES: u64 = 32;
 const RETURN_ADDRESS_BYTES: u64 = 8;
 const C_ENTRY_FRAME_BYTES: u64 = RETURN_ADDRESS_BYTES + C_SHADOW_SPACE_BYTES;
 
-fn new_task_context(entry_point: usize, context: usize, stack_top: VirtAddr) -> State {
+pub(in crate::arch::x86) fn new_task_context(entry_point: usize, context: usize, stack_top: VirtAddr) -> State {
     let mut state = State::new();
     state.rip = entry_point as u64;
     state.rcx = context as u64;

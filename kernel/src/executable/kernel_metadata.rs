@@ -67,5 +67,7 @@ pub(crate) fn kernel_pe_info() -> PeInfo {
         imports: Vec::new(),
         exports: Vec::new(),
         pdb: None,
+        exception_rva: 0,
+        exception_size: 0,
     }
 }

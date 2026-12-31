@@ -252,6 +252,7 @@ aarch64_lower_aarch64_sync:
     SAVE_EXCEPTION_FRAME 1, 1
     mov x0, x8
     mov x1, sp
+    add x2, sp, #{fpu_state_offset}
     bl {syscall_dispatch}
     str x0, [sp]
     b aarch64_syscall_restore
@@ -271,74 +272,74 @@ aarch64_lower_aarch64_sync:
     VECTOR_ENTRY aarch64_lower_aarch32_serror, aarch64_serror_handler, {origin_lower_aarch32}, 1
 
     .macro RESTORE_EXCEPTION_FRAME syscall
-    ldr x16, [sp, #{fpcr_offset}]
+    ldr x16, [x1, #512]
     msr fpcr, x16
 
-    ldr x16, [sp, #{fpsr_offset}]
+    ldr x16, [x1, #520]
     msr fpsr, x16
 
-    ldp q0, q1, [sp, #272]
-    ldp q2, q3, [sp, #304]
-    ldp q4, q5, [sp, #336]
-    ldp q6, q7, [sp, #368]
-    ldp q8, q9, [sp, #400]
-    ldp q10, q11, [sp, #432]
-    ldp q12, q13, [sp, #464]
-    ldp q14, q15, [sp, #496]
-    ldp q16, q17, [sp, #528]
-    ldp q18, q19, [sp, #560]
-    ldp q20, q21, [sp, #592]
-    ldp q22, q23, [sp, #624]
-    ldp q24, q25, [sp, #656]
-    ldp q26, q27, [sp, #688]
-    ldp q28, q29, [sp, #720]
-    ldp q30, q31, [sp, #752]
+    ldp q0, q1, [x1, #0]
+    ldp q2, q3, [x1, #32]
+    ldp q4, q5, [x1, #64]
+    ldp q6, q7, [x1, #96]
+    ldp q8, q9, [x1, #128]
+    ldp q10, q11, [x1, #160]
+    ldp q12, q13, [x1, #192]
+    ldp q14, q15, [x1, #224]
+    ldp q16, q17, [x1, #256]
+    ldp q18, q19, [x1, #288]
+    ldp q20, q21, [x1, #320]
+    ldp q22, q23, [x1, #352]
+    ldp q24, q25, [x1, #384]
+    ldp q26, q27, [x1, #416]
+    ldp q28, q29, [x1, #448]
+    ldp q30, q31, [x1, #480]
 
-    ldr x16, [sp, #256]
-    msr elr_el1, x16
+    mov x16, x0
+    ldr x17, [x16, #256]
+    msr elr_el1, x17
 
-    ldr x16, [sp, #264]
-    msr spsr_el1, x16
+    ldr x17, [x16, #264]
+    msr spsr_el1, x17
 
     .if \syscall == 0
-    tbnz x16, #4, .Lrestore_sp_el0
-    tbz x16, #0, .Lrestore_sp_el0
+    tbnz x17, #4, .Lrestore_sp_el0
+    tbz x17, #0, .Lrestore_sp_el0
     b .Lsp_restored
 
 .Lrestore_sp_el0:
-    ldr x17, [sp, #248]
+    ldr x17, [x16, #248]
     msr sp_el0, x17
 
 .Lsp_restored:
     .endif
-    ldp x0, x1, [sp, #0]
-    ldp x2, x3, [sp, #16]
-    ldp x4, x5, [sp, #32]
-    ldp x6, x7, [sp, #48]
-    ldp x8, x9, [sp, #64]
-    ldp x10, x11, [sp, #80]
-    ldp x12, x13, [sp, #96]
-    ldp x14, x15, [sp, #112]
+    ldp x0, x1, [x16, #0]
+    ldp x2, x3, [x16, #16]
+    ldp x4, x5, [x16, #32]
+    ldp x6, x7, [x16, #48]
+    ldp x8, x9, [x16, #64]
+    ldp x10, x11, [x16, #80]
+    ldp x12, x13, [x16, #96]
+    ldp x14, x15, [x16, #112]
 
     /*
      * x16/x17 are restored last because they are used as scratch above.
      */
-    ldp x18, x19, [sp, #144]
-    ldp x20, x21, [sp, #160]
-    ldp x22, x23, [sp, #176]
-    ldp x24, x25, [sp, #192]
-    ldp x26, x27, [sp, #208]
-    ldp x28, x29, [sp, #224]
-    ldr x30, [sp, #240]
+    ldp x18, x19, [x16, #144]
+    ldp x20, x21, [x16, #160]
+    ldp x22, x23, [x16, #176]
+    ldp x24, x25, [x16, #192]
+    ldp x26, x27, [x16, #208]
+    ldp x28, x29, [x16, #224]
+    ldr x30, [x16, #240]
 
     .if \syscall
-    mov x16, sp
     msr spsel, #1
     ldr x17, [x16, #248]
     msr sp_el0, x17
+    .endif
     ldp x16, x17, [x16, #128]
-    .else
-    ldp x16, x17, [sp, #128]
+    .if \syscall == 0
     add sp, sp, #{frame_size}
     .endif
     eret
@@ -351,9 +352,15 @@ aarch64_exception_restore:
     str x17, [x16, #{active_fpu_off}]
 
 .Lno_restore_fpu_frame_pointer:
+    mov x0, sp
+    add x1, sp, #{fpu_state_offset}
     RESTORE_EXCEPTION_FRAME 0
 
 aarch64_syscall_restore:
+    mov x0, sp
+    add x1, sp, #{fpu_state_offset}
+    .global aarch64_return_to_user
+aarch64_return_to_user:
     RESTORE_EXCEPTION_FRAME 1
 "#,
     svc64_zero = const ESR_EL1_SVC64_ZERO,

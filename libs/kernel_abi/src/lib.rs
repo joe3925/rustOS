@@ -15,6 +15,7 @@ pub const LEEWARD_BOOT_INFO_MAGIC: u64 = 0x5255_5354_4F53_5045;
 
 pub const MAX_BOOT_MEMORY_REGIONS: usize = 512;
 pub const BOOT_ABI_VERSION: u32 = 4;
+pub const BOOT_SETUP: u32 = 1 << 0;
 pub const MAX_KERNEL_SECTIONS: usize = 96;
 pub const MAX_KERNEL_IMPORT_SYMBOLS: usize = 512;
 pub const MAX_KERNEL_EXPORT_SYMBOLS: usize = 1024;
@@ -170,6 +171,20 @@ pub struct BootPayload {
 }
 
 impl BootPayload {
+    pub fn valid_userspace_path(path: &str) -> bool {
+        path.len() <= 4096
+            && (path.starts_with("C:/") || path.starts_with("C:\\"))
+            && path[3..].split(['/', '\\']).all(|part| {
+                !part.is_empty() && !part.ends_with([' ', '.']) && !part.contains([':', '\0'])
+            })
+    }
+
+    pub fn valid_initial_process(path: &str) -> bool {
+        Self::valid_userspace_path(path)
+            && path[3..].contains(['/', '\\'])
+            && path.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+    }
+
     pub const fn empty() -> Self {
         Self {
             physical_address: 0,

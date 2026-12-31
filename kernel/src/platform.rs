@@ -6,7 +6,6 @@ use kernel_types::benchmark::BenchSuiteDescriptor;
 use core::fmt::Debug;
 use core::ops::RangeInclusive;
 use core::time::Duration;
-use crate::arch::unwind::PeUnwindModule;
 use crate::machine::{
     CpuTopologyError, FirmwareResources, MachineCpuTopology, MachineInfo, MachineInterruptInfo,
 };
@@ -16,7 +15,7 @@ use crate::memory::device_mmu::{
 use crate::memory::paging::types::{
     KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, TableReclaims, UserVmLayout,
 };
-use crate::profiling::backtrace::{StackBounds, UnwindStart, UnwindStep};
+use user_types::exception::ExceptionContext;
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::irq::{HardwareInterruptId, InterruptTrigger, MsiBindError, MsiBindingRequest, MsiMessage, PlatformCpuId};
 use kernel_types::memory::{Module, PhysicalMappingCache, RangeGeometry};
@@ -251,19 +250,9 @@ pub trait TaskPlatform: CpuPlatform {
 }
 
 pub trait UnwindPlatform: TaskPlatform {
-    type UnwindContext;
-
-    fn begin_current_unwind() -> UnwindStart<Self::UnwindContext>;
-
-    fn begin_unwind(
-        state: &Self::TaskContext,
-    ) -> UnwindStart<Self::UnwindContext>;
-
-    fn unwind_next(
-        context: &mut Self::UnwindContext,
-        module: Option<PeUnwindModule>,
-        stack_bounds: StackBounds,
-    ) -> UnwindStep;
+    const TASK_RETURN_TRAMPOLINE: extern "C" fn() -> !;
+    fn begin_current_unwind() -> ExceptionContext;
+    fn begin_unwind(state: &Self::TaskContext) -> ExceptionContext;
 }
 
 #[cfg(feature = "kernel-bench")]

@@ -94,8 +94,7 @@
       <AdditionalDependencies>$(LeewardLib)user_api.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Link Condition="'$(ConfigurationType)'=='Application'">
-      <EntryPointSymbol>user_start</EntryPointSymbol>
-      <AdditionalDependencies>$(LeewardLib)user_start.obj;%(AdditionalDependencies)</AdditionalDependencies>
+      <EntryPointSymbol>start</EntryPointSymbol>
     </Link>
     <Link Condition="'$(ConfigurationType)'=='DynamicLibrary'">
       <LinkDLL>true</LinkDLL>

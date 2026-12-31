@@ -78,6 +78,7 @@ fn data_from_value(value: Value) -> Result<Data, KernelError> {
 
 pub(crate) enum Edit {
     Create(String),
+    CreateNew(String),
     Set(SetValue),
     Delete(DeleteKey),
     DeleteValue(DeleteValue),
@@ -103,6 +104,15 @@ impl RegistryStore {
         let mut changes = Vec::with_capacity(edits.len());
         for edit in edits {
             let operation = match edit {
+                Edit::CreateNew(path) => {
+                    if io.read_only || io.initial.is_some() {
+                        return Err(error(RegistryErrorKind::PersistenceFailed));
+                    }
+                    if walk(&registry, &path).is_some() {
+                        return Err(error(RegistryErrorKind::KeyAlreadyExists));
+                    }
+                    delta::Delta::CreateKey(CreateKey { path })
+                }
                 Edit::Create(path) => {
                     if path_parts(&path).next().is_none() {
                         return Err(error(RegistryErrorKind::KeyAlreadyExists));

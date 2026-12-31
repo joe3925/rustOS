@@ -7,6 +7,7 @@ use gpt::disk::LogicalBlockSize;
 use gpt::mbr::ProtectiveMBR;
 use gpt::partition::Partition;
 use gpt::partition_types::{BASIC, EFI};
+use kernel_abi::MAX_BOOT_DRIVERS;
 use registry_format::{
     Key, Registry, RegistrySnapshot, SCHEMA_VERSION, SERVICES_ROOT, SNAPSHOT_VERSION, SNAPSHOTS,
     Value, encode_frame, escape_key, value,
@@ -14,7 +15,7 @@ use registry_format::{
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fs::{File, create_dir_all, read_to_string};
+use std::fs::{File, create_dir_all, read_dir, read_to_string};
 use std::io::{Read, copy};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -37,11 +38,18 @@ const CLASS_LIST: &[(&str, &str)] = &[
     ("parallel", "Parallel ports"),
 ];
 
+pub enum ImageOutput<'a> {
+    Disk(&'a Path),
+    Directory(&'a Path),
+}
+
 pub struct ImageRequest<'a> {
     pub kernel: &'a Path,
     pub loader: &'a Path,
+    pub initial_process: &'a str,
     pub target: &'a str,
-    pub output: &'a Path,
+    pub output: ImageOutput<'a>,
+    pub boot_drivers: Option<&'a [String]>,
     pub drivers: Vec<(&'a str, &'a Path, &'a Path)>,
 }
 
@@ -104,17 +112,20 @@ impl Driver {
         name: &str,
         image_path: &str,
         toml_path: &str,
-    ) -> Result<(), Box<dyn Error>> {
+        boot: Option<bool>,
+    ) -> Result<bool, Box<dyn Error>> {
         let role = match (self.role.as_deref(), self.filter.is_some()) {
             (Some("service"), false) => 0,
             (Some("function"), false) => 1,
             (None | Some("filter"), true) => 2,
             _ => return Err(format!("{name}: invalid role or filter").into()),
         };
-        let start = match self.start.as_str() {
-            "boot" => 0,
-            "demand" => 1,
-            "disabled" => 2,
+        let start = match (self.start.as_str(), boot) {
+            ("boot" | "demand", Some(selected)) => u32::from(!selected),
+            ("boot", None) => 0,
+            ("demand", None) => 1,
+            ("disabled", Some(true)) => return Err(format!("{name}: disabled boot driver").into()),
+            ("disabled", _) => 2,
             _ => return Err(format!("{name}: invalid start").into()),
         };
         let unload = match self.unload.as_deref() {
@@ -216,8 +227,113 @@ impl Driver {
                 );
             }
         }
-        Ok(())
+        Ok(start == 0)
     }
+}
+
+fn write_system_files(
+    request: &ImageRequest<'_>,
+    mut write: impl FnMut(&str, &mut dyn Read) -> Result<(), Box<dyn Error>>,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut overrides = BTreeSet::new();
+    if let Some(drivers) = request.boot_drivers {
+        let installed: BTreeSet<_> = request.drivers.iter().map(|(name, _, _)| *name).collect();
+        for name in drivers {
+            if !installed.contains(name.as_str()) {
+                return Err(format!("boot driver {name} is not in the platform packages").into());
+            }
+            if !overrides.insert(name.as_str()) {
+                return Err(format!("duplicate boot driver {name}").into());
+            }
+        }
+    }
+    write("system/kernel.exe", &mut File::open(request.kernel)?)?;
+    let mut registry = Registry {
+        schema_version: SCHEMA_VERSION,
+        ..Registry::default()
+    };
+    set(
+        key(&mut registry, "SYSTEM/SETUP"),
+        "FirstBoot",
+        value::Value::Bool(true),
+    );
+    for &(class, description) in CLASS_LIST {
+        let k = key(
+            &mut registry,
+            &format!("SYSTEM/CurrentControlSet/Class/{class}"),
+        );
+        set(k, "Class", value::Value::Str(String::new()));
+        set(k, "Description", value::Value::Str(description.into()));
+        set(k, "Version", value::Value::U32(1));
+        for list in ["UpperFilters", "LowerFilters", "Members"] {
+            k.sub_keys.entry(list.into()).or_default();
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut selected = request.boot_drivers.unwrap_or_default().to_vec();
+    for &(name, configuration, binary) in &request.drivers {
+        let text = read_to_string(configuration)?;
+        let driver: Driver = from_str(&text).map_err(|e| format!("{name}: {e}"))?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !seen.insert(name.to_ascii_lowercase())
+            || !driver.image.eq_ignore_ascii_case(&format!("{name}.dll"))
+        {
+            return Err(format!("invalid or duplicate package {name} ({})", driver.image).into());
+        }
+        let image_path = format!("system/mod/{}", driver.image);
+        let toml_path = format!("system/toml/{name}.toml");
+        let boot = request.boot_drivers.map(|_| overrides.contains(name));
+        if driver.register(&mut registry, name, &image_path, &toml_path, boot)? && boot.is_none() {
+            selected.push(name.to_owned());
+        }
+        write(&image_path, &mut File::open(binary)?)?;
+        write(&toml_path, &mut text.as_bytes())?;
+    }
+    if !(1..=MAX_BOOT_DRIVERS).contains(&selected.len()) {
+        return Err(format!("expected between 1 and {MAX_BOOT_DRIVERS} boot drivers").into());
+    }
+    let snapshot = encode_frame(
+        SNAPSHOT_VERSION,
+        0,
+        &RegistrySnapshot {
+            registry: Some(registry),
+        },
+    )?;
+    write(&SNAPSHOTS[0][3..], &mut snapshot.as_slice())?;
+    Ok(selected)
+}
+
+fn write_efi_files(
+    target: &str,
+    loader: &Path,
+    system: Option<&Partition>,
+    initial_process: &str,
+    boot_drivers: Option<&[String]>,
+    mut write: impl FnMut(&str, &mut dyn Read) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let fallback = match target {
+        "aarch64-unknown-uefi" => "EFI/BOOT/BOOTAA64.EFI",
+        "x86_64-unknown-uefi" => "EFI/BOOT/BOOTX64.EFI",
+        _ => return Err("unsupported UEFI architecture".into()),
+    };
+    let drivers = match boot_drivers {
+        Some(names) => format!("boot_drivers = {}\n", toml::Value::try_from(names)?),
+        None => String::new(),
+    };
+    let partition = match system {
+        Some(system) => format!("partition = \"{}\"\n", system.part_guid),
+        None => String::new(),
+    };
+    let config = format!(
+        "version = 1\n[system]\n{partition}{drivers}\
+         [framebuffer]\nwidth = 1280\nheight = 720\n[userspace]\ninitial_process = {}\n",
+        toml::Value::String(initial_process.to_owned())
+    );
+    write(fallback, &mut File::open(loader)?)?;
+    write("EFI/Leeward/boot.toml", &mut config.as_bytes())
 }
 
 pub fn format_efi_partition(
@@ -226,12 +342,9 @@ pub fn format_efi_partition(
     target: &str,
     loader: &Path,
     system: &Partition,
+    initial_process: &str,
+    boot_drivers: Option<&[String]>,
 ) -> Result<(), Box<dyn Error>> {
-    let fallback = match target {
-        "aarch64-unknown-uefi" => "EFI/BOOT/BOOTAA64.EFI",
-        "x86_64-unknown-uefi" => "EFI/BOOT/BOOTX64.EFI",
-        _ => return Err("unsupported UEFI architecture".into()),
-    };
     let options = FormatVolumeOptions::new()
         .fat_type(FatType::Fat32)
         .bytes_per_sector(sector_size);
@@ -241,18 +354,45 @@ pub fn format_efi_partition(
     if fs.fat_type() != FatType::Fat32 {
         return Err("EFI partition is too small for FAT32".into());
     }
-    let config = format!(
-        "version = 1\n[system]\npartition = \"{}\"\n[framebuffer]\nwidth = 1280\nheight = 720\n",
-        system.part_guid
-    );
-    write_image_entry(&fs.root_dir(), fallback, File::open(loader)?)?;
-    write_image_entry(&fs.root_dir(), "EFI/Leeward/boot.toml", config.as_bytes())?;
+    write_efi_files(
+        target,
+        loader,
+        Some(system),
+        initial_process,
+        boot_drivers,
+        |path, source| write_image_entry(&fs.root_dir(), path, source),
+    )?;
     fs.unmount()?;
     Ok(())
 }
 
 pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, Box<dyn Error>> {
-    let dir = request.output.parent().ok_or("invalid image path")?;
+    let output = match request.output {
+        ImageOutput::Disk(output) => output,
+        ImageOutput::Directory(dir) => {
+            create_dir_all(dir)?;
+            if read_dir(dir)?.next().is_some() {
+                return Err(format!("staging directory is not empty: {}", dir.display()).into());
+            }
+            let write = |path: &str, source: &mut dyn Read| -> Result<(), Box<dyn Error>> {
+                let destination = dir.join(path);
+                create_dir_all(destination.parent().ok_or("invalid staging path")?)?;
+                copy(source, &mut File::create_new(destination)?)?;
+                Ok(())
+            };
+            let drivers = write_system_files(&request, write)?;
+            write_efi_files(
+                request.target,
+                request.loader,
+                None,
+                request.initial_process,
+                Some(&drivers),
+                write,
+            )?;
+            return Ok(dir.to_owned());
+        }
+    };
+    let dir = output.parent().ok_or("invalid image path")?;
     create_dir_all(dir)?;
     let mut image = NamedTempFile::new_in(dir)?;
     let disk = image.as_file_mut();
@@ -274,14 +414,7 @@ pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, Box<dyn E
     let esp_start = table.partitions()[&esp].bytes_start(block)?;
     let os_start = table.partitions()[&os].bytes_start(block)?;
     table.write()?;
-    format_efi_partition(
-        StreamSlice::new(&mut *disk, esp_start, esp_start + esp_size)?,
-        512,
-        request.target,
-        request.loader,
-        &system,
-    )?;
-    {
+    let drivers = {
         let options = FormatVolumeOptions::new()
             .fat_type(FatType::Fat32)
             .bytes_per_cluster(512);
@@ -293,72 +426,31 @@ pub fn create_uefi_image(request: ImageRequest<'_>) -> Result<PathBuf, Box<dyn E
             StreamSlice::new(&mut *disk, os_start, os_start + os_size)?,
             FsOptions::new(),
         )?;
-        {
-            let root = fs.root_dir();
-            write_image_entry(&root, "system/kernel.exe", File::open(request.kernel)?)?;
-            let mut registry = Registry {
-                schema_version: SCHEMA_VERSION,
-                ..Registry::default()
-            };
-            set(
-                key(&mut registry, "SYSTEM/SETUP"),
-                "FirstBoot",
-                value::Value::Bool(true),
-            );
-            for &(class, description) in CLASS_LIST {
-                let k = key(
-                    &mut registry,
-                    &format!("SYSTEM/CurrentControlSet/Class/{class}"),
-                );
-                set(k, "Class", value::Value::Str(String::new()));
-                set(k, "Description", value::Value::Str(description.into()));
-                set(k, "Version", value::Value::U32(1));
-                for list in ["UpperFilters", "LowerFilters", "Members"] {
-                    k.sub_keys.entry(list.into()).or_default();
-                }
-            }
-            let mut seen = BTreeSet::new();
-            for &(name, configuration, binary) in &request.drivers {
-                let text = read_to_string(configuration)?;
-                let driver: Driver = from_str(&text).map_err(|e| format!("{name}: {e}"))?;
-                if name.is_empty()
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                    || !seen.insert(name.to_ascii_lowercase())
-                    || !driver.image.eq_ignore_ascii_case(&format!("{name}.dll"))
-                {
-                    return Err(
-                        format!("invalid or duplicate package {name} ({})", driver.image).into(),
-                    );
-                }
-                let image_path = format!("system/mod/{}", driver.image);
-                let toml_path = format!("system/toml/{name}.toml");
-                driver.register(&mut registry, name, &image_path, &toml_path)?;
-                write_image_entry(&root, &image_path, File::open(binary)?)?;
-                write_image_entry(&root, &toml_path, text.as_bytes())?;
-            }
-            let snapshot = encode_frame(
-                SNAPSHOT_VERSION,
-                0,
-                &RegistrySnapshot {
-                    registry: Some(registry),
-                },
-            )?;
-            write_image_entry(&root, &SNAPSHOTS[0][3..], snapshot.as_slice())?;
-        }
+        let drivers = write_system_files(&request, |path, source| {
+            write_image_entry(&fs.root_dir(), path, source)
+        })?;
         fs.unmount()?;
-    }
+        drivers
+    };
+    format_efi_partition(
+        StreamSlice::new(&mut *disk, esp_start, esp_start + esp_size)?,
+        512,
+        request.target,
+        request.loader,
+        &system,
+        request.initial_process,
+        Some(&drivers),
+    )?;
     disk.sync_all()?;
-    image.persist(request.output)?;
-    Ok(request.output.to_owned())
+    image.persist(output)?;
+    Ok(output.to_owned())
 }
 
 fn write_image_entry<T: ReadWriteSeek>(
     root: &Dir<'_, T>,
     image_path: &str,
     mut source: impl Read,
-) -> Result<(), String> {
+) -> Result<(), Box<dyn Error>> {
     let mut destination = create_fat_file(root, image_path)?;
     destination
         .truncate()

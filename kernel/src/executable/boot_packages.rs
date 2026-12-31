@@ -17,7 +17,6 @@ use kernel_types::device::DriverPackage;
 use kernel_types::fs::Path;
 use kernel_types::pnp::BootType;
 use spin::Mutex;
-use user_types::object::{DEVICE_RIGHTS, DeviceInterfaceId};
 use user_types::security::Privileges;
 
 pub(crate) static INITIAL_PROCESS: Mutex<Option<Launch>> = Mutex::new(None);
@@ -142,7 +141,7 @@ pub(crate) fn take_boot_drivers() -> Vec<BootstrappedDriver> {
             identity: INITIAL_IDENTITY,
             groups: Vec::new(),
             privileges: Privileges::all(),
-            devices: DeviceInterfaceId::ALL.iter().map(|&id| (id, DEVICE_RIGHTS)).collect(),
+            devices: Default::default(),
             trusted_directory: Some(Arc::new(directory)),
             library_paths,
         };

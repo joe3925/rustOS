@@ -1,4 +1,5 @@
 use core::sync::atomic::AtomicBool;
+use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::irq::IrqHandle;
 use kernel_api::kernel_types::port::Port;
 use kernel_api::spin::Once;
@@ -42,7 +43,7 @@ pub struct ControllerState {
 pub struct DevExt {
     pub present: AtomicBool,
     pub enumerated: AtomicBool,
-    pub controller: AsyncMutex<ControllerState>,
+    pub channels: [Once<AsyncMutex<ControllerState>>; 2],
     pub irq_handle: Once<IrqHandle>,
 }
 
@@ -50,18 +51,29 @@ unsafe impl Send for DevExt {}
 unsafe impl Sync for DevExt {}
 
 impl DevExt {
-    pub fn new(io_base: u16, ctrl_base: u16) -> Self {
+    pub fn new() -> Self {
         Self {
             present: AtomicBool::new(false),
             enumerated: AtomicBool::new(false),
-            controller: AsyncMutex::new(ControllerState {
-                ports: Ports::new(io_base, ctrl_base),
-            }),
+            channels: [Once::new(), Once::new()],
             irq_handle: Once::new(),
         }
     }
 
-    pub fn irq(&self) -> Option<&IrqHandle> {
-        self.irq_handle.get()
+    pub fn channel(
+        &self,
+        index: usize,
+    ) -> Result<(&AsyncMutex<ControllerState>, Option<&IrqHandle>), KernelError> {
+        let controller = self
+            .channels
+            .get(index)
+            .and_then(Once::get)
+            .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
+        let irq = if index == 0 {
+            self.irq_handle.get()
+        } else {
+            None
+        };
+        Ok((controller, irq))
     }
 }

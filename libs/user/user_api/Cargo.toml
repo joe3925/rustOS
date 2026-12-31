@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Leeward userspace handles, memory, messaging and I/O"
 
 [dependencies]
+pe_unwind = { path = "../../pe_unwind" }
 user_types.workspace = true
 user_sys.workspace = true
 spin = { version = "0.10", default-features = false, features = ["spin_mutex"], optional = true }

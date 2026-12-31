@@ -1,3 +1,5 @@
+pub const MONITOR_INTERFACE: &str = "leeward.display.monitor";
+
 pub const IOCTL_MONITOR_LIST: u32 = 0x4d00;
 pub const IOCTL_MONITOR_CONFIGURE: u32 = 0x4d01;
 pub const IOCTL_MONITOR_ACQUIRE: u32 = 0x4d02;

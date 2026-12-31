@@ -1,11 +1,9 @@
-use super::pe_loadable::PELoader;
+use super::pe_loadable::{PELoader, executable_address};
 use super::program::Program;
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::user_pins::MappedImage;
 use alloc::vec::Vec;
 use core::ptr::copy_nonoverlapping;
-use goblin::pe::section_table::IMAGE_SCN_MEM_EXECUTE;
-use kernel_abi::arch::INSTRUCTION_ALIGNMENT;
 use kernel_types::arch::VirtAddr;
 use kernel_types::status::{LoadError, PageMapError};
 use spin::Mutex;
@@ -30,7 +28,8 @@ pub(crate) struct UserTls {
 #[derive(Debug)]
 pub(crate) struct ThreadStorage {
     _teb: MappedImage,
-    pub(crate) stack: Option<MappedImage>,
+    _stack: MappedImage,
+    pub(crate) exception_stack: Option<MappedImage>,
     pub(crate) working_dir: Option<MappedImage>,
     blocks: Vec<Option<MappedImage>>,
 }
@@ -40,6 +39,7 @@ impl UserTls {
         program: &Program,
         bottom: u64,
         top: u64,
+        stack: MappedImage,
         entry: usize,
         context: usize,
     ) -> Result<Self, PageMapError> {
@@ -52,7 +52,7 @@ impl UserTls {
         header[0x30..0x38].copy_from_slice(&thread_pointer.to_le_bytes());
         header[0x58..0x60].copy_from_slice(&vector.to_le_bytes());
         if program.tls_entry.is_some() {
-            let reason = if program.main_thread.is_none() {
+            let reason = if program.threads.lock().is_empty() {
                 1u64
             } else {
                 2
@@ -70,7 +70,8 @@ impl UserTls {
             thread_pointer,
             storage: Mutex::new(Some(ThreadStorage {
                 _teb: teb,
-                stack: None,
+                _stack: stack,
+                exception_stack: None,
                 working_dir: None,
                 blocks: Vec::new(),
             })),
@@ -156,7 +157,7 @@ impl Program {
         }
         let mut callbacks = Vec::new();
         if !loader.tls_callbacks.is_empty() {
-            if self.main_thread.is_some() {
+            if !self.threads.lock().is_empty() {
                 return Err(LoadError::NotImplemented);
             }
             callbacks
@@ -164,15 +165,7 @@ impl Program {
                 .map_err(|_| LoadError::NoMemory)?;
             for &callback in &loader.tls_callbacks {
                 let address = image_address(callback, 1)?.as_u64();
-                let rva = address - image_base.as_u64();
-                if !address.is_multiple_of(INSTRUCTION_ALIGNMENT)
-                    || !pe.sections.iter().any(|section| {
-                        section.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
-                            && rva.checked_sub(section.virtual_address as u64).is_some_and(
-                                |offset| offset < section.virtual_size.max(section.raw_size) as u64,
-                            )
-                    })
-                {
+                if !executable_address(pe, address) {
                     return Err(LoadError::NoEntryPoint);
                 }
                 callbacks.push(address);
@@ -213,10 +206,9 @@ impl Program {
                 .map_err(|_| LoadError::NoMemory)?;
             self.tls_templates.push(None);
         }
-        let managed = self.managed_threads.lock();
         self.tls_templates[index] = Some(template);
         let template = self.tls_templates[index].as_ref().unwrap();
-        for thread in self.main_thread.iter().chain(managed.iter()) {
+        for thread in self.threads.lock().iter() {
             if let Some(tls) = thread.user_tls() {
                 tls.install(self, index, template)?;
             }
@@ -232,8 +224,7 @@ impl Program {
             return;
         };
         self.tls_templates[index] = None;
-        let managed = self.managed_threads.lock();
-        for thread in self.main_thread.iter().chain(managed.iter()) {
+        for thread in self.threads.lock().iter() {
             let Some(tls) = thread.user_tls() else {
                 continue;
             };

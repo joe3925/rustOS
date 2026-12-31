@@ -748,9 +748,10 @@ impl DeviceInit {
 
     pub fn publish_interface(
         &mut self,
-        id: DeviceInterfaceId,
+        name: &str,
         ioctls: &[(u32, ObjectRights)],
     ) -> Result<(), DriverErrorKind> {
+        let id = DeviceInterfaceId::new(name).ok_or(DriverErrorKind::InvalidParameter)?;
         if self.user_interface.is_some() || ioctls.is_empty()
             || self.ops.device_control.as_handler().is_none()
         {

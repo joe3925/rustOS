@@ -18,6 +18,7 @@ kernel-self-tests = []
 
 [dependencies]
 user_types = { path = "../libs/user/user_types" }
+pe_unwind = { path = "../libs/pe_unwind" }
 bench_format = { path = "../libs/bench_format", optional = true }
 minicov = { version = "=0.3.9", optional = true }
 spin = { version = "0.10.0" }

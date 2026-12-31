@@ -273,7 +273,7 @@ impl QueueState {
 }
 
 pub struct MessageQueue {
-    pub system: bool,
+    pub owner_pid: Option<u64>,
     pub receivers: AtomicUsize,
     state: Mutex<Option<QueueState>>,
     changed: WaiterQueue,
@@ -282,7 +282,7 @@ pub struct MessageQueue {
 impl Debug for MessageQueue {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("MessageQueue")
-            .field("system", &self.system)
+            .field("owner_pid", &self.owner_pid)
             .finish_non_exhaustive()
     }
 }
@@ -293,7 +293,7 @@ impl MessageQueue {
         tracker: &Arc<RangeManager>,
         slots: u32,
         bytes: u32,
-        system: bool,
+        owner_pid: Option<u64>,
     ) -> Result<Arc<Self>, PageMapError> {
         let ring = Ring::allocate(memory, tracker, slots, bytes)?;
         Ok(Arc::new(Self {
@@ -302,7 +302,7 @@ impl MessageQueue {
                 overflow: VecDeque::new(),
             })),
             changed: WaiterQueue::new(),
-            system,
+            owner_pid,
             receivers: AtomicUsize::new(0),
         }))
     }

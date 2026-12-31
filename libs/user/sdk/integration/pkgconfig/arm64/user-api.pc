@@ -10,5 +10,5 @@ ar=${bindir}/leeward-ar
 Name: User API
 Description: Leeward arm64 userspace API
 Version: @VERSION@
-Cflags: --arch=${leeward_arch} -I${includedir}/shared -I${includedir}/um
-Libs: --arch=${leeward_arch} -L${libdir} -luser_api
+Cflags: --target=aarch64-unknown-leeward -I${includedir}/shared -I${includedir}/um
+Libs: --target=aarch64-unknown-leeward -L${libdir} -luser_api

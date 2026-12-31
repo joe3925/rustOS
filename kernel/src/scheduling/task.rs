@@ -6,18 +6,22 @@ use core::mem;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, forget, replace};
-use core::ops::{Deref, Range};
+use core::ops::Deref;
 use core::ptr::{NonNull, null_mut, read};
 use core::future::poll_fn;
 use core::pin::pin;
 use kernel_sync::queues::waiter_queue::WaiterQueue;
+use user_types::exception::{
+    EXCEPTION_ACCESS_VIOLATION, EXCEPTION_STACK_OVERFLOW, ExceptionRecord, StackBounds,
+};
 use user_types::startup::{ExitReason, ProcessExitStatus};
+use crate::arch::exception_handlers::enter_dispatch;
 use crate::object_manager::manager::OBJECT_MANAGER;
 use crate::object_manager::namespace::resource_path;
 use core::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, fence,
 };
-use crate::executable::program::{HandleTable, IoBinding, PROGRAM_MANAGER, Program};
+use crate::executable::program::{HandleTable, IoBinding, PROGRAM_MANAGER, ProcessExit, Program};
 use crate::executable::tls::UserTls;
 use crate::memory::paging::address_space::current_address_space_root;
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
@@ -25,7 +29,7 @@ use crate::memory::paging::map::map_kernel_range;
 use crate::memory::paging::stack::{
     KernelStack, StackSize, allocate_kernel_stack, kernel_stack_max_bytes,
 };
-use crate::memory::user_pins::UserMemoryPins;
+use crate::memory::user_pins::{MappedImage, UserMemoryPins};
 use crate::platform::{ActivePlatform, CpuPlatform, TaskPlatform, current_is_in_interrupt};
 use crate::println;
 use crate::scheduling::domain::{DomainId, TaskSchedBinding};
@@ -74,7 +78,7 @@ unsafe impl Sync for SyscallContext {}
 #[derive(Debug)]
 pub struct UserThread {
     pub id: AtomicU64,
-    pub main: bool,
+    pub(crate) exit_code: Once<u32>,
     pub(crate) io_result: Mutex<BlockingIo>,
     retired: AtomicBool,
     waiters: WaiterQueue,
@@ -111,21 +115,71 @@ pub(crate) struct UserStack {
     pub(crate) syscall: SyscallContext,
     pub(crate) thread: Arc<UserThread>,
     pub(crate) handles: Arc<HandleTable>,
-    workers: Weak<Mutex<Vec<TaskHandle>>>,
-    pub(super) memory: Arc<UserMemoryPins>,
+    threads: Weak<Mutex<Vec<TaskHandle>>>,
+    last: AtomicBool,
+    pub(crate) memory: Arc<UserMemoryPins>,
     bottom: u64,
-    pub(super) syscall_stack: KernelStack,
-    pub(super) tls: UserTls,
+    pub(crate) syscall_stack: KernelStack,
+    pub(crate) tls: UserTls,
     exit_context: State,
-    fault: Once<UserFault>,
+    pub(crate) fault: Once<UserFault>,
+    process_exit: Arc<ProcessExit>,
+    pub(crate) exceptions: Option<Box<Mutex<UserExceptions>>>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UserFault {
+    pub record: ExceptionRecord,
+    pub cause: u64,
+    pub syndrome: u64,
+}
+
+const EXCEPTION_DEPTH: usize = 2;
+static NEXT_EXCEPTION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub(crate) struct ExceptionSlot {
+    pub id: u64,
+    pub fault: UserFault,
+    pub stack: StackBounds,
+    pub state: State,
+    pub fpu: FpuState,
 }
 
 #[derive(Debug)]
-pub(crate) struct UserFault {
-    pub reason: &'static str,
-    pub instruction: u64,
-    pub address: Option<u64>,
-    pub code: u64,
+pub(crate) struct UserExceptions {
+    entry: u64,
+    top: u64,
+    stride: u64,
+    pub slots: Vec<ExceptionSlot>,
+    pub depth: usize,
+    pub pending: Option<State>,
+}
+
+impl UserExceptions {
+    pub(crate) fn dispatch(&mut self, task: &TaskRef, fault: UserFault, tls: u64) -> State {
+        let index = self.depth;
+        let top = self.top - self.stride * index as u64;
+        let bounds = if index == 0 {
+            StackBounds {
+                low: task.guard_page.load(Ordering::Acquire) + base_page_size(),
+                high: task.stack_start.load(Ordering::Relaxed),
+            }
+        } else {
+            StackBounds { low: top + base_page_size(), high: top + self.stride }
+        };
+        let slot = &mut self.slots[index];
+        slot.id = NEXT_EXCEPTION_ID.fetch_add(1, Ordering::Relaxed);
+        if slot.id == 0 {
+            slot.id = NEXT_EXCEPTION_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        slot.fault = fault;
+        slot.stack = bounds;
+        let mut state = slot.state;
+        enter_dispatch(&mut state, self.entry, top, slot.id, tls);
+        self.depth += 1;
+        state
+    }
 }
 
 #[derive(Debug)]
@@ -233,6 +287,13 @@ impl TaskHandle {
             }
             Some(next)
         });
+        if let Ok(word) = previous
+            && word & SCHED_STATE_MASK != SchedState::Terminated as u8
+            && let Some(stack) = self.user_stack()
+            && stack.process_exit.running.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            stack.last.store(true, Ordering::Release);
+        }
         if previous.is_ok_and(|word| word & (SCHED_STATE_MASK | SCHED_UPDATING) == SchedState::Blocked as u8) {
             scheduler().unregister_task(self);
         }
@@ -497,19 +558,36 @@ pub(crate) extern "C" fn yield_terminated_task(_: usize) {
 }
 
 #[cold]
-pub(crate) fn raise_user_fatal(state: &mut State, fault: UserFault) {
+pub(crate) fn deliver_user_exception(state: &mut State, record: ExceptionRecord, cause: u64, syndrome: u64) {
     let task = scheduler()
         .get_current_task(ActivePlatform::current_cpu_id())
         .expect("user exception without a running task");
     let TaskStack::User(stack) = &task.stack else {
-        panic!("user exception in a kernel task: {fault:?}");
+        panic!("user exception in a kernel task: {record:?}");
     };
     assert_eq!(current_address_space_root(), stack.memory.address_space_root());
+    if stack.syscall.exit.load(Ordering::Acquire) {
+        return task.exit_user_context(state);
+    }
+    let mut fault = UserFault { record, cause, syndrome };
+    if let Some(exceptions) = &stack.exceptions
+        && let Some(mut exceptions) = exceptions.try_lock()
+    {
+        let index = exceptions.depth;
+        if let Some(slot) = exceptions.slots.get_mut(index) {
+            slot.state = *state;
+            ActivePlatform::save_fpu_state(&mut slot.fpu);
+            *state = exceptions.dispatch(&task, fault, stack.tls.thread_pointer);
+            ActivePlatform::restore_fpu_state(EXIT_FPU_STATE.get().unwrap());
+            return;
+        }
+        fault = exceptions.slots[0].fault;
+    }
     stack.fault.call_once(|| fault);
     task.exit_user_context(state);
 }
 
-pub(crate) fn resolve_current_user_stack_fault(state: &mut State, fault_address: u64) -> Result<(), &'static str> {
+pub(crate) fn resolve_current_user_stack_fault(state: &mut State, fault_address: u64) -> Result<(), u32> {
     const MAX_PAGES_PER_FAULT: usize = 16;
     let task = scheduler()
         .get_current_task(ActivePlatform::current_cpu_id())
@@ -525,18 +603,17 @@ pub(crate) fn resolve_current_user_stack_fault(state: &mut State, fault_address:
     let page_size = base_page_size();
     let mut guard = task.guard_page.load(Ordering::Acquire);
     if (stack.bottom - page_size..stack.bottom).contains(&fault_address) {
-        return Err("stack overflow");
+        return Err(EXCEPTION_STACK_OVERFLOW);
     }
     if fault_address < stack.bottom || fault_address >= guard + page_size {
-        return Err("unmapped address");
+        return Err(EXCEPTION_ACCESS_VIOLATION);
     }
     let top = task.stack_start.load(Ordering::Relaxed);
     for _ in 0..MAX_PAGES_PER_FAULT {
         match unsafe { stack.memory.map_user_data(guard, page_size, true) } {
             Ok(true) => {}
             Ok(false) => return Ok(()),
-            Err(PageMapError::NoMemory) => return Err("out of stack memory"),
-            Err(_) => return Err("stack mapping failed"),
+            Err(_) => return Err(EXCEPTION_STACK_OVERFLOW),
         }
         task.stack_size.store(top - guard, Ordering::Release);
         task.guard_page.store(guard - page_size, Ordering::Release);
@@ -757,7 +834,7 @@ impl Task {
     pub fn new_user_mode(
         entry_point: usize,
         context: usize,
-        stack: Range<u64>,
+        stack_reserve: u64,
         stack_commit: u64,
         program: &Program,
         name: String,
@@ -765,16 +842,49 @@ impl Task {
     ) -> Result<TaskHandle, PageMapError> {
         let page_size = base_page_size();
         let stack_size = align_up_to_base_page(stack_commit.max(page_size)).ok_or(PageMapError::NoMemory)?;
-        if stack.start < page_size || !stack.start.is_multiple_of(page_size)
-            || stack_size > stack.end.saturating_sub(stack.start)
-        {
+        let reserve = align_up_to_base_page(stack_reserve).ok_or(PageMapError::NoMemory)?;
+        if stack_size > reserve {
             return Err(PageMapError::TranslationFailed);
         }
+        let range = program.tracker.reserve_auto(reserve.checked_add(page_size).ok_or(PageMapError::NoMemory)?)
+            .map_err(|_| PageMapError::NoMemory)?;
+        let bottom = range.start().as_u64() + page_size;
+        let top = range.end().as_u64();
         let memory = &program.user_memory;
         let kernel_stack = allocate_kernel_stack(StackSize::Large)?;
         EXIT_FPU_STATE.call_once(FpuState::default);
         let exit_context =
             ActivePlatform::new_kernel_task_context(yield_terminated_task, 0, kernel_stack.top());
+        let stack = MappedImage { range: Some(range), memory: memory.clone() };
+        let tls = UserTls::new(program, bottom, top, stack, entry_point, context)?;
+        let exceptions = if let Some(entry) = program.exception_dispatcher {
+            let bytes = align_up_to_base_page(StackSize::Large.as_bytes()).ok_or(PageMapError::NoMemory)?;
+            let stride = bytes + page_size;
+            let range = program.tracker.reserve_auto(stride * EXCEPTION_DEPTH as u64)
+                .map_err(|_| PageMapError::NoMemory)?;
+            let top = range.end().as_u64();
+            tls.storage.lock().as_mut().unwrap().exception_stack = Some(MappedImage {
+                range: Some(range), memory: memory.clone(),
+            });
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(EXCEPTION_DEPTH).map_err(|_| PageMapError::NoMemory)?;
+            for index in 0..EXCEPTION_DEPTH {
+                let end = top - stride * index as u64;
+                unsafe { memory.map_user_data(end - bytes, bytes, false)? };
+                slots.push(ExceptionSlot {
+                    id: 0,
+                    state: ActivePlatform::new_user_task_context(entry as usize, 0, VirtAddr::new(end), tls.thread_pointer),
+                    fpu: FpuState::default(),
+                    stack: StackBounds::default(),
+                    fault: UserFault::default(),
+                });
+            }
+            Some(Box::try_new(Mutex::new(UserExceptions {
+                entry, top, stride, slots, depth: 0, pending: None,
+            })).map_err(|_| PageMapError::NoMemory)?)
+        } else {
+            None
+        };
         let user_stack = Box::try_new(UserStack {
             handles: program.handle_table.clone(),
             syscall: SyscallContext {
@@ -785,34 +895,37 @@ impl Task {
             },
             thread: Arc::try_new(UserThread {
                 id: AtomicU64::new(0),
-                main: program.main_thread.is_none(),
+                exit_code: Once::new(),
                 io_result: Mutex::new(BlockingIo::Idle),
                 retired: AtomicBool::new(false),
                 waiters: WaiterQueue::new(),
             })
             .map_err(|_| PageMapError::NoMemory)?,
-            workers: Arc::downgrade(&program.managed_threads),
+            threads: Arc::downgrade(&program.threads),
+            last: AtomicBool::new(false),
             memory: memory.clone(),
-            bottom: stack.start,
+            bottom,
             syscall_stack: kernel_stack,
-            tls: UserTls::new(program, stack.start, stack.end, entry_point, context)?,
+            tls,
+            exceptions,
             exit_context,
             fault: Once::new(),
+            process_exit: program.exited.clone(),
         })
         .map_err(|_| PageMapError::NoMemory)?;
-        unsafe { memory.map_user_data(stack.end - stack_size, stack_size, false)? };
+        unsafe { memory.map_user_data(top - stack_size, stack_size, false)? };
         let (entry_point, context) = match program.tls_entry {
             Some(start) => (start, user_stack.tls.thread_pointer as usize + 0x60),
             None => (entry_point, context),
         };
         let state = ActivePlatform::new_user_task_context(
-            entry_point, context, VirtAddr::new(stack.end), user_stack.tls.thread_pointer,
+            entry_point, context, VirtAddr::new(top), user_stack.tls.thread_pointer,
         );
         Ok(Self::from_start(
             state,
             name,
             parent_pid,
-            stack.end,
+            top,
             stack_size,
             TaskStack::User(user_stack),
             user_task_sched_binding(),
@@ -1280,26 +1393,38 @@ impl TaskTable {
                     if let Ok(object) = OBJECT_MANAGER.open_kernel(path) {
                         let _ = OBJECT_MANAGER.unlink_object(&object);
                     }
-                    if !stack.thread.main && let Some(workers) = stack.workers.upgrade() {
-                        let mut workers = workers.lock();
-                        if let Some(index) = workers.iter().position(|worker| TaskHandle::ptr_eq(worker, &task)) {
-                            workers.swap_remove(index);
+                    let exit = if let Some(fault) = stack.fault.get() {
+                        let status = stack.process_exit.fault.call_once(|| ProcessExitStatus {
+                            code: fault.record.code, reason: ExitReason::Fault,
+                        });
+                        println!(
+                            "Fatal user fault: pid={} tid={} code={:#x} ip={:#x} address={:x?} cause={:#x} syndrome={:#x}",
+                            pid, task.task_id(), fault.record.code, fault.record.instruction,
+                            (fault.record.parameter_count >= 2).then_some(fault.record.parameters[1]),
+                            fault.cause, fault.syndrome,
+                        );
+                        Some(*status)
+                    } else if stack.last.load(Ordering::Acquire) {
+                        Some(match stack.thread.exit_code.get() {
+                            Some(&code) => ProcessExitStatus { code, reason: ExitReason::Exited },
+                            None => ProcessExitStatus { code: 0, reason: ExitReason::Terminated },
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(threads) = stack.threads.upgrade() {
+                        let mut threads = threads.lock();
+                        if let Some(index) = threads.iter().position(|thread| TaskHandle::ptr_eq(thread, &task)) {
+                            threads.swap_remove(index);
                         }
                     }
                     stack.thread.retired.store(true, Ordering::Release);
                     stack.thread.waiters.notify_all();
-                }
-                if let TaskStack::User(stack) = &task.stack
-                    && let Some(fault) = stack.fault.get()
-                {
-                    let pid = task.inner.read().parent_pid;
-                    println!(
-                        "Fatal user fault: pid={} tid={} {} ip={:#x} address={:x?} code={:#x}",
-                        pid, task.task_id(), fault.reason, fault.instruction, fault.address, fault.code,
-                    );
-                    drop(PROGRAM_MANAGER.kill_program(pid, ProcessExitStatus {
-                        code: fault.code as u32, reason: ExitReason::Fault,
-                    }));
+                    if let Some(status) = exit
+                        && !stack.process_exit.requested.swap(true, Ordering::AcqRel)
+                    {
+                        drop(PROGRAM_MANAGER.kill_program(pid, status));
+                    }
                 }
             }
 

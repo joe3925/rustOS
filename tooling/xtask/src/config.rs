@@ -1,5 +1,7 @@
 use dunce::canonicalize;
+use kernel_abi::BootPayload;
 use serde::Deserialize;
+use std::env::{VarError, var};
 use std::fs::read_to_string;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -74,12 +76,29 @@ pub struct BuildPlan {
     pub kernel: KernelSpec,
     pub drivers: DriversPlan,
     pub bootloader: BootloaderConfig,
+    pub initial_process: String,
+}
+
+impl BuildPlan {
+    pub fn configure_initial_process(&mut self) -> Result<(), String> {
+        self.initial_process = match var("INIT_PROCESS") {
+            Ok(path) if path.is_empty() || BootPayload::valid_initial_process(&path) => path,
+            Err(VarError::NotPresent) => String::new(),
+            _ => {
+                return Err(
+                    r"INIT_PROCESS must be empty or an absolute guest path such as C:\System\init.exe".into(),
+                );
+            }
+        };
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
 pub struct DriversPlan {
     pub target: PathBuf,
     pub packages: Vec<BootPackageSource>,
+    pub boot_drivers: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -235,8 +254,10 @@ pub fn load_platform(root: &Path, selector: &str) -> Result<BuildPlan, String> {
         drivers: DriversPlan {
             target: driver_target,
             packages,
+            boot_drivers: None,
         },
         bootloader: parsed.bootloader,
+        initial_process: String::new(),
     })
 }
 

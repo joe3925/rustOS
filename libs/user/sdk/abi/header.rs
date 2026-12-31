@@ -18,9 +18,9 @@ pub fn generate(source: &Path, output: &Path) {
                 }
                 Item::Struct(mut record) if matches!(record.vis, Visibility::Public(_)) => {
                     assert_eq!(representation(&record.attrs).as_deref(), Some("C"));
-                    if record.ident == "UserBlockingQueue" {
+                    if record.ident == "BlockingQueue" {
                         record = parse_quote!(
-                            struct UserBlockingQueue {
+                            struct BlockingQueue {
                                 opaque: [u64; 3],
                             }
                         );
@@ -46,7 +46,7 @@ pub fn generate(source: &Path, output: &Path) {
                     let result = match sig.output {
                         ReturnType::Default => "void".into(),
                         ReturnType::Type(_, ty) => match c_type(&ty).as_str() {
-                            "uint64_t" => "UserStatus".into(),
+                            "uint64_t" => "Status".into(),
                             other => other.to_string(),
                         },
                     };
@@ -73,13 +73,19 @@ pub fn generate(source: &Path, output: &Path) {
         }
     }
     let mut out = String::from(
-        "#ifndef LEEWARD_USER_API_H\n#define LEEWARD_USER_API_H\n#include <user_types.h>\n\ntypedef uint64_t UserStatus;\n#define USER_OK UINT64_C(0)\n",
+        "#ifndef LEEWARD_USER_API_H\n#define LEEWARD_USER_API_H\n#include <user_types.h>\n\ntypedef uint64_t Status;\n#define OK UINT64_C(0)\n",
     );
     out.push_str(&header.declarations);
+    out.push_str(
+        "#ifdef __cplusplus\n#define LEEWARD_EXCEPTION_DISPATCH(id) extern \"C\" __declspec(dllexport) __declspec(noreturn) void leeward_exception_dispatch_v1(uint64_t id)\n\
+         #else\n#define LEEWARD_EXCEPTION_DISPATCH(id) __declspec(dllexport) __declspec(noreturn) void leeward_exception_dispatch_v1(uint64_t id)\n#endif\n",
+    );
     out.push_str("\n#pragma pack(push, 8)\n");
     out.push_str(&header.records);
     out.push_str("#pragma pack(pop)\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
-    out.push_str("uint32_t user_main(const UserProcessStartup *startup);\n");
+    out.push_str("__declspec(noreturn) void start(const ProcessStartup *startup);\n");
+    out.push_str("Status exception_capture(ExceptionContext *out);\n");
+    out.push_str("Status exception_raise(const ExceptionRecord *record);\n");
     out.push_str(&functions);
     out.push_str("#ifdef __cplusplus\n}\n#endif\n#endif\n");
     fs::write(output, out).unwrap();

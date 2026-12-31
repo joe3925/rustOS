@@ -17,8 +17,8 @@ use kernel_api::kernel_types::io::{
     DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushOp, DeviceRead, DeviceReadOp,
     DeviceWrite, DeviceWriteOp, DiskInfo,
 };
-use user_types::device::storage::{DriveIdentify, IOCTL_DRIVE_IDENTIFY};
-use user_types::object::{DeviceInterfaceId, ObjectRights};
+use user_types::device::storage::{DISK_INTERFACE, DriveIdentify, IOCTL_DRIVE_IDENTIFY};
+use user_types::object::ObjectRights;
 use kernel_api::protocol::disk::{DiskInfoClient, DiskInfoProtocol};
 use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::send_next_lower;
@@ -205,7 +205,7 @@ pub extern "C" fn disk_device_add(
     dev_init.ops.register::<DeviceControlOp, DiskIo>();
     dev_init
         .publish_interface(
-            DeviceInterfaceId::Disk,
+            DISK_INTERFACE,
             &[(IOCTL_DRIVE_IDENTIFY, ObjectRights::OBSERVE)],
         )
         .map_err(error)?;

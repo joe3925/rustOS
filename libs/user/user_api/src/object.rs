@@ -9,12 +9,12 @@ use user_sys::{
     sys_directory_set_access, sys_module_resolve, sys_object_acquire, sys_object_close,
     sys_object_duplicate, sys_object_query,
 };
-use user_types::executor::UserExecutorDomainInfo;
-use user_types::io::UserPathDescriptor;
+use user_types::executor::ExecutorDomainInfo;
+use user_types::io::PathDescriptor;
 use user_types::object::{
     MAX_EXPORT_NAME, MAX_OBJECT_NAME, ObjectInformationClass, PRINCIPAL_EVERYONE, PRINCIPAL_GROUP,
-    PRINCIPAL_IDENTITY, PRINCIPAL_PROCESS, UserDeviceInfo, UserHandle, UserIoBufferBackingInfo,
-    UserModuleInfo, UserObjectBasicInfo, UserPrincipal, UserProgramInfo, UserQueueInfo,
+    PRINCIPAL_IDENTITY, PRINCIPAL_PROCESS, DeviceInfo, RawHandle, IoBufferBackingInfo,
+    ModuleInfo, ObjectBasicInfo, PrincipalDescriptor, ProgramInfo, QueueInfo, QueueOwner,
 };
 pub use user_types::object::{ObjectRights, ObjectTag};
 use user_types::security::SecurityContextInfo;
@@ -34,7 +34,7 @@ pub enum Principal<'a> {
 }
 
 impl Principal<'_> {
-    fn wire(self) -> UserPrincipal {
+    fn wire(self) -> PrincipalDescriptor {
         let (kind, handle) = match self {
             Self::Everyone => (PRINCIPAL_EVERYONE, 0),
             Self::CurrentProcess => (PRINCIPAL_PROCESS, 0),
@@ -43,7 +43,7 @@ impl Principal<'_> {
             Self::Identity(context) => (PRINCIPAL_IDENTITY, context.as_raw()),
             Self::Group(context) => (PRINCIPAL_GROUP, context.as_raw()),
         };
-        UserPrincipal {
+        PrincipalDescriptor {
             kind,
             reserved: 0,
             handle,
@@ -71,17 +71,18 @@ macro_rules! object_info {
 }
 
 object_info! {
-    UserObjectBasicInfo => Basic,
-    UserExecutorDomainInfo => ExecutorDomain,
-    UserModuleInfo => Module,
-    UserProgramInfo => Program,
-    UserQueueInfo => Queue,
-    UserIoBufferBackingInfo => IoBufferBacking,
-    UserDeviceInfo => Device,
+    ObjectBasicInfo => Basic,
+    ExecutorDomainInfo => ExecutorDomain,
+    ModuleInfo => Module,
+    ProgramInfo => Program,
+    QueueInfo => Queue,
+    QueueOwner => QueueOwner,
+    IoBufferBackingInfo => IoBufferBacking,
+    DeviceInfo => Device,
     SecurityContextInfo => SecurityContext,
 }
 
-fn child_name(name: &str) -> Result<UserPathDescriptor, Error> {
+fn child_name(name: &str) -> Result<PathDescriptor, Error> {
     if matches!(name, "" | "." | "..")
         || name.len() > MAX_OBJECT_NAME
         || !name
@@ -90,14 +91,14 @@ fn child_name(name: &str) -> Result<UserPathDescriptor, Error> {
     {
         return Err(Error::InvalidArgument);
     }
-    Ok(UserPathDescriptor {
+    Ok(PathDescriptor {
         address: name.as_ptr() as u64,
         length: name.len() as u64,
     })
 }
 
 impl Handle {
-    pub unsafe fn from_raw(raw: UserHandle) -> Self {
+    pub unsafe fn from_raw(raw: RawHandle) -> Self {
         Self(NonZeroU64::new(raw).expect("invalid null handle"))
     }
 
@@ -107,11 +108,11 @@ impl Handle {
         ))
     }
 
-    pub const fn as_raw(&self) -> UserHandle {
+    pub const fn as_raw(&self) -> RawHandle {
         self.0.get()
     }
 
-    pub fn into_raw(self) -> UserHandle {
+    pub fn into_raw(self) -> RawHandle {
         let raw = self.as_raw();
         forget(self);
         raw

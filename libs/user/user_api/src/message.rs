@@ -1,3 +1,4 @@
+use crate::object::Principal;
 use crate::{Error, Handle, check};
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, size_of};
@@ -98,6 +99,17 @@ impl MessageQueue {
             let handle = Handle::from_result(sys_create_mq(slots, bytes, layout.as_mut_ptr()))?;
             Self::from_layout(handle, layout.assume_init())
         }
+    }
+
+    pub fn create_named(
+        directory: &Handle,
+        name: &str,
+        slots: u32,
+        bytes: u32,
+    ) -> Result<Self, Error> {
+        let queue = Self::create(slots, bytes)?;
+        directory.publish(name, queue.handle(), Principal::CurrentProcess)?;
+        Ok(queue)
     }
 
     pub unsafe fn system() -> Result<Self, Error> {

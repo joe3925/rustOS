@@ -5,14 +5,20 @@ use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
 use syn::parse::ParseStream;
 use syn::{
-    Attribute, BinOp, Expr, Fields, Ident, Item, ItemConst, ItemMod, ItemStruct, Lit, LitInt,
+    Attribute, BinOp, Expr, Fields, FieldsNamed, Ident, Item, ItemConst, ItemMod, ItemStruct, Lit, LitInt,
     Token, Type, Visibility, braced, parse_file, parse_quote, parse_str,
 };
-use user_types::executor::UserExecutorDomainUpdate;
-use user_types::io::{UserIoBatch, UserIoCompletion, UserIoOp};
+use user_types::exception::{
+    Arm64Registers, ExceptionContext, ExceptionFrame, ExceptionRecord, ExceptionRegisters,
+    ImageInfo, StackBounds, UnwindCursor, UnwindFrame, Vector128, X64FloatState, X64Registers,
+};
+use user_types::executor::ExecutorDomainUpdate;
+use user_types::io::{IoBatch, IoCompletion, IoOp};
+use user_types::object::{DeviceInfo, DeviceInterfaceId};
+use user_types::security::DeviceGrant;
 use user_types::startup::ProcessStartup;
 use user_types::syscall::SYSCALL_COUNT;
-use user_types::user_syscalls;
+use user_types::syscalls;
 
 fn c_name(name: &str) -> String {
     match name {
@@ -25,13 +31,13 @@ fn c_name(name: &str) -> String {
         "i32" => "int32_t".into(),
         "i64" => "int64_t".into(),
         "usize" => "size_t".into(),
-        _ => format!("User{}", name.strip_prefix("User").unwrap_or(name)),
+        _ => name.into(),
     }
 }
 
 pub(crate) fn c_type(ty: &Type) -> String {
     match ty {
-        Type::Never(_) => "void".into(),
+        Type::Never(_) => "__declspec(noreturn) void".into(),
         Type::Path(path) => c_name(&path.path.segments.last().unwrap().ident.to_string()),
         Type::Ptr(pointer) => {
             let qualifier = if pointer.const_token.is_some() {
@@ -132,22 +138,23 @@ impl Header {
         let bits = match ty {
             "uint16_t" => 16,
             "uint32_t" => 32,
-            "uint64_t" | "size_t" | "UserObjectRights" => 64,
+            "uint64_t" | "size_t" | "ObjectRights" => 64,
             _ => panic!("Unexpected type {ty} for {name}"),
         };
         assert!(
             self.constants.insert(name.to_string(), value).is_none(),
             "Duplicate {name}"
         );
-        let suffix = name.strip_prefix("USER_").unwrap_or(name);
-        writeln!(
-            self.declarations,
-            "#define USER_{suffix} UINT{bits}_C({value})"
-        )
-        .unwrap();
+        writeln!(self.declarations, "#define {name} UINT{bits}_C({value})").unwrap();
     }
 
     pub(crate) fn constant_item(&mut self, item: &ItemConst) {
+        if let Expr::Lit(literal) = item.expr.as_ref()
+            && let Lit::Str(value) = &literal.lit
+        {
+            writeln!(self.declarations, "#define {} {:?}", item.ident, value.value()).unwrap();
+            return;
+        }
         self.constant(
             &item.ident.to_string(),
             self.value(&item.expr),
@@ -156,27 +163,26 @@ impl Header {
     }
 
     pub(crate) fn record(&mut self, record: ItemStruct) {
-        let name = c_name(&record.ident.to_string());
         let Fields::Named(fields) = record.fields else {
-            panic!("Invalid record {name}")
+            panic!("Invalid record {}", record.ident)
         };
-        writeln!(self.records, "typedef struct {name} {{").unwrap();
+        self.aggregate("struct", &record.ident, fields);
+    }
+
+    fn declaration(&self, mut name: String, mut ty: &Type) -> String {
+        while let Type::Array(array) = ty {
+            write!(name, "[{}]", self.value(&array.len)).unwrap();
+            ty = &array.elem;
+        }
+        format!("{} {name}", c_type(ty))
+    }
+
+    fn aggregate(&mut self, kind: &str, ident: &Ident, fields: FieldsNamed) {
+        let name = c_name(&ident.to_string());
+        writeln!(self.records, "typedef {kind} {name} {{").unwrap();
         for field in fields.named {
-            let mut field_name = field.ident.unwrap().to_string();
-            if field_name == "interface" {
-                field_name = "interface_id".into();
-            }
-            if let Type::Array(array) = field.ty {
-                let count = self.value(&array.len);
-                writeln!(
-                    self.records,
-                    "    {} {field_name}[{count}];",
-                    c_type(&array.elem)
-                )
-                .unwrap();
-            } else {
-                writeln!(self.records, "    {} {field_name};", c_type(&field.ty)).unwrap();
-            }
+            let declaration = self.declaration(field.ident.unwrap().to_string(), &field.ty);
+            writeln!(self.records, "    {declaration};").unwrap();
         }
         writeln!(self.records, "}} {name};\n").unwrap();
     }
@@ -200,19 +206,19 @@ impl Header {
                 Item::Const(item) if matches!(item.vis, Visibility::Public(_)) => {
                     self.constant_item(&item);
                 }
+                Item::Union(item) if matches!(item.vis, Visibility::Public(_)) => {
+                    assert_eq!(representation(&item.attrs).as_deref(), Some("C"));
+                    self.aggregate("union", &item.ident, item.fields);
+                }
                 Item::Struct(record) if matches!(record.vis, Visibility::Public(_)) => {
                     match representation(&record.attrs).as_deref() {
                         Some("C") => self.record(record),
                         Some("transparent") => {
                             assert_eq!(record.fields.len(), 1);
                             let field = record.fields.iter().next().unwrap();
-                            writeln!(
-                                self.declarations,
-                                "typedef {} {};",
-                                c_type(&field.ty),
-                                c_name(&record.ident.to_string())
-                            )
-                            .unwrap();
+                            let name = c_name(&record.ident.to_string());
+                            let declaration = self.declaration(name, &field.ty);
+                            writeln!(self.declarations, "typedef {declaration};").unwrap();
                         }
                         _ => panic!("Unsupported ABI record {}", record.ident),
                     }
@@ -232,7 +238,7 @@ impl Header {
                 }
                 Item::Macro(item) => {
                     match item.mac.path.get_ident().unwrap().to_string().as_str() {
-                        "macro_rules" | "user_syscalls" => {}
+                        "macro_rules" | "syscalls" => {}
                         "device_record" => {
                             let fields = item.mac.tokens;
                             self.record(parse_quote!(struct #fields));
@@ -264,8 +270,7 @@ impl Header {
                         "syscall_errors" => item
                             .mac
                             .parse_body_with(|input: ParseStream| {
-                                self.declarations
-                                    .push_str("typedef uint16_t UserErrClass;\n");
+                                self.declarations.push_str("typedef uint16_t ErrClass;\n");
                                 while !input.is_empty() {
                                     let class = input.parse::<Ident>()?.to_string();
                                     input.parse::<Token![=]>()?;
@@ -324,15 +329,15 @@ pub fn generate(types_src: &Path, output: &Path) {
                     format!("{} {arg}", c_type(&ty))
                 }).collect::<Vec<_>>().join(", ");
                 let params = if params.is_empty() { "void" } else { &params };
-                writeln!(raw, "uint64_t user_{}({params});", stringify!($name)).unwrap();
+                writeln!(raw, "uint64_t {}({params});", stringify!($name)).unwrap();
             )*
         };
     }
-    user_syscalls!(declarations);
-    raw.push_str("uint64_t user_sys_io_enqueue(UserHandle queue, const UserIoOp *op);\n");
-    raw.push_str("uint64_t user_sys_io_enqueue_batch(UserHandle queue, const UserIoBatch *batch);\n");
-    raw.push_str("uint64_t user_sys_io_submit(UserHandle domain, UserHandle queue, const UserIoOp *op);\n");
-    raw.push_str("uint64_t user_sys_io_execute(UserHandle queue, const UserIoOp *op, UserIoCompletion *out);\n");
+    syscalls!(declarations);
+    raw.push_str("uint64_t sys_io_enqueue(RawHandle queue, const IoOp *op);\n");
+    raw.push_str("uint64_t sys_io_enqueue_batch(RawHandle queue, const IoBatch *batch);\n");
+    raw.push_str("uint64_t sys_io_submit(RawHandle domain, RawHandle queue, const IoOp *op);\n");
+    raw.push_str("uint64_t sys_io_execute(RawHandle queue, const IoOp *op, IoCompletion *out);\n");
     let mut out = String::from(
         "#ifndef LEEWARD_USER_TYPES_H\n#define LEEWARD_USER_TYPES_H\n#include <stddef.h>\n#include <stdint.h>\n\n",
     );
@@ -341,10 +346,25 @@ pub fn generate(types_src: &Path, output: &Path) {
     out.push_str(&header.records);
     out.push_str("#pragma pack(pop)\n\n");
     for (name, size) in [
-        ("UserProcessStartup", size_of::<ProcessStartup>()),
-        ("UserIoBatch", size_of::<UserIoBatch>()),
-        ("UserIoCompletion", size_of::<UserIoCompletion>()),
-        ("UserIoOp", size_of::<UserIoOp>()),
+        ("ProcessStartup", size_of::<ProcessStartup>()),
+        ("DeviceInterfaceId", size_of::<DeviceInterfaceId>()),
+        ("DeviceGrant", size_of::<DeviceGrant>()),
+        ("DeviceInfo", size_of::<DeviceInfo>()),
+        ("IoBatch", size_of::<IoBatch>()),
+        ("IoCompletion", size_of::<IoCompletion>()),
+        ("IoOp", size_of::<IoOp>()),
+        ("ExceptionRecord", size_of::<ExceptionRecord>()),
+        ("Vector128", size_of::<Vector128>()),
+        ("X64FloatState", size_of::<X64FloatState>()),
+        ("X64Registers", size_of::<X64Registers>()),
+        ("Arm64Registers", size_of::<Arm64Registers>()),
+        ("ExceptionRegisters", size_of::<ExceptionRegisters>()),
+        ("ExceptionContext", size_of::<ExceptionContext>()),
+        ("ExceptionFrame", size_of::<ExceptionFrame>()),
+        ("StackBounds", size_of::<StackBounds>()),
+        ("ImageInfo", size_of::<ImageInfo>()),
+        ("UnwindCursor", size_of::<UnwindCursor>()),
+        ("UnwindFrame", size_of::<UnwindFrame>()),
     ] {
         writeln!(
             out,
@@ -352,7 +372,29 @@ pub fn generate(types_src: &Path, output: &Path) {
         )
         .unwrap();
     }
-    writeln!(out, "typedef char UserWeightOffsetCheck[(offsetof(UserExecutorDomainUpdate, weight) == {}) ? 1 : -1];", offset_of!(UserExecutorDomainUpdate, weight)).unwrap();
+    writeln!(
+        out,
+        "typedef char WeightOffsetCheck[(offsetof(ExecutorDomainUpdate, weight) == {}) ? 1 : -1];",
+        offset_of!(ExecutorDomainUpdate, weight)
+    )
+    .unwrap();
+    for (record, field, offset) in [
+        ("ExceptionFrame", "record", offset_of!(ExceptionFrame, record)),
+        ("ExceptionFrame", "context", offset_of!(ExceptionFrame, context)),
+        ("ExceptionContext", "registers", offset_of!(ExceptionContext, registers)),
+        ("X64Registers", "rip", offset_of!(X64Registers, rip)),
+        ("X64Registers", "fp", offset_of!(X64Registers, fp)),
+        ("X64FloatState", "xmm", offset_of!(X64FloatState, xmm)),
+        ("Arm64Registers", "pc", offset_of!(Arm64Registers, pc)),
+        ("Arm64Registers", "q", offset_of!(Arm64Registers, q)),
+        ("UnwindFrame", "handler", offset_of!(UnwindFrame, handler)),
+    ] {
+        writeln!(
+            out,
+            "typedef char {record}_{field}OffsetCheck[(offsetof({record}, {field}) == {offset}) ? 1 : -1];"
+        )
+        .unwrap();
+    }
     out.push_str("\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
     out.push_str(&raw);
     out.push_str("#ifdef __cplusplus\n}\n#endif\n#endif\n");

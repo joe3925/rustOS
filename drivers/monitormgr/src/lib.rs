@@ -12,14 +12,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_api::device::{DeviceInit, DeviceObject, DriverObject, Protocol};
 use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::kernel_types::io::{DeviceControlHandler, DeviceControlOp};
-use user_types::object::{DeviceInterfaceId, ObjectRights};
+use user_types::object::ObjectRights;
 use kernel_api::pnp::{
     DriverStep, PnpOps, RemovalCause, RemovalError, StartDevice, create_control_device_with_init,
 };
 use kernel_api::protocol::display::{DisplayClassClient, DisplayClassProtocol};
 use user_types::device::display::{
     IOCTL_MONITOR_ACQUIRE, IOCTL_MONITOR_CONFIGURE, IOCTL_MONITOR_LIST, MONITOR_ACTIVE,
-    MONITOR_CONNECTED, MonitorAcquire, MonitorConfigure, MonitorRecord,
+    MONITOR_CONNECTED, MONITOR_INTERFACE, MonitorAcquire, MonitorConfigure, MonitorRecord,
 };
 use kernel_api::request::DeviceControl;
 use kernel_api::spin::Mutex;
@@ -116,7 +116,7 @@ pub extern "C" fn DriverEntry(driver: &Arc<DriverObject>) -> Result<(), KernelEr
     init.ops.register::<DeviceControlOp, MonitorControl>();
     init
         .publish_interface(
-            DeviceInterfaceId::MonitorManager,
+            MONITOR_INTERFACE,
             &[
                 (IOCTL_MONITOR_LIST, ObjectRights::OBSERVE),
                 (IOCTL_MONITOR_CONFIGURE, ObjectRights::CONFIGURE),

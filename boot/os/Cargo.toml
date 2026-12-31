@@ -5,6 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
+kernel_abi = { path = "../../libs/kernel_abi" }
 registry_format = { path = "../../libs/registry_format" }
 fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 gpt = "3"

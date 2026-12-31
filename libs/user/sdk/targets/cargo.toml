@@ -1,0 +1,14 @@
+[unstable]
+json-target-spec = true
+build-std = ["core", "alloc", "compiler_builtins"]
+build-std-features = ["compiler-builtins-mem"]
+
+[target.'cfg(target_os = "leeward")']
+rustflags = ['--check-cfg=cfg(target_env,values("std"))']
+
+[profile.dev.package.compiler_builtins]
+opt-level = 2
+rustflags = ["-Aexplicit_builtin_cfgs_in_flags", "--cfg", "windows"]
+
+[profile.release.package.compiler_builtins]
+rustflags = ["-Aexplicit_builtin_cfgs_in_flags", "--cfg", "windows"]

@@ -12,7 +12,7 @@ use disk::SystemDisk;
 use dunce::canonicalize;
 use pgo::{configure, execute, PgoMode};
 use std::collections::BTreeMap;
-use leeward_boot_image::{ImageRequest, create_uefi_image};
+use leeward_boot_image::{ImageOutput, ImageRequest, create_uefi_image};
 use leeward_build_support::{CompilerInfo, path_with_rust_linkers, find_tool_in_augmented_path};
 use serde_json::{from_str, json, to_vec_pretty};
 use std::{env, fs};
@@ -47,6 +47,7 @@ mod symbols;
 struct BuildContext {
     pgo: PgoMode,
     artifact_base: Option<PathBuf>,
+    staging_dir: Option<PathBuf>,
     kernel_environment: BTreeMap<String, String>,
     release_symbols: bool,
     reuse_boot_image: bool,
@@ -71,9 +72,21 @@ fn try_main() -> Result<(), String> {
         CliCommand::Ide { offline } => ide::refresh(&root, offline, &[]),
         CliCommand::Build(options) => {
             let platform = &options.platform;
-            let plan = load_platform(&root, platform)?;
+            let mut plan = load_platform(&root, platform)?;
+            plan.configure_initial_process()?;
+            plan.drivers.boot_drivers = options.boot_drivers;
+            if let Some(dir) = options.staging_dir {
+                if options.pgo || var_os("LEEWARD_DISK").is_some() {
+                    return Err("--staging-dir cannot be combined with --pgo or LEEWARD_DISK".into());
+                }
+                context.artifact_base = Some(root.join("target/leeward-staging"));
+                context.staging_dir = Some(dir);
+            }
             let disk = SystemDisk::configured()?;
             if let Some(disk) = &disk {
+                if plan.drivers.boot_drivers.is_some() {
+                    return Err("--boot-drivers requires a new registry. LEEWARD_DISK only replaces EFI files.".into());
+                }
                 let output = artifact_root(&root, &plan, options.release, &context);
                 let image = output.join("image").join(&plan.bootloader.output);
                 context.reuse_boot_image = canonicalize(&image).is_ok_and(|path| path == disk.path);
@@ -97,7 +110,7 @@ fn try_main() -> Result<(), String> {
             if let Some(disk) = disk {
                 let artifacts = load_artifact_manifest(&root, &plan, options.release)?;
                 println!("==> replacing the entire EFI filesystem on {}", disk.path.display());
-                disk.replace_efi(&root, &plan.bootloader.target, &artifacts.loader)
+                disk.replace_efi(&root, &plan.bootloader.target, &artifacts.loader, &plan.initial_process)
                     .map_err(|err| format!("cannot replace EFI filesystem on {}: {err}", disk.path.display()))?;
             }
             Ok(())
@@ -297,6 +310,8 @@ struct BuildOptions {
     offline: bool,
     platform: String,
     kernel_features: Vec<String>,
+    staging_dir: Option<PathBuf>,
+    boot_drivers: Option<Vec<String>>,
 }
 
 struct QemuOptions {
@@ -362,6 +377,8 @@ impl CliCommand {
                 let mut offline = false;
                 let mut platform = None;
                 let mut kernel_features = Vec::new();
+                let mut staging_dir = None;
+                let mut boot_drivers = None;
                 let mut pgo = false;
                 let mut pgo_profile = None;
 
@@ -370,6 +387,26 @@ impl CliCommand {
                         "--release" => release = true,
                         "--build-output" if command == "irq-check" => build_output = true,
                         "--pgo" if command == "build" => pgo = true,
+                        "--staging-dir" if command == "build" => {
+                            let dir = args.next().ok_or("--staging-dir requires an empty directory")?;
+                            if dir.is_empty() || dir.starts_with("--") || staging_dir.replace(PathBuf::from(dir)).is_some() {
+                                return Err("Specify one empty directory with --staging-dir".into());
+                            }
+                        }
+                        "--boot-drivers" if command == "build" => {
+                            if boot_drivers.is_some() {
+                                return Err("Specify --boot-drivers only once".into());
+                            }
+                            let names = args.next().ok_or("--boot-drivers requires a comma-separated list")?;
+                            let mut drivers = Vec::new();
+                            for name in names.split(',').map(str::trim) {
+                                if name.is_empty() || name.starts_with("--") || drivers.iter().any(|n| n == name) {
+                                    return Err(format!("Invalid or duplicate boot driver '{name}'"));
+                                }
+                                drivers.push(name.to_owned());
+                            }
+                            boot_drivers = Some(drivers);
+                        }
                         "--pgo-profile" if command == "build" => {
                             pgo_profile = Some(PathBuf::from(args.next().ok_or_else(||
                                 "--pgo-profile requires a directory".to_string())?));
@@ -396,7 +433,9 @@ impl CliCommand {
                     return Err("--pgo-profile requires --pgo".to_string());
                 }
                 let platform = platform.ok_or_else(|| format!("{command} requires --platform NAME|FILE"))?;
-                let options = BuildOptions { release, pgo, pgo_profile, offline, platform, kernel_features };
+                let options = BuildOptions {
+                    release, pgo, pgo_profile, offline, platform, kernel_features, staging_dir, boot_drivers,
+                };
                 Ok(if command == "irq-check" {
                     CliCommand::IrqCheck { options, build_output }
                 } else { CliCommand::Build(options) })
@@ -493,7 +532,9 @@ fn usage() -> String {
     [
         "usage:",
         "  cargo run -p xtask -- ide [--offline]",
-        "  cargo run -p xtask -- build --platform NAME|FILE [--release] [--pgo [--pgo-profile DIR]] [--offline] [--kernel-feature NAME]",
+        "  cargo run -p xtask -- build --platform NAME|FILE [--release] [--pgo [--pgo-profile DIR]] [--offline] [--kernel-feature NAME] [--boot-drivers NAME,NAME] [--staging-dir DIR]",
+        "  --boot-drivers selects the drivers to start at boot from the installed platform packages.",
+        "  --staging-dir writes EFI and system files to an empty directory. Set system.partition to the OS partition GUID when building the disk.",
         "  cargo run -p xtask -- irq-check --platform NAME|FILE [--release] [--offline] [--kernel-feature NAME] [--build-output]",
         "  cargo run -p xtask -- qemu --platform NAME|FILE --launch NAME|FILE [--host NAME|FILE] [--debug] [--detach] [--console-serial] [--file-serial PATH] [--dry-run] [--release] [--gdb-port PORT] [--lldb-meta]",
         "  cargo run -p xtask -- bench [--platform NAME] [--launch NAME] [--release|--debug] [--cpus 1,2,4] [--suite NAME,NAME] [--tag TAG,TAG] [--benchpack [--symbols linked|embedded|none]] [--pgo [--merge] [--pgo-output DIR]] [--boot-image FILE] [--export-boot-image FILE] [--output FILE] [--boot-timeout-secs N] [--timeout-secs N] [--max-repetitions N] [--offline]",
@@ -524,6 +565,8 @@ fn usage() -> String {
         "                    and erases all EFI files. The OS partition is unchanged.",
         "                    qemu boots this disk instead of the generated image.",
         "  LEEWARD_DISK_FORMAT disk format for LEEWARD_DISK, e.g. raw or vhdx",
+        r"  INIT_PROCESS      guest executable path for boot.toml, e.g. C:\System\init.exe.",
+        "                    Unset or empty skips userspace. The executable must be on the system partition.",
         "  LEEWARD_QEMU_MEMORY QEMU memory size, overrides launch defaults",
         "  LEEWARD_QEMU_SMP   QEMU CPU count",
         "  LEEWARD_QEMU_SERIAL QEMU serial backend override used unless --console-serial is passed",
@@ -678,7 +721,7 @@ fn build_platform(
     release: bool,
     offline: bool,
     kernel_features: &[String],
-) -> Result<BootArtifact, String> {
+) -> Result<Option<BootArtifact>, String> {
     let ide_output = Mutex::new(Vec::new());
     let result = (|| {
         let output = artifact_root(root, plan, release, context);
@@ -694,14 +737,25 @@ fn build_platform(
 
         let image = output.join("image").join(&plan.bootloader.output);
         if !context.reuse_boot_image {
-            println!("==> creating UEFI boot image");
+            let destination = if let Some(dir) = &context.staging_dir {
+                println!("==> staging UEFI files in {}", dir.display());
+                ImageOutput::Directory(dir)
+            } else {
+                println!("==> creating UEFI boot image");
+                ImageOutput::Disk(&image)
+            };
             create_uefi_image(ImageRequest {
                 kernel: &kernel_artifact.pe,
                 loader: &loader.executable,
+                initial_process: &plan.initial_process,
                 target: &plan.bootloader.target,
-                output: &image,
+                output: destination,
+                boot_drivers: plan.drivers.boot_drivers.as_deref(),
                 drivers: drivers.iter().map(|pkg| (pkg.name.as_str(), pkg.configuration.as_path(), pkg.binary.as_path())).collect(),
             }).map_err(|error| error.to_string())?;
+            if context.staging_dir.is_some() {
+                return Ok(None);
+            }
         }
 
         let boot = BootArtifact { image, manifest: output.join("artifacts.json") };
@@ -721,7 +775,7 @@ fn build_platform(
 
         let metadata = output.join("pgo.json");
         if metadata.exists() { remove_file(metadata).map_err(|error| error.to_string())?; }
-        Ok(boot)
+        Ok(Some(boot))
     })();
     let observations = ide_output.into_inner().unwrap_or_default();
     if let Err(error) = ide::refresh(root, offline, &observations) {

@@ -1,0 +1,8 @@
+[package]
+name = "pe_unwind"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+user_types = { path = "../user/user_types" }

@@ -19,7 +19,6 @@ pub enum LoadError {
     BadPID,
     NotDLL,
     NoFile,
-    NoMainThread,
     NoSuchSymbol(String),
     PageError(PageMapError),
     UnloadPinned,

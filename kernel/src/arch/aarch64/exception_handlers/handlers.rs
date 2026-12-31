@@ -1,12 +1,19 @@
-use core::arch::asm;
+use super::syndrome::*;
+use super::{Aarch64ExceptionInfo, Aarch64ExceptionOrigin};
 use crate::panic_exception;
 use crate::scheduling::state::State;
 use crate::scheduling::task::{
-    KernelStackFaultResolution, UserFault, raise_user_fatal, resolve_current_kernel_stack_fault,
+    KernelStackFaultResolution, deliver_user_exception, resolve_current_kernel_stack_fault,
     resolve_current_user_stack_fault,
 };
-use super::{Aarch64ExceptionInfo, Aarch64ExceptionOrigin};
-use super::syndrome::*;
+use core::arch::asm;
+use user_types::exception::{
+    ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT,
+    EXCEPTION_DATATYPE_MISALIGNMENT, EXCEPTION_FLT_DENORMAL_OPERAND, EXCEPTION_FLT_DIVIDE_BY_ZERO,
+    EXCEPTION_FLT_INEXACT_RESULT, EXCEPTION_FLT_INVALID_OPERATION, EXCEPTION_FLT_OVERFLOW,
+    EXCEPTION_FLT_UNDERFLOW, EXCEPTION_ILLEGAL_INSTRUCTION, EXCEPTION_NONCONTINUABLE,
+    EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_SINGLE_STEP, ExceptionRecord,
+};
 
 pub(crate) fn dispatch_sync(state: &mut State, origin: Aarch64ExceptionOrigin) {
     let syndrome: u64;
@@ -33,27 +40,78 @@ pub(crate) fn dispatch_sync(state: &mut State, origin: Aarch64ExceptionOrigin) {
 
     let class = exception_class(syndrome);
     if matches!(origin, Aarch64ExceptionOrigin::LowerElAarch64 | Aarch64ExceptionOrigin::LowerElAarch32) {
-        let (reason, address) = match class {
-            ESR_EL1_EC_DATA_ABORT_LOWER_EL if is_translation_fault(syndrome) => {
-                match resolve_current_user_stack_fault(state, fault_address) {
-                    Ok(()) => return,
-                    Err(reason) => (reason, Some(fault_address)),
+        let pc = state.elr;
+        let mut record = match class {
+            ESR_EL1_EC_DATA_ABORT_LOWER_EL | ESR_EL1_EC_INSTRUCTION_ABORT_LOWER_EL => {
+                let access = if class == ESR_EL1_EC_INSTRUCTION_ABORT_LOWER_EL {
+                    ACCESS_EXECUTE
+                } else if syndrome & ESR_EL1_ISS_WNR != 0 {
+                    ACCESS_WRITE
+                } else {
+                    ACCESS_READ
+                };
+                if syndrome & ESR_EL1_ISS_FNV != 0 {
+                    ExceptionRecord::new(EXCEPTION_ACCESS_VIOLATION, pc)
+                } else {
+                    let mut record = ExceptionRecord::access_violation(pc, fault_address, access);
+                    if class == ESR_EL1_EC_DATA_ABORT_LOWER_EL {
+                        if is_translation_fault(syndrome) {
+                            record.code = match resolve_current_user_stack_fault(state, fault_address) {
+                                Ok(()) => return,
+                                Err(code) => code,
+                            };
+                        } else if syndrome & ESR_EL1_ISS_DFSC_MASK == ESR_EL1_DFSC_ALIGNMENT {
+                            record.code = EXCEPTION_DATATYPE_MISALIGNMENT;
+                        }
+                    }
+                    record
                 }
             }
-            ESR_EL1_EC_DATA_ABORT_LOWER_EL => ("data abort", Some(fault_address)),
-            ESR_EL1_EC_INSTRUCTION_ABORT_LOWER_EL => ("instruction abort", Some(fault_address)),
-            ESR_EL1_EC_BREAKPOINT_LOWER_EL | ESR_EL1_EC_BRK => ("breakpoint", None),
-            ESR_EL1_EC_SOFTWARE_STEP_LOWER_EL => ("single step", None),
-            ESR_EL1_EC_WATCHPOINT_LOWER_EL => ("watchpoint", Some(fault_address)),
-            _ => ("synchronous exception", None),
+            ESR_EL1_EC_BRK => {
+                state.elr = pc.wrapping_add(4);
+                ExceptionRecord::new(EXCEPTION_BREAKPOINT, pc)
+            }
+            ESR_EL1_EC_BREAKPOINT_LOWER_EL => ExceptionRecord::new(EXCEPTION_BREAKPOINT, pc),
+            ESR_EL1_EC_SOFTWARE_STEP_LOWER_EL => ExceptionRecord::new(EXCEPTION_SINGLE_STEP, pc),
+            ESR_EL1_EC_WATCHPOINT_LOWER_EL => {
+                let mut record = ExceptionRecord::new(EXCEPTION_SINGLE_STEP, pc);
+                if syndrome & ESR_EL1_ISS_FNV == 0 {
+                    record.parameter_count = 2;
+                    record.parameters[0] = if syndrome & ESR_EL1_ISS_WNR != 0 { ACCESS_WRITE } else { ACCESS_READ };
+                    record.parameters[1] = fault_address;
+                }
+                record
+            }
+            ESR_EL1_EC_PC_ALIGNMENT | ESR_EL1_EC_SP_ALIGNMENT => {
+                ExceptionRecord::new(EXCEPTION_DATATYPE_MISALIGNMENT, pc)
+            }
+            ESR_EL1_EC_FP_EXCEPTION => {
+                let code = if syndrome & ESR_EL1_ISS_TFV == 0 || syndrome & 1 != 0 {
+                    EXCEPTION_FLT_INVALID_OPERATION
+                } else if syndrome & 2 != 0 {
+                    EXCEPTION_FLT_DIVIDE_BY_ZERO
+                } else if syndrome & 4 != 0 {
+                    EXCEPTION_FLT_OVERFLOW
+                } else if syndrome & 8 != 0 {
+                    EXCEPTION_FLT_UNDERFLOW
+                } else if syndrome & 16 != 0 {
+                    EXCEPTION_FLT_INEXACT_RESULT
+                } else if syndrome & 128 != 0 {
+                    EXCEPTION_FLT_DENORMAL_OPERAND
+                } else {
+                    EXCEPTION_FLT_INVALID_OPERATION
+                };
+                ExceptionRecord::new(code, pc)
+            }
+            ESR_EL1_EC_WFI_WFE | ESR_EL1_EC_SYSTEM_REGISTER => {
+                ExceptionRecord::new(EXCEPTION_PRIV_INSTRUCTION, pc)
+            }
+            _ => ExceptionRecord::new(EXCEPTION_ILLEGAL_INSTRUCTION, pc),
         };
-        let fault_info = UserFault {
-            reason,
-            instruction: state.elr,
-            address,
-            code: syndrome,
-        };
-        return raise_user_fatal(state, fault_info);
+        if matches!(origin, Aarch64ExceptionOrigin::LowerElAarch32) {
+            record.flags |= EXCEPTION_NONCONTINUABLE;
+        }
+        return deliver_user_exception(state, record, class, syndrome);
     }
 
     match class {

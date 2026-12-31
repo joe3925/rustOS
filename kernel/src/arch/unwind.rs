@@ -1,113 +1,98 @@
-use crate::profiling::backtrace::StackBounds;
+use crate::profiling::backtrace::{BacktraceStatus, StackBounds, UnwindStep};
 use crate::util::boot_info;
-use core::cmp::{max, min};
-use core::marker::PhantomData;
-use core::ptr::read_unaligned;
-use core::slice::from_raw_parts;
-use kernel_types::memory::Module;
+use core::ptr::copy;
+use kernel_types::arch::VirtAddr;
+use kernel_types::memory::PeInfo;
+use pe_unwind::{Error, Image, ReadMemory, Stack, control_pc, virtual_unwind};
+use user_types::exception::UnwindCursor;
 
-#[derive(Copy, Clone)]
-pub struct PeUnwindModule<'a> {
-    image_base: u64,
-    image_end: u64,
-    pdata_base: u64,
-    pdata_len: usize,
-    image_lifetime: PhantomData<&'a [u8]>,
+struct KernelMemory;
+
+impl ReadMemory for KernelMemory {
+    fn read(&self, address: u64, output: &mut [u8]) -> bool {
+        unsafe { copy(address as *const u8, output.as_mut_ptr(), output.len()) };
+        true
+    }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PeUnwindModule<'a>(Image<'a>);
+
 impl<'a> PeUnwindModule<'a> {
-    pub unsafe fn from_loaded_module(module: &'a Module) -> Option<Self> {
-        let pe = module.pe_info.as_ref()?;
-        let pdata = pe
-            .sections
-            .iter()
-            .find(|section| section.name == ".pdata")?;
-
-        let image_base = module.image_base.as_u64();
-        let image_end = image_base.checked_add(module.image_size)?;
-        let pdata_base = image_base.checked_add(pdata.virtual_address as u64)?;
-        let pdata_len = min(pdata.virtual_size, pdata.raw_size) as usize;
-        let pdata_end = pdata_base.checked_add(pdata_len as u64)?;
-
-        (pdata_end <= image_end).then_some(Self {
-            image_base,
-            image_end,
-            pdata_base,
-            pdata_len,
-            image_lifetime: PhantomData,
-        })
+    pub(crate) unsafe fn from_image(pe: &'a PeInfo) -> Option<Self> {
+        Image::new(
+            pe.loaded_image_base.as_u64(),
+            u64::from(pe.size_of_image),
+            pe.exception_rva,
+            pe.exception_size,
+            &KernelMemory,
+        )
+        .ok()
+        .map(Self)
     }
-    pub fn kernel() -> Option<Self> {
+
+    pub(crate) fn kernel() -> Option<Self> {
         let boot = boot_info();
-
-        let image_base = boot.kernel_image_base;
-        let image_end = image_base.checked_add(boot.kernel_image_size)?;
-
         let pdata = boot
             .kernel_sections
             .as_slice()
             .iter()
             .find(|section| section.name == *b".pdata\0\0")?;
+        Image::new(
+            boot.kernel_image_base,
+            boot.kernel_image_size,
+            pdata.virtual_address,
+            pdata.virtual_size,
+            &KernelMemory,
+        )
+        .ok()
+        .map(Self)
+    }
+}
 
-        let pdata_len = max(pdata.virtual_size, pdata.raw_size) as usize;
-
-        if pdata_len < 8 {
-            return None;
+pub(crate) fn unwind_next(
+    cursor: &mut UnwindCursor,
+    module: Option<PeUnwindModule>,
+    bounds: StackBounds,
+) -> UnwindStep {
+    let ret = cursor.return_address != 0;
+    let image = if let Some(module) = module {
+        module.0
+    } else {
+        let pc = control_pc(cursor.context.pc(), ret);
+        let Ok(leaf) = Image::new(pc, 1, 0, 0, &KernelMemory) else {
+            return UnwindStep {
+                pc: None,
+                status: BacktraceStatus::UNKNOWN_FRAME,
+            };
+        };
+        leaf
+    };
+    let frame = Stack::new(bounds.low.as_u64(), bounds.high.as_u64(), &KernelMemory)
+        .and_then(|stack| virtual_unwind(cursor, &image, &stack));
+    match frame {
+        Ok(frame) => {
+            let mut status = if frame.leaf != 0 {
+                BacktraceStatus::NO_UNWIND_INFO | BacktraceStatus::LEAF_FALLBACK
+            } else {
+                BacktraceStatus::PE_UNWIND
+            };
+            if module.is_none() {
+                status |= BacktraceStatus::UNKNOWN_FRAME;
+            }
+            let pc = cursor.context.pc();
+            UnwindStep {
+                pc: (pc != 0).then(|| VirtAddr::new(pc)),
+                status,
+            }
         }
-
-        let pdata_base = pdata.loaded_address;
-        let pdata_end = pdata_base.checked_add(pdata_len as u64)?;
-
-        if pdata_base < image_base || pdata_end > image_end {
-            return None;
+        Err(error) => {
+            let status = match error {
+                Error::BadStack => BacktraceStatus::BAD_STACK_READ,
+                Error::Unsupported => BacktraceStatus::UNSUPPORTED_OPERATION,
+                Error::BadImage | Error::InvalidContext => BacktraceStatus::BAD_UNWIND_INFO,
+            };
+            UnwindStep { pc: None, status }
         }
-
-        Some(Self {
-            image_base,
-            image_end,
-            pdata_base,
-            pdata_len,
-            image_lifetime: PhantomData,
-        })
     }
-    pub fn image_base(&self) -> u64 {
-        self.image_base
-    }
-    pub fn image_end(&self) -> u64 {
-        self.image_end
-    }
-    pub fn pdata_base(&self) -> u64 {
-        self.pdata_base
-    }
-    pub fn pdata_len(&self) -> usize {
-        self.pdata_len
-    }
-    #[inline]
-    pub fn contains(&self, address: u64) -> bool {
-        address >= self.image_base && address < self.image_end
-    }
-}
-pub fn read_image_u32(module: &PeUnwindModule, addr: u64) -> Option<u32> {
-    let bytes = read_image_bytes(module, addr, 4)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-pub fn read_image_bytes<'a>(
-    module: &'a PeUnwindModule<'_>,
-    addr: u64,
-    len: usize,
-) -> Option<&'a [u8]> {
-    let end = addr.checked_add(len as u64)?;
-    if addr < module.image_base || end > module.image_end {
-        return None;
-    }
-    Some(unsafe { from_raw_parts(addr as *const u8, len) })
-}
-
-pub fn read_stack_u64(bounds: StackBounds, addr: u64) -> Option<u64> {
-    let end = addr.checked_add(8)?;
-    if addr < bounds.low.as_u64() || end > bounds.high.as_u64() || (addr & 0x7) != 0 {
-        return None;
-    }
-    Some(unsafe { read_unaligned(addr as *const u64) })
 }

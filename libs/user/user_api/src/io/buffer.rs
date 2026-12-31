@@ -1,4 +1,4 @@
-use super::{Registration, UserBufferAccess};
+use super::{Registration, BufferAccess};
 use crate::Error;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -29,7 +29,7 @@ impl IoBuffer {
 
     pub fn from_vec(mut bytes: Vec<u8>) -> Result<Self, Error> {
         let registration = unsafe {
-            Registration::new(bytes.as_mut_ptr(), bytes.len(), UserBufferAccess::ReadWrite)?
+            Registration::new(bytes.as_mut_ptr(), bytes.len(), BufferAccess::ReadWrite)?
         };
         Ok(Self {
             storage: Some(Storage {

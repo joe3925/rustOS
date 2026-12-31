@@ -3,14 +3,18 @@ use core::fmt;
 use core::fmt::{Formatter, Result};
 use core::slice::Iter;
 use core::sync::atomic::Ordering;
-use crate::arch::unwind::PeUnwindModule;
+use crate::arch::unwind::{PeUnwindModule, unwind_next};
 use crate::executable::program::PROGRAM_MANAGER;
+use crate::memory::paging::address_space::current_address_space_root;
+use crate::memory::paging::layout::kernel_space_base;
 use crate::platform::{ActivePlatform, CpuPlatform, UnwindPlatform};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::State;
 use crate::scheduling::task::TaskRef;
 use crate::util::boot_info;
 use kernel_types::arch::VirtAddr;
+use pe_unwind::control_pc;
+use user_types::exception::{ExceptionContext, UnwindCursor};
 
 pub const MAX_BACKTRACE_DEPTH: usize = 64;
 
@@ -45,11 +49,6 @@ bitflags! {
 pub struct StackBounds {
     pub low: VirtAddr,
     pub high: VirtAddr,
-}
-
-pub struct UnwindStart<C> {
-    pub context: C,
-    pub pc: VirtAddr,
 }
 
 pub struct UnwindStep {
@@ -98,11 +97,11 @@ impl Backtrace {
     }
 
     fn from_start(
-        start: UnwindStart<<ActivePlatform as UnwindPlatform>::UnwindContext>,
+        start: ExceptionContext,
         task: Option<&TaskRef>,
         max_depth: usize,
     ) -> Self {
-        let stack_bounds = task.and_then(stack_bounds_for_task);
+        let stack_bounds = task.and_then(|task| stack_bounds_for_task(task, start.sp()));
 
         let mut trace = Self {
             frames: [BacktraceFrame::default(); MAX_BACKTRACE_DEPTH],
@@ -112,9 +111,8 @@ impl Backtrace {
         };
 
         let max_depth = max_depth.clamp(1, MAX_BACKTRACE_DEPTH);
-        let mut context = start.context;
-
-        trace.push(start.pc);
+        let mut cursor = UnwindCursor { context: start, return_address: 0, reserved: 0 };
+        trace.push(VirtAddr::new(cursor.context.pc()));
 
         let Some(bounds) = stack_bounds else {
             trace.status |= BacktraceStatus::STACK_BOUNDS_MISSING;
@@ -131,29 +129,41 @@ impl Backtrace {
             .unwrap_or(kernel_start);
 
         while trace.frames().len() < max_depth {
-            let current_pc = trace.frames[trace.depth as usize - 1].ip;
-            let current_address = current_pc.as_u64();
+            let pc = cursor.context.pc();
+            if cursor.return_address != 0
+                && pc == <ActivePlatform as UnwindPlatform>::TASK_RETURN_TRAMPOLINE as *const () as u64
+            {
+                break;
+            }
+            let current_address = control_pc(pc, cursor.return_address != 0);
 
             let step = if current_address >= kernel_start && current_address < kernel_end {
-                let unwind_module = match kernel_module {
-                    Some(module) => Some(module),
-                    None => {
-                        trace.status |= BacktraceStatus::NO_UNWIND_INFO;
-                        None
-                    }
-                };
-                <ActivePlatform as UnwindPlatform>::unwind_next(
-                    &mut context,
-                    unwind_module,
-                    bounds,
-                )
+                unwind_next(&mut cursor, kernel_module, bounds)
             } else {
-                let pid = task
-                    .and_then(|task| task.inner.try_read().map(|inner| inner.parent_pid))
-                    .unwrap_or(0);
+                let pid = if current_address >= kernel_space_base().as_u64() {
+                    0
+                } else {
+                    task.and_then(|task| task.inner.try_read().map(|inner| inner.parent_pid))
+                        .unwrap_or(0)
+                };
 
                 let result = PROGRAM_MANAGER.try_with(pid, |program| {
                     let program = program.ok_or(BacktraceStatus::UNKNOWN_FRAME)?;
+                    if pid != 0 {
+                        if program.address_space_root != current_address_space_root() {
+                            return Err(BacktraceStatus::MODULE_LOOKUP_UNAVAILABLE);
+                        }
+                        if let Some(pe) = program.pe_info.as_ref()
+                            && current_address.checked_sub(pe.loaded_image_base.as_u64())
+                                .is_some_and(|rva| rva < u64::from(pe.size_of_image))
+                        {
+                            return Ok(unwind_next(
+                                &mut cursor,
+                                unsafe { PeUnwindModule::from_image(pe) },
+                                bounds,
+                            ));
+                        }
+                    }
                     let modules = program
                         .modules
                         .try_read()
@@ -167,9 +177,9 @@ impl Backtrace {
                             continue;
                         };
                         if current_address >= start && current_address < end {
-                            return Ok(<ActivePlatform as UnwindPlatform>::unwind_next(
-                                &mut context,
-                                unsafe { PeUnwindModule::from_loaded_module(&module) },
+                            return Ok(unwind_next(
+                                &mut cursor,
+                                module.pe_info.as_ref().and_then(|pe| unsafe { PeUnwindModule::from_image(pe) }),
                                 bounds,
                             ));
                         }
@@ -180,11 +190,7 @@ impl Backtrace {
                     Ok(step) => step,
                     Err(status) => {
                         trace.status |= status;
-                        <ActivePlatform as UnwindPlatform>::unwind_next(
-                            &mut context,
-                            None,
-                            bounds,
-                        )
+                        unwind_next(&mut cursor, None, bounds)
                     }
                 }
             };
@@ -249,12 +255,22 @@ impl<'a> IntoIterator for &'a Backtrace {
     }
 }
 
-fn stack_bounds_for_task(task: &TaskRef) -> Option<StackBounds> {
+fn stack_bounds_for_task(task: &TaskRef, sp: u64) -> Option<StackBounds> {
+    if let Some(user) = task.user_stack() {
+        let low = user.syscall_stack.mapped_start.load(Ordering::Acquire);
+        let high = user.syscall_stack.top();
+        if (low..=high.as_u64()).contains(&sp) {
+            return Some(StackBounds { low: VirtAddr::new(low), high });
+        }
+        if user.memory.address_space_root() != current_address_space_root() {
+            return None;
+        }
+    }
     let high = task.stack_start.load(Ordering::Acquire);
     let size = task.stack_size.load(Ordering::Acquire);
     let low = high.checked_sub(size)?;
 
-    (high != 0 && size != 0).then_some(StackBounds {
+    (size != 0 && (low..=high).contains(&sp)).then_some(StackBounds {
         low: VirtAddr::new(low),
         high: VirtAddr::new(high),
     })

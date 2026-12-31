@@ -3,10 +3,6 @@
 #![feature(const_option_ops)]
 #![feature(const_trait_impl)]
 #![feature(likely_unlikely)]
-use kernel_api::lifecycle_handler;
-use kernel_api::pnp::{RemovalCause, RemovalError};
-use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use alloc::{format, vec};
@@ -16,26 +12,29 @@ use core::num::NonZeroU32;
 use core::panic::PanicInfo;
 use core::slice;
 use kernel_api::kernel_types::storage::{BIOS_BOOT, EFI_SYSTEM, PartitionGeometry};
+use kernel_api::lifecycle_handler;
+use kernel_api::pnp::{RemovalCause, RemovalError};
 mod gpt;
-use kernel_api::device::{DevNode, DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol};
-use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
-use kernel_api::kernel_types::dma::{
-    FromDevice, IoBuffer, IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc,
+use kernel_api::device::{
+    DevNode, DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol,
 };
+use kernel_api::error::{DriverErrorKind, FileErrorKind, KernelError, ResultErrorContext, error};
+use kernel_api::kernel_types::dma::{IoBufferBacking, IoBufferBackingConfig, IoBufferBackingDesc};
 use kernel_api::kernel_types::guid_to_string;
 use kernel_api::kernel_types::io::{
-    DeviceFlush, DeviceFlushDirty, DeviceFlushDirtyOp, DeviceFlushOp, DeviceRead, DeviceReadOp,
-    DeviceWrite, DeviceWriteOp, DiskInfo, PartitionInfo,
+    DeviceControlHandler, DeviceControlOp, DeviceFlush, DeviceFlushDirty, DeviceFlushDirtyOp,
+    DeviceFlushOp, DeviceRead, DeviceReadOp, DeviceWrite, DeviceWriteOp, DiskInfo, PartitionInfo,
 };
 use kernel_api::kernel_types::pnp::DeviceIds;
-use kernel_api::protocol::disk::{DiskInfoClient, DiskInfoProtocol, PartitionInfoClient, PartitionInfoProtocol};
-use kernel_api::kernel_types::request::IoctlData;
 use kernel_api::pnp::io::{send_next_lower, send_to_stack_top};
 use kernel_api::pnp::{
-    DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations,
-    RegisterDmaBacking, StartDevice, pnp,
-    create_child_with_init,
+    DeviceRelationType, DriverStep, InitComplete, PnpOps, QueryDeviceRelations, RegisterDmaBacking,
+    StartDevice, create_child_with_init, pnp,
 };
+use kernel_api::protocol::disk::{
+    DiskInfoClient, DiskInfoProtocol, PartitionInfoClient, PartitionInfoProtocol,
+};
+use kernel_api::reg::{get_system_partition, is_setup_boot, system_volume_read_only};
 use kernel_api::request::{
     DeviceControl, DiskRequestMetadata, DiskRequestPolicy, Flush, FlushDirty, Read, Write,
 };
@@ -44,6 +43,11 @@ use kernel_api::request_handler;
 use kernel_api::util::panic_common;
 use kernel_sync::locks::AsyncMutex;
 use spin::Once;
+use user_types::device::storage::{
+    DISK_READ_ONLY, DISK_SOURCE, DiskTransfer, IOCTL_DISK_FLUSH, IOCTL_DISK_INFO, IOCTL_DISK_READ,
+    IOCTL_DISK_WRITE, MAX_DISK_TRANSFER, PHYSICAL_DISK_INTERFACE, PhysicalDiskInfo,
+};
+use user_types::object::ObjectRights;
 
 extern crate alloc;
 
@@ -66,6 +70,19 @@ pub extern "C" fn partmgr_device_add(
     init: &mut DeviceInit,
 ) -> Result<DriverStep, KernelError> {
     init.set_dev_ext_default::<PartMgrExt>();
+    if unsafe { is_setup_boot() } {
+        init.ops.register::<DeviceControlOp, PhysicalDiskIo>();
+        init.publish_interface(
+            PHYSICAL_DISK_INTERFACE,
+            &[
+                (IOCTL_DISK_INFO, ObjectRights::OBSERVE),
+                (IOCTL_DISK_READ, ObjectRights::CONFIGURE),
+                (IOCTL_DISK_WRITE, ObjectRights::CONFIGURE),
+                (IOCTL_DISK_FLUSH, ObjectRights::CONFIGURE),
+            ],
+        )
+        .map_err(error)?;
+    }
 
     let mut pnp = PnpOps::new();
     pnp.remove = Some(part_remove);
@@ -77,16 +94,23 @@ pub extern "C" fn partmgr_device_add(
     Ok(DriverStep::Complete)
 }
 
-#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskState {
+    Pending,
+    Offline,
+    Mounted,
+    Source,
+}
+
 struct PartMgrExt {
-    enumerated: AsyncMutex<bool>,
+    state: AsyncMutex<DiskState>,
     disk_info: Once<DiskInfo>,
 }
 
 impl Default for PartMgrExt {
     fn default() -> Self {
         Self {
-            enumerated: AsyncMutex::new(false),
+            state: AsyncMutex::new(DiskState::Pending),
             disk_info: Once::new(),
         }
     }
@@ -156,6 +180,9 @@ impl DeviceWrite for PartitionPdoIo {
         request: &'b mut [Write<'data>],
     ) -> Result<DriverStep, KernelError> {
         let dx = ext::<PartDevExt>(&device);
+        if dx.part.disk.read_only {
+            return Err(error(FileErrorKind::AccessDenied));
+        }
         validate_partition_batch(request.iter().map(Write::disk_metadata), dx.geometry)
             .map_err(error)?;
 
@@ -259,7 +286,7 @@ async fn read_from_lower_async(
     dev: &Arc<DeviceObject>,
     offset: u64,
     len: usize,
-) -> Result<Box<[u8]>, KernelError> {
+) -> Result<Vec<u8>, KernelError> {
     let mut data = Vec::new();
     data.try_reserve_exact(len)
         .map_err(|_| error(DriverErrorKind::InsufficientResources))?;
@@ -279,14 +306,112 @@ async fn read_from_lower_async(
                 .map_err(|_| error(DriverErrorKind::InsufficientResources))?,
         ),
     );
-    let result = send_next_lower(Arc::clone(dev), slice::from_mut(&mut child_req))
+    send_next_lower(Arc::clone(dev), slice::from_mut(&mut child_req))
         .await
-        .with_context(|| "reading partition metadata from the lower disk");
+        .with_context(|| "reading sectors from the lower disk")?;
 
+    if child_req.len != len {
+        return Err(error(DriverErrorKind::DeviceError));
+    }
     drop(child_req);
     drop(io_buf);
-    result?;
-    Ok(data.into_boxed_slice())
+    Ok(data)
+}
+
+struct PhysicalDiskIo;
+
+impl DeviceControlHandler for PhysicalDiskIo {
+    #[request_handler]
+    async fn handler(
+        device: &Arc<DeviceObject>,
+        request: &mut DeviceControl<'_>,
+    ) -> Result<DriverStep, KernelError> {
+        if !matches!(
+            request.code,
+            IOCTL_DISK_INFO | IOCTL_DISK_READ | IOCTL_DISK_WRITE | IOCTL_DISK_FLUSH
+        ) {
+            return send_next_lower(device.clone(), request).await;
+        }
+        let ext = ext::<PartMgrExt>(device);
+        let state = ext.state.lock().await;
+        let info = ext
+            .disk_info
+            .get()
+            .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
+        if *state == DiskState::Pending {
+            return Err(error(DriverErrorKind::NoSuchDevice));
+        }
+        let writable = *state == DiskState::Offline && !info.read_only;
+        if !writable && matches!(request.code, IOCTL_DISK_WRITE | IOCTL_DISK_FLUSH) {
+            return Err(error(FileErrorKind::AccessDenied));
+        }
+        let invalid = || error(DriverErrorKind::InvalidParameter);
+        let input = request.data.view::<Vec<u8>>().ok_or_else(invalid)?;
+        let output = match request.code {
+            IOCTL_DISK_INFO if input.is_empty() => {
+                let mut flags = if writable { 0 } else { DISK_READ_ONLY };
+                let guid = if *state == DiskState::Source {
+                    flags |= DISK_SOURCE;
+                    u128::from_le_bytes(*unsafe { get_system_partition() })
+                } else {
+                    0
+                };
+                PhysicalDiskInfo {
+                    total_logical_blocks: info.total_logical_blocks,
+                    logical_block_size: info.logical_block_size,
+                    flags,
+                    system_guid_low: guid as u64,
+                    system_guid_high: (guid >> 64) as u64,
+                }
+                .to_le_bytes()
+                .to_vec()
+            }
+            IOCTL_DISK_FLUSH if input.is_empty() => {
+                send_next_lower(device.clone(), &mut Flush { should_block: true }).await?;
+                Vec::new()
+            }
+            IOCTL_DISK_READ | IOCTL_DISK_WRITE => {
+                let (header, data) = input.split_first_chunk().ok_or_else(invalid)?;
+                let transfer = DiskTransfer::from_le_bytes(*header);
+                let size = transfer.bytes as usize;
+                let block = u64::from(info.logical_block_size);
+                let offset = transfer.lba.checked_mul(block).ok_or_else(invalid)?;
+                if !(1..=MAX_DISK_TRANSFER).contains(&size)
+                    || !transfer.bytes.is_multiple_of(info.logical_block_size)
+                    || offset.checked_add(size as u64).is_none()
+                    || transfer
+                        .lba
+                        .checked_add(size as u64 / block)
+                        .is_none_or(|end| end > info.total_logical_blocks)
+                {
+                    return Err(invalid());
+                }
+                if request.code == IOCTL_DISK_READ && data.is_empty() {
+                    read_from_lower_async(device, offset, size).await?
+                } else if request.code == IOCTL_DISK_WRITE && data.len() == size {
+                    let backing = IoBufferBacking::new(
+                        IoBufferBackingDesc::Slice(data),
+                        IoBufferBackingConfig::default(),
+                    )
+                    .map_err(|_| error(DriverErrorKind::InsufficientResources))?;
+                    let buffer = backing
+                        .create_to_device(0, size)
+                        .map_err(|_| error(DriverErrorKind::InsufficientResources))?;
+                    let mut write = Write::new(offset, size, false, 0, Some(buffer));
+                    send_next_lower(device.clone(), slice::from_mut(&mut write)).await?;
+                    if write.len != size {
+                        return Err(error(DriverErrorKind::DeviceError));
+                    }
+                    Vec::new()
+                } else {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        request.set_data_t(output);
+        Ok(DriverStep::Complete)
+    }
 }
 
 #[request_handler]
@@ -305,8 +430,8 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
         return Ok(DriverStep::Continue);
     };
 
-    let mut enumerated = pmx.enumerated.lock().await;
-    if *enumerated {
+    let mut state = pmx.state.lock().await;
+    if *state != DiskState::Pending {
         return Ok(DriverStep::Continue);
     }
 
@@ -315,18 +440,32 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
         return Err(error(DriverErrorKind::InvalidParameter));
     }
     let sec_sz = sec_sz_u32 as usize;
+    let (system, read_only_boot, setup) = unsafe {
+        (get_system_partition(), system_volume_read_only(), is_setup_boot())
+    };
     let hdr_bytes = read_from_lower_async(&device, sec_sz as u64, sec_sz).await?;
 
     if hdr_bytes.get(..8) != Some(b"EFI PART") {
-        *enumerated = true;
+        *state = DiskState::Offline;
         return Ok(DriverStep::Continue);
     }
-    let header = gpt::Header::decode(&hdr_bytes, di)
-        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
+    let Some(header) = gpt::Header::decode(&hdr_bytes, di)
+        .filter(|header| !setup || header.raw.num_partition_entries <= 4096)
+    else {
+        if setup {
+            *state = DiskState::Offline;
+            return Ok(DriverStep::Continue);
+        }
+        return Err(error(DriverErrorKind::InvalidParameter));
+    };
     let entries = read_from_lower_async(&device, header.table_offset, header.read_bytes).await?;
-    let partitions = header
-        .partitions(&entries)
-        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
+    let Some(partitions) = header.partitions(&entries) else {
+        if setup {
+            *state = DiskState::Offline;
+            return Ok(DriverStep::Continue);
+        }
+        return Err(error(DriverErrorKind::InvalidParameter));
+    };
     let hdr = header.raw;
 
     let parent_dn = match device.devnode() {
@@ -337,7 +476,7 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
     };
 
     let disk_guid_s = guid_to_string(&hdr.disk_guid);
-
+    let mut next = DiskState::Offline;
     let mut idx: u32 = 0;
     for e in partitions {
         if e.partition_type_guid == [0; 16] {
@@ -345,8 +484,14 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
         }
         idx += 1;
         let ptype = e.partition_type_guid;
-        if ptype == EFI_SYSTEM || ptype == BIOS_BOOT {
+        let is_system = e.unique_partition_guid == *system;
+        if ptype == BIOS_BOOT || ptype == EFI_SYSTEM || (setup && !is_system) {
             continue;
+        }
+        if is_system {
+            next = DiskState::Source;
+        } else if next != DiskState::Source {
+            next = DiskState::Mounted;
         }
 
         let name = format!("Partition{}", idx);
@@ -380,23 +525,28 @@ pub async fn partmgr_pnp_query_devrels<'req, 'data, 'b>(
                 let geometry = PartitionGeometry::from_lbas(
                     e.first_lba,
                     e.last_lba,
-                    NonZeroU32::new(sec_sz_u32).ok_or_else(|| error(DriverErrorKind::InvalidParameter))?,
+                    NonZeroU32::new(sec_sz_u32)
+                        .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?,
                 )
                 .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
                 child_init.set_dev_ext_from(PartDevExt {
                     geometry,
                     parent: Arc::downgrade(&parent_dn),
                     part: PartitionInfo {
-                        disk: *di,
+                        disk: DiskInfo {
+                            read_only: di.read_only || (is_system && read_only_boot),
+                            ..*di
+                        },
                         gpt_header: Some(hdr),
                         gpt_entry: Some(e),
                     },
                 });
                 Ok(child_init)
             },
-        ).await?;
+        )
+        .await?;
     }
-    *enumerated = true;
+    *state = next;
     Ok(DriverStep::Continue)
 }
 
@@ -412,6 +562,9 @@ async fn part_remove(_dev: &Arc<DeviceObject>) -> Result<(), RemovalError> {
 }
 
 #[lifecycle_handler]
-async fn part_force_remove(_dev: &Arc<DeviceObject>, _cause: &RemovalCause) -> Result<(), KernelError> {
+async fn part_force_remove(
+    _dev: &Arc<DeviceObject>,
+    _cause: &RemovalCause,
+) -> Result<(), KernelError> {
     Ok(())
 }

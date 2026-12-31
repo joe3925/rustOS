@@ -1,6 +1,7 @@
 use bitflags::bitflags;
+use core::str::from_utf8;
 
-pub type UserHandle = u64;
+pub type RawHandle = u64;
 pub const MAX_OBJECT_NAME: usize = 128;
 pub const MAX_EXPORT_NAME: usize = 4096;
 pub const MAX_DIRECTORY_DEPTH: usize = 32;
@@ -11,10 +12,10 @@ pub const PRINCIPAL_GROUP: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct UserPrincipal {
+pub struct PrincipalDescriptor {
     pub kind: u32,
     pub reserved: u32,
-    pub handle: UserHandle,
+    pub handle: RawHandle,
 }
 
 bitflags! {
@@ -53,24 +54,38 @@ pub const DIRECTORY_RIGHTS: ObjectRights = ObjectRights::TRAVERSE
     .union(ObjectRights::CONFIGURE)
     .union(ObjectRights::OBSERVE);
 
-#[repr(u32)]
+pub const DEVICE_INTERFACE_BYTES: usize = 64;
+
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DeviceInterfaceId {
-    MonitorManager = 1,
-    MountManager = 2,
-    Disk = 3,
-    InputManager = 4,
-    NetworkAdapter = 5,
+pub struct DeviceInterfaceId([u8; DEVICE_INTERFACE_BYTES]);
+
+impl Default for DeviceInterfaceId {
+    fn default() -> Self {
+        Self([0; DEVICE_INTERFACE_BYTES])
+    }
 }
 
 impl DeviceInterfaceId {
-    pub const ALL: &[Self] = &[
-        Self::MonitorManager,
-        Self::MountManager,
-        Self::Disk,
-        Self::InputManager,
-        Self::NetworkAdapter,
-    ];
+    pub fn new(name: &str) -> Option<Self> {
+        if name.len() >= DEVICE_INTERFACE_BYTES || !name.contains('.') {
+            return None;
+        }
+        for label in name.split('.') {
+            if label.is_empty() || label.starts_with('-') || label.ends_with('-')
+                || !label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return None;
+            }
+        }
+        let mut id = Self::default();
+        id.0[..name.len()].copy_from_slice(name.as_bytes());
+        Some(id)
+    }
+
+    pub fn as_str(&self) -> &str {
+        from_utf8(&self.0).unwrap_or_default().trim_end_matches('\0')
+    }
 }
 
 #[repr(u32)]
@@ -130,11 +145,12 @@ pub enum ObjectInformationClass {
     IoBufferBacking = 5,
     Device = 6,
     SecurityContext = 7,
+    QueueOwner = 8,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserObjectBasicInfo {
+pub struct ObjectBasicInfo {
     pub object_type: u32,
     pub reserved: u32,
     pub granted_rights: u64,
@@ -143,14 +159,14 @@ pub struct UserObjectBasicInfo {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserModuleInfo {
+pub struct ModuleInfo {
     pub image_base: u64,
     pub image_size: u64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserProgramInfo {
+pub struct ProgramInfo {
     pub pid: u64,
     pub image_base: u64,
     pub managed_threads: u64,
@@ -159,7 +175,7 @@ pub struct UserProgramInfo {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserQueueInfo {
+pub struct QueueInfo {
     pub queued_messages: u64,
     pub closed: u32,
     pub reserved: u32,
@@ -167,7 +183,13 @@ pub struct UserQueueInfo {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserIoBufferBackingInfo {
+pub struct QueueOwner {
+    pub pid: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IoBufferBackingInfo {
     pub length: u64,
     pub access: u32,
     pub reserved: u32,
@@ -175,11 +197,12 @@ pub struct UserIoBufferBackingInfo {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UserDeviceInfo {
+pub struct DeviceInfo {
     pub generation: u64,
     pub protocol_generation: u64,
     pub dispatch_tickets: u32,
     pub started: u32,
     pub removed: u32,
-    pub interface_id: u32,
+    pub reserved: u32,
+    pub interface_id: DeviceInterfaceId,
 }
