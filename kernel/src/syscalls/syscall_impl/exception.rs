@@ -1,4 +1,4 @@
-use super::{INVALID_POINTER, UserWire, pin_user_buffer, read_wire, write_wire};
+use super::{INVALID_POINTER, UserWire, copy_wire_to_user, read_wire};
 use crate::arch::exception_handlers::{capture_context, restore_context};
 use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::state::FpuState;
@@ -140,7 +140,6 @@ pub(crate) fn sys_exception_read(
     if output.is_null() {
         return Err(INVALID_POINTER);
     }
-    let pin = pin_user_buffer(&mut stack.memory.lock(), output, 1, true)?;
-    write_wire(&pin, &frame)?;
+    copy_wire_to_user(&stack.memory, output, &frame)?;
     Ok(0)
 }

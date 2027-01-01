@@ -1,4 +1,4 @@
-use super::{NO_MEMORY, UserWire, checked_handle, current_process, pin_user_buffer, write_wire};
+use super::{NO_MEMORY, UserWire, checked_handle, copy_wire_to_user, current_process};
 use crate::executable::pe_loadable::executable_address;
 use crate::object_manager::manager::{Object, ObjectPayload};
 use alloc::sync::Arc;
@@ -32,10 +32,9 @@ pub(crate) fn sys_image_acquire(pc: u64, out: *mut ImageInfo) -> Result<u64, Sys
         })
         .ok_or(SyscallError::Program(ProgErr::NotFound, 0))?;
 
-    let output = pin_user_buffer(&mut program.user_memory.lock(), out, 1, true)?;
     let lease = program.user_memory.lock().pin(pc, 1, false)?;
     let lease = Arc::try_new(lease).map_err(|_| NO_MEMORY)?;
-    write_wire(&output, &info)?;
+    copy_wire_to_user(&program.user_memory, out, &info)?;
     checked_handle(program.create_user_handle(
         Object::new(ObjectPayload::Generic(lease)),
         ObjectRights::OBSERVE,

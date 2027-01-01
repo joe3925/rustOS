@@ -12,7 +12,7 @@ import_library_machine = "X64"
 target = "../drivers/x86_64-leeward-driver.json"
 
 package_catalog = "common/drivers.toml"
-package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "ide", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "i8042", "virtio"]
+package_selection = ["root", "bootfb", "monitormgr", "devicetree", "acpi", "pci", "ide", "disk", "partmgr", "volmgr", "mountmgr", "fat32", "i8042", "inputclass", "virtio"]
 
 [bootloader]
 manifest = "../boot/bootloader/Cargo.toml"

@@ -517,14 +517,7 @@ impl UserMemoryLock<'_> {
         self.visit_bytes(start, len, writable, true, None)
     }
 
-    fn visit_bytes(
-        &mut self,
-        start: u64,
-        len: usize,
-        writable: bool,
-        require_user: bool,
-        mut access: Option<&mut dyn FnMut(*mut u8, usize, usize)>,
-    ) -> Result<(), ()> {
+    fn checked_end(&self, start: u64, len: usize, require_user: bool) -> Result<u64, ()> {
         let end = start.checked_add(len as u64).ok_or(())?;
         if self.tree.views.range(..end).next_back().is_some_and(|(_, (range, _))| range.end().as_u64() > start) {
             return Err(());
@@ -535,6 +528,18 @@ impl UserMemoryLock<'_> {
                 return Err(());
             }
         }
+        Ok(end)
+    }
+
+    fn visit_bytes(
+        &mut self,
+        start: u64,
+        len: usize,
+        writable: bool,
+        require_user: bool,
+        mut access: Option<&mut dyn FnMut(*mut u8, usize, usize)>,
+    ) -> Result<(), ()> {
+        let end = self.checked_end(start, len, require_user)?;
         let info = &boot_info().arch_info;
         let mut cursor = start;
         while cursor < end {
@@ -570,8 +575,48 @@ impl UserMemoryLock<'_> {
         Ok(())
     }
 
-    pub fn write_user(&mut self, start: u64, bytes: &[u8]) -> Result<(), ()> {
-        self.validate_user_range(start, bytes.len(), true)?;
+    pub(crate) unsafe fn copy_from_user(&mut self, start: u64, dst: *mut u8, len: usize) -> Result<(), ()> {
+        if self.tree.closed {
+            return Err(());
+        }
+        self.checked_end(start, len, true)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some(result) = unsafe {
+            ActivePlatform::try_copy_user_bytes(self.owner.address_space_root, dst, start as *const u8, len)
+        } {
+            return result;
+        }
+        self.visit_bytes(start, len, false, true, Some(&mut |src, offset, count| unsafe {
+            copy_nonoverlapping(src, dst.add(offset), count);
+        }))
+    }
+
+    pub(crate) fn copy_to_user(&mut self, start: u64, bytes: &[u8]) -> Result<(), ()> {
+        if self.tree.closed {
+            return Err(());
+        }
+        self.write_checked(start, bytes, false)
+    }
+
+    fn write_checked(&mut self, start: u64, bytes: &[u8], pinned: bool) -> Result<(), ()> {
+        self.checked_end(start, bytes.len(), true)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let page = base_page_size();
+        let crosses_page = bytes.len() as u64 > page - (start & (page - 1));
+        if !pinned && crosses_page {
+            self.validate_user_range(start, bytes.len(), true)?;
+        }
+        if !self.tree.closed && let Some(result) = unsafe {
+            ActivePlatform::try_copy_user_bytes(
+                self.owner.address_space_root, start as *mut u8, bytes.as_ptr(), bytes.len(),
+            )
+        } {
+            return result;
+        }
         self.visit_bytes(start, bytes.len(), true, true, Some(&mut |target, offset, count| unsafe {
             copy_nonoverlapping(bytes.as_ptr().add(offset), target, count);
         }))
@@ -657,11 +702,7 @@ impl UserRangePin {
         if !self.writable || offset.checked_add(bytes.len()).ok_or(())? as u64 > self.len() {
             return Err(());
         }
-        self.owner.lock().visit_bytes(self.start + offset as u64, bytes.len(), true, true,
-            Some(&mut |dst, index, count| unsafe {
-                copy_nonoverlapping(bytes.as_ptr().add(index), dst, count);
-            }),
-        )
+        self.owner.lock().write_checked(self.start + offset as u64, bytes, true)
     }
 
     pub fn base_address(&self) -> VirtAddr {

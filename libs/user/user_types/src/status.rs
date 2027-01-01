@@ -91,6 +91,7 @@ syscall_errors! {
         UnsupportedTargetType = 4,
         NoMessageInQueue = 5,
         DeliveryFailed = 6,
+        QueueFull = 7,
     }
     Program = 0x0005 => ProgErr {
         NotFound = 1,
@@ -145,6 +146,7 @@ pub const IO_STATUS_NOT_SUPPORTED: u64 = 0xC000_00BB;
 pub const IO_STATUS_DEVICE_ERROR: u64 = 0xC000_0185;
 pub const IO_STATUS_FILE_ERROR_BASE: u64 = 0x0003_0000;
 pub const IO_STATUS_MESSAGE_ERROR_BASE: u64 = 0x0004_0000;
+pub const IO_STATUS_QUEUE_FULL: u64 = IO_STATUS_MESSAGE_ERROR_BASE | MsgErr::QueueFull as u64;
 
 pub const WAIT_WOKEN: u64 = 0;
 pub const WAIT_CHANGED: u64 = 1;

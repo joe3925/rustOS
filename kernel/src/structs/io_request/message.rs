@@ -1,25 +1,33 @@
 use super::request::IoRequestOutput;
 use user_types::message::{
-    DESCRIPTORS_OFFSET, Descriptor, FLAG_AWAIT_RECEIPT, MAX_QUEUE_BYTES, MAX_QUEUE_SLOTS,
-    MIN_QUEUE_SLOTS, NOTIFY_OFFSET, QueueLayout,
+    DESCRIPTORS_OFFSET, Descriptor, FLAG_AWAIT_RECEIPT, MAX_MESSAGE_BYTES, MAX_QUEUE_BYTES, MAX_QUEUE_SLOTS,
+    MIN_QUEUE_SLOTS, NOTIFY_OFFSET, NO_OVERFLOW, QueueConfig, QueueLayout,
 };
-use user_types::status::IO_STATUS_CANCELLED;
-use crate::executable::program::HandleEntry;
+use user_types::object::{ObjectRights, RawHandle};
+use user_types::io::{IoOpcode, RequestId};
+use user_types::status::{IO_STATUS_CANCELLED, IO_STATUS_INVALID_HANDLE};
+use crate::structs::completion_queue::{CompletionQueue, CompletionQueueError, IoCompletionPermit};
+use crate::executable::program::{HandleEntry, PROGRAM_MANAGER};
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size};
 use crate::memory::paging::map::{allocate_auto_kernel_mapping, kernel_virt_to_phys};
 use crate::memory::user_pins::{UserMemoryPins, UserView};
+use crate::object_manager::manager::ObjectPayload;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::{self, Debug, Formatter};
 use core::future::{Future, poll_fn};
-use core::mem::size_of;
+use core::mem::{self, size_of};
 use core::pin::{Pin, pin};
 use core::ptr::{copy_nonoverlapping, write_bytes};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
+use hashbrown::HashMap;
+use kernel_executor::runtime::MAX_PORT_TASK_KEY;
+use kernel_sync::completion::{CompletionPermit, TaskCompletion, TaskOutcome, TaskToken};
 use kernel_sync::queues::waiter_queue::WaiterQueue;
 use kernel_types::arch::PageFlags;
+use kernel_types::error::DriverErrorKind;
 use kernel_types::memory::{KernelMapping, RangeManager};
 use kernel_types::status::PageMapError;
 use spin::Mutex;
@@ -97,8 +105,15 @@ pub struct Packet {
     pub sender: u64,
     pub kind: u32,
     pub data: Vec<u8>,
+    pub no_overflow: bool,
     pub handles: Vec<HandleEntry>,
     pub delivery: Option<Arc<MessageDelivery>>,
+}
+
+pub enum PostError {
+    Queue(PageMapError),
+    InvalidPointer,
+    Full,
 }
 
 struct Pending {
@@ -114,6 +129,7 @@ struct Ring {
     tail: u64,
     cursor: usize,
     used: usize,
+    capacity: usize,
     unclaimed: usize,
     outstanding: VecDeque<Pending>,
 }
@@ -124,6 +140,7 @@ impl Ring {
         tracker: &Arc<RangeManager>,
         slots: u32,
         bytes: u32,
+        max_bytes: u32,
     ) -> Result<Self, PageMapError> {
         if !(MIN_QUEUE_SLOTS..=MAX_QUEUE_SLOTS).contains(&slots) || !(1..=MAX_QUEUE_BYTES).contains(&bytes) {
             return Err(PageMapError::NoMemory);
@@ -175,6 +192,7 @@ impl Ring {
             tail: 0,
             cursor: 0,
             used: 0,
+            capacity: (bytes as usize).min(max_bytes as usize),
             unclaimed: 0,
             outstanding,
         })
@@ -204,13 +222,27 @@ impl Ring {
 
     fn fits(&self, length: usize) -> bool {
         self.outstanding.len() < self.layout.slots as usize
-            && length <= self.layout.bytes as usize - self.used
+            && length <= self.capacity - self.used
     }
 
     fn publish(&mut self, packet: Packet) {
         let length = packet.data.len();
-        let size = self.layout.bytes as usize;
-        let first = length.min(size - self.cursor);
+        self.write_payload(&packet.data);
+        self.commit(packet, length);
+    }
+
+    fn write_payload(&self, bytes: &[u8]) {
+        let first = bytes.len().min(self.layout.bytes as usize - self.cursor);
+        let output = self.pointer::<u8>(self.layout.payload);
+        unsafe {
+            copy_nonoverlapping(bytes.as_ptr(), output.add(self.cursor), first);
+            if first < bytes.len() {
+                copy_nonoverlapping(bytes.as_ptr().add(first), output, bytes.len() - first);
+            }
+        }
+    }
+
+    fn commit(&mut self, packet: Packet, length: usize) {
         let desc = Descriptor {
             sequence: self.head,
             sender: packet.sender,
@@ -221,9 +253,6 @@ impl Ring {
             flags: if packet.delivery.is_some() { FLAG_AWAIT_RECEIPT } else { 0 },
         };
         unsafe {
-            let output = self.pointer::<u8>(self.layout.payload);
-            copy_nonoverlapping(packet.data.as_ptr(), output.add(self.cursor), first);
-            copy_nonoverlapping(packet.data.as_ptr().add(first), output, length - first);
             self.pointer::<Descriptor>(self.layout.descriptors)
                 .add((self.head % self.layout.slots as u64) as usize)
                 .write(desc);
@@ -237,7 +266,10 @@ impl Ring {
             bytes: length,
             handles: packet.handles,
         });
-        self.cursor = (self.cursor + length) % size;
+        self.cursor += length;
+        if self.cursor >= self.layout.bytes as usize {
+            self.cursor -= self.layout.bytes as usize;
+        }
         self.used += length;
         self.head += 1;
         self.counter(self.layout.published)
@@ -245,12 +277,90 @@ impl Ring {
     }
 }
 
+static NEXT_WAIT_ID: AtomicU64 = AtomicU64::new(MAX_PORT_TASK_KEY + 1);
+
+struct MessageWait {
+    id: RequestId,
+    queue: Weak<CompletionQueue>,
+    permit: IoCompletionPermit<u64>,
+}
+
+impl MessageWait {
+    fn complete(self, output: IoRequestOutput) {
+        self.permit.complete(TaskCompletion {
+            task: TaskToken::from_raw(self.id as usize).unwrap(),
+            key: self.id,
+            outcome: TaskOutcome::Completed(output.into()),
+        });
+        if let Some(queue) = self.queue.upgrade() {
+            queue.message_waits.lock().remove(&self.id);
+        }
+    }
+}
+
+#[derive(Default)]
+struct MessageWaits {
+    first: Option<MessageWait>,
+    rest: HashMap<RequestId, MessageWait>,
+}
+
+impl MessageWaits {
+    fn complete(self, output: IoRequestOutput) {
+        if let Some(wait) = self.first {
+            wait.complete(output);
+        }
+        for wait in self.rest.into_values() {
+            wait.complete(output);
+        }
+    }
+}
+
 struct QueueState {
+    waits: MessageWaits,
     ring: Ring,
     overflow: VecDeque<Packet>,
+    pending_bytes: usize,
+    config: QueueConfig,
 }
 
 impl QueueState {
+    fn can_publish(&mut self, length: usize, no_overflow: bool) -> Result<bool, PostError> {
+        if length > self.ring.capacity
+            || self
+                .ring
+                .head
+                .checked_add(self.overflow.len() as u64 + 1)
+                .is_none()
+        {
+            return Err(PostError::Queue(PageMapError::TranslationFailed));
+        }
+        self.drain().map_err(|_| PostError::Queue(PageMapError::TranslationFailed))?;
+        if self.overflow.is_empty() && self.ring.fits(length) {
+            return Ok(true);
+        }
+        let config = self.config;
+        if no_overflow || config.flags & NO_OVERFLOW != 0
+            || (config.max_pending_messages != 0 && self.overflow.len() >= config.max_pending_messages as usize)
+            || (config.max_pending_bytes != 0 && length > config.max_pending_bytes as usize - self.pending_bytes)
+        {
+            return Err(PostError::Full);
+        }
+        Ok(false)
+    }
+
+    fn enqueue_overflow(&mut self, packet: Packet) -> Result<(), PageMapError> {
+        self.overflow
+            .try_reserve(1)
+            .map_err(|_| PageMapError::NoMemory)?;
+        self.pending_bytes += packet.data.len();
+        self.overflow.push_back(packet);
+        self.ring
+            .counter(self.ring.layout.published + NOTIFY_OFFSET)
+            .store(1, Ordering::SeqCst);
+        let _ = self.drain();
+        Ok(())
+    }
+
     fn drain(&mut self) -> Result<(), ()> {
         self.ring.collect()?;
         while self
@@ -259,15 +369,17 @@ impl QueueState {
             .is_some_and(|packet| self.ring.fits(packet.data.len()))
         {
             let packet = self.overflow.pop_front().unwrap();
+            self.pending_bytes -= packet.data.len();
             self.ring.publish(packet);
         }
         if self.overflow.is_empty() && self.overflow.capacity() > self.ring.layout.slots as usize {
             self.overflow = VecDeque::new();
         }
-        self.ring.counter(self.ring.layout.published + NOTIFY_OFFSET).store(
-            u64::from(!self.overflow.is_empty() || self.ring.unclaimed != 0),
-            Ordering::SeqCst,
-        );
+        let notify = self.ring.counter(self.ring.layout.published + NOTIFY_OFFSET);
+        let required = !self.overflow.is_empty() || self.ring.unclaimed != 0;
+        if required || notify.load(Ordering::Relaxed) != 0 {
+            notify.store(u64::from(required), Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -275,6 +387,7 @@ impl QueueState {
 pub struct MessageQueue {
     pub owner_pid: Option<u64>,
     pub receivers: AtomicUsize,
+    closed: AtomicBool,
     state: Mutex<Option<QueueState>>,
     changed: WaiterQueue,
 }
@@ -291,19 +404,28 @@ impl MessageQueue {
     pub fn create(
         memory: &Arc<UserMemoryPins>,
         tracker: &Arc<RangeManager>,
-        slots: u32,
-        bytes: u32,
+        mut config: QueueConfig,
         owner_pid: Option<u64>,
     ) -> Result<Arc<Self>, PageMapError> {
-        let ring = Ring::allocate(memory, tracker, slots, bytes)?;
+        if config.max_slots == 0 {
+            config.max_slots = MAX_QUEUE_SLOTS;
+        }
+        if config.max_bytes == 0 {
+            config.max_bytes = MAX_QUEUE_BYTES;
+        }
+        let ring = Ring::allocate(memory, tracker, config.slots, config.bytes, config.max_bytes)?;
         Ok(Arc::new(Self {
             state: Mutex::new(Some(QueueState {
+                waits: MessageWaits::default(),
                 ring,
                 overflow: VecDeque::new(),
+                pending_bytes: 0,
+                config,
             })),
             changed: WaiterQueue::new(),
             owner_pid,
             receivers: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         }))
     }
 
@@ -319,41 +441,110 @@ impl MessageQueue {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.state.lock().is_none()
+        self.closed.load(Ordering::Acquire)
     }
 
     pub fn shutdown(&self) {
-        let old = self.state.lock().take();
+        let mut state = self.state.lock();
+        let old = state.take();
+        self.closed.store(true, Ordering::Release);
+        drop(state);
         self.changed.notify_all();
-        drop(old);
+        if let Some(state) = old {
+            state.waits.complete(IoRequestOutput::error(IO_STATUS_INVALID_HANDLE));
+        }
+    }
+
+    pub(crate) fn submit_wait(
+        self: &Arc<Self>,
+        queue: &Arc<CompletionQueue>,
+        observed: u64,
+        token: u64,
+    ) -> Result<RequestId, CompletionQueueError> {
+        let permit = queue.reserve_completion(&queue.default_domain, IoOpcode::MqWait, token)?;
+        let id = NEXT_WAIT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id <= i64::MAX as u64).then_some(id + 1)
+        }).map_err(|_| CompletionQueueError::TaskTableFull)?;
+        let mut wait = MessageWait { id, queue: Weak::new(), permit };
+        let mut lock = self.state.lock();
+        let output = match lock.as_mut() {
+            Some(state) if state.ring.head == observed => {
+                let mut pending = queue.message_waits.lock();
+                if queue.is_closed() {
+                    return Err(CompletionQueueError::Closed);
+                }
+                pending.try_reserve(1).map_err(|_| CompletionQueueError::AllocationFailed)?;
+                wait.queue = Arc::downgrade(queue);
+                if state.waits.first.is_none() {
+                    state.waits.first = Some(wait);
+                } else {
+                    state.waits.rest.try_reserve(1).map_err(|_| CompletionQueueError::AllocationFailed)?;
+                    state.waits.rest.insert(id, wait);
+                }
+                pending.insert(id, self.clone());
+                return Ok(id);
+            }
+            Some(state) => IoRequestOutput::success(state.ring.head, 0),
+            None => IoRequestOutput::error(IO_STATUS_INVALID_HANDLE),
+        };
+        drop(lock);
+        wait.complete(output);
+        Ok(id)
+    }
+
+    pub(crate) fn cancel_wait(&self, id: RequestId) -> bool {
+        let mut lock = self.state.lock();
+        let Some(state) = lock.as_mut() else { return false };
+        let wait = if state.waits.first.as_ref().is_some_and(|wait| wait.id == id) {
+            state.waits.first.take()
+        } else {
+            state.waits.rest.remove(&id)
+        };
+        let Some(wait) = wait else { return false };
+        drop(lock);
+        wait.complete(IoRequestOutput::error(IO_STATUS_CANCELLED));
+        true
+    }
+
+    fn update<T, E>(&self, closed: E, op: impl FnOnce(&mut QueueState) -> Result<T, E>) -> Result<T, E> {
+        let mut lock = self.state.lock();
+        let state = lock.as_mut().ok_or(closed)?;
+        let before = state.ring.head;
+        let result = op(state);
+        let head = state.ring.head;
+        if before != head {
+            let waits = mem::take(&mut state.waits);
+            drop(lock);
+            waits.complete(IoRequestOutput::success(head, 0));
+            self.changed.notify_all();
+        }
+        result
     }
 
     pub fn notify(&self, tracker: &Arc<RangeManager>, grow: bool) -> Result<QueueLayout, ()> {
-        let mut lock = self.state.lock();
-        let state = lock.as_mut().ok_or(())?;
-        state.ring.collect()?;
-        if grow && state.ring.outstanding.is_empty() && !state.overflow.is_empty() {
-            let layout = state.ring.layout;
-            let slots = (layout.slots * 2).min(MAX_QUEUE_SLOTS);
-            let bytes = (layout.bytes * 2).min(MAX_QUEUE_BYTES);
-            if (slots, bytes) != (layout.slots, layout.bytes) {
-                if let Ok(mut ring) = Ring::allocate(&state.ring.view.memory, tracker, slots, bytes)
-                {
-                    ring.tail = state.ring.head;
-                    ring.head = ring.tail;
-                    ring.counter(ring.layout.consumed)
-                        .store(ring.tail, Ordering::SeqCst);
-                    ring.counter(ring.layout.published)
-                        .store(ring.head, Ordering::Release);
-                    state.ring = ring;
+        self.update((), |state| {
+            state.ring.collect()?;
+            if grow && state.ring.outstanding.is_empty() && !state.overflow.is_empty() {
+                let layout = state.ring.layout;
+                let slots = (layout.slots * 2).min(state.config.max_slots);
+                let bytes = (layout.bytes * 2).min(state.config.max_bytes).max(layout.bytes);
+                if (slots, bytes) != (layout.slots, layout.bytes) {
+                    if let Ok(mut ring) = Ring::allocate(
+                        &state.ring.view.memory, tracker, slots, bytes, state.config.max_bytes,
+                    ) {
+                        ring.tail = state.ring.head;
+                        ring.head = ring.tail;
+                        ring.counter(ring.layout.consumed)
+                            .store(ring.tail, Ordering::SeqCst);
+                        ring.counter(ring.layout.published)
+                            .store(ring.head, Ordering::Release);
+                        state.ring = ring;
+                    }
                 }
             }
-        }
-        state.drain()?;
-        let layout = state.ring.layout;
-        drop(lock);
-        self.changed.notify_all();
-        Ok(layout)
+            state.drain()?;
+            Ok(state.ring.layout)
+        })
     }
 
     pub fn claim<T>(
@@ -380,37 +571,61 @@ impl MessageQueue {
         Ok(result)
     }
 
-    pub fn post(&self, packet: Packet) -> Result<(), PageMapError> {
-        let mut lock = self.state.lock();
-        let state = lock.as_mut().ok_or(PageMapError::TranslationFailed)?;
-        let length = packet.data.len();
-        if length > state.ring.layout.bytes as usize
-            || state
-                .ring
-                .head
-                .checked_add(state.overflow.len() as u64 + 1)
-                .is_none()
-        {
-            return Err(PageMapError::TranslationFailed);
-        }
-        state.drain().map_err(|_| PageMapError::TranslationFailed)?;
-        if state.overflow.is_empty() && state.ring.fits(length) {
-            state.ring.publish(packet);
-        } else {
-            state
-                .overflow
-                .try_reserve(1)
-                .map_err(|_| PageMapError::NoMemory)?;
-            state.overflow.push_back(packet);
-            state
-                .ring
-                .counter(state.ring.layout.published + NOTIFY_OFFSET)
-                .store(1, Ordering::SeqCst);
-            let _ = state.drain();
-        }
-        drop(lock);
-        self.changed.notify_all();
-        Ok(())
+    pub fn post_user(
+        &self,
+        mut packet: Packet,
+        memory: &Arc<UserMemoryPins>,
+        address: u64,
+        length: usize,
+    ) -> Result<(), PostError> {
+        self.update(PostError::Queue(PageMapError::TranslationFailed), |state| {
+            let direct = state.can_publish(length, packet.no_overflow)?;
+            if length != 0 {
+                let mut memory = memory.lock();
+                let page = base_page_size();
+                if !direct || length as u64 > page - (address & (page - 1)) {
+                    memory.validate_user_range(address, length, false).map_err(|_| PostError::InvalidPointer)?;
+                }
+                if direct {
+                    let ring = &state.ring;
+                    let first = length.min(ring.layout.bytes as usize - ring.cursor);
+                    let output = ring.pointer::<u8>(ring.layout.payload);
+                    unsafe {
+                        memory.copy_from_user(address, output.add(ring.cursor), first)
+                            .map_err(|_| PostError::InvalidPointer)?;
+                        if first < length {
+                            memory.copy_from_user(address + first as u64, output, length - first)
+                                .map_err(|_| PostError::InvalidPointer)?;
+                        }
+                    }
+                } else {
+                    packet.data.try_reserve_exact(length).map_err(|_| PostError::Queue(PageMapError::NoMemory))?;
+                    unsafe {
+                        memory.copy_from_user(address, packet.data.as_mut_ptr(), length)
+                            .map_err(|_| PostError::InvalidPointer)?;
+                        packet.data.set_len(length);
+                    }
+                }
+            }
+            if direct {
+                state.ring.commit(packet, length);
+            } else {
+                state.enqueue_overflow(packet).map_err(PostError::Queue)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn post(&self, packet: Packet) -> Result<(), PostError> {
+        self.update(PostError::Queue(PageMapError::TranslationFailed), |state| {
+            let length = packet.data.len();
+            if state.can_publish(length, packet.no_overflow)? {
+                state.ring.publish(packet);
+            } else {
+                state.enqueue_overflow(packet).map_err(PostError::Queue)?;
+            }
+            Ok(())
+        })
     }
 
     pub async fn wait(&self, observed: u64) -> Result<u64, ()> {
@@ -426,4 +641,58 @@ impl MessageQueue {
         })
         .await
     }
+}
+
+pub extern "C" fn kernel_mq_open(handle: RawHandle, requestor_pid: u64) -> Result<*const (), DriverErrorKind> {
+    let caller = PROGRAM_MANAGER.get(requestor_pid).ok_or(DriverErrorKind::DeviceRemoving)?;
+    let caller = caller.read();
+    if caller.terminating {
+        return Err(DriverErrorKind::DeviceRemoving);
+    }
+    let entry = caller.resolve_handle_for(handle, ObjectRights::SUBMIT)
+        .map_err(|_| DriverErrorKind::InvalidParameter)?;
+    let ObjectPayload::Queue(queue) = &entry.object.payload else {
+        return Err(DriverErrorKind::InvalidParameter);
+    };
+    if queue.owner_pid != Some(requestor_pid) || queue.is_closed() {
+        return Err(DriverErrorKind::InvalidParameter);
+    }
+    Ok(Arc::into_raw(queue.clone()).cast())
+}
+
+pub unsafe extern "C" fn kernel_mq_closed(target: *const ()) -> bool {
+    unsafe { &*target.cast::<MessageQueue>() }.is_closed()
+}
+
+pub unsafe extern "C" fn kernel_mq_send(
+    target: *const (),
+    kind: u32,
+    data: &[u8],
+) -> Result<(), DriverErrorKind> {
+    if data.len() > MAX_MESSAGE_BYTES as usize {
+        return Err(DriverErrorKind::InvalidParameter);
+    }
+    let queue = unsafe { &*target.cast::<MessageQueue>() };
+    queue.update(DriverErrorKind::DeviceRemoving, |state| {
+        match state.can_publish(data.len(), true) {
+            Ok(true) => {}
+            Ok(false) | Err(PostError::Full) => return Err(DriverErrorKind::DeviceNotReady),
+            Err(_) => return Err(DriverErrorKind::InvalidParameter),
+        }
+        let packet = Packet {
+            sender: 0,
+            kind,
+            data: Vec::new(),
+            no_overflow: true,
+            handles: Vec::new(),
+            delivery: None,
+        };
+        state.ring.write_payload(data);
+        state.ring.commit(packet, data.len());
+        Ok(())
+    })
+}
+
+pub unsafe extern "C" fn kernel_mq_release(target: *const ()) {
+    unsafe { drop(Arc::from_raw(target.cast::<MessageQueue>())) };
 }

@@ -360,11 +360,16 @@ impl<P: Platform> SlotWaitQueue<P> {
             None => return false,
         };
 
-        if !P::is_waiting(&current, self.id) {
+        self.clear_if_queued(&current)
+    }
+
+    #[cfg_attr(irq_check, irq::forbidden)]
+    pub(crate) fn clear_if_queued(&self, current: &P::Task) -> bool {
+        if !P::is_waiting(current, self.id) {
             return false;
         }
 
-        let current_id = P::task_id(&current);
+        let current_id = P::task_id(current);
         let slots = self.slots.read();
         let cap = slots.len();
 
@@ -388,13 +393,13 @@ impl<P: Platform> SlotWaitQueue<P> {
                 continue;
             }
 
-            let is_target = unsafe { slot.task_is(&current) };
+            let is_target = unsafe { slot.task_is(current) };
 
             if is_target {
                 let _ = unsafe { slot.take_task() };
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 self.len.fetch_sub(1, Ordering::Release);
-                let _ = P::clear_waiting(&current, self.id);
+                let _ = P::clear_waiting(current, self.id);
                 drop(slots);
                 self.reclaim_if_underused();
                 return true;

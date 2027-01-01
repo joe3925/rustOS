@@ -9,7 +9,9 @@ use super::super::gdt::PER_CPU_GDT;
 use super::super::interrupts::entry::{FPU_ALIGNMENT, FPU_STATE_OFFSET};
 use super::super::scheduling::state::{FpuState, XSTATE_MASK};
 use crate::{x86_stack_fpu_restore, x86_stack_fpu_save};
-use user_types::syscall::{IO_ARGUMENT_COUNT, SYS_IO_SUBMIT, SYS_IO_SUBMIT_VOLATILE_FPU};
+use user_types::syscall::{
+    IO_ARGUMENT_COUNT, SYS_COMPLETION_WAIT_REGISTERS, SYS_IO_SUBMIT_VOLATILE_FPU, SYS_IO_VOLATILE_FPU,
+};
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Efer, EferFlags};
 use x86_64::registers::model_specific::{LStar, SFMask, Star};
@@ -58,8 +60,12 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         "mov rcx, rax",
         "mov rdx, {volatile_call}",
         "cmp rcx, rdx",
+        "je 4f",
+        "mov rdx, {volatile_wait}",
+        "cmp rcx, rdx",
         "jne 2f",
-        "mov ecx, {submit_call}",
+        "4:",
+        "btr rcx, {volatile_bit}",
         ".if {xstate_mask} == 7",
         "sub rsp, 40",
         "vstmxcsr [rsp + 32]",
@@ -84,7 +90,9 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         "pop  rdx",
         "pop  r8",
         "pop  r9",
-        "add  rsp, 24",
+        "pop  r12",
+        "pop  r13",
+        "pop  r14",
         "pop  r11",
         "pop  rcx",
         "pop  rbx",
@@ -112,7 +120,8 @@ pub unsafe extern "C" fn syscall_entry() -> ! {
         fpu_alignment = const FPU_ALIGNMENT,
         xstate_mask = const XSTATE_MASK,
         volatile_call = const SYS_IO_SUBMIT_VOLATILE_FPU,
-        submit_call = const SYS_IO_SUBMIT,
+        volatile_wait = const SYS_IO_VOLATILE_FPU | SYS_COMPLETION_WAIT_REGISTERS,
+        volatile_bit = const SYS_IO_VOLATILE_FPU.trailing_zeros(),
         handler = sym dispatch,
     );
 }

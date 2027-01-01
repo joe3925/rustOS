@@ -3,7 +3,6 @@ use super::program::Program;
 use crate::memory::paging::layout::base_page_size;
 use crate::memory::user_pins::MappedImage;
 use alloc::vec::Vec;
-use core::ptr::copy_nonoverlapping;
 use kernel_types::arch::VirtAddr;
 use kernel_types::status::{LoadError, PageMapError};
 use spin::Mutex;
@@ -64,7 +63,7 @@ impl UserTls {
         program
             .user_memory
             .lock()
-            .write_user(thread_pointer, &header)
+            .copy_to_user(thread_pointer, &header)
             .map_err(|_| PageMapError::TranslationFailed)?;
         let tls = Self {
             thread_pointer,
@@ -105,10 +104,10 @@ impl UserTls {
         let slot = self.thread_pointer + TLS_VECTOR_OFFSET + index as u64 * 8;
         let mut memory = program.user_memory.lock();
         memory
-            .write_user(base, &template.data)
+            .copy_to_user(base, &template.data)
             .map_err(|_| PageMapError::TranslationFailed)?;
         memory
-            .write_user(slot, &base.to_le_bytes())
+            .copy_to_user(slot, &base.to_le_bytes())
             .map_err(|_| PageMapError::TranslationFailed)?;
         storage.blocks[index] = Some(block);
         Ok(())
@@ -179,15 +178,7 @@ impl Program {
                 .map_err(|_| LoadError::NoMemory)?;
             unsafe {
                 memory
-                    .access_bytes(
-                        address,
-                        raw_size as usize,
-                        false,
-                        true,
-                        |src, offset, count| {
-                            copy_nonoverlapping(src, data.as_mut_ptr().add(offset), count);
-                        },
-                    )
+                    .copy_from_user(address.as_u64(), data.as_mut_ptr(), raw_size as usize)
                     .map_err(|_| LoadError::MissingSections)?;
                 data.set_len(raw_size as usize);
             }
@@ -236,7 +227,7 @@ impl Program {
             let _ = self
                 .user_memory
                 .lock()
-                .write_user(slot, &0u64.to_le_bytes());
+                .copy_to_user(slot, &0u64.to_le_bytes());
             block.take();
         }
     }

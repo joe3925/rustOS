@@ -8,10 +8,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use user_sys::{
     sys_create_mq, sys_message_complete, sys_mq_claim, sys_mq_notify, sys_mq_request, sys_system_mq,
 };
+pub use user_types::message::{NO_OVERFLOW, QueueConfig};
 use user_types::message::{
     Attachment, DESCRIPTORS_OFFSET, Descriptor, FLAG_AWAIT_RECEIPT, MAX_ATTACHMENTS,
     MAX_CLAIM_HANDLES, MAX_MESSAGE_BYTES, MAX_QUEUE_BYTES, MAX_QUEUE_SLOTS, MIN_QUEUE_SLOTS,
-    MessageSend, NOTIFY_OFFSET, QueueLayout, SYSTEM_PROCESS_EXIT,
+    MQ_DIRECT, MessageSend, NOTIFY_OFFSET, QueueLayout, SYSTEM_PROCESS_EXIT,
 };
 use user_types::object::ObjectRights;
 
@@ -75,8 +76,26 @@ impl<'a> Message<'a> {
         &self.wire
     }
 
+    pub fn try_send(&self, target: &Handle) -> Result<(), Error> {
+        self.send_with_flags(target, NO_OVERFLOW)
+    }
+
     pub fn send(&self, target: &Handle) -> Result<(), Error> {
-        check(unsafe { sys_mq_request(target.as_raw(), self.as_wire()) })?;
+        self.send_with_flags(target, 0)
+    }
+
+    fn send_with_flags(&self, target: &Handle, flags: u32) -> Result<(), Error> {
+        let result = if self.wire.count == 0 {
+            let metadata = (u64::from(self.wire.kind) << 32) | u64::from(self.wire.length);
+            unsafe {
+                sys_mq_request(target.as_raw(), self.wire.data as *const u8, metadata, MQ_DIRECT | u64::from(flags))
+            }
+        } else {
+            let mut wire = self.wire;
+            wire.reserved |= flags;
+            unsafe { sys_mq_request(target.as_raw(), (&raw const wire).cast(), 0, 0) }
+        };
+        check(result)?;
         Ok(())
     }
 }
@@ -88,15 +107,13 @@ pub struct MessageQueue {
 }
 
 impl MessageQueue {
-    pub fn create(slots: u32, bytes: u32) -> Result<Self, Error> {
-        if !(MIN_QUEUE_SLOTS..=MAX_QUEUE_SLOTS).contains(&slots)
-            || !(1..=MAX_QUEUE_BYTES).contains(&bytes)
-        {
+    pub fn create(config: QueueConfig) -> Result<Self, Error> {
+        if !config.valid() {
             return Err(Error::InvalidArgument);
         }
         let mut layout = MaybeUninit::uninit();
         unsafe {
-            let handle = Handle::from_result(sys_create_mq(slots, bytes, layout.as_mut_ptr()))?;
+            let handle = Handle::from_result(sys_create_mq(&config, layout.as_mut_ptr()))?;
             Self::from_layout(handle, layout.assume_init())
         }
     }
@@ -104,10 +121,9 @@ impl MessageQueue {
     pub fn create_named(
         directory: &Handle,
         name: &str,
-        slots: u32,
-        bytes: u32,
+        config: QueueConfig,
     ) -> Result<Self, Error> {
-        let queue = Self::create(slots, bytes)?;
+        let queue = Self::create(config)?;
         directory.publish(name, queue.handle(), Principal::CurrentProcess)?;
         Ok(queue)
     }

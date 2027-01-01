@@ -20,7 +20,7 @@ use spin::Mutex;
 use user_types::security::Privileges;
 
 pub(crate) static INITIAL_PROCESS: Mutex<Option<Launch>> = Mutex::new(None);
-pub(super) const SYSTEM_LIBRARY_DIRECTORY: &str = "C:/System/Lib";
+pub(super) const SYSTEM_LIBRARY_DIRECTORY: &str = "C:/system/lib";
 pub(super) const SYSTEM_LIBRARIES: &[&str] = &["user_std.dll"];
 
 struct BootArena {

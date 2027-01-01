@@ -3,6 +3,7 @@ use crate::error::{kernel_capture_error_backtrace, kernel_resolve_error_context_
 use crate::export;
 use crate::get_rva;
 use crate::idt::interrupt_impl::*;
+use crate::memory::section::allocate_shared_memory;
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::static_handlers::*;
 use crate::util::panic_common;

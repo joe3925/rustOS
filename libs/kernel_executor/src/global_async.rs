@@ -810,6 +810,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 let count = cap.max(1);
                 selected = self.take_injected(domain, &owned.spawned, &mut batch.local_chain, count);
             }
+            let mut peer_active = false;
             if selected.is_none() {
                 batch.finish_poll_sample::<E>();
                 *searching = E::PERSISTENT_RUNTIME_WORKERS && E::runtime_search::<true>();
@@ -828,6 +829,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                         if eq(owned, victim) {
                             return None;
                         }
+                        peer_active |= victim.state.load(Ordering::Relaxed) == BATCH_OWNED;
                         unsafe { victim.spawned.steal::<false>(Some(&owned.spawned)) }
                     });
                     if selected.is_none() {
@@ -836,7 +838,7 @@ impl<E: ExecutorPlatform> GlobalAsyncExecutor<E> {
                 }
             }
             let Some(task) = selected else {
-                if E::PERSISTENT_RUNTIME_WORKERS && *searching && empty_searches < 32 {
+                if E::PERSISTENT_RUNTIME_WORKERS && peer_active && empty_searches < 32 {
                     empty_searches += 1;
                     spin_loop();
                     continue;

@@ -15,6 +15,7 @@ pub use user_types;
 mod crt;
 
 pub mod exception;
+pub mod input;
 pub mod io;
 pub mod memory;
 pub mod message;

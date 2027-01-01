@@ -1,126 +1,57 @@
+use core::hint::spin_loop;
+use core::time::Duration;
 use kernel_api::kernel_types::port::Port;
+use kernel_api::runtime::{Instant, sleep};
 
-const I8042_DATA: u16 = 0x60;
-const I8042_STS: u16 = 0x64;
-const I8042_CMD: u16 = 0x64;
+pub const DATA: u16 = 0x60;
+pub const STATUS: u16 = 0x64;
+pub const OUTPUT_FULL: u8 = 1;
+pub const AUXILIARY: u8 = 1 << 5;
+pub const ERROR: u8 = 0xc0;
+pub const ACK: u8 = 0xfa;
+pub const RESEND: u8 = 0xfe;
 
-const STS_OBF: u8 = 1 << 0;
-const STS_IBF: u8 = 1 << 1;
-
-unsafe fn inb(p: u16) -> u8 {
-    let mut port = Port::<u8>::new(p);
-    unsafe { port.read() }
-}
-unsafe fn outb(p: u16, v: u8) {
-    let mut port = Port::<u8>::new(p);
-    unsafe { port.write(v) }
-}
-
-unsafe fn wait_ibf_clear(timeout_iters: u32) -> bool {
-    unsafe {
-        for _ in 0..timeout_iters {
-            if (inb(I8042_STS) & STS_IBF) == 0 {
-                return true;
-            }
-        }
-        false
-    }
-}
-unsafe fn wait_obf_set(timeout_iters: u32) -> Option<u8> {
-    unsafe {
-        for _ in 0..timeout_iters {
-            if (inb(I8042_STS) & STS_OBF) != 0 {
-                return Some(inb(I8042_DATA));
-            }
-        }
-        None
-    }
-}
-unsafe fn flush_ob(timeout_iters: u32) {
-    unsafe {
-        for _ in 0..timeout_iters {
-            if (inb(I8042_STS) & STS_OBF) == 0 {
-                break;
-            }
-            let _ = inb(I8042_DATA);
-        }
-    }
-}
-
-unsafe fn cmd(c: u8) -> bool {
-    unsafe {
-        if !wait_ibf_clear(100000) {
+pub fn write(port: u16, value: u8) -> bool {
+    let deadline = Instant::after(Duration::from_millis(10));
+    let mut status = Port::<u8>::new(STATUS);
+    while unsafe { status.read() } & 2 != 0 {
+        if Instant::now() >= deadline {
             return false;
         }
-        outb(I8042_CMD, c);
-        true
+        spin_loop();
     }
+    unsafe { Port::<u8>::new(port).write(value) };
+    true
 }
-unsafe fn write_data(v: u8) -> bool {
-    unsafe {
-        if !wait_ibf_clear(100000) {
+
+pub async fn reply(auxiliary: bool) -> Option<u8> {
+    let deadline = Instant::after(Duration::from_millis(100));
+    let mut status = Port::<u8>::new(STATUS);
+    let mut data = Port::<u8>::new(DATA);
+    while Instant::now() < deadline {
+        let flags = unsafe { status.read() };
+        if flags & OUTPUT_FULL == 0 {
+            sleep(Duration::from_millis(1)).await;
+            continue;
+        }
+        let value = unsafe { data.read() };
+        if flags & ERROR == 0 && (flags & AUXILIARY != 0) == auxiliary {
+            return Some(value);
+        }
+    }
+    None
+}
+
+pub async fn send(auxiliary: bool, command: u8) -> bool {
+    for _ in 0..3 {
+        if auxiliary && !write(STATUS, 0xd4) || !write(DATA, command) {
             return false;
         }
-        outb(I8042_DATA, v);
-        true
+        match reply(auxiliary).await {
+            Some(ACK) => return true,
+            Some(RESEND) => continue,
+            _ => return false,
+        }
     }
-}
-unsafe fn read_data() -> Option<u8> {
-    unsafe { wait_obf_set(100000) }
-}
-
-pub unsafe fn probe_i8042() -> (bool, bool) {
-    unsafe {
-        let _ = cmd(0xAD);
-        let _ = cmd(0xA7);
-        flush_ob(10000);
-
-        if !cmd(0xAA) {
-            return (false, false);
-        }
-        let ok = matches!(read_data(), Some(0x55));
-        if !ok {
-            return (false, false);
-        }
-
-        if !cmd(0x20) {
-            return (false, false);
-        }
-        let mut cbyte = match read_data() {
-            Some(v) => v,
-            None => return (false, false),
-        };
-        cbyte &= !(1 << 6);
-        cbyte &= !(1 << 0);
-        cbyte &= !(1 << 1);
-        if !cmd(0x60) || !write_data(cbyte) {
-            return (false, false);
-        }
-
-        let have_kbd = cmd(0xAB) && matches!(read_data(), Some(0x00));
-        let mut have_mouse = cmd(0xA9) && matches!(read_data(), Some(0x00));
-
-        if !have_mouse {
-            let _ = cmd(0xA8);
-            let _ = cmd(0xD4);
-            let _ = write_data(0xFF);
-            let a = read_data();
-            if matches!(a, Some(0xFA)) {
-                let b = read_data();
-                have_mouse =
-                    matches!(b, Some(0xAA | 0x00));
-            }
-            let _ = cmd(0xA7);
-            flush_ob(10000);
-        }
-
-        if have_kbd {
-            let _ = cmd(0xAE);
-        }
-        if have_mouse {
-            let _ = cmd(0xA8);
-        }
-
-        (have_kbd, have_mouse)
-    }
+    false
 }

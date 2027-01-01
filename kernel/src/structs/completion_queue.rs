@@ -4,6 +4,7 @@ use core::fmt;
 use core::fmt::{Debug, Formatter};
 use core::future::Future;
 use core::hint::spin_loop;
+use core::mem;
 use core::num::NonZeroU64;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -15,14 +16,17 @@ use crate::scheduling::scheduler::{Timer, TimerWake, scheduler};
 use crate::scheduling::task::{TaskHandle, UserThread};
 use crate::structs::executor_domain::UserExecutorDomain;
 use crate::sync_platform::{CompletionPort, CompletionPortPermit, KernelPlatform};
+use hashbrown::HashMap;
+use spin::Mutex;
 use kernel_executor::runtime::{
-    CallerFrame, FirstPoll, PORT_BATCH_SIZE, PortBatch, PortCancelError, PortTaskGroup, SpawnToPortError,
+    CallerFrame, FirstPoll, MAX_PORT_TASK_KEY, PORT_BATCH_SIZE, PortBatch, PortCancelError, PortTaskGroup, SpawnToPortError,
     spawn_many_to_port, try_submit_in_executor_domain,
 };
 use kernel_sync::channels::mpmc::TryRecvError;
 use kernel_sync::completion::{CompletionPermit, PortPermits, PortReserveError, PortResizeError, TaskCompletion, TaskOutcome};
 use user_types::io::{IoOpcode, MAX_QUEUE_CAPACITY, RequestId, IoCompletion as UserIoCompletion};
 use user_types::status::IO_STATUS_CANCELLED;
+use super::io_request::message::MessageQueue;
 use super::io_request::request::{
     IoRequestOutput, KernelIoOp, run_file_read, run_file_write,
 };
@@ -36,6 +40,7 @@ pub struct CompletionQueue<C: Send + 'static = u64> {
     completion_port: Arc<CompletionPort<Completed<C>>>,
     completion_chunk_capacity: usize,
     resizing_completion_port: AtomicBool,
+    pub(crate) message_waits: Mutex<HashMap<RequestId, Arc<MessageQueue>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +215,7 @@ impl<C: Send + 'static> CompletionQueue<C> {
             completion_port,
             completion_chunk_capacity,
             resizing_completion_port: AtomicBool::new(false),
+            message_waits: Mutex::new(HashMap::new()),
         }).map_err(|_| CompletionQueueError::AllocationFailed)
     }
 
@@ -220,6 +226,10 @@ impl<C: Send + 'static> CompletionQueue<C> {
 
     pub fn shutdown(&self) {
         self.tasks.close::<KernelExecutorPlatform>();
+        let pending = mem::take(&mut *self.message_waits.lock());
+        for (id, source) in pending {
+            source.cancel_wait(id);
+        }
         self.completion_port.close();
     }
 
@@ -258,6 +268,20 @@ impl<C: Send + 'static> CompletionQueue<C> {
                 spin_loop();
             }
         }
+    }
+
+    pub(crate) fn reserve_completion(
+        &self,
+        domain: &UserExecutorDomain,
+        opcode: IoOpcode,
+        context: C,
+    ) -> Result<IoCompletionPermit<C>, CompletionQueueError> {
+        self.check_submission(domain)?;
+        if current_is_in_interrupt() {
+            return Err(CompletionQueueError::InterruptContext);
+        }
+        let port = self.reserve_submissions(1)?.next().unwrap();
+        Ok(IoCompletionPermit { port, opcode, context })
     }
 
     fn reclaim_completion_capacity(&self) {
@@ -300,6 +324,13 @@ impl<C: Send + 'static> CompletionQueue<C> {
     }
 
     pub fn cancel(&self, request_id: RequestId) -> Result<(), CompletionQueueError> {
+        if request_id > MAX_PORT_TASK_KEY {
+            let source = self.message_waits.lock().get(&request_id).cloned();
+            if let Some(source) = source {
+                return source.cancel_wait(request_id).then_some(())
+                    .ok_or(CompletionQueueError::RequestAlreadyComplete);
+            }
+        }
         match self.tasks.cancel::<KernelExecutorPlatform>(request_id) {
             Ok(()) => Ok(()),
             Err(PortCancelError::NotFound) if !self.completion_port.contains_key(request_id) => {
@@ -416,28 +447,29 @@ impl UserExecutorDomain {
                 try_submit_in_executor_domain(
                     &self.domain, first, make_future, &queue.tasks,
                     || CallerPermit { thread: thread.clone() },
-                ).map(|(id, result)| (id, result.map(CallerResult::from)))
+                ).map(|(id, result)| (id, result.map(|completed| CallerResult::from(completed.outcome))))
                     .map_err(|cause| (cause.into(), None))
             }
             CompletionTarget::Queue(queue, context) => {
-                queue.check_submission(self).map_err(|cause| (cause, Some(context)))?;
-                if current_is_in_interrupt() {
-                    return Err((CompletionQueueError::InterruptContext, Some(context)));
-                }
-                let port = match queue.reserve_submissions(1) {
-                    Ok(mut permits) => permits.next().unwrap(),
-                    Err(cause) => return Err((cause, Some(context))),
-                };
-                let mut permit = Some(IoCompletionPermit { port, opcode, context });
+                let mut permit = Some(queue.reserve_completion(self, opcode, context)
+                    .map_err(|cause| (cause, Some(context)))?);
+                let mut frame = CallerFrame::new();
                 let first = match opcode {
                     IoOpcode::FileRead | IoOpcode::FileWrite => FirstPoll::Shared,
+                    IoOpcode::MqWait | IoOpcode::ProcessWait | IoOpcode::ThreadWait | IoOpcode::TimerWait => {
+                        FirstPoll::Caller(&mut frame)
+                    }
                     _ => FirstPoll::Local,
                 };
                 match try_submit_in_executor_domain(
                     &self.domain, first, make_future, &queue.tasks, || permit.take().unwrap(),
                 ) {
-                    Ok((id, Poll::Pending)) => Ok((id, Poll::Pending)),
-                    Ok((_, Poll::Ready(_))) => unreachable!(),
+                    Ok((id, result)) => {
+                        if let Poll::Ready(completion) = result {
+                            permit.unwrap().complete(completion);
+                        }
+                        Ok((id, Poll::Pending))
+                    }
                     Err(cause) => Err((cause.into(), Some(permit.unwrap().context))),
                 }
             }
@@ -503,7 +535,7 @@ impl CompletionQueue<u64> {
         };
         while count < out.len() {
             let completion = if count == 0 && retries == 0 && timeout_ns == u64::MAX {
-                let Ok(completion) = self.completion_port.recv_until(&stop) else { break };
+                let Ok(completion) = self.completion_port.recv_until(task, &stop) else { break };
                 completion
             } else {
                 match self.completion_port.try_recv_from(&mut next_chunk) {
@@ -524,7 +556,7 @@ impl CompletionQueue<u64> {
                     Err(TryRecvError::Empty) => {
                         let mut timer = Timer::new(timeout_ns);
                         timer.register(TimerWake::Task(task.clone()));
-                        match self.completion_port.recv_until(|| stop() || timer.expired()) {
+                        match self.completion_port.recv_until(task, || stop() || timer.expired()) {
                             Ok(completion) => completion,
                             Err(_) if !stop() => match self.completion_port.try_recv() {
                                 Ok(completion) => completion,
@@ -574,7 +606,7 @@ impl CompletionPermit<CallerResult> for CallerPermit {
     }
 }
 
-struct IoCompletionPermit<C> {
+pub(crate) struct IoCompletionPermit<C> {
     port: CompletionPortPermit<Completed<C>>,
     opcode: IoOpcode,
     context: C,

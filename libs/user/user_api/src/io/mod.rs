@@ -11,7 +11,7 @@ use core::ptr::null_mut;
 use core::time::Duration;
 use user_sys::{
     submit_descriptor, submit_io, sys_completion_poll, sys_completion_queue_create, sys_completion_wait,
-    sys_executor_domain_configure, sys_executor_domain_create, sys_io_buffer_register,
+    sys_completion_wait_one, sys_executor_domain_configure, sys_executor_domain_create, sys_io_buffer_register,
     sys_io_cancel, sys_io_enqueue_batch, sys_io_enqueue_many, sys_io_submit, try_submit_registers,
 };
 use user_types::executor::{
@@ -240,7 +240,9 @@ impl CompletionQueue {
         timeout: Option<Duration>,
     ) -> Result<usize, Error> {
         let count = check(unsafe {
-            if timeout == Some(Duration::ZERO) {
+            if let [slot] = batch {
+                sys_completion_wait_one(self.handle.as_raw(), slot, timeout_ns(timeout))
+            } else if timeout == Some(Duration::ZERO) {
                 sys_completion_poll(self.handle.as_raw(), batch.as_mut_ptr(), batch.len())
             } else {
                 sys_completion_wait(

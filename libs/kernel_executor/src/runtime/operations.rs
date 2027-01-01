@@ -658,6 +658,7 @@ pub enum PortCancelError {
     AlreadyComplete,
 }
 
+pub const MAX_PORT_TASK_KEY: u64 = (1 << 62) - 1;
 const PORT_CLOSED: usize = 1 << (usize::BITS - 1);
 
 #[derive(Debug, Default)]
@@ -685,7 +686,7 @@ impl PortTaskGroup {
     }
 
     pub fn cancel<E: ExecutorPlatform>(&self, key: u64) -> Result<(), PortCancelError> {
-        if key == 0 || key > i64::MAX as u64 {
+        if key == 0 || key > MAX_PORT_TASK_KEY {
             return Err(PortCancelError::NotFound);
         }
         let Some((shard, local, _)) = decode_slab_task_ptr(key as usize + 1) else {
@@ -742,7 +743,7 @@ impl PortTaskGroup {
 
 impl TaskSlot {
     pub(crate) fn port_keys_exhausted(&self) -> bool {
-        self.port_key.load(Ordering::Relaxed) >> PTR_GEN_SHIFT == (i64::MAX as u64 >> PTR_GEN_SHIFT)
+        self.port_key.load(Ordering::Relaxed) >> PTR_GEN_SHIFT == (MAX_PORT_TASK_KEY >> PTR_GEN_SHIFT)
     }
 
     fn next_port_key(&self, token: TaskToken) -> u64 {
@@ -750,7 +751,7 @@ impl TaskSlot {
         let index = (token.raw() as u64 - 1) & index_mask;
         let previous = self.port_key.load(Ordering::Relaxed);
         let key = ((previous & !index_mask) + (1 << PTR_GEN_SHIFT)) | index;
-        debug_assert!(key <= i64::MAX as u64);
+        debug_assert!(key <= MAX_PORT_TASK_KEY);
         self.port_key.store(key, Ordering::Relaxed);
         key
     }
@@ -1094,7 +1095,7 @@ pub fn try_submit_in_executor_domain<E: ExecutorPlatform, F, P, T>(
     make_future: impl FnOnce() -> F,
     group: &Arc<PortTaskGroup>,
     make_permit: impl FnOnce() -> P,
-) -> Result<(u64, Poll<TaskOutcome<T>>), SpawnToPortError>
+) -> Result<(u64, Poll<TaskCompletion<T>>), SpawnToPortError>
 where
     F: Future + Send + 'static,
     F::Output: Into<T>,
@@ -1300,7 +1301,11 @@ where
                 Some(value.saturating_sub(reservation).saturating_add(charged))
             });
         }
-        Ok((completion_key, result))
+        Ok((completion_key, result.map(|outcome| TaskCompletion {
+            task: token,
+            key: completion_key,
+            outcome,
+        })))
     })
 }
 

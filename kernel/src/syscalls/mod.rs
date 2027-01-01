@@ -11,7 +11,7 @@ use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::yield_terminated_task;
 use user_types::status::{CommonErr, SyscallError};
 use user_types::syscall::{
-    ARGUMENT_COUNT, IO_ARGUMENT_COUNT, SYSCALL_COUNT, SYS_COMPLETION_WAIT, SYS_IO_SUBMIT,
+    ARGUMENT_COUNT, IO_ARGUMENT_COUNT, SYSCALL_COUNT, SYS_COMPLETION_WAIT, SYS_COMPLETION_WAIT_REGISTERS, SYS_IO_SUBMIT,
     SYS_EXCEPTION_CONTINUE, SYS_EXCEPTION_RAISE, SYS_OBJECT_CLOSE, SYS_REGISTRY_CREATE_KEY, SYS_WAIT_ON_ADDRESS,
 };
 use user_types::syscalls as user_syscalls;
@@ -22,6 +22,9 @@ pub(crate) mod syscall_impl;
 type Handler = fn(&UserStack, Option<&mut FpuState>, [u64; ARGUMENT_COUNT]) -> Result<u64, SyscallError>;
 
 macro_rules! invoke {
+    ($stack:ident, $fp:ident, sys_completion_wait, $handle:expr, $out:expr, $max:expr, $timeout:expr) => {
+        sys_completion_wait($handle, $timeout, CompletionOutput::Batch($out, $max))
+    };
     ($stack:ident, $fp:ident, sys_exception_raise, $record:expr, $context:expr) => {
         sys_exception_raise($stack, $fp, $record, $context)
     };
@@ -33,6 +36,9 @@ macro_rules! invoke {
     };
     ($stack:ident, $fp:ident, sys_exception_read, $id:expr, $out:expr, $capacity:expr) => {
         sys_exception_read($stack, $id, $out, $capacity)
+    };
+    ($stack:ident, $fp:ident, sys_mq_request, $target:expr, $ptr:expr, $metadata:expr, $flags:expr) => {
+        sys_mq_request($stack, $target, $ptr, $metadata, $flags)
     };
     ($stack:ident, $fp:ident, sys_memory_reserve, $bytes:expr, $commit:expr) => {
         sys_private_memory(PrivateMemory::Reserve { bytes: $bytes, commit: $commit })
@@ -88,6 +94,12 @@ pub(crate) extern "C" fn dispatch(
                     error.encode()
                 }
             }
+        } else if num == SYS_COMPLETION_WAIT_REGISTERS {
+            if args[3] != 0 {
+                release_binding();
+            }
+            sys_completion_wait(args[0], args[3], CompletionOutput::Registers(args))
+                .unwrap_or_else(SyscallError::encode)
         } else {
             match num {
                 SYS_OBJECT_CLOSE | SYS_REGISTRY_CREATE_KEY => release_binding(),

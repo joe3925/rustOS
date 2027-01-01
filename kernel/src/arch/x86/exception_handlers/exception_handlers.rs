@@ -2,6 +2,7 @@ use alloc::fmt::{Display, Formatter, Result};
 use core::hint::black_box;
 use core::sync::atomic::Ordering;
 use crate::panic_exception;
+use crate::platform::{ActivePlatform, PagingPlatform};
 use crate::scheduling::state::State;
 use crate::scheduling::task::{
     KernelStackFaultResolution, deliver_user_exception, resolve_current_kernel_stack_fault,
@@ -10,6 +11,7 @@ use crate::scheduling::task::{
 use crate::util::PANIC_ACTIVE;
 use super::super::cpu::current_percpu;
 use super::super::memory::paging::tables::kernel_cr3;
+use super::super::memory::user_copy::{leeward_user_copy_access, leeward_user_copy_finish};
 use user_types::exception::{
     ACCESS_EXECUTE, ACCESS_READ, ACCESS_WRITE, EXCEPTION_ACCESS_VIOLATION,
     EXCEPTION_ARRAY_BOUNDS_EXCEEDED, EXCEPTION_BREAKPOINT, EXCEPTION_DATATYPE_MISALIGNMENT,
@@ -230,6 +232,21 @@ pub(crate) fn general_protection_fault(stack_frame: &mut State, error_code: u64)
 #[unsafe(no_mangle)]
 pub(crate) fn page_fault(stack_frame: &mut State, error_code: PageFaultErrorCode) {
     let fault = Cr2::read_raw();
+    if stack_frame.cs & 3 == 0
+        && stack_frame.rip == (&raw const leeward_user_copy_access) as u64
+        && error_code.bits() & !(PageFaultErrorCode::PROTECTION_VIOLATION | PageFaultErrorCode::CAUSED_BY_WRITE).bits() == 0
+    {
+        let layout = ActivePlatform::user_virtual_layout();
+        let operand = if error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE) {
+            stack_frame.rdi
+        } else {
+            stack_frame.rsi
+        };
+        if operand >= layout.start && operand <= fault && fault < layout.end && fault - operand < stack_frame.rcx {
+            stack_frame.rip = (&raw const leeward_user_copy_finish) as u64;
+            return;
+        }
+    }
 
     let is_protection = error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION);
     let is_user = error_code.contains(PageFaultErrorCode::USER_MODE);

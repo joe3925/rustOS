@@ -23,8 +23,8 @@ struct Worker<P: WorkerPlatform> {
 }
 
 impl<P: WorkerPlatform> Worker<P> {
-    fn wait(&self) {
-        for _ in 0..P::SPIN_LIMIT {
+    fn wait(&self, spin_limit: usize) {
+        for _ in 0..spin_limit {
             if self.sleeping.load(Ordering::Acquire) == AWAKE {
                 return;
             }
@@ -110,7 +110,7 @@ impl<P: WorkerPlatform> RuntimePool<P> {
                     shared.idle.fetch_or(bit, Ordering::SeqCst);
                     if let Some((function, context)) = shared.jobs.pop() {
                         if shared.idle.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
-                            worker.wait();
+                            worker.wait(P::SPIN_LIMIT);
                         }
                         worker.sleeping.store(AWAKE, Ordering::Release);
                         function(context);
@@ -120,7 +120,7 @@ impl<P: WorkerPlatform> RuntimePool<P> {
                         shared.idle.fetch_and(!bit, Ordering::AcqRel);
                         break;
                     }
-                    worker.wait();
+                    worker.wait(P::SPIN_LIMIT);
                     shared.idle.fetch_and(!bit, Ordering::AcqRel);
                 }
             });
@@ -203,13 +203,14 @@ impl<P: WorkerPlatform> RuntimePool<P> {
             worker.sleeping.store(AWAKE, Ordering::Release);
             return true;
         };
-        let last = {
+        let (last, spin_limit) = {
             debug_assert!(!sleepers.contains(&index));
             debug_assert!(sleepers.len() < sleepers.capacity());
             let searching = worker.searching.swap(false, Ordering::Relaxed);
             let previous = self.shared.state.fetch_sub(UNPARKED + usize::from(searching), Ordering::SeqCst);
             sleepers.push(index);
-            previous & SEARCH_MASK == usize::from(searching)
+            let spin_limit = if previous / UNPARKED > 1 { P::SPIN_LIMIT } else { 0 };
+            (previous & SEARCH_MASK == usize::from(searching), spin_limit)
         };
         drop(sleepers);
         let pending = last && work_pending();
@@ -236,7 +237,7 @@ impl<P: WorkerPlatform> RuntimePool<P> {
                 return !self.shared.stopping.load(Ordering::Acquire);
             }
         }
-        worker.wait();
+        worker.wait(spin_limit);
         !self.shared.stopping.load(Ordering::Acquire)
     }
 

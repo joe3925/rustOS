@@ -21,14 +21,14 @@ use user_types::object::{ObjectRights, RawHandle as UserHandle};
 use user_types::status::{
     FileStatus, IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IO_STATUS_DEVICE_ERROR,
     IO_STATUS_FILE_ERROR_BASE, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
-    IO_STATUS_MESSAGE_ERROR_BASE, IO_STATUS_NOT_SUPPORTED, IO_STATUS_NO_MEMORY,
+    IO_STATUS_MESSAGE_ERROR_BASE, IO_STATUS_QUEUE_FULL, IO_STATUS_NOT_SUPPORTED, IO_STATUS_NO_MEMORY,
     IO_STATUS_SUCCESS,
 };
 use kernel_types::io::IoTarget;
 use kernel_types::status::PageMapError;
 use crate::memory::section::MemorySection;
 use kernel_types::request::DeviceControl;
-use super::message::{MessageQueue, MessageReceipt, Packet};
+use super::message::{MessageQueue, MessageReceipt, Packet, PostError};
 
 #[derive(Debug, Clone, Copy)]
 pub struct IoRequestOutput {
@@ -203,6 +203,7 @@ pub enum KernelIoOp {
         target: IoTarget,
         code: u32,
         owner: ProgramHandle,
+        requestor_pid: u64,
         required: ObjectRights,
         input: Vec<u8>,
         buffer: Option<IoBuffer<'static, 'static, FromDevice>>,
@@ -369,7 +370,8 @@ impl KernelIoOp {
                 let delivery = packet.delivery.clone();
                 if let Err(error) = queue.post(packet) {
                     return IoRequestOutput::error(match error {
-                        PageMapError::NoMemory => IO_STATUS_NO_MEMORY,
+                        PostError::Queue(PageMapError::NoMemory) => IO_STATUS_NO_MEMORY,
+                        PostError::Full => IO_STATUS_QUEUE_FULL,
                         _ => IO_STATUS_MESSAGE_ERROR_BASE,
                     });
                 }
@@ -395,8 +397,9 @@ impl KernelIoOp {
                 thread.wait().await;
                 IoRequestOutput::success(0, 0)
             }
-            Self::Ioctl { target, code, input, mut buffer, owner, required } => {
+            Self::Ioctl { target, code, input, mut buffer, owner, requestor_pid, required } => {
                 let mut request = DeviceControl::new_t(code, input);
+                request.requestor_pid = Some(requestor_pid);
                 if let Err(error) = send_to_device(target, &mut request).await {
                     return IoRequestOutput::error(match error.kind() {
                         ErrorKind::Driver(DriverErrorKind::NotImplemented) => IO_STATUS_NOT_SUPPORTED,

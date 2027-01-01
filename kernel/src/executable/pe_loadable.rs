@@ -3,6 +3,7 @@ use super::program::{PROGRAM_MANAGER, Program, ProgramHandle, in_system_director
 use crate::object_manager::manager::{Object, ObjectPayload};
 use crate::security::Launch;
 use crate::structs::io_request::message::MessageQueue;
+use user_types::message::QueueConfig;
 use user_types::object::ObjectRights;
 use super::tls_entry;
 use crate::file_system::file::File;
@@ -481,7 +482,12 @@ impl PELoader {
         program.install_tls(&loader)?;
         program.tls_entry = tls_entry::map(&program)?;
 
-        let queue = MessageQueue::create(&program.user_memory, &program.tracker, 128, 65536, None)?;
+        let queue = MessageQueue::create(
+            &program.user_memory,
+            &program.tracker,
+            QueueConfig::new(128, 65536),
+            None,
+        )?;
         let system = program.create_user_handle(
             Object::new(ObjectPayload::Queue(queue.clone())),
             ObjectRights::OBSERVE | ObjectRights::CONSUME,
@@ -528,12 +534,12 @@ impl PELoader {
         let header = unsafe { from_raw_parts((&raw const startup).cast::<u8>(), size_of::<ProcessStartup>()) };
         {
             let mut memory = program.user_memory.lock();
-            memory.write_user(address, header).map_err(|_| LoadError::NoMemory)?;
+            memory.copy_to_user(address, header).map_err(|_| LoadError::NoMemory)?;
             if !arguments.is_empty() {
-                memory.write_user(startup.arguments, &arguments).map_err(|_| LoadError::NoMemory)?;
+                memory.copy_to_user(startup.arguments, &arguments).map_err(|_| LoadError::NoMemory)?;
             }
             if !environment.is_empty() {
-                memory.write_user(startup.environment, &environment).map_err(|_| LoadError::NoMemory)?;
+                memory.copy_to_user(startup.environment, &environment).map_err(|_| LoadError::NoMemory)?;
             }
         }
         allocation.range.take().unwrap().into_allocated_range();

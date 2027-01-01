@@ -5,10 +5,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::ready;
 use core::str;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::slice::from_raw_parts;
 use core::mem::{MaybeUninit, size_of};
-use core::ptr::copy_nonoverlapping;
 use core::task::Poll;
 use crate::{format, print, vec};
 use crate::registry::{Edit, reg};
@@ -36,13 +35,14 @@ use crate::structs::completion_queue::{
     CompletionQueue, CompletionQueueError, CompletionTarget, SubmissionQueue,
 };
 use crate::structs::executor_domain::{DEFAULT_PROCESS_IO_WEIGHT, UserExecutorDomain};
-use crate::structs::io_request::message::{MessageDelivery, MessageQueue, MessageReceipt, Packet};
+use crate::structs::io_request::message::{MessageDelivery, MessageQueue, MessageReceipt, Packet, PostError};
 use crate::structs::io_request::request::{
     FileAction, IoRequestOutput, KernelIoOp,
     run_file_flush, run_file_read, run_file_write,
 };
 use crate::sync_platform::bounded_mpmc_channel;
-use crate::util::{TOTAL_TIME, boot_info, nul_position};
+use crate::static_handlers::kernel_monotonic_ns;
+use crate::util::{boot_info, nul_position};
 use kernel_executor::runtime::{CallerFrame, PORT_BATCH_SIZE, spawn_detached};
 use kernel_abi::Optional;
 use rand_chacha::ChaCha20Rng;
@@ -69,7 +69,7 @@ use user_types::io::{
 };
 use user_types::memory::{SECTION_READ_ONLY, SECTION_READ_WRITE, SECTION_UNMAP};
 use user_types::message::{
-    Attachment, MAX_ATTACHMENTS, MAX_CLAIM_HANDLES, MAX_MESSAGE_BYTES, MessageSend, QueueLayout,
+    Attachment, MAX_ATTACHMENTS, MAX_CLAIM_HANDLES, MAX_MESSAGE_BYTES, MQ_DIRECT, MessageSend, NO_OVERFLOW, QueueConfig, QueueLayout,
 };
 use user_types::object::{
     DEVICE_RIGHTS, DIRECTORY_RIGHTS, MAX_EXPORT_NAME, MAX_OBJECT_NAME, DeviceInterfaceId,
@@ -118,6 +118,7 @@ unsafe impl UserWire for ProcessLaunch {}
 unsafe impl UserWire for UserExecutorDomainCreate {}
 unsafe impl UserWire for UserExecutorDomainUpdate {}
 unsafe impl UserWire for MessageSend {}
+unsafe impl UserWire for QueueConfig {}
 unsafe impl UserWire for QueueLayout {}
 unsafe impl UserWire for UserIoBatch {}
 unsafe impl UserWire for UserIoOp {}
@@ -151,22 +152,21 @@ fn read_wire<T: UserWire>(memory: &Arc<UserMemoryPins>, ptr: *const T) -> Result
     let size = user_array_size(ptr, 1)?;
     let mut value = MaybeUninit::<T>::uninit();
     unsafe {
-        memory.lock().access_bytes(VirtAddr::from_ptr(ptr), size, false, true, |src, offset, count| {
-            copy_nonoverlapping(src, value.as_mut_ptr().cast::<u8>().add(offset), count);
-        }).map_err(|_| INVALID_POINTER)?;
+        memory.lock().copy_from_user(ptr as u64, value.as_mut_ptr().cast(), size)
+            .map_err(|_| INVALID_POINTER)?;
         Ok(value.assume_init())
     }
 }
 
 fn read_bytes(memory: &Arc<UserMemoryPins>, addr: u64, len: usize) -> Result<Vec<u8>, SyscallError> {
     let mut memory = memory.lock();
-    memory.validate_user_range(addr, len, false).map_err(|_| INVALID_POINTER)?;
+    if len as u64 > ActivePlatform::BASE_PAGE_SIZE {
+        memory.validate_user_range(addr, len, false).map_err(|_| INVALID_POINTER)?;
+    }
     let mut bytes = Vec::<u8>::new();
     bytes.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
     unsafe {
-        memory.access_bytes(VirtAddr::new(addr), len, false, true, |src, offset, count| {
-            copy_nonoverlapping(src, bytes.as_mut_ptr().add(offset), count);
-        }).map_err(|_| INVALID_POINTER)?;
+        memory.copy_from_user(addr, bytes.as_mut_ptr(), len).map_err(|_| INVALID_POINTER)?;
         bytes.set_len(len);
     }
     Ok(bytes)
@@ -232,6 +232,16 @@ fn current_process() -> Result<(u64, ProgramHandle), SyscallError> {
         return Err(SyscallError::Common(CommonErr::Closed, 0));
     }
     Ok((pid, program))
+}
+
+fn syscall_context(task: &TaskHandle) -> Result<(&UserStack, u64, HandleRead<'_>), SyscallError> {
+    let stack = task.user_stack().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
+    let handles = stack.handles.read();
+    let pid = stack.handles.owner_pid.load(Ordering::Acquire);
+    if pid == u64::MAX {
+        return Err(SyscallError::Common(CommonErr::Closed, 0));
+    }
+    Ok((stack, pid, handles))
 }
 
 fn resolve_completion_queue(
@@ -352,12 +362,12 @@ fn resolve_executor_domain(
 
 fn resolve_message_queue(
     handle: UserHandle,
-    caller: &ProgramHandle,
+    handles: &HandleRead<'_>,
     required: ObjectRights,
 ) -> Result<Arc<MessageQueue>, SyscallError> {
-    let entry = caller
-        .read()
-        .resolve_handle_for(handle, required)
+    let guard = ReadGuard::new();
+    let entry = handles
+        .borrow_for(handle, required, &guard)
         .map_err(|error| handle_lookup_error(error, handle))?;
     match &entry.object.payload {
         ObjectPayload::Queue(queue) if queue.owner_pid.is_some() || required == ObjectRights::CONSUME => {
@@ -369,22 +379,16 @@ fn resolve_message_queue(
 
 fn prepare_packet(
     pid: u64,
-    caller: &ProgramHandle,
-    ptr: *const MessageSend,
+    handles: &HandleRead<'_>,
+    memory: &Arc<UserMemoryPins>,
+    wire: MessageSend,
     wait: bool,
 ) -> Result<Packet, SyscallError> {
-    let program = caller.read();
-    let wire = read_wire(&program.user_memory, ptr)?;
-    if wire.length > MAX_MESSAGE_BYTES || wire.count > MAX_ATTACHMENTS || wire.reserved != 0 {
+    if wire.length > MAX_MESSAGE_BYTES || wire.count > MAX_ATTACHMENTS || wire.reserved & !NO_OVERFLOW != 0 {
         return Err(SyscallError::Common(CommonErr::ResourceExhausted, 0));
     }
-    let data = if wire.length == 0 {
-        Vec::new()
-    } else {
-        read_bytes(&program.user_memory, wire.data, wire.length as usize)?
-    };
-    let mut handles = Vec::new();
-    handles
+    let mut attachments = Vec::new();
+    attachments
         .try_reserve_exact(wire.count as usize + usize::from(wait))
         .map_err(|_| NO_MEMORY)?;
     for index in 0..wire.count {
@@ -392,9 +396,9 @@ fn prepare_packet(
             .handles
             .checked_add(index as u64 * size_of::<Attachment>() as u64)
             .ok_or(INVALID_POINTER)?;
-        let spec = read_wire(&program.user_memory, address as *const Attachment)?;
-        let entry = program
-            .resolve_handle_for(spec.handle, ObjectRights::TRANSFER)
+        let spec = read_wire(memory, address as *const Attachment)?;
+        let entry = handles
+            .resolve_for(spec.handle, ObjectRights::TRANSFER)
             .map_err(|error| handle_lookup_error(error, spec.handle))?;
         let rights = ObjectRights::from_bits(spec.rights)
             .ok_or(SyscallError::Common(CommonErr::AccessDenied, index))?;
@@ -406,11 +410,11 @@ fn prepare_packet(
         if !allowed || !entry.rights.contains(rights) {
             return Err(SyscallError::Common(CommonErr::AccessDenied, index));
         }
-        handles.push(HandleEntry { object: entry.object, rights });
+        attachments.push(HandleEntry { object: entry.object, rights });
     }
     let delivery = wait.then(MessageDelivery::new);
     if let Some(delivery) = &delivery {
-        handles.push(HandleEntry {
+        attachments.push(HandleEntry {
             object: Object::new(ObjectPayload::Generic(Arc::new(MessageReceipt(delivery.clone())))),
             rights: ObjectRights::CONFIGURE,
         });
@@ -418,8 +422,9 @@ fn prepare_packet(
     Ok(Packet {
         sender: pid,
         kind: wire.kind,
-        data,
-        handles,
+        no_overflow: wire.reserved & NO_OVERFLOW != 0,
+        data: Vec::new(),
+        handles: attachments,
         delivery,
     })
 }
@@ -738,7 +743,7 @@ fn build_kernel_io_op(
             })
         }
         IoOpcode::MqWait => Ok(KernelIoOp::MqWait {
-            queue: resolve_message_queue(op.target_handle, caller, ObjectRights::CONSUME)?,
+            queue: resolve_message_queue(op.target_handle, &caller.read().handle_table.read(), ObjectRights::CONSUME)?,
             observed: op.offset,
         }),
         IoOpcode::ObjectDestroy => {
@@ -748,15 +753,23 @@ fn build_kernel_io_op(
                 .map_err(|error| handle_lookup_error(error, op.target_handle))?;
             Ok(KernelIoOp::ObjectDestroy { object: entry.object })
         }
-        IoOpcode::MessageSendAwait | IoOpcode::MessageSend => Ok(KernelIoOp::MessageSend {
-            queue: resolve_message_queue(op.target_handle, caller, ObjectRights::SUBMIT)?,
-            packet: prepare_packet(
+        IoOpcode::MessageSendAwait | IoOpcode::MessageSend => {
+            let program = caller.read();
+            let handles = program.handle_table.read();
+            let queue = resolve_message_queue(op.target_handle, &handles, ObjectRights::SUBMIT)?;
+            let wire = read_wire(&program.user_memory, op.buffer as *const MessageSend)?;
+            let mut packet = prepare_packet(
                 caller_pid,
-                caller,
-                op.buffer as *const MessageSend,
+                &handles,
+                &program.user_memory,
+                wire,
                 op.opcode == IoOpcode::MessageSendAwait as u32,
-            )?,
-        }),
+            )?;
+            if wire.length != 0 {
+                packet.data = read_bytes(&program.user_memory, wire.data, wire.length as usize)?;
+            }
+            Ok(KernelIoOp::MessageSend { queue, packet })
+        }
         IoOpcode::TimerWait => Ok(KernelIoOp::TimerWait {
             timeout_ns: op.offset,
         }),
@@ -822,6 +835,7 @@ fn build_kernel_io_op(
                 input,
                 buffer,
                 owner: caller.clone(),
+                requestor_pid: caller_pid,
                 required,
             })
         }
@@ -1042,7 +1056,7 @@ pub(crate) fn sys_object_query(
     if output_len > value.len() {
         memory.validate_user_range(output as u64, output_len, true).map_err(|_| INVALID_POINTER)?;
     }
-    memory.write_user(output as u64, value).map_err(|_| INVALID_POINTER)?;
+    memory.copy_to_user(output as u64, value).map_err(|_| INVALID_POINTER)?;
     Ok(0)
 }
 
@@ -1208,6 +1222,12 @@ pub(super) fn sys_io_submit(
                     }).ok();
                 }
                 submission
+            } else if queued && opcode == IoOpcode::MqWait && selected.is_none() {
+                let source = resolve_message_queue(input.target_handle, &table, ObjectRights::CONSUME)?;
+                drop(table);
+                let token = if descriptor { user_token } else { input.extra0 };
+                let id = source.submit_wait(&queue, input.offset, token)?;
+                (id, Poll::Pending)
             } else {
                 let (pid, caller) = match process {
                     Some(process) => process,
@@ -1259,28 +1279,15 @@ fn read_batch_elements<T: UserWire + Copy>(
     out: &mut [T],
 ) -> usize {
     let width = size_of::<T>();
-    let mut first = 0;
     if stride == width as u64 {
-        let mut copied = 0;
         let size = out.len() * width;
-        let result = unsafe {
-            memory.access_bytes(VirtAddr::new(base), size, false, true, |src, offset, len| {
-                copy_nonoverlapping(src, out.as_mut_ptr().cast::<u8>().add(offset), len);
-                copied = offset + len;
-            })
-        };
-        if result.is_ok() {
+        if unsafe { memory.copy_from_user(base, out.as_mut_ptr().cast(), size) }.is_ok() {
             return out.len();
         }
-        first = copied / width;
     }
-    for (i, item) in out.iter_mut().enumerate().skip(first) {
-        let address = VirtAddr::new(base + i as u64 * stride);
-        let result = unsafe {
-            memory.access_bytes(address, width, false, true, |src, offset, len| {
-                copy_nonoverlapping(src, (item as *mut T).cast::<u8>().add(offset), len);
-            })
-        };
+    for (i, item) in out.iter_mut().enumerate() {
+        let address = base + i as u64 * stride;
+        let result = unsafe { memory.copy_from_user(address, (item as *mut T).cast(), width) };
         if result.is_err() {
             return i;
         }
@@ -1419,41 +1426,56 @@ pub(crate) fn sys_completion_poll(
     out_completions: *mut UserIoCompletion,
     max: usize,
 ) -> Result<u64, SyscallError> {
-    sys_completion_wait(handle, out_completions, max, 0)
+    sys_completion_wait(handle, 0, CompletionOutput::Batch(out_completions, max))
 }
 
-pub(crate) fn sys_completion_wait(
+pub(super) enum CompletionOutput<'a> {
+    Batch(*mut UserIoCompletion, usize),
+    Registers(&'a mut [u64; IO_ARGUMENT_COUNT]),
+}
+
+pub(super) fn sys_completion_wait(
     handle: UserHandle,
-    out_completions: *mut UserIoCompletion,
-    max: usize,
     timeout_ns: u64,
+    destination: CompletionOutput<'_>,
 ) -> Result<u64, SyscallError> {
-    if max == 0 {
+    if matches!(destination, CompletionOutput::Batch(_, 0)) {
         return Ok(0);
     }
-    let (pid, caller) = current_process()?;
-    let queue = {
-        let program = caller.read();
-        let handles = program.handle_table.read();
-        let queue = resolve_completion_queue(handle, pid, &handles, ObjectRights::CONSUME)?;
-        if timeout_ns != 0 {
-            handles.borrow_for(handle, ObjectRights::WAIT, &ReadGuard::new()).map_err(|error| handle_lookup_error(error, handle))?;
+    let task = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
+    let (stack, pid, handles) = syscall_context(&task)?;
+    let required = if timeout_ns == 0 {
+        ObjectRights::CONSUME
+    } else {
+        ObjectRights::CONSUME | ObjectRights::WAIT
+    };
+    let queue = resolve_completion_queue(handle, pid, &handles, required)?;
+    let stop = || stack.syscall.exit.load(Ordering::Acquire);
+    let (out_completions, max) = match destination {
+        CompletionOutput::Registers(args) => {
+            let mut item = [UserIoCompletion::default()];
+            let count = queue.wait_completions(&mut item, timeout_ns, &task, stop);
+            if count != 0 {
+                let [completion] = item;
+                args[1] = completion.request_id;
+                args[2] = completion.token;
+                args[3] = u64::from(completion.opcode);
+                args[4] = completion.status;
+                args[5] = completion.result;
+                args[6] = completion.extra;
+            }
+            return Ok(count as u64);
         }
-        queue
+        CompletionOutput::Batch(out, max) => (out, max),
     };
     let stride = size_of::<UserIoCompletion>();
-    let output = pin_user_buffer(&mut caller.read().user_memory.lock(), out_completions, max, true)?;
-    let task = scheduler().get_local_current_task().ok_or(SyscallError::TaskClass(TaskErr::NotFound, 0))?;
+    let output = pin_user_buffer(&mut stack.memory.lock(), out_completions, max, true)?;
     let mut batch = [UserIoCompletion::default(); 16];
     let mut total = 0;
     while total < max {
         let limit = (max - total).min(batch.len());
         let timeout = if total == 0 { timeout_ns } else { 0 };
-        let count = queue.wait_completions(&mut batch[..limit], timeout, &task, || {
-            task.user_stack().is_some_and(|stack| {
-                stack.syscall.exit.load(Ordering::Acquire)
-            })
-        });
+        let count = queue.wait_completions(&mut batch[..limit], timeout, &task, stop);
         if count != 0 {
             const { assert!(size_of::<UserIoCompletion>() == 48) };
             let bytes = unsafe { from_raw_parts(batch.as_ptr().cast::<u8>(), count * stride) };
@@ -1486,12 +1508,48 @@ fn write_wire<T: UserWire>(pin: &UserRangePin, value: &T) -> Result<(), SyscallE
     pin.write(0, bytes).map_err(|_| INVALID_POINTER)
 }
 
-pub(crate) fn sys_mq_request(target: UserHandle, ptr: *const MessageSend) -> Result<u64, SyscallError> {
-    let (pid, caller) = current_process()?;
-    let queue = resolve_message_queue(target, &caller, ObjectRights::SUBMIT)?;
-    let packet = prepare_packet(pid, &caller, ptr, false)?;
-    queue.post(packet).map_err(|error| match error {
-        PageMapError::NoMemory => NO_MEMORY,
+fn copy_wire_to_user<T: UserWire>(
+    memory: &Arc<UserMemoryPins>,
+    ptr: *mut T,
+    value: &T,
+) -> Result<(), SyscallError> {
+    let size = user_array_size(ptr, 1)?;
+    let bytes = unsafe { from_raw_parts((value as *const T).cast::<u8>(), size) };
+    memory.lock().copy_to_user(ptr as u64, bytes).map_err(|_| INVALID_POINTER)
+}
+
+pub(crate) fn sys_mq_request(
+    stack: &UserStack,
+    target: UserHandle,
+    ptr: *const u8,
+    metadata: u64,
+    flags: u64,
+) -> Result<u64, SyscallError> {
+    let handles = stack.handles.read();
+    let pid = stack.handles.owner_pid.load(Ordering::Acquire);
+    if pid == u64::MAX {
+        return Err(SyscallError::Common(CommonErr::Closed, 0));
+    }
+    let queue = resolve_message_queue(target, &handles, ObjectRights::SUBMIT)?;
+    let wire = if flags & !u64::from(u32::MAX) == MQ_DIRECT {
+        MessageSend {
+            data: ptr as u64,
+            handles: 0,
+            kind: (metadata >> 32) as u32,
+            length: metadata as u32,
+            count: 0,
+            reserved: flags as u32,
+        }
+    } else if flags == 0 && metadata == 0 {
+        read_wire(&stack.memory, ptr.cast::<MessageSend>())?
+    } else {
+        return Err(INVALID_POINTER);
+    };
+    let packet = prepare_packet(pid, &handles, &stack.memory, wire, false)?;
+    queue.post_user(packet, &stack.memory, wire.data, wire.length as usize).map_err(|error| match error {
+        PostError::InvalidPointer => INVALID_POINTER,
+        PostError::Full => SyscallError::Message(MsgErr::QueueFull, 0),
+        PostError::Queue(PageMapError::NoMemory) => NO_MEMORY,
         _ => SyscallError::Message(MsgErr::DeliveryFailed, 0),
     })?;
     Ok(0)
@@ -1504,11 +1562,11 @@ pub(crate) fn sys_mq_claim(
     count: usize,
 ) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
-    let queue = resolve_message_queue(target, &caller, ObjectRights::CONSUME)?;
+    let program = caller.read();
+    let queue = resolve_message_queue(target, &program.handle_table.read(), ObjectRights::CONSUME)?;
     if !(1..=MAX_CLAIM_HANDLES).contains(&count) {
         return Err(INVALID_POINTER);
     }
-    let program = caller.read();
     let pin = pin_user_buffer(&mut program.user_memory.lock(), output, count, true)?;
     let mut table = program.handle_table.write();
     queue
@@ -1540,8 +1598,8 @@ pub(crate) fn sys_mq_claim(
 
 pub(crate) fn sys_mq_notify(target: UserHandle, output: *mut QueueLayout) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
-    let queue = resolve_message_queue(target, &caller, ObjectRights::CONSUME)?;
     let program = caller.read();
+    let queue = resolve_message_queue(target, &program.handle_table.read(), ObjectRights::CONSUME)?;
     let pin = if output.is_null() {
         None
     } else {
@@ -1559,26 +1617,27 @@ pub(crate) fn sys_mq_notify(target: UserHandle, output: *mut QueueLayout) -> Res
 pub(crate) fn sys_system_mq(output: *mut QueueLayout) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
     let program = caller.read();
-    let pin = pin_user_buffer(&mut program.user_memory.lock(), output, 1, true)?;
-    let system = program.system_queue.lock();
-    let queue = system
-        .as_ref()
+    let queue = program.system_queue.lock().clone()
         .ok_or(SyscallError::Common(CommonErr::Closed, 0))?;
-    write_wire(&pin, &queue.layout().ok_or(INVALID_POINTER)?)?;
+    copy_wire_to_user(&program.user_memory, output, &queue.layout().ok_or(INVALID_POINTER)?)?;
     checked_handle(program.create_user_handle(
-        Object::new(ObjectPayload::Queue(queue.clone())),
+        Object::new(ObjectPayload::Queue(queue)),
         ObjectRights::OBSERVE | ObjectRights::CONSUME,
     ))
 }
 
-pub(crate) fn sys_create_mq(slots: u32, bytes: u32, output: *mut QueueLayout) -> Result<u64, SyscallError> {
+pub(crate) fn sys_create_mq(config: *const QueueConfig, output: *mut QueueLayout) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
     let program = caller.read();
+    let config = read_wire(&program.user_memory, config)?;
+    if !config.valid() {
+        return Err(SyscallError::Common(CommonErr::ResourceExhausted, 0));
+    }
     let pin = pin_user_buffer(&mut program.user_memory.lock(), output, 1, true)?;
     let mut queues = program.queues.lock();
     queues.retain(|q| q.strong_count() != 0);
     queues.try_reserve(1).map_err(|_| NO_MEMORY)?;
-    let queue = MessageQueue::create(&program.user_memory, &program.tracker, slots, bytes, Some(program.pid))?;
+    let queue = MessageQueue::create(&program.user_memory, &program.tracker, config, Some(program.pid))?;
     write_wire(&pin, &queue.layout().ok_or(INVALID_POINTER)?)?;
     queues.push(Arc::downgrade(&queue));
     checked_handle(program.create_private_handle(ObjectPayload::Queue(queue)))
@@ -1614,7 +1673,7 @@ pub(crate) fn sys_get_working_dir(target_prog: UserHandle) -> Result<u64, Syscal
             base
         }
     };
-    program.user_memory.lock().write_user(address, &bytes).map_err(|_| INVALID_POINTER)?;
+    program.user_memory.lock().copy_to_user(address, &bytes).map_err(|_| INVALID_POINTER)?;
     Ok(address)
 }
 
@@ -1872,8 +1931,7 @@ pub(crate) fn sys_directory_list(
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(0);
         }
-        let pin = pin_user_buffer(&mut program.user_memory.lock(), output, size, true)?;
-        pin.write(0, &bytes).map_err(|_| INVALID_POINTER)?;
+        program.user_memory.lock().copy_to_user(output as u64, &bytes).map_err(|_| INVALID_POINTER)?;
     }
     Ok(size as u64)
 }
@@ -1925,15 +1983,12 @@ pub(crate) fn sys_security_context_create(
 }
 
 pub(crate) fn sys_clock_monotonic() -> Result<u64, SyscallError> {
-    static LATEST: AtomicU64 = AtomicU64::new(0);
-    let now = TOTAL_TIME.wait().elapsed_nanos().min(i64::MAX as u64);
-    Ok(LATEST.fetch_max(now, Ordering::Relaxed).max(now))
+    Ok(kernel_monotonic_ns())
 }
 
 pub(crate) fn sys_system_info(output: *mut SystemInfo) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
-    let pin = pin_user_buffer(&mut caller.read().user_memory.lock(), output, 1, true)?;
-    write_wire(&pin, &SystemInfo {
+    copy_wire_to_user(&caller.read().user_memory, output, &SystemInfo {
         page_size: ActivePlatform::user_virtual_layout().base_page_size,
         processor_count: scheduler().num_cores() as u64,
     })?;
@@ -1949,7 +2004,7 @@ pub(crate) fn sys_image_path(output: *mut u8, capacity: usize) -> Result<u64, Sy
     let program = caller.read();
     let bytes = program.image_path.as_str().as_bytes();
     if capacity >= bytes.len() {
-        program.user_memory.lock().write_user(output as u64, bytes).map_err(|_| INVALID_POINTER)?;
+        program.user_memory.lock().copy_to_user(output as u64, bytes).map_err(|_| INVALID_POINTER)?;
     }
     Ok(bytes.len() as u64)
 }
@@ -1988,7 +2043,7 @@ pub(crate) fn sys_registry_read_key(
         let mut encoded = Vec::new();
         encoded.try_reserve_exact(size).map_err(|_| NO_MEMORY)?;
         key.encode(&mut encoded).map_err(|_| NO_MEMORY)?;
-        memory.lock().write_user(output as u64, &encoded).map_err(|_| INVALID_POINTER)?;
+        memory.lock().copy_to_user(output as u64, &encoded).map_err(|_| INVALID_POINTER)?;
     }
     Ok(size as u64)
 }
@@ -2133,8 +2188,7 @@ pub(crate) fn sys_clock_realtime(output: *mut WallTime) -> Result<u64, SyscallEr
         return Err(SyscallError::Common(CommonErr::Unavailable, 0));
     };
     let elapsed = sys_clock_monotonic()? + u64::from(info.nanoseconds);
-    let pin = pin_user_buffer(&mut caller.read().user_memory.lock(), output, 1, true)?;
-    write_wire(&pin, &WallTime {
+    copy_wire_to_user(&caller.read().user_memory, output, &WallTime {
         seconds: seconds + (elapsed / 1_000_000_000) as i64,
         nanoseconds: (elapsed % 1_000_000_000) as u32,
         reserved: 0,

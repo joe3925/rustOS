@@ -9,6 +9,7 @@ members = [
     "disk",
     "fat32",
     "i8042",
+    "inputclass",
     "ide",
     "mountmgr",
     "partmgr",

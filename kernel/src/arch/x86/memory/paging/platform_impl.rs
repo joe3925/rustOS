@@ -1,7 +1,7 @@
 use crate::memory::paging::types::{
     KernelVirtualLayout, MappingSize, PagingCapabilities, ResolvedMapping, TableReclaims, UserVmLayout,
 };
-use crate::platform::{InterruptPlatform, PageTableFrameAllocator, PagingPlatform};
+use crate::platform::{AddressSpacePlatform, InterruptPlatform, PageTableFrameAllocator, PagingPlatform};
 use kernel_types::arch::{AddressSpaceRoot, PageFlags, PhysAddr, VirtAddr};
 use kernel_types::memory::{PhysicalMappingCache, RangeGeometry};
 use kernel_types::status::{PageMapError, PageMapFailure};
@@ -17,6 +17,7 @@ use super::mapper::{
 use super::super::super::interrupts::apic::local::{IpiDest, IpiKind, LAPIC};
 use super::super::super::interrupts::vectors::TLB_FLUSH_VECTOR;
 use super::super::super::platform::X86Platform;
+use super::super::user_copy::leeward_user_copy;
 use super::tables::paging_properties;
 use x86_64::instructions::tlb::{flush, flush_all};
 use x86_64::registers::control::{Cr4, Cr4Flags};
@@ -79,6 +80,22 @@ impl PagingPlatform for X86Platform {
         }
     }
 
+    #[inline]
+    unsafe fn try_copy_user_bytes(
+        root: AddressSpaceRoot,
+        dst: *mut u8,
+        src: *const u8,
+        len: usize,
+    ) -> Option<Result<(), ()>> {
+        if root == Self::kernel_root() || root != Self::current_root()
+            || Cr4::read().contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION)
+        {
+            return None;
+        }
+        let remaining = unsafe { leeward_user_copy(dst, src, len) };
+        Some(if remaining == 0 { Ok(()) } else { Err(()) })
+    }
+
     unsafe fn map_leaf<A: PageTableFrameAllocator>(
         root: AddressSpaceRoot,
         allocator: &mut A,
@@ -88,6 +105,12 @@ impl PagingPlatform for X86Platform {
         flags: PageFlags,
         cache: Option<PhysicalMappingCache>,
     ) -> Result<(), PageMapError> {
+        if virt.as_u64() < Self::user_virtual_layout().end
+            && (flags.contains(PageFlags::GLOBAL)
+                || (root != Self::kernel_root() && !flags.contains(PageFlags::USER_ACCESSIBLE)))
+        {
+            return Err(PageMapError::TranslationFailed);
+        }
         Self::with_interrupts_disabled(|| {
             let mut reclaims = TableReclaims::new();
             let input = input_address(virt)?;

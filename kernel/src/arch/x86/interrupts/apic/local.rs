@@ -140,7 +140,6 @@ impl Lapic {
             ) };
         } else {
             loop {
-                self.wait_for_delivery();
                 if ActivePlatform::with_interrupts_disabled(|| {
                     if self.read(APICOffset::Icr1) & (1 << 12) != 0 {
                         return false;
@@ -151,6 +150,7 @@ impl Lapic {
                 }) {
                     break;
                 }
+                self.wait_for_delivery();
             }
         }
     }}

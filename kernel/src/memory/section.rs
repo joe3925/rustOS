@@ -19,6 +19,7 @@ struct State {
     removed: bool,
     acquired: bool,
     views: Vec<Arc<UserView>>,
+    pages: Option<KernelMapping>,
 }
 
 #[derive(Debug)]
@@ -26,13 +27,14 @@ struct Region {
     start: u64,
     size: u64,
     cache: Option<PhysicalMappingCache>,
+    writable_prefix: u64,
     state: Mutex<State>,
 }
 
 #[derive(Debug)]
 pub struct MemorySection {
     region: Arc<Region>,
-    pages: Option<KernelMapping>,
+    single_view: bool,
 }
 
 pub fn register_region(start: u64, size: u64, cache: PhysicalMappingCache) -> Option<u64> {
@@ -44,12 +46,12 @@ pub fn register_region(start: u64, size: u64, cache: PhysicalMappingCache) -> Op
     let mut regions = REGIONS.lock();
     if regions
         .values()
-        .any(|r| r.start < end && start < r.start + r.size)
+        .any(|r| r.cache.is_some() && r.start < end && start < r.start + r.size)
     {
         return None;
     }
     let id = NEXT_REGION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .ok()?;
     regions.insert(
         id,
@@ -57,10 +59,12 @@ pub fn register_region(start: u64, size: u64, cache: PhysicalMappingCache) -> Op
             start,
             size,
             cache: Some(cache),
+            writable_prefix: size,
             state: Mutex::new(State {
                 removed: false,
                 acquired: false,
                 views: Vec::new(),
+                pages: None,
             }),
         }),
     );
@@ -72,17 +76,23 @@ pub fn revoke_region(id: u64) {
     if let Some(region) = regions.remove(&id) {
         let mut state = region.state.lock();
         state.removed = true;
+        if state.pages.is_some() {
+            return;
+        }
         for view in state.views.drain(..) {
             view.unmap();
         }
     }
 }
 
-impl MemorySection {
-    pub fn allocate(bytes: u64) -> Result<Arc<Self>, PageMapError> {
+impl Region {
+    fn ram(bytes: u64, writable_prefix: Option<u64>) -> Result<Arc<Self>, PageMapError> {
         let size = align_up_to_base_page(bytes).ok_or(PageMapError::NoMemory)?;
         if size == 0 || size > 512 * 1024 * 1024 {
             return Err(PageMapError::NoMemory);
+        }
+        if writable_prefix.is_some_and(|prefix| prefix > bytes || !prefix.is_multiple_of(base_page_size())) {
+            return Err(PageMapError::TranslationFailed);
         }
         let pages = allocate_auto_kernel_mapping(
             size,
@@ -92,17 +102,38 @@ impl MemorySection {
             write_bytes(pages.address().as_u64() as *mut u8, 0, size as usize);
         }
         Ok(Arc::new(Self {
-            region: Arc::new(Region {
-                start: 0,
-                size,
-                cache: None,
-                state: Mutex::new(State {
-                    acquired: true,
-                    removed: false,
-                    views: Vec::new(),
-                }),
+            start: pages.address().as_u64(),
+            size,
+            cache: None,
+            writable_prefix: writable_prefix.unwrap_or(size),
+            state: Mutex::new(State {
+                acquired: writable_prefix.is_none(),
+                removed: false,
+                views: Vec::new(),
+                pages: Some(pages),
             }),
-            pages: Some(pages),
+        }))
+    }
+}
+
+pub extern "C" fn allocate_shared_memory(
+    bytes: usize,
+    writable_prefix: usize,
+) -> Result<(u64, u64), PageMapError> {
+    let region = Region::ram(bytes as u64, Some(writable_prefix as u64))?;
+    let address = region.start;
+    let id = NEXT_REGION
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| PageMapError::NoMemory)?;
+    REGIONS.lock().insert(id, region);
+    Ok((id, address))
+}
+
+impl MemorySection {
+    pub fn allocate(bytes: u64) -> Result<Arc<Self>, PageMapError> {
+        Ok(Arc::new(Self {
+            region: Region::ram(bytes, None)?,
+            single_view: false,
         }))
     }
 
@@ -116,14 +147,14 @@ impl MemorySection {
         drop(state);
         Some(Arc::new(Self {
             region,
-            pages: None,
+            single_view: true,
         }))
     }
 
     pub fn map(&self, target: Arc<UserView>, writable: bool) -> Result<u64, PageMapError> {
         let mut state = self.region.state.lock();
         state.views.retain(|view| view.is_live());
-        if state.removed || (self.pages.is_none() && !state.views.is_empty()) {
+        if state.removed || (self.single_view && !state.views.is_empty()) {
             return Err(PageMapError::RangePinned);
         }
         state
@@ -132,11 +163,11 @@ impl MemorySection {
             .map_err(|_| PageMapError::NoMemory)?;
         unsafe {
             target.map(self.region.size, self.region.cache, |offset| {
-                let phys = match &self.pages {
+                let phys = match &state.pages {
                     Some(pages) => kernel_virt_to_phys(pages.address() + offset)?.1,
                     None => PhysAddr::new(self.region.start + offset),
                 };
-                Some((phys, writable))
+                Some((phys, writable && offset < self.region.writable_prefix))
             })?;
         }
         state.views.push(target);

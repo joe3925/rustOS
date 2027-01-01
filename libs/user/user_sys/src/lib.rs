@@ -6,11 +6,11 @@ use core::ptr::{from_ref, null_mut};
 use user_types::io::{IO_BATCH_DESCRIPTOR, IoOpcode, IoBatch, IoCompletion, IoOp};
 use user_types::object::RawHandle;
 use user_types::status::{CommonErr, SyscallError, is_err};
-use user_types::syscall::{ARGUMENT_COUNT, IO_SUBMIT_DESCRIPTOR, IO_SUBMIT_QUEUE};
-#[cfg(not(all(any(target_os = "leeward", leeward), target_arch = "x86_64")))]
-use user_types::syscall::SYS_IO_SUBMIT;
+use user_types::syscall::{
+    ARGUMENT_COUNT, IO_ARGUMENT_COUNT, IO_SUBMIT_DESCRIPTOR, IO_SUBMIT_QUEUE, SYS_COMPLETION_WAIT_REGISTERS, SYS_IO_SUBMIT,
+};
 #[cfg(all(any(target_os = "leeward", leeward), target_arch = "x86_64"))]
-use user_types::syscall::SYS_IO_SUBMIT_VOLATILE_FPU;
+use user_types::syscall::SYS_IO_VOLATILE_FPU;
 use user_types::syscalls;
 
 #[cfg(any(target_os = "leeward", leeward))]
@@ -57,49 +57,63 @@ unsafe fn invoke(number: u64, _: [u64; ARGUMENT_COUNT]) -> u64 {
 
 #[cfg(any(target_os = "leeward", leeward))]
 #[inline(always)]
-unsafe fn invoke_io(queue: RawHandle, [kind, target, buffer, length, offset, extra0]: [u64; 6]) -> [u64; 4] {
-    let (id, status, result, extra);
+unsafe fn invoke_io(number: usize, queue: RawHandle, args: [u64; 6]) -> [u64; IO_ARGUMENT_COUNT] {
+    let [mut a, mut b, mut c, mut d, mut e, mut f] = args;
+    let result;
     unsafe {
         #[cfg(target_arch = "x86_64")]
         asm!(
             "syscall",
-            inlateout("rax") SYS_IO_SUBMIT_VOLATILE_FPU as u64 => id,
+            inlateout("rax") (number | SYS_IO_VOLATILE_FPU) as u64 => result,
             in("r10") queue,
-            inlateout("rdx") kind => status,
-            inlateout("r8") target => result,
-            inlateout("r9") buffer => extra,
-            in("r12") length,
-            in("r13") offset,
-            in("r14") extra0,
+            inlateout("rdx") a,
+            inlateout("r8") b,
+            inlateout("r9") c,
+            inlateout("r12") d,
+            inlateout("r13") e,
+            inlateout("r14") f,
             clobber_abi("sysv64"),
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         asm!(
             "svc #0",
-            in("x8") SYS_IO_SUBMIT as u64,
-            inlateout("x0") queue => id,
-            inlateout("x1") kind => status,
-            inlateout("x2") target => result,
-            inlateout("x3") buffer => extra,
-            in("x4") length,
-            in("x5") offset,
-            in("x6") extra0,
+            in("x8") number as u64,
+            inlateout("x0") queue => result,
+            inlateout("x1") a,
+            inlateout("x2") b,
+            inlateout("x3") c,
+            inlateout("x4") d,
+            inlateout("x5") e,
+            inlateout("x6") f,
             options(nostack),
         );
     }
-    [id, status, result, extra]
+    [result, a, b, c, d, e, f]
 }
 
 #[cfg(not(any(target_os = "leeward", leeward)))]
 #[inline(always)]
-unsafe fn invoke_io(_: RawHandle, _: [u64; 6]) -> [u64; 4] {
-    [SyscallError::Common(CommonErr::NotImplemented, SYS_IO_SUBMIT as u32).encode(), 0, 0, 0]
+unsafe fn invoke_io(number: usize, _: RawHandle, _: [u64; 6]) -> [u64; IO_ARGUMENT_COUNT] {
+    let mut result = [0; IO_ARGUMENT_COUNT];
+    result[0] = SyscallError::Common(CommonErr::NotImplemented, number as u32).encode();
+    result
+}
+
+#[inline(always)]
+pub unsafe fn sys_completion_wait_one(queue: RawHandle, out: &mut IoCompletion, timeout_ns: u64) -> u64 {
+    let [count, request_id, token, opcode, status, result, extra] = unsafe {
+        invoke_io(SYS_COMPLETION_WAIT_REGISTERS, queue, [0, 0, timeout_ns, 0, 0, 0])
+    };
+    if count == 1 {
+        *out = IoCompletion { request_id, token, opcode: opcode as u32, reserved: 0, status, result, extra };
+    }
+    count
 }
 
 #[inline(always)]
 unsafe fn submit(queue: RawHandle, op: &IoOp, args: [u64; 6]) -> IoCompletion {
-    let [request_id, status, result, extra] = unsafe { invoke_io(queue, args) };
+    let [request_id, status, result, extra, ..] = unsafe { invoke_io(SYS_IO_SUBMIT, queue, args) };
     IoCompletion {
         request_id,
         token: op.token,
@@ -122,6 +136,10 @@ pub unsafe fn try_submit_registers(
         x if x == IoOpcode::FileWrite as u32 => IoOpcode::FileWrite,
         x if x == IoOpcode::FileFlush as u32 => IoOpcode::FileFlush,
         x if x == IoOpcode::DebugNop as u32 => IoOpcode::DebugNop,
+        x if queued && x == IoOpcode::MqWait as u32 && op.flags == 0 => {
+            let args = [IO_SUBMIT_QUEUE | u64::from(x), op.target_handle, 0, 0, op.offset, op.token];
+            return Some((IoOpcode::MqWait, unsafe { submit(queue, op, args) }));
+        }
         _ => return None,
     };
     let kind = u64::from(op.opcode) | (u64::from(op.flags) << 32);
@@ -163,7 +181,7 @@ pub unsafe fn sys_io_execute(queue: RawHandle, op: &IoOp, out: &mut IoCompletion
 #[inline]
 pub unsafe fn sys_io_enqueue(queue: RawHandle, op: *const IoOp) -> u64 {
     let args = [IO_SUBMIT_QUEUE | IO_SUBMIT_DESCRIPTOR, op as u64, 0, 0, 0, 0];
-    unsafe { invoke_io(queue, args)[0] }
+    unsafe { invoke_io(SYS_IO_SUBMIT, queue, args)[0] }
 }
 
 #[inline]
@@ -177,7 +195,7 @@ pub unsafe fn sys_io_submit(domain: RawHandle, queue: RawHandle, op: *const IoOp
         return SyscallError::Common(CommonErr::InvalidHandle, 0).encode();
     }
     let args = [IO_SUBMIT_QUEUE | IO_SUBMIT_DESCRIPTOR, op as u64, domain, 0, 0, 0];
-    unsafe { invoke_io(queue, args)[0] }
+    unsafe { invoke_io(SYS_IO_SUBMIT, queue, args)[0] }
 }
 
 macro_rules! arguments {

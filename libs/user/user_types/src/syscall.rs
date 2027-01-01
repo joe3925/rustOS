@@ -1,7 +1,9 @@
 pub const ARGUMENT_COUNT: usize = 4;
 pub const IO_ARGUMENT_COUNT: usize = 7;
 pub const SYS_IO_SUBMIT: usize = 49;
-pub const SYS_IO_SUBMIT_VOLATILE_FPU: usize = (1 << 32) | SYS_IO_SUBMIT;
+pub const SYS_IO_VOLATILE_FPU: usize = 1 << 32;
+pub const SYS_IO_SUBMIT_VOLATILE_FPU: usize = SYS_IO_VOLATILE_FPU | SYS_IO_SUBMIT;
+pub const SYS_COMPLETION_WAIT_REGISTERS: usize = (1 << 33) | SYS_COMPLETION_WAIT;
 pub const IO_SUBMIT_QUEUE: u64 = 1 << 63;
 pub const IO_SUBMIT_DESCRIPTOR: u64 = 1 << 62;
 pub const MAX_REGISTRY_KEY_BYTES: usize = 64 * 1024;
@@ -44,7 +46,9 @@ macro_rules! syscalls {
             SYS_GET_THREAD = 9 => sys_get_thread();
             SYS_MQ_REQUEST = 10 => sys_mq_request(
                 target: $crate::object::RawHandle,
-                ptr: *const $crate::message::MessageSend
+                ptr: *const u8,
+                metadata: u64,
+                flags: u64
             );
             SYS_MQ_CLAIM = 11 => sys_mq_claim(
                 target: $crate::object::RawHandle,
@@ -58,8 +62,7 @@ macro_rules! syscalls {
             );
             SYS_SYSTEM_MQ = 13 => sys_system_mq(output: *mut $crate::message::QueueLayout);
             SYS_CREATE_MQ = 14 => sys_create_mq(
-                slots: u32,
-                bytes: u32,
+                config: *const $crate::message::QueueConfig,
                 output: *mut $crate::message::QueueLayout
             );
             SYS_OBJECT_ACQUIRE = 15 => sys_object_acquire(

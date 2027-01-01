@@ -38,10 +38,15 @@ use crate::registry::reg::{
     create_key, delete_key, delete_value, get_value, list_keys, list_values, set_value,
 };
 use crate::scheduling::runtime::{KernelExecutorPlatform, yield_now};
-use crate::scheduling::scheduler::{SCHEDULER, Timer, scheduler};
+use crate::scheduling::scheduler::{SCHEDULER, scheduler};
+pub use crate::scheduling::scheduler::{kernel_timer_cancel, kernel_timer_poll};
 use crate::scheduling::task::Task;
 use crate::scheduling::tls::current_block_on_thread_state;
-use crate::util::boot_info;
+pub use crate::structs::io_request::message::{
+    kernel_mq_closed, kernel_mq_open, kernel_mq_release, kernel_mq_send,
+};
+use crate::util::{TOTAL_TIME, boot_info};
+use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -84,11 +89,6 @@ use kernel_types::pnp::{DeviceErrorHandling, DeviceErrorSource, RemovalCause, Re
 use kernel_types::pnp::{DeviceIds, DeviceRelationType};
 use kernel_types::runtime::{BlockOnContext, PreparedBlocking, TaskCancellationGuard};
 use kernel_types::status::{Data, PageMapError, TaskError};
-
-#[unsafe(no_mangle)]
-pub extern "C" fn kernel_sleep_until(deadline: u64) -> AbiFuture<'static, ()> {
-    Timer::at(deadline).into_abi()
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn create_kernel_task(entry: extern "C" fn(usize), ctx: usize, name: String) -> u64 {
@@ -245,6 +245,14 @@ pub extern "C" fn wait_duration(time: Duration) {
 #[cfg_attr(irq_check, irq::context)]
 pub extern "C" fn kernel_cycle_counter_frequency_hz() -> u64 {
     ActivePlatform::cycle_counter_frequency_hz()
+}
+
+#[unsafe(no_mangle)]
+#[cfg_attr(irq_check, irq::context)]
+pub extern "C" fn kernel_monotonic_ns() -> u64 {
+    static LATEST: AtomicU64 = AtomicU64::new(0);
+    let now = TOTAL_TIME.get().map_or(0, |clock| clock.elapsed_nanos()).min(i64::MAX as u64);
+    LATEST.fetch_max(now, Ordering::Relaxed).max(now)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn file_open(

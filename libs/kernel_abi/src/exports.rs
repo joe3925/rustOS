@@ -22,12 +22,19 @@ macro_rules! kernel_exports {
     fn retire_boot_framebuffer(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
     fn register_device_memory(base: u64, length: u64, cache: ::kernel_types::memory::PhysicalMappingCache) -> Option<u64>;
     fn revoke_device_memory(id: u64) -> ();
+    fn allocate_shared_memory(bytes: usize, writable_prefix: usize) -> Result<(u64, u64), ::kernel_types::status::PageMapError>;
+    fn kernel_mq_open(handle: u64, requestor_pid: u64) -> Result<*const (), ::kernel_types::error::DriverErrorKind>;
+    fn kernel_mq_closed(target: *const ()) -> bool;
+    fn kernel_mq_send(target: *const (), kind: u32, data: &[u8]) -> Result<(), ::kernel_types::error::DriverErrorKind>;
+    fn kernel_mq_release(target: *const ()) -> ();
     fn get_device_tree() -> Result<Option<&'static ::kernel_types::fdt::DeviceTree>, ::kernel_types::error::DriverErrorKind>;
     fn get_current_task_id() -> Option<u64>;
     fn get_current_cpu_id() -> usize;
     fn get_current_platform_cpu_id() -> usize;
-    fn kernel_sleep_until(deadline: u64) -> ::kernel_types::async_ffi::AbiFuture<'static, ()>;
+    fn kernel_timer_poll(deadline: u64, id: u64, waker: &::core::task::Waker) -> u64;
+    fn kernel_timer_cancel(deadline: u64, id: u64) -> ();
     fn kernel_cycle_counter_frequency_hz() -> u64;
+    fn kernel_monotonic_ns() -> u64;
     fn kernel_capture_error_backtrace(output: &mut ::kernel_types::error::ErrorBacktrace) -> ();
     fn kernel_resolve_error_context_module(instruction_pointer: usize) -> Option<::alloc::string::String>;
 

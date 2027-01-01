@@ -31,6 +31,9 @@ source = { kind = "local-cargo", manifest = "../../drivers/fat32/Cargo.toml" }
 [i8042]
 source = { kind = "local-cargo", manifest = "../../drivers/i8042/Cargo.toml" }
 
+[inputclass]
+source = { kind = "local-cargo", manifest = "../../drivers/inputclass/Cargo.toml" }
+
 [virtio]
 source = { kind = "local-cargo", manifest = "../../drivers/virtio/Cargo.toml" }
 

@@ -95,5 +95,6 @@ unsafe impl<A: ProtocolType, B: ProtocolType> ProtocolType for (A, B) {
 pub mod acpi;
 pub mod disk;
 pub mod display;
+pub mod input;
 pub mod pci;
 pub mod volmgr;

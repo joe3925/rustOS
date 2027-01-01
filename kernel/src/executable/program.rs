@@ -1038,7 +1038,7 @@ impl ProgramManager {
             let _ = exited.completed.set(status).await;
             if let Some(queue) = parent {
                 let _ = queue.post(Packet {
-                    sender: 0, kind: SYSTEM_PROCESS_EXIT, data: pid.to_le_bytes().to_vec(), handles: Vec::new(), delivery: None,
+                    sender: 0, kind: SYSTEM_PROCESS_EXIT, no_overflow: false, data: pid.to_le_bytes().to_vec(), handles: Vec::new(), delivery: None,
                 });
             }
             match retired {

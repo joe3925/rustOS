@@ -1,0 +1,19 @@
+[package]
+name = "inputclass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+
+[lib]
+name = "inputclass"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+
+[package.metadata.leeward-driver]
+configuration = "src/inputclass.toml"
+
+[dependencies]
+user_types = { workspace = true }
+kernel_api = { workspace = true }

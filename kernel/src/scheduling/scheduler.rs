@@ -31,6 +31,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use core::future::Future;
+use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::ptr::{from_ref, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -112,9 +113,18 @@ pub struct Scheduler {
 
 pub static SCHEDULER: Once<Scheduler> = Once::new();
 static REAPER: Once<TaskHandle> = Once::new();
-static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
-static TIMERS: Mutex<BTreeMap<(u64, u64), TimerWake>> = Mutex::new(BTreeMap::new());
+static TIMERS: Mutex<TimerQueue> = Mutex::new(TimerQueue {
+    next_id: 1,
+    first: None,
+    entries: BTreeMap::new(),
+});
+
+struct TimerQueue {
+    next_id: u64,
+    first: Option<((u64, u64), TimerWake)>,
+    entries: BTreeMap<(u64, u64), TimerWake>,
+}
 
 pub(crate) enum TimerWake {
     Task(TaskHandle),
@@ -132,10 +142,6 @@ impl Timer {
             .div_ceil(1_000_000_000);
         let deadline = ActivePlatform::cycle_counter()
             .saturating_add(cycles.min(u64::MAX as u128) as u64);
-        Self::at(deadline)
-    }
-
-    pub(crate) fn at(deadline: u64) -> Self {
         Self { deadline, id: 0 }
     }
 
@@ -144,14 +150,21 @@ impl Timer {
     }
 
     pub(crate) fn register(&mut self, wake: TimerWake) {
-        if self.id == 0 {
-            self.id = NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
-        }
         let mut timers = TIMERS.lock();
-        let previous = timers.insert((self.deadline, self.id), wake);
-        if self.deadline < NEXT_DEADLINE.load(Ordering::Relaxed) {
-            NEXT_DEADLINE.store(self.deadline, Ordering::Release);
+        if self.id == 0 {
+            self.id = timers.next_id;
+            timers.next_id = timers.next_id.checked_add(1).expect("timer IDs exhausted");
         }
+        let key = (self.deadline, self.id);
+        let previous = if self.deadline < NEXT_DEADLINE.load(Ordering::Relaxed) {
+            let displaced = timers.first.replace((key, wake));
+            NEXT_DEADLINE.store(self.deadline, Ordering::Release);
+            displaced.and_then(|(key, wake)| timers.entries.insert(key, wake))
+        } else if timers.first.as_ref().is_some_and(|(first, _)| *first == key) {
+            timers.first.replace((key, wake)).map(|(_, previous)| previous)
+        } else {
+            timers.entries.insert(key, wake)
+        };
         drop(timers);
         drop(previous);
     }
@@ -171,12 +184,17 @@ impl Future for Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        if self.id == 0 {
+        if self.id == 0 || self.deadline < NEXT_DEADLINE.load(Ordering::Acquire) {
             return;
         }
         let mut timers = TIMERS.lock();
-        let removed = timers.remove(&(self.deadline, self.id));
-        if self.deadline == NEXT_DEADLINE.load(Ordering::Relaxed) {
+        let key = (self.deadline, self.id);
+        let removed = if timers.first.as_ref().is_some_and(|(first, _)| *first == key) {
+            timers.first.take().map(|(_, wake)| wake)
+        } else {
+            timers.entries.remove(&key)
+        };
+        if removed.is_some() && self.deadline == NEXT_DEADLINE.load(Ordering::Relaxed) {
             publish_deadline(&timers);
         }
         drop(timers);
@@ -184,8 +202,25 @@ impl Drop for Timer {
     }
 }
 
-fn publish_deadline(timers: &BTreeMap<(u64, u64), TimerWake>) {
-    let next = timers.first_key_value().map_or(u64::MAX, |(key, _)| key.0);
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kernel_timer_poll(deadline: u64, id: u64, waker: &Waker) -> u64 {
+    let mut timer = Timer { deadline, id };
+    if Pin::new(&mut timer).poll(&mut Context::from_waker(waker)).is_ready() {
+        0
+    } else {
+        ManuallyDrop::new(timer).id
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kernel_timer_cancel(deadline: u64, id: u64) {
+    drop(Timer { deadline, id });
+}
+
+fn publish_deadline(timers: &TimerQueue) {
+    let next = timers.first.as_ref().map(|(key, _)| key.0)
+        .or_else(|| timers.entries.first_key_value().map(|(key, _)| key.0))
+        .unwrap_or(u64::MAX);
     NEXT_DEADLINE.store(next, Ordering::Release);
 }
 
@@ -209,11 +244,10 @@ extern "C" fn reaper_entry(_: usize) {
         let backlog = rcu::pending() && unsafe { rcu::collect(&mut participant) };
         while timer_due() {
             let mut timers = TIMERS.lock();
-            let Some(entry) = timers.first_entry() else { break };
-            if entry.key().0 > ActivePlatform::cycle_counter() {
+            if !timer_due() {
                 break;
             }
-            let wake = entry.remove();
+            let Some((_, wake)) = timers.first.take().or_else(|| timers.entries.pop_first()) else { break };
             publish_deadline(&timers);
             drop(timers);
             match wake {
@@ -931,6 +965,9 @@ pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'st
             stack.syscall.evict.store(true, Ordering::Relaxed);
         }
     }
+    if timer_pending && current.cpu_id == 0 && (timer_due() || rcu::pending()) {
+        wake_reaper();
+    }
     let Some(mut access) = scheduler.try_core_scheduler(current.cpu_id as usize) else {
         return;
     };
@@ -965,9 +1002,6 @@ pub(crate) unsafe extern "C" fn irq_return_tail(state: *mut State, current: &'st
     }
     drop(local);
     if timer_pending {
-        if current.cpu_id == 0 && (timer_due() || rcu::pending()) {
-            wake_reaper();
-        }
         scheduler.maybe_balance();
     }
 }

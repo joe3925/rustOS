@@ -285,7 +285,7 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
     }
 
     #[cfg_attr(irq_check, irq::forbidden)]
-    pub fn recv_until(&self, stop: impl Fn() -> bool) -> Result<TaskCompletion<T>, RecvError> {
+    pub fn recv_until(&self, task: &P::Task, stop: impl Fn() -> bool) -> Result<TaskCompletion<T>, RecvError> {
         loop {
             if stop() {
                 return Err(RecvError);
@@ -295,7 +295,7 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
                 Err(TryRecvError::Disconnected) => return Err(RecvError),
                 Err(TryRecvError::Empty) => {}
             }
-            match self.waiters.enqueue_current() {
+            match self.waiters.enqueue(task) {
                 Ok(SlotWaitQueueEnqueue::Queued) => {}
                 Ok(SlotWaitQueueEnqueue::Woken) | Err(SlotWaitQueueError::AlreadyQueued) => {
                     continue
@@ -311,23 +311,23 @@ impl<P: Platform, T: Send + 'static> CompletionPort<P, T> {
             }
             fence(Ordering::SeqCst);
             if stop() {
-                self.waiters.clear_current_if_queued();
+                self.waiters.clear_if_queued(task);
                 return Err(RecvError);
             }
             match self.try_recv() {
                 Ok(value) => {
-                    self.waiters.clear_current_if_queued();
+                    self.waiters.clear_if_queued(task);
                     return Ok(value);
                 }
                 Err(TryRecvError::Disconnected) => {
-                    self.waiters.clear_current_if_queued();
+                    self.waiters.clear_if_queued(task);
                     return Err(RecvError);
                 }
                 Err(TryRecvError::Empty) => {}
             }
-            if self.waiters.is_current_enqueued() {
+            if P::is_waiting(task, self.waiters.id()) {
                 P::park_current();
-                self.waiters.clear_current_if_queued();
+                self.waiters.clear_if_queued(task);
             }
         }
     }

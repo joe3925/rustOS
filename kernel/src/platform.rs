@@ -167,6 +167,14 @@ pub trait PagingPlatform: AddressSpacePlatform {
     fn paging_capabilities() -> PagingCapabilities;
     fn kernel_virtual_layout() -> KernelVirtualLayout;
     fn user_virtual_layout() -> UserVmLayout;
+    unsafe fn try_copy_user_bytes(
+        _root: AddressSpaceRoot,
+        _dst: *mut u8,
+        _src: *const u8,
+        _len: usize,
+    ) -> Option<Result<(), ()>> {
+        None
+    }
     unsafe fn map_leaf<A: PageTableFrameAllocator>(
         root: AddressSpaceRoot,
         allocator: &mut A,

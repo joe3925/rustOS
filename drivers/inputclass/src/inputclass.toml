@@ -1,0 +1,5 @@
+image = "inputclass.dll"
+start = "demand"
+role = "function"
+class = "InputSource"
+hwids = []

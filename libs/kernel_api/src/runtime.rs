@@ -2,19 +2,19 @@ use alloc::sync::Arc;
 use kernel_types::device::DeviceObject;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
-use core::pin::pin;
-use core::task::Poll;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll};
 use core::time::Duration;
 use crate::kernel_types::runtime::Stopwatch;
 pub use kernel_executor::blocking_task::BlockingJoin;
 use kernel_executor::blocking_task::PreparedBlocking;
 use kernel_sys::{
-    kernel_block_on_context, kernel_cycle_counter_frequency_hz, kernel_spawn_blocking_many_raw,
-    kernel_sleep_until, kernel_spawn_blocking_raw,
-    kernel_spawn_detached_abi, kernel_spawn_joinable_abi, kernel_task_cancellation_guard, kernel_yield_now,
+    kernel_block_on_context, kernel_cycle_counter_frequency_hz, kernel_monotonic_ns, kernel_spawn_blocking_many_raw,
+    kernel_spawn_blocking_raw, kernel_spawn_detached_abi, kernel_spawn_joinable_abi,
+    kernel_task_cancellation_guard, kernel_timer_cancel, kernel_timer_poll, kernel_yield_now,
 };
 use kernel_types::arch::{Platform, PlatformInfo};
-use kernel_types::async_ffi::{AbiFuture, FutureExt};
+use kernel_types::async_ffi::FutureExt;
 use kernel_types::error::DriverErrorKind;
 use kernel_types::runtime::{BlockOnContext, BlockOnThreadState, TaskCancellationGuard};
 
@@ -37,11 +37,37 @@ impl Instant {
     }
 }
 
-pub fn sleep_until(deadline: Instant) -> AbiFuture<'static, ()> {
-    unsafe { kernel_sleep_until(deadline.0) }
+pub struct Sleep {
+    deadline: Instant,
+    id: u64,
 }
 
-pub fn sleep(duration: Duration) -> AbiFuture<'static, ()> {
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.id = unsafe { kernel_timer_poll(self.deadline.0, self.id, cx.waker()) };
+        if self.id == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            unsafe { kernel_timer_cancel(self.deadline.0, self.id) };
+        }
+    }
+}
+
+pub fn sleep_until(deadline: Instant) -> Sleep {
+    Sleep { deadline, id: 0 }
+}
+
+pub fn sleep(duration: Duration) -> Sleep {
     sleep_until(Instant::after(duration))
 }
 
@@ -190,6 +216,11 @@ pub fn try_steal_blocking_one() -> bool {
 #[inline(always)]
 pub fn cycle_counter() -> u64 {
     <Platform as PlatformInfo>::cycle_counter()
+}
+
+#[inline]
+pub fn monotonic_ns() -> u64 {
+    unsafe { kernel_monotonic_ns() }
 }
 
 #[inline(always)]
