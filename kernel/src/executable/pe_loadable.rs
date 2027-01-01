@@ -1,7 +1,7 @@
 use super::boot_packages::{BootImage, SYSTEM_LIBRARY_DIRECTORY};
 use super::program::{PROGRAM_MANAGER, Program, ProgramHandle, in_system_directory, system_library};
 use crate::object_manager::manager::{Object, ObjectPayload};
-use crate::security::Launch;
+use crate::security::{Launch, Security};
 use crate::structs::io_request::message::MessageQueue;
 use user_types::message::QueueConfig;
 use user_types::object::ObjectRights;
@@ -61,6 +61,7 @@ pub(crate) fn executable_address(pe: &PeInfo, address: u64) -> bool {
 
 pub(crate) enum ImageSource {
     File(Box<[u8]>),
+    Snapshot(Arc<Vec<u8>>),
     Boot(BootImage),
 }
 
@@ -70,6 +71,7 @@ impl Deref for ImageSource {
     fn deref(&self) -> &[u8] {
         match self {
             Self::File(bytes) => bytes,
+            Self::Snapshot(bytes) => bytes,
             Self::Boot(image) => image,
         }
     }
@@ -77,7 +79,7 @@ impl Deref for ImageSource {
 
 pub struct PELoader {
     buffer: ImageSource,
-    pub(super) pe: PeInfo,
+    pub(crate) pe: PeInfo,
     pub(super) tls: Option<ImageTlsDirectory>,
     pub(super) tls_callbacks: Vec<u64>,
     relocations: Option<Range<usize>>,
@@ -383,9 +385,11 @@ impl PELoader {
             image, security, boot_image, bootstrap_queue, arguments, environment, working_directory, stdio,
         } = launch;
         let initial = boot_image.is_some();
-        let mut loader = match boot_image {
-            Some(bytes) => Self::from_source(&image, ImageSource::Boot(bytes))?,
-            None => Self::new(&image).await?,
+        let mut loader = match (boot_image, &security.snapshot) {
+            (Some(bytes), None) => Self::from_source(&image, ImageSource::Boot(bytes))?,
+            (None, Some(snapshot)) => Self::from_source(&image, ImageSource::Snapshot(snapshot.executable.clone()))?,
+            (None, None) => Self::new(&image).await?,
+            (Some(_), Some(_)) => return Err(LoadError::IsNotExecutable),
         };
         if loader.pe.is_dll {
             return Err(LoadError::IsNotExecutable);
@@ -459,9 +463,9 @@ impl PELoader {
         program.exports = loader.collect_exports();
         for dll in loader.list_import_dlls() {
             if !program.has_module(&dll) {
-                let (directories, existing, userspace) = program.module_search_state(Vec::new());
-                let root = Self::find_import(&dll, &directories, userspace, false).await?;
-                let loaders = Program::prepare_module_load(root, &directories, existing, userspace).await?;
+                let (directories, existing, security) = program.module_search_state(Vec::new());
+                let root = Self::find_import(&dll, &directories, security.as_deref(), false).await?;
+                let loaders = Program::prepare_module_load(root, &directories, existing, security.as_deref()).await?;
                 program.commit_module_load(&dll, loaders)?;
             }
         }
@@ -571,17 +575,21 @@ impl PELoader {
     pub(super) async fn find_import(
         dll: &str,
         directories: &[Path],
-        userspace: bool,
+        security: Option<&Security>,
         protected: bool,
     ) -> Result<Self, LoadError> {
         if dll.is_empty() || dll.contains(['/', '\\', ':', '\0']) || dll.ends_with([' ', '.']) {
             return Err(LoadError::NoFile);
         }
-        if userspace && (protected || system_library(dll).is_some()) {
+        if security.is_some() && (protected || system_library(dll).is_some()) {
             let path = Path::from_string(SYSTEM_LIBRARY_DIRECTORY)
                 .and_then(|dir| dir.join(system_library(dll).unwrap_or(dll)))
                 .map_err(|_| LoadError::NoFile)?;
             return Self::new(&path).await;
+        }
+        if let Some(snapshot) = security.and_then(|security| security.snapshot.as_ref()) {
+            let (path, bytes) = snapshot.libraries.get(&dll.to_ascii_lowercase()).ok_or(LoadError::NoFile)?;
+            return Self::from_source(path, ImageSource::Snapshot(bytes.clone()));
         }
         for directory in directories {
             let candidate = directory.clone().join(dll).map_err(|_| LoadError::NoFile)?;

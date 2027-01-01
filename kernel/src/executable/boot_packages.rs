@@ -144,6 +144,7 @@ pub(crate) fn take_boot_drivers() -> Vec<BootstrappedDriver> {
             devices: Default::default(),
             trusted_directory: Some(Arc::new(directory)),
             library_paths,
+            snapshot: None,
         };
         *INITIAL_PROCESS.lock() = Some(Launch {
             image: path,

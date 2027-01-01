@@ -1,11 +1,14 @@
-use crate::{Error, check};
+use crate::message::MessageQueue;
+use crate::{Error, Handle, check};
 use core::time::Duration;
 use user_sys::{
-    sys_clock_monotonic, sys_clock_realtime, sys_print, sys_random, sys_registry_create_key,
-    sys_registry_read_key, sys_system_info,
+    sys_clock_monotonic, sys_clock_realtime, sys_driver_install, sys_driver_prepare_install,
+    sys_print, sys_random, sys_registry_create_key, sys_registry_read_key, sys_registry_set_value,
+    sys_registry_watch, sys_system_info,
 };
+use user_types::security::MAX_IMAGE_BYTES;
 pub use user_types::startup::{SystemInfo, WallTime};
-use user_types::syscall::MAX_REGISTRY_KEY_BYTES;
+use user_types::syscall::{MAX_DRIVER_MANIFEST_BYTES, MAX_REGISTRY_KEY_BYTES};
 
 pub fn print(message: &str) -> Result<(), Error> {
     if message.is_empty() {
@@ -26,6 +29,27 @@ pub fn info() -> Result<SystemInfo, Error> {
 
 pub fn monotonic() -> Result<Duration, Error> {
     check(unsafe { sys_clock_monotonic() }).map(Duration::from_nanos)
+}
+
+pub fn driver_prepare_install(manifest: &[u8], image: &[u8]) -> Result<Handle, Error> {
+    if !(1..=MAX_DRIVER_MANIFEST_BYTES).contains(&manifest.len())
+        || !(1..=MAX_IMAGE_BYTES).contains(&image.len())
+    {
+        return Err(Error::InvalidArgument);
+    }
+    unsafe {
+        Handle::from_result(sys_driver_prepare_install(
+            manifest.as_ptr(),
+            manifest.len(),
+            image.as_ptr(),
+            image.len(),
+        ))
+    }
+}
+
+pub fn driver_install(package: &Handle) -> Result<(), Error> {
+    check(unsafe { sys_driver_install(package.as_raw()) })?;
+    Ok(())
 }
 
 pub fn registry_read_key(path: &str, output: &mut [u8]) -> Result<usize, Error> {
@@ -49,6 +73,22 @@ pub fn registry_create_key(path: &str, encoded: &[u8]) -> Result<(), Error> {
     check(unsafe {
         sys_registry_create_key(path.as_ptr(), path.len(), encoded.as_ptr(), encoded.len())
     })?;
+    Ok(())
+}
+
+pub fn registry_set_value(encoded: &[u8]) -> Result<(), Error> {
+    if encoded.is_empty() || encoded.len() > MAX_REGISTRY_KEY_BYTES {
+        return Err(Error::InvalidArgument);
+    }
+    check(unsafe { sys_registry_set_value(encoded.as_ptr(), encoded.len()) })?;
+    Ok(())
+}
+
+pub fn registry_watch(path: &str, queue: &MessageQueue) -> Result<(), Error> {
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err(Error::InvalidArgument);
+    }
+    check(unsafe { sys_registry_watch(path.as_ptr(), path.len(), queue.handle().as_raw()) })?;
     Ok(())
 }
 

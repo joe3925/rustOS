@@ -2,6 +2,7 @@ use crate::executable::boot_packages::BootImage;
 use crate::executable::program::HandleEntry;
 use crate::object_manager::manager::Object;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -61,6 +62,12 @@ impl SecurityDescriptor {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ImageSnapshot {
+    pub executable: Arc<Vec<u8>>,
+    pub libraries: BTreeMap<String, (Path, Arc<Vec<u8>>)>,
+}
+
 #[derive(Debug, Default)]
 pub struct Security {
     pub identity: u64,
@@ -69,6 +76,7 @@ pub struct Security {
     pub devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
     pub trusted_directory: Option<Arc<Path>>,
     pub library_paths: Arc<[Path]>,
+    pub(crate) snapshot: Option<ImageSnapshot>,
 }
 
 #[derive(Debug)]
@@ -99,22 +107,35 @@ impl Security {
         }
     }
 
-    pub fn child(
+    pub(crate) fn child(
         &self,
         image: &Path,
         privileges: Privileges,
         groups: Vec<u64>,
         devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
+        snapshot: Option<ImageSnapshot>,
     ) -> Result<Arc<Self>, OmError> {
         if !self.privileges.contains(Privileges::LAUNCH | privileges)
+            || (privileges.contains(Privileges::DRIVER_INSTALL) && self.identity != INITIAL_IDENTITY)
             || devices.iter().any(|(id, rights)| !self.device_rights(id).contains(*rights))
         {
             return Err(OmError::AccessDenied);
         }
-        let privileged = privileges.contains(Privileges::DELEGATE)
-            || !groups.is_empty()
+        let privileged = privileges.intersects(
+            Privileges::DELEGATE
+                | Privileges::REGISTRY_WRITE_SYSTEM
+                | Privileges::ELEVATED_REGISTRY
+                | Privileges::DRIVER_INSTALL,
+        ) || !groups.is_empty()
             || devices.values().any(|rights| !ObjectRights::OBSERVE.contains(*rights));
-        if privileged {
+        if snapshot.is_some() {
+            if !self.privileges.contains(Privileges::DELEGATE)
+                || !Privileges::ELEVATED_REGISTRY.contains(privileges)
+                || !groups.is_empty() || !devices.is_empty()
+            {
+                return Err(OmError::AccessDenied);
+            }
+        } else if privileged {
             let directory = self.trusted_directory.as_deref().ok_or(OmError::AccessDenied)?;
             let path = image.as_str();
             let len = directory.as_str().len();
@@ -135,6 +156,7 @@ impl Security {
             devices,
             trusted_directory: self.trusted_directory.clone(),
             library_paths: self.library_paths.clone(),
+            snapshot,
         }))
     }
 }

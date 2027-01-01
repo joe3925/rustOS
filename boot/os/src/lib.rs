@@ -1,3 +1,4 @@
+use driver_package::{Driver, key, set};
 use fatfs::{
     Dir, FatType, FileSystem, FormatVolumeOptions, FsOptions, ReadWriteSeek, format_volume,
 };
@@ -9,17 +10,14 @@ use gpt::partition::Partition;
 use gpt::partition_types::{BASIC, EFI};
 use kernel_abi::MAX_BOOT_DRIVERS;
 use registry_format::{
-    Key, Registry, RegistrySnapshot, SCHEMA_VERSION, SERVICES_ROOT, SNAPSHOT_VERSION, SNAPSHOTS,
-    Value, encode_frame, escape_key, value,
+    Registry, RegistrySnapshot, SCHEMA_VERSION, SNAPSHOT_VERSION, SNAPSHOTS, encode_frame, value,
 };
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::{File, create_dir_all, read_dir, read_to_string};
 use std::io::{Read, copy};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
-use toml::from_str;
 
 const MIB: u64 = 1024 * 1024;
 const CLASS_LIST: &[(&str, &str)] = &[
@@ -53,184 +51,6 @@ pub struct ImageRequest<'a> {
     pub drivers: Vec<(&'a str, &'a Path, &'a Path)>,
 }
 
-#[derive(Deserialize)]
-struct Driver {
-    image: String,
-    start: String,
-    role: Option<String>,
-    unload: Option<String>,
-    class: Option<String>,
-    #[serde(default)]
-    hwids: Vec<String>,
-    filter: Option<Filter>,
-    #[serde(default)]
-    registry: Vec<RegWrite>,
-}
-
-#[derive(Deserialize)]
-struct Filter {
-    position: String,
-    order: Option<u32>,
-    #[serde(flatten)]
-    target: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-struct RegWrite {
-    path: String,
-    values: BTreeMap<String, toml::Value>,
-}
-
-fn key<'a>(registry: &'a mut Registry, path: &str) -> &'a mut Key {
-    let mut parts = path.split(['/', '\\']).filter(|s| !s.is_empty());
-    let mut current = registry
-        .root
-        .entry(parts.next().unwrap().into())
-        .or_default();
-    for part in parts {
-        current = current.sub_keys.entry(part.into()).or_default();
-    }
-    current
-}
-
-fn set(key: &mut Key, name: &str, data: value::Value) {
-    key.values.insert(name.into(), Value { value: Some(data) });
-}
-
-fn append(key: &mut Key, service: &str) {
-    set(
-        key,
-        &key.values.len().to_string(),
-        value::Value::Str(service.into()),
-    );
-}
-
-impl Driver {
-    fn register(
-        self,
-        registry: &mut Registry,
-        name: &str,
-        image_path: &str,
-        toml_path: &str,
-        boot: Option<bool>,
-    ) -> Result<bool, Box<dyn Error>> {
-        let role = match (self.role.as_deref(), self.filter.is_some()) {
-            (Some("service"), false) => 0,
-            (Some("function"), false) => 1,
-            (None | Some("filter"), true) => 2,
-            _ => return Err(format!("{name}: invalid role or filter").into()),
-        };
-        let start = match (self.start.as_str(), boot) {
-            ("boot" | "demand", Some(selected)) => u32::from(!selected),
-            ("boot", None) => 0,
-            ("demand", None) => 1,
-            ("disabled", Some(true)) => return Err(format!("{name}: disabled boot driver").into()),
-            ("disabled", _) => 2,
-            _ => return Err(format!("{name}: invalid start").into()),
-        };
-        let unload = match self.unload.as_deref() {
-            Some("pinned") | None => 0,
-            Some("explicit") => 1,
-            _ => return Err(format!("{name}: invalid unload policy").into()),
-        };
-        let service = key(registry, &format!("{SERVICES_ROOT}/{name}"));
-        set(
-            service,
-            "ImagePath",
-            value::Value::Str(format!("C:/{image_path}")),
-        );
-        set(
-            service,
-            "TomlPath",
-            value::Value::Str(format!("C:/{toml_path}")),
-        );
-        set(service, "Start", value::Value::U32(start));
-        set(service, "Role", value::Value::U32(role));
-        set(service, "UnloadPolicy", value::Value::U32(unload));
-        if role == 1 {
-            for id in &self.hwids {
-                if id.is_empty() {
-                    return Err(format!("{name}: empty hardware ID").into());
-                }
-                append(service.sub_keys.entry("Hwids".into()).or_default(), id);
-            }
-            if let Some(class) = self.class.filter(|s| !s.is_empty()) {
-                set(service, "Class", value::Value::Str(class.clone()));
-                let k = key(registry, &format!("SYSTEM/CurrentControlSet/Class/{class}"));
-                for list in ["UpperFilters", "LowerFilters"] {
-                    k.sub_keys.entry(list.into()).or_default();
-                }
-                append(k.sub_keys.entry("Members".into()).or_default(), name);
-                if self.hwids.is_empty() {
-                    set(k, "Class", value::Value::Str(name.into()));
-                    if !k.values.contains_key("Version") {
-                        set(k, "Version", value::Value::U32(1));
-                    }
-                    if !k.values.contains_key("Description") {
-                        set(k, "Description", value::Value::Str(class));
-                    }
-                }
-            }
-        } else if let Some(filter) = self.filter {
-            let pos = filter.position;
-            let list = match pos.as_str() {
-                "upper" => "UpperFilters",
-                "lower" => "LowerFilters",
-                _ => return Err(format!("{name}: invalid filter position").into()),
-            };
-            if filter.target.len() != 1 {
-                return Err(format!("{name}: expected one filter target").into());
-            }
-            let (kind, target) = filter.target.into_iter().next().unwrap();
-            if target.is_empty() || !matches!(kind.as_str(), "class" | "hwid" | "driver") {
-                return Err(format!("{name}: invalid filter target").into());
-            }
-            let order = filter.order.unwrap_or(100);
-            let details = service.sub_keys.entry("Filter".into()).or_default();
-            set(details, "Position", value::Value::Str(pos.clone()));
-            set(details, "Order", value::Value::U32(order));
-            set(details, "TargetKind", value::Value::Str(kind.clone()));
-            set(details, "Target", value::Value::Str(target.clone()));
-            if kind == "class" {
-                append(
-                    key(
-                        registry,
-                        &format!("SYSTEM/CurrentControlSet/Class/{target}/{list}"),
-                    ),
-                    name,
-                );
-            }
-            let k = key(
-                registry,
-                &format!(
-                    "SYSTEM/CurrentControlSet/Filters/{kind}/{}/{pos}/{name}",
-                    escape_key(&target)
-                ),
-            );
-            set(k, "Order", value::Value::U32(order));
-            set(k, "Service", value::Value::Str(name.into()));
-        }
-        for reg in self.registry {
-            if reg.path.trim_matches(['/', '\\']).is_empty() {
-                return Err(format!("{name}: empty registry path").into());
-            }
-            let k = key(registry, &reg.path);
-            for (field, data) in reg.values {
-                set(
-                    k,
-                    &field,
-                    match data {
-                        toml::Value::String(s) => value::Value::Str(s),
-                        toml::Value::Integer(n) => value::Value::U32(n.try_into()?),
-                        _ => return Err(format!("{name}: invalid registry value {field}").into()),
-                    },
-                );
-            }
-        }
-        Ok(start == 0)
-    }
-}
-
 fn write_system_files(
     request: &ImageRequest<'_>,
     mut write: impl FnMut(&str, &mut dyn Read) -> Result<(), Box<dyn Error>>,
@@ -253,7 +73,7 @@ fn write_system_files(
         ..Registry::default()
     };
     set(
-        key(&mut registry, "SYSTEM/SETUP"),
+        key(&mut registry, "SYSTEM/SETUP")?,
         "FirstBoot",
         value::Value::Bool(true),
     );
@@ -261,7 +81,7 @@ fn write_system_files(
         let k = key(
             &mut registry,
             &format!("SYSTEM/CurrentControlSet/Class/{class}"),
-        );
+        )?;
         set(k, "Class", value::Value::Str(String::new()));
         set(k, "Description", value::Value::Str(description.into()));
         set(k, "Version", value::Value::U32(1));
@@ -273,24 +93,17 @@ fn write_system_files(
     let mut selected = request.boot_drivers.unwrap_or_default().to_vec();
     for &(name, configuration, binary) in &request.drivers {
         let text = read_to_string(configuration)?;
-        let driver: Driver = from_str(&text).map_err(|e| format!("{name}: {e}"))?;
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            || !seen.insert(name.to_ascii_lowercase())
-            || !driver.image.eq_ignore_ascii_case(&format!("{name}.dll"))
-        {
-            return Err(format!("invalid or duplicate package {name} ({})", driver.image).into());
+        let driver = Driver::parse(&text).map_err(|error| format!("{name}: {error}"))?;
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("duplicate driver package {name}").into());
         }
-        let image_path = format!("system/mod/{}", driver.image);
-        let toml_path = format!("system/toml/{name}.toml");
+        let (image_path, toml_path) = driver.paths(name);
         let boot = request.boot_drivers.map(|_| overrides.contains(name));
-        if driver.register(&mut registry, name, &image_path, &toml_path, boot)? && boot.is_none() {
+        if driver.register(&mut registry, name, boot)? && boot.is_none() {
             selected.push(name.to_owned());
         }
-        write(&image_path, &mut File::open(binary)?)?;
-        write(&toml_path, &mut text.as_bytes())?;
+        write(&image_path[3..], &mut File::open(binary)?)?;
+        write(&toml_path[3..], &mut text.as_bytes())?;
     }
     if !(1..=MAX_BOOT_DRIVERS).contains(&selected.len()) {
         return Err(format!("expected between 1 and {MAX_BOOT_DRIVERS} boot drivers").into());

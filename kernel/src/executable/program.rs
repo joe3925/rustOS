@@ -551,22 +551,25 @@ impl Program {
         search_dirs: Vec<Path>,
     ) -> Result<ModuleHandle, LoadError> {
         let root_name = root_path.file_name().ok_or(LoadError::NoFile)?.to_string();
-        let (search_dirs, existing, userspace) = program.read().module_search_state(search_dirs);
-        let root_path = if userspace && let Some(name) = system_library(&root_name) {
-            Path::from_string(SYSTEM_LIBRARY_DIRECTORY).and_then(|dir| dir.join(name))
-                .map_err(|_| LoadError::NoFile)?
+        let (search_dirs, existing, security) = program.read().module_search_state(search_dirs);
+        let root = if security.as_ref().is_some_and(|s| s.snapshot.is_some() || system_library(&root_name).is_some()) {
+            PELoader::find_import(&root_name, &[], security.as_deref(), false).await?
         } else {
-            root_path
+            PELoader::new(&root_path).await?
         };
-        let root = PELoader::new(&root_path).await?;
-        let loaders = Self::prepare_module_load(root, &search_dirs, existing, userspace).await?;
+        let loaders = Self::prepare_module_load(root, &search_dirs, existing, security.as_deref()).await?;
         program.write().commit_module_load(&root_name, loaders)
     }
-    pub(super) fn module_search_state(&self, mut search_dirs: Vec<Path>) -> (Vec<Path>, BTreeSet<String>, bool) {
+    pub(super) fn module_search_state(
+        &self,
+        mut search_dirs: Vec<Path>,
+    ) -> (Vec<Path>, BTreeSet<String>, Option<Arc<Security>>) {
         let userspace = self.address_space_root != kernel_address_space_root();
         if !userspace {
             search_dirs.push(Path::from_string(r"C:\system\mod").expect("valid driver directory"));
             search_dirs.push(Path::from_string(r"C:\system").expect("valid kernel directory"));
+        } else if self.security.snapshot.is_some() {
+            search_dirs.clear();
         } else {
             if let Some(directory) = self.image_path.parent() {
                 search_dirs.push(directory);
@@ -579,14 +582,14 @@ impl Program {
             existing.insert(module_name(&module.read().title).to_ascii_lowercase());
         }
 
-        (search_dirs, existing, userspace)
+        (search_dirs, existing, userspace.then(|| self.security.clone()))
     }
 
     pub(super) async fn prepare_module_load(
         root: PELoader,
         search_dirs: &[Path],
         mut seen: BTreeSet<String>,
-        userspace: bool,
+        security: Option<&Security>,
     ) -> Result<Vec<PELoader>, LoadError> {
         let root_name = module_name(root.file_name()).to_ascii_lowercase();
         if seen.contains(&root_name) {
@@ -600,12 +603,12 @@ impl Program {
                 loaders.push(loader);
                 continue;
             };
-            let protected = userspace && in_system_directory(&loader.path);
+            let protected = security.is_some() && in_system_directory(&loader.path);
             pending.push((imports, loader));
             if !seen.insert(module_name(&dll).to_ascii_lowercase()) {
                 continue;
             }
-            let dependency = PELoader::find_import(&dll, search_dirs, userspace, protected).await?;
+            let dependency = PELoader::find_import(&dll, search_dirs, security, protected).await?;
             pending.push((dependency.list_import_dlls(), dependency));
         }
         loaders.reverse();
@@ -1076,7 +1079,7 @@ pub(super) fn in_system_directory(path: &Path) -> bool {
     path.as_str().rsplit_once('/').is_some_and(|(dir, _)| dir.eq_ignore_ascii_case(SYSTEM_LIBRARY_DIRECTORY))
 }
 
-pub(super) fn system_library(name: &str) -> Option<&'static str> {
+pub(crate) fn system_library(name: &str) -> Option<&'static str> {
     SYSTEM_LIBRARIES.iter().copied()
         .find(|path| module_name(path).eq_ignore_ascii_case(module_name(name)))
 }

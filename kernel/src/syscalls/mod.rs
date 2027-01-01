@@ -11,8 +11,9 @@ use crate::scheduling::scheduler::scheduler;
 use crate::scheduling::task::yield_terminated_task;
 use user_types::status::{CommonErr, SyscallError};
 use user_types::syscall::{
-    ARGUMENT_COUNT, IO_ARGUMENT_COUNT, SYSCALL_COUNT, SYS_COMPLETION_WAIT, SYS_COMPLETION_WAIT_REGISTERS, SYS_IO_SUBMIT,
-    SYS_EXCEPTION_CONTINUE, SYS_EXCEPTION_RAISE, SYS_OBJECT_CLOSE, SYS_REGISTRY_CREATE_KEY, SYS_WAIT_ON_ADDRESS,
+    ARGUMENT_COUNT, IO_ARGUMENT_COUNT, SYSCALL_COUNT, SYS_COMPLETION_WAIT, SYS_COMPLETION_WAIT_REGISTERS,
+    SYS_DRIVER_INSTALL, SYS_DRIVER_PREPARE_INSTALL, SYS_EXCEPTION_CONTINUE, SYS_EXCEPTION_RAISE, SYS_IO_SUBMIT,
+    SYS_OBJECT_CLOSE, SYS_REGISTRY_CREATE_KEY, SYS_REGISTRY_SET_VALUE, SYS_WAIT_ON_ADDRESS,
 };
 use user_types::syscalls as user_syscalls;
 use syscall_impl::*;
@@ -102,7 +103,8 @@ pub(crate) extern "C" fn dispatch(
                 .unwrap_or_else(SyscallError::encode)
         } else {
             match num {
-                SYS_OBJECT_CLOSE | SYS_REGISTRY_CREATE_KEY => release_binding(),
+                SYS_OBJECT_CLOSE | SYS_REGISTRY_CREATE_KEY | SYS_REGISTRY_SET_VALUE
+                | SYS_DRIVER_PREPARE_INSTALL | SYS_DRIVER_INSTALL => release_binding(),
                 SYS_COMPLETION_WAIT if args[2] != 0 && args[3] != 0 => release_binding(),
                 SYS_WAIT_ON_ADDRESS if args[2] != 0 => release_binding(),
                 _ => {}

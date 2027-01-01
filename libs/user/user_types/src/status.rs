@@ -86,6 +86,7 @@ syscall_errors! {
         MapFailed = 6,
         WriteFailed = 7,
         DeleteFailed = 8,
+        InvalidImage = 9,
     }
     Message = 0x0004 => MsgErr {
         UnsupportedTargetType = 4,

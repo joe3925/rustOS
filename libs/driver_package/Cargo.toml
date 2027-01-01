@@ -1,0 +1,10 @@
+[package]
+name = "driver_package"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+registry_format = { path = "../registry_format" }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+toml = { version = "0.9.12", default-features = false, features = ["parse", "serde"] }

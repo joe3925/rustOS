@@ -1,7 +1,9 @@
 // We explictly use File::close everywhere here because its used in early boot and nested block on is forbiden.
 use alloc::{format, vec};
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use crate::structs::io_request::message::{MessageQueue, Packet};
 use core::mem::replace;
 use alloc::vec::Vec;
 #[cfg(feature = "kernel-bench")]
@@ -24,7 +26,7 @@ use registry_format::{
     RegistrySnapshot, SetValue, Value, recover, delta, encode_frame, reconcile, value,
 };
 use registry_format::reconcile::canonical_path;
-use spin::{Once, RwLock};
+use spin::{Mutex, Once, RwLock};
 
 const MIN_CHECKPOINT_BYTES: u64 = 256 * 1024;
 
@@ -48,6 +50,7 @@ struct RegistryIo {
     truncate_before_append: bool,
 }
 
+pub(crate) static WATCHES: Mutex<Vec<(u64, String, Weak<MessageQueue>)>> = Mutex::new(Vec::new());
 static REGISTRY: Once<RegistryStore> = Once::new();
 
 fn value_from_data(data: Data) -> Value {
@@ -77,9 +80,11 @@ fn data_from_value(value: Value) -> Result<Data, KernelError> {
 }
 
 pub(crate) enum Edit {
+    MergePersistent(Box<dyn FnOnce(&mut Registry) -> Result<(), KernelError> + Send>),
     Create(String),
     CreateNew(String),
     Set(SetValue),
+    SetPersistent(SetValue),
     Delete(DeleteKey),
     DeleteValue(DeleteValue),
 }
@@ -104,6 +109,40 @@ impl RegistryStore {
         let mut changes = Vec::with_capacity(edits.len());
         for edit in edits {
             let operation = match edit {
+                Edit::MergePersistent(merge) => {
+                    if io.read_only || io.initial.is_some() {
+                        return Err(error(RegistryErrorKind::PersistenceFailed));
+                    }
+                    let previous = registry.clone();
+                    merge(Arc::make_mut(&mut registry))?;
+                    let mut pending = vec![(String::new(), &registry.root, Some(&previous.root))];
+                    while let Some((base, keys, old)) = pending.pop() {
+                        if old.is_some_and(|prior| prior.keys().any(|name| !keys.contains_key(name))) {
+                            return Err(error(RegistryErrorKind::EncodingFailed));
+                        }
+                        for (child, key) in keys {
+                            let before = old.and_then(|prior| prior.get(child));
+                            if before == Some(key) {
+                                continue;
+                            }
+                            let path = join_path(&base, child);
+                            if before.is_none() {
+                                changes.push(Delta { delta: Some(delta::Delta::CreateKey(CreateKey { path: path.clone() })) });
+                            } else if before.is_some_and(|prior| prior.values.keys().any(|name| !key.values.contains_key(name))) {
+                                return Err(error(RegistryErrorKind::EncodingFailed));
+                            }
+                            for (name, value) in &key.values {
+                                if before.and_then(|prior| prior.values.get(name)) != Some(value) {
+                                    changes.push(Delta { delta: Some(delta::Delta::SetValue(SetValue {
+                                        key_path: path.clone(), name: name.clone(), data: Some(value.clone()),
+                                    })) });
+                                }
+                            }
+                            pending.push((path, &key.sub_keys, before.map(|prior| &prior.sub_keys)));
+                        }
+                    }
+                    continue;
+                }
                 Edit::CreateNew(path) => {
                     if io.read_only || io.initial.is_some() {
                         return Err(error(RegistryErrorKind::PersistenceFailed));
@@ -122,7 +161,10 @@ impl RegistryStore {
                     }
                     delta::Delta::CreateKey(CreateKey { path })
                 }
-                Edit::Set(value) => {
+                Edit::SetPersistent(_) if io.read_only || io.initial.is_some() => {
+                    return Err(error(RegistryErrorKind::PersistenceFailed));
+                }
+                Edit::Set(value) | Edit::SetPersistent(value) => {
                     let key = walk(&registry, &value.key_path)
                         .ok_or_else(|| error(RegistryErrorKind::KeyNotFound))?;
                     if let Some(old) = key.values.get(&value.name) {
@@ -171,6 +213,24 @@ impl RegistryStore {
             state.wal_seq = sequence;
             replace(&mut state.registry, registry)
         };
+        let watchers = WATCHES.lock().clone();
+        if !watchers.is_empty() {
+            let current = self.state.read().registry.clone();
+            for (_, path, queue) in watchers {
+                if let Some(queue) = queue.upgrade()
+                    && walk(&previous, &path) != walk(&current, &path)
+                {
+                    let _ = queue.post(Packet {
+                        sender: 0,
+                        kind: 0,
+                        data: Vec::new(),
+                        no_overflow: true,
+                        handles: Vec::new(),
+                        delivery: None,
+                    });
+                }
+            }
+        }
         drop(previous);
         self.checkpoint_if_needed(&mut io).await;
         Ok(true)
@@ -210,7 +270,7 @@ fn path_parts(path: &str) -> impl Iterator<Item = &str> {
         .filter(|part| !part.is_empty())
 }
 
-fn walk<'a>(registry: &'a Registry, path: &str) -> Option<&'a Key> {
+pub(crate) fn walk<'a>(registry: &'a Registry, path: &str) -> Option<&'a Key> {
     let mut parts = path_parts(path);
     let mut key = registry.root.get(parts.next()?)?;
 

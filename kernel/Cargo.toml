@@ -57,6 +57,7 @@ kernel_macros = { path = "../libs/kernel_macros" }
 kernel_sync = { path = "../libs/kernel_sync", default-features = false }
 cfg-if = "1.0.4"
 registry_format = { path = "../libs/registry_format" }
+driver_package = { path = "../libs/driver_package" }
 
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]

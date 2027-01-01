@@ -10,7 +10,8 @@ use core::slice::from_raw_parts;
 use core::mem::{MaybeUninit, size_of};
 use core::task::Poll;
 use crate::{format, print, vec};
-use crate::registry::{Edit, reg};
+use crate::drivers::pnp::install::{self, DriverInstallation};
+use crate::registry::{Edit, WATCHES, reg};
 use crate::security::{INITIAL_IDENTITY, Launch, Principal, Security, SecurityContext};
 use crate::executable::program::{
     BoundIo, HandleRead, HandleLookupError, HandleEntry, IoBinding, PROGRAM_MANAGER, Program, ProgramHandle,
@@ -53,7 +54,7 @@ use kernel_executor::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
 use kernel_abi::arch::INSTRUCTION_ALIGNMENT;
 use kernel_types::arch::VirtAddr;
 use kernel_types::dma::{FromDevice, IoBufferError, OwnedIoBufferBacking, ToDevice};
-use kernel_types::error::{ErrorKind, RegistryErrorKind};
+use kernel_types::error::{DriverErrorKind, ErrorKind, KernelError, RegistryErrorKind};
 use kernel_types::fs::Path;
 use kernel_types::object_manager::OmError;
 use kernel_types::status::PageMapError;
@@ -77,17 +78,20 @@ use user_types::object::{
     PRINCIPAL_EVERYONE, PRINCIPAL_GROUP, PRINCIPAL_IDENTITY, PRINCIPAL_PROCESS,
     RawHandle as UserHandle, ObjectBasicInfo as UserObjectBasicInfo, PrincipalDescriptor as UserPrincipal,
 };
-use user_types::security::{DeviceGrant, MAX_DEVICE_GRANTS, MAX_GROUPS, Privileges, SecurityContextCreate};
+use user_types::security::{DeviceGrant, MAX_DEVICE_GRANTS, MAX_GROUPS, MAX_IMAGE_BYTES, Privileges, SecurityContextCreate};
 use user_types::startup::{ExitReason, MAX_STARTUP_BYTES, ProcessExitStatus, ProcessLaunch, STDIN, SystemInfo, WallTime};
 use user_types::status::{WAIT_CHANGED, WAIT_TIMEOUT, WAIT_WOKEN};
-use user_types::status::{CommonErr, FileErr, MemErr, MsgErr, ProgErr, RegistryErr, SyscallError, TaskErr};
-use user_types::syscall::{IO_ARGUMENT_COUNT, IO_SUBMIT_DESCRIPTOR, IO_SUBMIT_QUEUE, MAX_REGISTRY_EDITS, MAX_REGISTRY_KEY_BYTES};
+use user_types::status::{CommonErr, FileErr, FileStatus, MemErr, MsgErr, ProgErr, RegistryErr, SyscallError, TaskErr};
+use user_types::syscall::{
+    IO_ARGUMENT_COUNT, IO_SUBMIT_DESCRIPTOR, IO_SUBMIT_QUEUE, MAX_DRIVER_MANIFEST_BYTES,
+    MAX_REGISTRY_EDITS, MAX_REGISTRY_KEY_BYTES,
+};
 
 mod exception;
 mod image;
 
 pub(crate) use exception::{sys_exception_continue, sys_exception_raise, sys_exception_read, sys_exception_unhandled};
-pub(crate) use image::sys_image_acquire;
+pub(crate) use image::{sys_image_acquire, sys_image_context_create};
 
 impl From<CompletionQueueError> for SyscallError {
     fn from(error: CompletionQueueError) -> Self {
@@ -588,7 +592,7 @@ fn build_kernel_io_op(
                 let devices = program.security.devices.iter().filter_map(|(&id, rights)| {
                     rights.contains(ObjectRights::OBSERVE).then_some((id, ObjectRights::OBSERVE))
                 }).collect();
-                let security = program.security.child(&image, Privileges::LAUNCH, Vec::new(), devices)?;
+                let security = program.security.child(&image, Privileges::LAUNCH, Vec::new(), devices, None)?;
                 (image, security)
             } else {
                 if request.image.address != 0 || request.image.length != 0 {
@@ -1977,7 +1981,7 @@ pub(crate) fn sys_security_context_create(
         }
         groups.push(context.security.identity);
     }
-    let security = program.security.child(&image, privileges, groups, devices)?;
+    let security = program.security.child(&image, privileges, groups, devices, None)?;
     let context = SecurityContext { image, security };
     checked_handle(program.create_private_handle(ObjectPayload::SecurityContext(context)))
 }
@@ -2009,25 +2013,85 @@ pub(crate) fn sys_image_path(output: *mut u8, capacity: usize) -> Result<u64, Sy
     Ok(bytes.len() as u64)
 }
 
-fn registry_path(path: *const u8, length: usize) -> Result<(Arc<UserMemoryPins>, String), SyscallError> {
+fn registry_access(path: &str, privileges: Privileges, write: bool) -> Result<(), SyscallError> {
+    let mut parts = path.split(['/', '\\']);
+    if path.len() > 4096 || parts.clone().count() > 32
+        || parts.clone().any(|part| matches!(part, "" | "." | "..") || part.contains('\0'))
+    {
+        return Err(SyscallError::File(FileErr::PathInvalid, 0));
+    }
+    let required = match (parts.next(), write) {
+        (Some("SYSTEM"), false) => Privileges::REGISTRY_READ_SYSTEM,
+        (Some("SYSTEM"), true) => Privileges::REGISTRY_WRITE_SYSTEM,
+        (Some("SETTINGS"), false) => Privileges::empty(),
+        (Some("SETTINGS"), true) => Privileges::REGISTRY_WRITE_SETTINGS,
+        _ => return Err(ACCESS_DENIED),
+    };
+    if !privileges.contains(required) {
+        return Err(ACCESS_DENIED);
+    }
+    Ok(())
+}
+
+fn registry_path(path: *const u8, length: usize, write: bool) -> Result<(Arc<UserMemoryPins>, String), SyscallError> {
     let (_, caller) = current_process()?;
-    let memory = {
+    let (memory, privileges) = {
         let program = caller.read();
-        if program.security.identity != INITIAL_IDENTITY {
-            return Err(ACCESS_DENIED);
-        }
-        program.user_memory.clone()
+        (program.user_memory.clone(), program.security.privileges)
     };
     let invalid_path = SyscallError::File(FileErr::PathInvalid, 0);
     if !(1..=4096).contains(&length) {
         return Err(invalid_path);
     }
-    let bytes = read_bytes(&memory, path as u64, length)?;
-    let path = String::from_utf8(bytes).map_err(|_| invalid_path)?;
-    if path.contains('\0') || path.trim_matches(['/', '\\']).is_empty() {
-        return Err(invalid_path);
-    }
+    let path = String::from_utf8(read_bytes(&memory, path as u64, length)?).map_err(|_| invalid_path)?;
+    registry_access(&path, privileges, write)?;
     Ok((memory, path))
+}
+
+pub(crate) fn sys_registry_watch(path: *const u8, length: usize, target: UserHandle) -> Result<u64, SyscallError> {
+    let (_, path) = registry_path(path, length, false)?;
+    let (pid, caller) = current_process()?;
+    let queue = resolve_message_queue(target, &caller.read().handle_table.read(), ObjectRights::SUBMIT)?;
+    if queue.owner_pid != Some(pid) {
+        return Err(ACCESS_DENIED);
+    }
+    let mut watches = WATCHES.lock();
+    watches.retain(|(_, _, q)| q.upgrade().is_some_and(|q| !q.is_closed()));
+    if let Some((_, current, _)) = watches.iter_mut().find(|(_, _, q)| q.as_ptr() == Arc::as_ptr(&queue)) {
+        *current = path;
+    } else {
+        if watches.iter().filter(|(owner, _, _)| *owner == pid).count() >= 32 {
+            return Err(NO_MEMORY);
+        }
+        watches.try_reserve(1).map_err(|_| NO_MEMORY)?;
+        watches.push((pid, path, Arc::downgrade(&queue)));
+    }
+    Ok(0)
+}
+
+pub(crate) fn sys_registry_set_value(encoded: *const u8, size: usize) -> Result<u64, SyscallError> {
+    let invalid = SyscallError::Registry(RegistryErr::InvalidData, 0);
+    if !(1..=MAX_REGISTRY_KEY_BYTES).contains(&size) {
+        return Err(invalid);
+    }
+    let (_, caller) = current_process()?;
+    let (memory, privileges) = {
+        let program = caller.read();
+        (program.user_memory.clone(), program.security.privileges)
+    };
+    let bytes = read_bytes(&memory, encoded as u64, size)?;
+    let value = SetValue::decode(bytes.as_slice()).map_err(|_| invalid)?;
+    registry_access(&value.key_path, privileges, true)?;
+    if matches!(value.name.as_str(), "" | "." | "..") || value.name.contains(['/', '\\', '\0'])
+        || value.data.as_ref().and_then(|data| data.value.as_ref()).is_none()
+    {
+        return Err(invalid);
+    }
+    if !reg::contains_key(&value.key_path) {
+        return Err(SyscallError::File(FileErr::NotFound, 0));
+    }
+    run_kernel_request(reg::commit_batch(vec![Edit::SetPersistent(value)]))?;
+    Ok(0)
 }
 
 pub(crate) fn sys_registry_read_key(
@@ -2036,7 +2100,7 @@ pub(crate) fn sys_registry_read_key(
     output: *mut u8,
     capacity: usize,
 ) -> Result<u64, SyscallError> {
-    let (memory, path) = registry_path(path, length)?;
+    let (memory, path) = registry_path(path, length, false)?;
     let key = reg::get_key(&path).ok_or(SyscallError::File(FileErr::NotFound, 0))?;
     let size = key.encoded_len();
     if size != 0 && capacity >= size {
@@ -2054,10 +2118,10 @@ pub(crate) fn sys_registry_create_key(
     encoded: *const u8,
     size: usize,
 ) -> Result<u64, SyscallError> {
-    let (memory, path) = registry_path(path, length)?;
+    let (memory, path) = registry_path(path, length, true)?;
     let invalid = SyscallError::Registry(RegistryErr::InvalidData, 0);
     let valid_name = |name: &str| !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0']);
-    if size > MAX_REGISTRY_KEY_BYTES || !path.split(['/', '\\']).all(valid_name) {
+    if size > MAX_REGISTRY_KEY_BYTES {
         return Err(invalid);
     }
     let key = if size == 0 {
@@ -2093,18 +2157,82 @@ pub(crate) fn sys_registry_create_key(
         }
     }
 
+    run_kernel_request(reg::commit_batch(edits))?;
+    Ok(0)
+}
+
+struct PreparedDriver {
+    owner: u64,
+    package: Mutex<Option<DriverInstallation>>,
+}
+
+pub(crate) fn sys_driver_prepare_install(
+    manifest: *const u8,
+    manifest_len: usize,
+    image: *const u8,
+    image_len: usize,
+) -> Result<UserHandle, SyscallError> {
+    let (owner, caller) = current_process()?;
+    let memory = {
+        let program = caller.read();
+        if !program.security.privileges.contains(Privileges::DRIVER_INSTALL) {
+            return Err(ACCESS_DENIED);
+        }
+        program.user_memory.clone()
+    };
+    if !(1..=MAX_DRIVER_MANIFEST_BYTES).contains(&manifest_len) || !(1..=MAX_IMAGE_BYTES).contains(&image_len) {
+        return Err(SyscallError::File(FileErr::InvalidImage, 0));
+    }
+    let manifest = read_bytes(&memory, manifest as u64, manifest_len)?;
+    let image = read_bytes(&memory, image as u64, image_len)?;
+    let package = run_kernel_request(async move { install::prepare(manifest, image) })?;
+    let prepared = Arc::try_new(PreparedDriver { owner, package: Mutex::new(Some(package)) })
+        .map_err(|_| NO_MEMORY)?;
+    let program = caller.read();
+    if program.terminating {
+        return Err(SyscallError::Common(CommonErr::Closed, 0));
+    }
+    checked_handle(program.create_user_handle(
+        Object::new(ObjectPayload::Generic(prepared)),
+        ObjectRights::CONFIGURE,
+    ))
+}
+
+pub(crate) fn sys_driver_install(handle: UserHandle) -> Result<u64, SyscallError> {
+    let (pid, caller) = current_process()?;
+    let entry = {
+        let program = caller.read();
+        if !program.security.privileges.contains(Privileges::DRIVER_INSTALL) {
+            return Err(ACCESS_DENIED);
+        }
+        program.resolve_handle_for(handle, ObjectRights::CONFIGURE)
+            .map_err(|error| handle_lookup_error(error, handle))?
+    };
+    let prepared = entry.object.downcast_arc::<PreparedDriver>().ok_or_else(|| invalid_handle(handle))?;
+    if prepared.owner != pid {
+        return Err(ACCESS_DENIED);
+    }
+    let package = prepared.package.lock().take().ok_or_else(|| invalid_handle(handle))?;
+    run_kernel_request(install::install(package))?;
+    Ok(0)
+}
+
+fn run_kernel_request<T: Send + 'static>(
+    work: impl Future<Output = Result<T, KernelError>> + Send + 'static,
+) -> Result<T, SyscallError> {
     let (sender, receiver) = bounded_mpmc_channel(1, 1);
     spawn_detached::<KernelExecutorPlatform, _>(async move {
-        let result = reg::commit_batch(edits).await.map_err(|error| match error.kind() {
-            ErrorKind::Registry(RegistryErrorKind::KeyAlreadyExists) => RegistryErr::KeyAlreadyExists,
-            _ => RegistryErr::PersistenceFailed,
+        let result = work.await.map_err(|error| match error.kind() {
+            ErrorKind::Registry(RegistryErrorKind::KeyAlreadyExists) => SyscallError::Registry(RegistryErr::KeyAlreadyExists, 0),
+            ErrorKind::Registry(_) => SyscallError::Registry(RegistryErr::PersistenceFailed, 0),
+            ErrorKind::File(kind) => SyscallError::File(FileErr::Io, FileStatus::from(kind) as u32),
+            ErrorKind::Driver(DriverErrorKind::InvalidParameter) => SyscallError::File(FileErr::InvalidImage, 0),
+            ErrorKind::Driver(DriverErrorKind::InsufficientResources) => NO_MEMORY,
+            ErrorKind::Driver(_) => SyscallError::Common(CommonErr::Unavailable, 0),
         });
         let _ = sender.send(result);
     });
-    receiver.recv()
-        .unwrap_or(Err(RegistryErr::PersistenceFailed))
-        .map_err(|error| SyscallError::Registry(error, 0))?;
-    Ok(0)
+    receiver.recv().unwrap_or(Err(SyscallError::Common(CommonErr::Unavailable, 0)))
 }
 
 pub(crate) fn sys_yield() -> Result<u64, SyscallError> {

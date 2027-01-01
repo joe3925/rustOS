@@ -8,6 +8,7 @@ pub const IO_SUBMIT_QUEUE: u64 = 1 << 63;
 pub const IO_SUBMIT_DESCRIPTOR: u64 = 1 << 62;
 pub const MAX_REGISTRY_KEY_BYTES: usize = 64 * 1024;
 pub const MAX_REGISTRY_EDITS: usize = 1024;
+pub const MAX_DRIVER_MANIFEST_BYTES: usize = 64 * 1024;
 
 #[macro_export]
 macro_rules! syscalls {
@@ -185,6 +186,24 @@ macro_rules! syscalls {
                 encoded: *const u8,
                 size: usize
             );
+            SYS_REGISTRY_SET_VALUE = 58 => sys_registry_set_value(encoded: *const u8, size: usize);
+            SYS_REGISTRY_WATCH = 59 => sys_registry_watch(
+                path: *const u8,
+                length: usize,
+                queue: $crate::object::RawHandle
+            );
+            SYS_IMAGE_CONTEXT_CREATE = 60 => sys_image_context_create(
+                images: *const $crate::security::ContextImage,
+                count: usize,
+                privileges: u32
+            );
+            SYS_DRIVER_PREPARE_INSTALL = 61 => sys_driver_prepare_install(
+                manifest: *const u8,
+                manifest_len: usize,
+                image: *const u8,
+                image_len: usize
+            );
+            SYS_DRIVER_INSTALL = 62 => sys_driver_install(package: $crate::object::RawHandle);
         }
     };
 }
