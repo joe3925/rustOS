@@ -15,11 +15,12 @@ macro_rules! kernel_exports {
     fn system_volume_read_only() -> bool;
     fn is_setup_boot() -> bool;
     fn get_rsdp() -> u64;
-    fn get_boot_framebuffer() -> Option<(u64, ::user_types::device::display::DisplayMode)>;
+    fn get_boot_framebuffer() -> Option<::kernel_types::protocol::display::BootFramebufferInfo>;
     fn release_boot_framebuffer() -> Option<u64>;
     fn withdraw_boot_framebuffer() -> ();
     fn register_boot_display_adapter(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ();
-    fn retire_boot_framebuffer(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
+    fn retire_boot_framebuffer(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>, restore_firmware: bool) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<(), ::kernel_types::error::KernelError>>;
+    fn prepare_boot_framebuffer(node: &::alloc::sync::Arc<::kernel_types::device::DevNode>) -> ::kernel_types::async_ffi::AbiFuture<'static, Result<bool, ::kernel_types::error::KernelError>>;
     fn register_device_memory(base: u64, length: u64, cache: ::kernel_types::memory::PhysicalMappingCache) -> Option<u64>;
     fn revoke_device_memory(id: u64) -> ();
     fn allocate_shared_memory(bytes: usize, writable_prefix: usize) -> Result<(u64, u64), ::kernel_types::status::PageMapError>;

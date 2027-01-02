@@ -1,0 +1,19 @@
+[package]
+name = "ramdisplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+
+[lib]
+name = "ramdisplay"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+
+[package.metadata.leeward-driver]
+configuration = "src/ramdisplay.toml"
+
+[dependencies]
+kernel_api = { workspace = true }
+user_types = { workspace = true }

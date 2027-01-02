@@ -40,5 +40,8 @@ source = { kind = "local-cargo", manifest = "../../drivers/virtio/Cargo.toml" }
 [bootfb]
 source = { kind = "local-cargo", manifest = "../../drivers/bootfb/Cargo.toml" }
 
+[ramdisplay]
+source = { kind = "local-cargo", manifest = "../../drivers/ramdisplay/Cargo.toml" }
+
 [monitormgr]
 source = { kind = "local-cargo", manifest = "../../drivers/monitormgr/Cargo.toml" }

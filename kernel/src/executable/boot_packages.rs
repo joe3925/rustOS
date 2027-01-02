@@ -1,7 +1,7 @@
-use crate::drivers::pnp::driver_index::read_driver_package;
+use crate::drivers::pnp::driver_index::{driver_integrity, read_driver_package};
 use crate::memory::paging::frame_alloc::KernelFrameAllocator;
 use crate::memory::paging::types::MappingSize;
-use crate::security::{INITIAL_IDENTITY, Launch, Security};
+use crate::security::{AccessToken, SYSTEM_USER, SYSTEM_GROUP, INITIAL_IDENTITY, Launch, Security};
 use crate::util::boot_info;
 use crate::{BOOT_PAYLOAD, registry};
 use alloc::collections::BTreeSet;
@@ -18,6 +18,7 @@ use kernel_types::fs::Path;
 use kernel_types::pnp::BootType;
 use spin::Mutex;
 use user_types::security::Privileges;
+use user_types::startup::ImageIntegrity;
 
 pub(crate) static INITIAL_PROCESS: Mutex<Option<Launch>> = Mutex::new(None);
 pub(super) const SYSTEM_LIBRARY_DIRECTORY: &str = "C:/system/lib";
@@ -84,6 +85,7 @@ impl Deref for BootImage {
 pub(crate) struct BootstrappedDriver {
     pub package: Arc<DriverPackage>,
     pub image: BootImage,
+    pub integrity: ImageIntegrity,
 }
 
 pub(crate) fn take_boot_drivers() -> Vec<BootstrappedDriver> {
@@ -139,15 +141,20 @@ pub(crate) fn take_boot_drivers() -> Vec<BootstrappedDriver> {
             .collect();
         let security = Security {
             identity: INITIAL_IDENTITY,
-            groups: Vec::new(),
-            privileges: Privileges::all(),
-            devices: Default::default(),
+            token: Some(AccessToken {
+                user_id: SYSTEM_USER,
+                groups: Arc::from([SYSTEM_GROUP]),
+                deny_only: Arc::from([]),
+                privileges: Privileges::all(),
+                devices: Default::default(),
+            }),
             trusted_directory: Some(Arc::new(directory)),
             library_paths,
             snapshot: None,
         };
         *INITIAL_PROCESS.lock() = Some(Launch {
             image: path,
+            image_integrity: None,
             boot_image: Some(BootImage {
                 arena: arena.clone(),
                 offset: image.as_ptr() as usize - arena.range.start,
@@ -195,6 +202,8 @@ pub(crate) fn take_boot_drivers() -> Vec<BootstrappedDriver> {
         );
         drivers.push(BootstrappedDriver {
             package,
+            integrity: driver_integrity(name, toml.as_bytes())
+                .unwrap_or_else(|| panic!("missing or invalid boot driver checksum for {name}")),
             image: BootImage {
                 arena: arena.clone(),
                 offset: image.as_ptr() as usize - arena.range.start,

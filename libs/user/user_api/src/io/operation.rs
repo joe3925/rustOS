@@ -7,7 +7,7 @@ use core::ops::Range;
 use core::ptr::from_ref;
 use user_types::fs::OpenFlagsMask;
 use user_types::io::{IoOpcode, MAX_IOCTL_INPUT, BufferAccess, IoOp, PathDescriptor};
-use user_types::startup::ProcessLaunch;
+use user_types::startup::{ImageIntegrity, ProcessLaunch};
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy)]
@@ -224,9 +224,17 @@ impl<'a> Operation<'a> {
     }
 
     pub unsafe fn launch(launch: &'a ProcessLaunch) -> Self {
+        unsafe { Self::launch_with_integrity(launch, None) }
+    }
+
+    pub unsafe fn launch_with_integrity(
+        launch: &'a ProcessLaunch,
+        integrity: Option<&'a ImageIntegrity>,
+    ) -> Self {
         let mut request = Self::new(IoOpcode::Launch);
         request.op.buffer = from_ref(launch) as u64;
         request.op.length = size_of::<ProcessLaunch>() as u64;
+        request.op.extra0 = integrity.map_or(0, |value| from_ref(value) as u64);
         request
     }
 

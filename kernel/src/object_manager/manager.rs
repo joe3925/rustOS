@@ -207,6 +207,11 @@ impl Object {
 
     #[inline]
     pub fn new(payload: ObjectPayload) -> Arc<Self> {
+        if let ObjectPayload::Queue(queue) = &payload
+            && let Some(pid) = queue.owner_pid
+        {
+            return Self::owned(pid, payload);
+        }
         Self::create(OBJECT_MANAGER.alloc_id(), SecurityDescriptor::default(), payload)
     }
 
@@ -464,8 +469,8 @@ impl ObjectBehavior for SecurityContext {
         }
         output.write(&SecurityContextInfo {
             identity: self.security.identity,
-            privileges: self.security.privileges.bits(),
-            group_count: self.security.groups.len() as u32,
+            privileges: self.security.token.as_ref().map_or(0, |t| t.privileges.bits()),
+            reserved: 0,
         })
     }
 }
@@ -636,7 +641,12 @@ impl ObjectBehavior for FileObject {
             rights |= ObjectRights::READ_DATA;
         }
         if self.flags.contains(OpenFlags::WriteOnly) || self.flags.contains(OpenFlags::ReadWrite) {
-            rights |= ObjectRights::WRITE_DATA | ObjectRights::CONFIGURE;
+            if self.writable {
+                rights |= ObjectRights::WRITE_DATA | ObjectRights::CONFIGURE;
+            }
+            if self.appendable {
+                rights |= ObjectRights::APPEND_DATA;
+            }
         }
         rights
     }
@@ -764,16 +774,19 @@ impl ObjectManager {
                 .get(normalize_component(component).as_str()).cloned().ok_or(OmError::NotFound)?;
             entry = child;
         }
-        let rights = entry.descriptor.read().rights_for(caller.pid, &caller.security);
-        match &entry.payload {
-            ObjectPayload::Directory(_) => Ok((entry, rights)),
+        let exposed = match &entry.payload {
+            ObjectPayload::Directory(_) => DIRECTORY_RIGHTS,
             ObjectPayload::Symlink(link) if matches!(&link.target.payload,
                 ObjectPayload::Queue(queue) if queue.owner_pid.is_some()) =>
             {
-                Ok((link.target.clone(), rights & link.exposed))
+                let exposed = link.exposed & (ObjectRights::SUBMIT | ObjectRights::OBSERVE);
+                entry = link.target.clone();
+                exposed
             }
-            _ => Err(OmError::AccessDenied),
-        }
+            _ => return Err(OmError::AccessDenied),
+        };
+        let rights = entry.descriptor.read().rights_for(caller.pid, &caller.security);
+        Ok((entry, rights & exposed))
     }
 
     pub fn open_for(

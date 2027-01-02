@@ -64,8 +64,8 @@ pub trait ObjectBehavior: Send + Sync {
         match self.class() {
             ObjectTag::Program => observe | wait | destroy,
             ObjectTag::Thread => observe | wait | configure | destroy,
-            ObjectTag::Queue => observe | submit | consume | ObjectRights::TRANSFER | destroy,
-            ObjectTag::MemorySection => ObjectRights::MAP,
+            ObjectTag::Queue => observe | submit | consume | configure | ObjectRights::TRANSFER | destroy,
+            ObjectTag::MemorySection => ObjectRights::MAP | ObjectRights::TRANSFER,
             ObjectTag::MappingTarget => ObjectRights::MAP | ObjectRights::TRANSFER,
             ObjectTag::CompletionQueue | ObjectTag::Generic => {
                 observe | submit | consume | wait | configure | destroy

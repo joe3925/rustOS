@@ -1,22 +1,36 @@
 use crate::process::path_descriptor;
-use crate::{Error, Handle};
+use crate::{Error, Handle, check};
 use core::iter::once;
-use user_sys::{sys_image_context_create, sys_security_context_create};
+use core::ptr::null_mut;
+use user_sys::{sys_file_security, sys_image_context_create, sys_security_context_create};
 use user_types::object::DEVICE_RIGHTS;
 pub use user_types::object::{DeviceInterfaceId, ObjectRights};
 use user_types::security::{
-    ContextImage, DeviceGrant, MAX_DEVICE_GRANTS, MAX_GROUPS, MAX_IMAGE_BYTES, MAX_IMAGE_LIBRARIES,
+    ContextImage, DeviceGrant, MAX_DEVICE_GRANTS, MAX_IMAGE_BYTES, MAX_IMAGE_LIBRARIES,
     SecurityContextCreate,
 };
 pub use user_types::security::{Privileges, SecurityContextInfo};
+
+pub fn file_security(path: &str, operation: u32, data: &mut [u8]) -> Result<u64, Error> {
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err(Error::InvalidArgument);
+    }
+    let ptr = if data.is_empty() {
+        null_mut()
+    } else {
+        data.as_mut_ptr()
+    };
+    let size = u32::try_from(data.len()).map_err(|_| Error::Overflow)?;
+    let control = (u64::from(operation) << 32) | u64::from(size);
+    check(unsafe { sys_file_security(path.as_ptr(), path.len(), ptr, control) })
+}
 
 pub fn create_context(
     image: &str,
     privileges: Privileges,
     devices: &[(DeviceInterfaceId, ObjectRights)],
-    groups: &[&Handle],
 ) -> Result<Handle, Error> {
-    if devices.len() > MAX_DEVICE_GRANTS || groups.len() > MAX_GROUPS {
+    if devices.len() > MAX_DEVICE_GRANTS {
         return Err(Error::InvalidArgument);
     }
     let mut grants = [DeviceGrant::default(); MAX_DEVICE_GRANTS];
@@ -27,18 +41,11 @@ pub fn create_context(
         grant.interface_id = id;
         grant.rights = rights.bits();
     }
-    let mut handles = [0; MAX_GROUPS];
-    for (slot, group) in handles.iter_mut().zip(groups) {
-        *slot = group.as_raw();
-    }
     let request = SecurityContextCreate {
         image: path_descriptor(image)?,
         privileges: privileges.bits(),
         device_count: devices.len() as u32,
         devices: grants.as_ptr() as u64,
-        group_count: groups.len() as u32,
-        groups: handles.as_ptr() as u64,
-        reserved: 0,
     };
     unsafe { Handle::from_result(sys_security_context_create(&raw const request)) }
 }
@@ -49,7 +56,7 @@ pub fn create_image_context(
     executable: &[u8],
     libraries: &[(&str, &[u8])],
 ) -> Result<Handle, Error> {
-    if libraries.len() > MAX_IMAGE_LIBRARIES || !Privileges::ELEVATED_REGISTRY.contains(privileges) {
+    if libraries.len() > MAX_IMAGE_LIBRARIES || !privileges.is_empty() {
         return Err(Error::InvalidArgument);
     }
     let mut images = [ContextImage::default(); MAX_IMAGE_LIBRARIES + 1];

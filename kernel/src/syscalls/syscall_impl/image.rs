@@ -1,5 +1,5 @@
 use super::{
-    ACCESS_DENIED, INVALID_POINTER, NO_MEMORY, UserWire, check_file_change, checked_handle,
+    ACCESS_DENIED, INVALID_POINTER, NO_MEMORY, UserWire, checked_handle,
     copy_wire_to_user, current_process, read_bytes, read_wire,
 };
 use crate::executable::pe_loadable::executable_address;
@@ -9,7 +9,6 @@ use crate::security::{ImageSnapshot, SecurityContext};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use kernel_types::fs::Path;
 use kernel_types::memory::PeInfo;
 use user_types::exception::ImageInfo;
@@ -31,8 +30,8 @@ pub(crate) fn sys_image_context_create(
         (program.user_memory.clone(), program.security.clone())
     };
     let privileges = Privileges::from_bits(privileges).ok_or(ACCESS_DENIED)?;
-    if !parent.privileges.contains(Privileges::LAUNCH | Privileges::DELEGATE | privileges)
-        || !Privileges::ELEVATED_REGISTRY.contains(privileges)
+    if !parent.token.as_ref().ok_or(ACCESS_DENIED)?.privileges.contains(Privileges::LAUNCH | Privileges::DELEGATE | privileges)
+        || !privileges.is_empty()
     {
         return Err(ACCESS_DENIED);
     }
@@ -66,7 +65,6 @@ pub(crate) fn sys_image_context_create(
         return Err(invalid_path);
     }
     let image = Path::parse(&path, None).map_err(|_| invalid_path)?;
-    check_file_change(&image, &parent)?;
     let filename = image.file_name().ok_or(invalid_path)?;
     if !filename.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("exe")) {
         return Err(invalid_path);
@@ -87,7 +85,7 @@ pub(crate) fn sys_image_context_create(
         }
     }
     let snapshot = ImageSnapshot { executable, libraries };
-    let security = parent.child(&image, privileges, Vec::new(), BTreeMap::new(), Some(snapshot))?;
+    let security = parent.child(&image, privileges, BTreeMap::new(), Some(snapshot))?;
     let context = SecurityContext { image, security };
     checked_handle(caller.read().create_private_handle(ObjectPayload::SecurityContext(context)))
 }

@@ -1,4 +1,5 @@
 use core::sync::atomic::AtomicBool;
+use kernel_api::dma::CoherentDmaRegion;
 use kernel_api::error::{DriverErrorKind, KernelError, error};
 use kernel_api::irq::IrqHandle;
 use kernel_api::kernel_types::port::Port;
@@ -37,6 +38,16 @@ impl Ports {
 
 pub struct ControllerState {
     pub ports: Ports,
+    pub dma: Option<BusMaster>,
+    pub failed: bool,
+}
+
+pub struct BusMaster {
+    pub command: Port<u8>,
+    pub status: Port<u8>,
+    pub table: Port<u32>,
+    pub region: CoherentDmaRegion,
+    pub drives: u8,
 }
 
 #[repr(C)]
@@ -44,7 +55,7 @@ pub struct DevExt {
     pub present: AtomicBool,
     pub enumerated: AtomicBool,
     pub channels: [Once<AsyncMutex<ControllerState>>; 2],
-    pub irq_handle: Once<IrqHandle>,
+    pub irq_handles: [Once<IrqHandle>; 2],
 }
 
 unsafe impl Send for DevExt {}
@@ -56,7 +67,7 @@ impl DevExt {
             present: AtomicBool::new(false),
             enumerated: AtomicBool::new(false),
             channels: [Once::new(), Once::new()],
-            irq_handle: Once::new(),
+            irq_handles: [Once::new(), Once::new()],
         }
     }
 
@@ -69,11 +80,6 @@ impl DevExt {
             .get(index)
             .and_then(Once::get)
             .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
-        let irq = if index == 0 {
-            self.irq_handle.get()
-        } else {
-            None
-        };
-        Ok((controller, irq))
+        Ok((controller, self.irq_handles[index].get()))
     }
 }

@@ -12,7 +12,7 @@ use kernel_types::io::IoTarget;
 use kernel_types::object_manager::OmError;
 
 pub use kernel_types::pnp::*;
-pub use kernel_sys::{get_boot_framebuffer, register_boot_display_adapter, release_boot_framebuffer, withdraw_boot_framebuffer, retire_boot_framebuffer, register_device_memory, revoke_device_memory};
+pub use kernel_sys::{get_boot_framebuffer, register_boot_display_adapter, release_boot_framebuffer, withdraw_boot_framebuffer, prepare_boot_framebuffer, retire_boot_framebuffer, register_device_memory, revoke_device_memory};
 
 pub fn raise_device_error(
     device: &Arc<DeviceObject>,

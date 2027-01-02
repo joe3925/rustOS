@@ -10,11 +10,12 @@ use gpt::partition::Partition;
 use gpt::partition_types::{BASIC, EFI};
 use kernel_abi::MAX_BOOT_DRIVERS;
 use registry_format::{
-    Registry, RegistrySnapshot, SCHEMA_VERSION, SNAPSHOT_VERSION, SNAPSHOTS, encode_frame, value,
+    Registry, RegistrySnapshot, SCHEMA_VERSION, SNAPSHOT_VERSION, SNAPSHOTS, encode_frame,
+    image_binding, image_checksum, value,
 };
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fs::{File, create_dir_all, read_dir, read_to_string};
+use std::fs::{File, create_dir_all, read, read_dir, read_to_string};
 use std::io::{Read, copy};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -99,10 +100,12 @@ fn write_system_files(
         }
         let (image_path, toml_path) = driver.paths(name);
         let boot = request.boot_drivers.map(|_| overrides.contains(name));
-        if driver.register(&mut registry, name, boot)? && boot.is_none() {
+        let image = read(binary)?;
+        let checksum = image_checksum(&image_binding(name, text.as_bytes()), &image);
+        if driver.register(&mut registry, name, boot, checksum)? && boot.is_none() {
             selected.push(name.to_owned());
         }
-        write(&image_path[3..], &mut File::open(binary)?)?;
+        write(&image_path[3..], &mut image.as_slice())?;
         write(&toml_path[3..], &mut text.as_bytes())?;
     }
     if !(1..=MAX_BOOT_DRIVERS).contains(&selected.len()) {

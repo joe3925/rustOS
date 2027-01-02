@@ -1,37 +1,58 @@
-use crate::error::KernelError;
-use alloc::vec::Vec;
-use core::mem::offset_of;
 use super::{ProtocolType, Schema, protocol};
-use user_types::device::display::DisplayMode;
+use crate::error::KernelError;
+use crate::memory::PhysicalMappingCache;
+use alloc::vec::Vec;
+use user_types::device::display::{ImageDesc, ModeTiming};
 
 pub const DISPLAY_CLASS: &str = "DisplayOutput";
 pub const BOOT_DISPLAY: &str = "PLATFORM\\BOOTFB\\0";
 
-unsafe impl ProtocolType for DisplayMode {
+#[derive(Clone, Copy)]
+pub struct BootFramebufferInfo {
+    pub physical: u64,
+    pub image: ImageDesc,
+    pub cache: PhysicalMappingCache,
+}
+
+unsafe impl ProtocolType for ModeTiming {
     const SCHEMA: Schema = Schema::of::<Self>()
-        .name(stringify!(#[repr(C)]))
-        .number(7)
-        .name("width").field::<u32>().number(offset_of!(Self, width) as u128)
-        .name("height").field::<u32>().number(offset_of!(Self, height) as u128)
-        .name("pitch").field::<u32>().number(offset_of!(Self, pitch) as u128)
-        .name("bytes_per_pixel").field::<u32>().number(offset_of!(Self, bytes_per_pixel) as u128)
-        .name("format").field::<u32>().number(offset_of!(Self, format) as u128)
-        .name("refresh_millihertz").field::<u32>().number(offset_of!(Self, refresh_millihertz) as u128)
-        .name("size").field::<u64>().number(offset_of!(Self, size) as u128);
+        .name("timing-v1")
+        .number(ModeTiming::SIZE as u128);
 }
 
 #[repr(C)]
 #[derive(Clone, Debug, ProtocolType)]
 pub struct DisplayInfo {
-    pub connected: bool,
-    pub active: bool,
+    pub flags: u32,
+    pub generation: u64,
     pub current: u32,
-    pub modes: Vec<DisplayMode>,
+    pub layers: u32,
+    pub modes: Vec<ModeTiming>,
+}
+
+unsafe impl ProtocolType for ImageDesc {
+    const SCHEMA: Schema = Schema::of::<Self>()
+        .name("image-v1")
+        .number(ImageDesc::SIZE as u128);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, ProtocolType)]
+pub struct Allocation {
+    pub id: u64,
+    pub image: ImageDesc,
 }
 
 #[protocol]
-pub trait DisplayClassProtocol {
+pub trait GraphicsMemoryProtocol {
+    fn allocate(&self, request: &[u8]) -> Result<Allocation, KernelError>;
+    fn capture(&self, cursor: bool) -> Result<u64, KernelError>;
+}
+
+#[protocol]
+pub trait DisplayAdapterProtocol {
     fn snapshot(&self) -> Result<DisplayInfo, KernelError>;
-    fn configure(&self, mode: u32, active: bool) -> Result<(), KernelError>;
-    fn acquire(&self) -> Result<u64, KernelError>;
+    fn commit(&self, state: &[u8]) -> Result<(), KernelError>;
+    fn present(&self, pid: u64, update: &[u8]) -> Result<(), KernelError>;
+    fn update_cursor(&self, pid: u64, update: &[u8]) -> Result<(), KernelError>;
 }

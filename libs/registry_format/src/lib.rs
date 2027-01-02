@@ -1,12 +1,13 @@
 #![no_std]
 
 use alloc::string::String;
-
 use alloc::vec::Vec;
+use core::fmt::Write;
 use crc32c_hw::compute;
 use prost::EncodeError;
 pub use prost::Message;
 use reconcile::{Replay, decode_snapshot, replay};
+use sha2::{Digest, Sha256};
 
 extern crate alloc;
 
@@ -75,14 +76,50 @@ pub fn decode_frame(
 }
 
 pub mod reconcile;
+pub mod storage;
 
 pub const SNAPSHOTS: [&str; 2] = [
+    "C:/system/registry/System/hive.0.pb",
+    "C:/system/registry/System/hive.1.pb",
+];
+pub const WAL_PATH: &str = "C:/system/registry/System/hive.wal";
+pub const LEGACY_SNAPSHOTS: [&str; 2] = [
     "C:/system/registry/registry.0.pb",
     "C:/system/registry/registry.1.pb",
 ];
-pub const WAL_PATH: &str = "C:/system/registry/registry.wal";
+pub const LEGACY_WAL_PATH: &str = "C:/system/registry/registry.wal";
 pub const SERVICES_ROOT: &str = "SYSTEM/CurrentControlSet/Services";
+pub const IMAGE_CHECKSUM: &str = "Checksum";
 pub const SCHEMA_VERSION: u32 = 1;
+
+pub fn image_binding(name: &str, definition: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"Leeward.Image.v1\0")
+        .chain_update((name.len() as u64).to_le_bytes())
+        .chain_update(name.as_bytes())
+        .chain_update(definition)
+        .finalize()
+        .into()
+}
+
+pub fn image_checksum(binding: &[u8; 32], image: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(binding)
+        .chain_update(image)
+        .finalize()
+        .into()
+}
+
+pub fn decode_checksum(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(digest)
+}
 
 pub struct RecoveredRegistry {
     pub registry: Registry,
@@ -110,6 +147,23 @@ pub fn recover(snapshots: [&[u8]; 2], wal: &[u8]) -> Result<RecoveredRegistry, &
 }
 
 impl Key {
+    pub fn set_checksum(&mut self, digest: [u8; 32]) {
+        let mut text = String::with_capacity(64);
+        for byte in digest {
+            write!(text, "{byte:02x}").unwrap();
+        }
+        self.values.insert(
+            IMAGE_CHECKSUM.into(),
+            Value {
+                value: Some(value::Value::Str(text)),
+            },
+        );
+    }
+
+    pub fn checksum(&self) -> Option<[u8; 32]> {
+        decode_checksum(self.string(IMAGE_CHECKSUM)?)
+    }
+
     pub fn string(&self, name: &str) -> Option<&str> {
         match self.values.get(name)?.value.as_ref()? {
             value::Value::Str(s) => Some(s),

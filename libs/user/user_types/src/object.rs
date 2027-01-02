@@ -8,7 +8,9 @@ pub const MAX_DIRECTORY_DEPTH: usize = 32;
 pub const PRINCIPAL_EVERYONE: u32 = 0;
 pub const PRINCIPAL_PROCESS: u32 = 1;
 pub const PRINCIPAL_IDENTITY: u32 = 2;
-pub const PRINCIPAL_GROUP: u32 = 3;
+pub const PRINCIPAL_IDENTITY_ID: u32 = 4;
+pub const PRINCIPAL_USER: u32 = 5;
+pub const PRINCIPAL_GROUP: u32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +40,7 @@ bitflags! {
         const LAUNCH = 1 << 13;
         const READ_DATA = 1 << 14;
         const WRITE_DATA = 1 << 15;
+        const APPEND_DATA = 1 << 16;
     }
 }
 

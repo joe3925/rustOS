@@ -8,6 +8,11 @@ use core::arch::global_asm;
 #[unsafe(export_name = "_fltused")]
 static FLOAT_USED: i32 = 0x9875;
 
+#[unsafe(no_mangle)]
+pub extern "C" fn fmodf(x: f32, y: f32) -> f32 {
+    libm::fmodf(x, y)
+}
+
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 global_asm!(".text", ".globl __chkstk", "__chkstk:", "jmp ___chkstk_ms");
 

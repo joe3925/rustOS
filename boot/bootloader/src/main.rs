@@ -26,7 +26,7 @@ use kernel_abi::{
     BOOT_SETUP, BootByteSlice, BootDriverInfo, BootInfo, BootPayload, BootSlice, FdtHeader, MAX_BOOT_DRIVERS,
     MAX_BOOT_MEMORY_REGIONS, MemoryRegion, MemoryRegionKind, MemoryRegions, Optional,
 };
-use registry_format::{Key, SNAPSHOTS, WAL_PATH, recover};
+use registry_format::{Key, LEGACY_SNAPSHOTS, LEGACY_WAL_PATH, SNAPSHOTS, WAL_PATH, recover};
 use serde::Deserialize;
 use toml::from_str;
 use uefi::boot::{AllocateType, OpenProtocolAttributes, OpenProtocolParams};
@@ -244,6 +244,15 @@ fn init() -> Result<Infallible, &'static str> {
         let a = read(&mut root, SNAPSHOTS[0], true)?;
         let b = read(&mut root, SNAPSHOTS[1], true)?;
         let wal = read(&mut root, WAL_PATH, true)?;
+        let (a, b, wal) = if a.is_empty() && b.is_empty() && wal.is_empty() {
+            (
+                read(&mut root, LEGACY_SNAPSHOTS[0], true)?,
+                read(&mut root, LEGACY_SNAPSHOTS[1], true)?,
+                read(&mut root, LEGACY_WAL_PATH, true)?,
+            )
+        } else {
+            (a, b, wal)
+        };
         let state = recover([&a, &b], &wal)?;
         let services = &state
             .registry

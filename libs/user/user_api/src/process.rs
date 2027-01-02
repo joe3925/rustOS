@@ -12,7 +12,8 @@ use user_sys::{sys_get_working_dir, sys_image_path, sys_process_exit, sys_proces
 use user_types::io::{IoOpcode, PathDescriptor};
 use user_types::object::{DIRECTORY_RIGHTS, ObjectTag};
 pub use user_types::startup::{
-    ExitReason, ProcessExitStatus, ProcessStartup, STARTUP_INITIAL, STDERR, STDIN, STDOUT,
+    ExitReason, ImageIntegrity, ProcessExitStatus, ProcessStartup, STARTUP_INITIAL, STDERR, STDIN,
+    STDOUT,
 };
 use user_types::startup::{MAX_STARTUP_BYTES, PROCESS_STARTUP_VERSION, ProcessLaunch};
 use user_types::status::is_err;
@@ -197,6 +198,7 @@ pub(crate) fn path_descriptor(path: &str) -> Result<PathDescriptor, Error> {
 
 pub struct Launch<'a> {
     request: ProcessLaunch,
+    integrity: Option<&'a ImageIntegrity>,
     borrowed: PhantomData<(&'a Handle, &'a [u8])>,
 }
 
@@ -207,6 +209,7 @@ impl<'a> Launch<'a> {
                 image: path_descriptor(image)?,
                 ..Default::default()
             },
+            integrity: None,
             borrowed: PhantomData,
         })
     }
@@ -217,8 +220,26 @@ impl<'a> Launch<'a> {
                 security_context: context.as_raw(),
                 ..Default::default()
             },
+            integrity: None,
             borrowed: PhantomData,
         }
+    }
+
+    pub fn user(mut self, id: u64, groups: &'a [u64], deny_only: &'a [u64]) -> Result<Self, Error> {
+        if id == 0 || groups.is_empty() {
+            return Err(Error::InvalidArgument);
+        }
+        self.request.account_groups = groups.as_ptr() as u64;
+        self.request.group_count = groups.len() as u64;
+        self.request.deny_groups = deny_only.as_ptr() as u64;
+        self.request.deny_count = deny_only.len() as u64;
+        self.request.user_id = id;
+        Ok(self)
+    }
+
+    pub fn image_integrity(mut self, integrity: &'a ImageIntegrity) -> Self {
+        self.integrity = Some(integrity);
+        self
     }
 
     pub fn arguments(mut self, bytes: &'a [u8]) -> Self {
@@ -265,7 +286,7 @@ impl<'a> Launch<'a> {
         {
             return Err(Error::InvalidArgument);
         }
-        Ok(unsafe { Operation::launch(&self.request) })
+        Ok(unsafe { Operation::launch_with_integrity(&self.request, self.integrity) })
     }
 
     pub fn spawn(&self, queue: &mut BlockingQueue) -> Result<Child, Error> {

@@ -13,8 +13,8 @@ use crate::error::error;
 use crate::console::{CONSOLE, FIRMWARE_DISPLAY};
 use crate::memory::section::{register_region, revoke_region};
 use kernel_abi::{BOOT_SETUP, PixelFormat};
-use kernel_types::protocol::display::BOOT_DISPLAY;
-use user_types::device::display::{DisplayMode, FORMAT_BGR, FORMAT_CUSTOM, FORMAT_RGB, FORMAT_U8};
+use kernel_types::protocol::display::{BOOT_DISPLAY, BootFramebufferInfo};
+use user_types::device::display::{FORMAT_BGR, FORMAT_CUSTOM, FORMAT_RGB, FORMAT_U8, ImageDesc};
 use crate::executable::program::PROGRAM_MANAGER;
 use crate::file_system::file::{File, attach_system_volume};
 use crate::idt::interrupt_impl::{bind_msi_interrupt, bind_wired_interrupt};
@@ -431,7 +431,7 @@ pub extern "C" fn pnp_queue_dpc(func: DpcFn, arg: usize) {
     PNP_MANAGER.queue_dpc(func, arg)
 }
 
-pub extern "C" fn get_boot_framebuffer() -> Option<(u64, DisplayMode)> {
+pub extern "C" fn get_boot_framebuffer() -> Option<BootFramebufferInfo> {
     let mut boot = FIRMWARE_DISPLAY.lock();
     if boot.retired {
         return None;
@@ -444,13 +444,13 @@ pub extern "C" fn get_boot_framebuffer() -> Option<(u64, DisplayMode)> {
     let base = screen.physical;
     let size = screen.total_size as u64;
     let pitch = screen.stride.checked_mul(screen.bytes_per_pixel)?;
-    let mode = DisplayMode {
+    let image = ImageDesc {
         width: screen.width.try_into().ok()?,
         height: screen.height.try_into().ok()?,
         pitch: pitch.try_into().ok()?,
         bytes_per_pixel: screen.bytes_per_pixel.try_into().ok()?,
         size,
-        refresh_millihertz: 0,
+        modifier: 0, offset: 0, color_space: 0,
         format: match screen.pixel_format {
             PixelFormat::Rgb => FORMAT_RGB,
             PixelFormat::Bgr => FORMAT_BGR,
@@ -464,8 +464,7 @@ pub extern "C" fn get_boot_framebuffer() -> Option<(u64, DisplayMode)> {
             }
         },
     };
-    boot.cache = screen.cache;
-    boot.info = Some((base, mode));
+    boot.info = Some(BootFramebufferInfo { physical: base, image, cache: screen.cache? });
     boot.info
 }
 
@@ -475,13 +474,13 @@ pub extern "C" fn release_boot_framebuffer() -> Option<u64> {
         return None;
     }
     if boot.region.is_none() {
-        let (base, mode) = boot.info?;
-        let id = register_region(base, mode.size, boot.cache?)?;
+        let info = boot.info?;
+        let id = register_region(info.physical, info.image.size, info.cache);
         let mut console = CONSOLE.lock();
         if let Some(screen) = console.take() {
             screen.screen.buffer_start.fill(0);
         }
-        boot.region = Some(id);
+        boot.region = id;
     }
     boot.region
 }
@@ -501,7 +500,7 @@ pub extern "C" fn register_boot_display_adapter(node: &Arc<DevNode>) {
     }
 }
 
-pub extern "C" fn retire_boot_framebuffer(
+pub extern "C" fn prepare_boot_framebuffer(
     node: &Arc<DevNode>,
 ) -> AbiFuture<'static, Result<bool, KernelError>> {
     let node = node.clone();
@@ -525,11 +524,41 @@ pub extern "C" fn retire_boot_framebuffer(
             }
         }
         if let Some(display) = PNP_MANAGER.root().find_child_by_path(BOOT_DISPLAY) {
-            PNP_MANAGER
+            let report = PNP_MANAGER
                 .request_removal(&display, Some(RemovalCause::Disconnected))
                 .await?;
+            if report.refused.is_some() || !report.incomplete.is_empty() || !report.retained.is_empty() {
+                return Err(error(DriverErrorKind::DeviceNotReady));
+            }
         }
+        FIRMWARE_DISPLAY.lock().prepared = Some(Arc::downgrade(&node));
         Ok(true)
+    }
+    .into_abi()
+}
+
+pub extern "C" fn retire_boot_framebuffer(
+    node: &Arc<DevNode>,
+    restore_firmware: bool,
+) -> AbiFuture<'static, Result<(), KernelError>> {
+    let node = node.clone();
+    async move {
+        {
+            let mut boot = FIRMWARE_DISPLAY.lock();
+            if boot.prepared.as_ref().is_none_or(|owner| owner.as_ptr() != Arc::as_ptr(&node)) {
+                return Err(error(DriverErrorKind::InvalidParameter));
+            }
+            boot.prepared = None;
+            if !restore_firmware {
+                boot.info = None;
+                boot.adapters.clear();
+                return Ok(());
+            }
+            boot.retired = false;
+        }
+        PNP_MANAGER
+            .invalidate_device_relations_for_node(&PNP_MANAGER.root(), DeviceRelationType::BusRelations)
+            .await
     }
     .into_abi()
 }

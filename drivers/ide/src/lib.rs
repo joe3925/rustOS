@@ -12,12 +12,16 @@ use core::cmp::min;
 use core::marker::PhantomData;
 use core::panic::PanicInfo;
 use core::ptr;
+use core::slice::{from_raw_parts, from_raw_parts_mut};
 use core::str::from_utf8;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use core::time::Duration;
-use dev_ext::{ControllerState, DevExt, Ports};
+use dev_ext::{BusMaster, ControllerState, DevExt, Ports};
 use kernel_api::device::{
     DeviceInit, DeviceObject, DriverObject, Protocol, publish_stack_protocol,
+};
+use kernel_api::dma::{
+    CoherentDmaRegion, DmaConstraints, dma_read_barrier, dma_write_barrier, set_address_mask,
 };
 use kernel_api::error::{DriverErrorKind, KernelError, ResultErrorContext, error};
 use kernel_api::irq::{
@@ -41,7 +45,7 @@ use kernel_api::protocol::disk::DiskInfoClient;
 use kernel_api::protocol::pci::{PciClient, PciProtocol};
 use kernel_api::request::{Flush, Read, Write};
 use kernel_api::request_handler;
-use kernel_api::runtime::KernelStopwatch;
+use kernel_api::runtime::{KernelStopwatch, sleep, timeout};
 #[cfg(not(test))]
 use kernel_api::util::panic_common;
 use kernel_api::util::wait_duration;
@@ -62,10 +66,23 @@ fn panic(info: &PanicInfo) -> ! {
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
 const ATA_CMD_READ_SECTORS: u8 = 0x20;
 const ATA_CMD_WRITE_SECTORS: u8 = 0x30;
+const ATA_CMD_READ_DMA: u8 = 0xC8;
+const ATA_CMD_WRITE_DMA: u8 = 0xCA;
 const ATA_CMD_FLUSH_CACHE: u8 = 0xE7;
+
+const BM_START: u8 = 1;
+const BM_READ: u8 = 1 << 3;
+const BM_ACTIVE: u8 = 1;
+const BM_ERROR: u8 = 1 << 1;
+const BM_INTERRUPT: u8 = 1 << 2;
+const BM_SIMPLEX: u8 = 1 << 7;
+const DMA_REGION_BYTES: usize = 65536;
+const DMA_DATA_OFFSET: usize = 512;
+const DMA_SECTORS: u32 = ((DMA_REGION_BYTES - DMA_DATA_OFFSET) / 512) as u32;
 
 const ATA_SR_BSY: u8 = 1 << 7;
 const ATA_SR_DRDY: u8 = 1 << 6;
+const ATA_SR_DF: u8 = 1 << 5;
 const ATA_SR_DRQ: u8 = 1 << 3;
 const ATA_SR_ERR: u8 = 1 << 0;
 
@@ -202,6 +219,13 @@ extern "C" fn ide_isr(
     ctx: usize,
 ) -> IrqAction {
     let io_base = ctx as u16;
+    let bm_base = (ctx >> 16) as u16;
+    if bm_base != 0 {
+        let mut status = Port::<u8>::new(bm_base + 2);
+        if unsafe { status.read() } & (BM_INTERRUPT | BM_ERROR) == 0 {
+            return IrqAction::NotMine;
+        }
+    }
     let mut status_port: Port<u8> = Port::new(io_base + 7);
     let _status = unsafe { status_port.read() };
 
@@ -225,6 +249,7 @@ pub struct ChildExt {
     pub channel: usize,
     pub dh: AtomicU8,
     pub present: AtomicBool,
+    pub dma: bool,
     pub disk_info: DiskInfo,
 }
 
@@ -399,6 +424,9 @@ impl DeviceRead for IdePdoIo {
         let dh = cdx.dh.load(Ordering::Acquire);
         let (controller, irq) = dx.channel(cdx.channel)?;
         let mut ctrl = controller.lock().await;
+        if ctrl.failed || !dx.present.load(Ordering::Acquire) {
+            return Err(error(DriverErrorKind::DeviceNotReady));
+        }
         for entry in req.iter_mut() {
             let Some((lba, sectors)) = ide_lba_sectors(entry.offset, entry.len)
                 .map_err(|validation| error(validation.kind))?
@@ -409,6 +437,10 @@ impl DeviceRead for IdePdoIo {
                 .buffer
                 .as_mut()
                 .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
+            if cdx.dma {
+                ata_dma_transfer(&mut ctrl, irq, dh, lba, sectors, DmaBuffer::Read(buffer)).await?;
+                continue;
+            }
             let cursor = PhysCursor::from_buffer(buffer, entry.len)
                 .ok_or_else(|| error(DriverErrorKind::InsufficientResources))?;
             if !ata_pio_read_phys_async(&mut ctrl, irq, dh, lba, sectors, cursor).await {
@@ -491,6 +523,9 @@ impl DeviceWrite for IdePdoIo {
         let dh = cdx.dh.load(Ordering::Acquire);
         let (controller, irq) = dx.channel(cdx.channel)?;
         let mut ctrl = controller.lock().await;
+        if ctrl.failed || !dx.present.load(Ordering::Acquire) {
+            return Err(error(DriverErrorKind::DeviceNotReady));
+        }
         for entry in req.iter_mut() {
             let Some((lba, sectors)) = ide_lba_sectors(entry.offset, entry.len)
                 .map_err(|validation| error(validation.kind))?
@@ -501,6 +536,10 @@ impl DeviceWrite for IdePdoIo {
                 .buffer
                 .as_mut()
                 .ok_or_else(|| error(DriverErrorKind::InvalidParameter))?;
+            if cdx.dma {
+                ata_dma_transfer(&mut ctrl, irq, dh, lba, sectors, DmaBuffer::Write(buffer)).await?;
+                continue;
+            }
             let cursor = PhysCursor::from_buffer(buffer, entry.len)
                 .ok_or_else(|| error(DriverErrorKind::InsufficientResources))?;
             if !ata_pio_write_phys_async(&mut ctrl, irq, dh, lba, sectors, cursor).await {
@@ -550,6 +589,9 @@ impl DeviceFlush for IdePdoIo {
 
         let (controller, irq) = dx.channel(cdx.channel)?;
         let mut ctrl = controller.lock().await;
+        if ctrl.failed || !dx.present.load(Ordering::Acquire) {
+            return Err(error(DriverErrorKind::DeviceNotReady));
+        }
         let dh = cdx.dh.load(Ordering::Acquire);
         if !wait_status_async(&mut ctrl.ports, irq, AtaCondition::Selectable).await {
             return Err(error(DriverErrorKind::DeviceError));
@@ -559,10 +601,7 @@ impl DeviceFlush for IdePdoIo {
         if !wait_status_async(&mut ctrl.ports, irq, AtaCondition::Ready).await {
             return Err(error(DriverErrorKind::DeviceError));
         }
-        unsafe { ctrl.ports.command.write(ATA_CMD_FLUSH_CACHE) };
-        let ok = wait_status_async(&mut ctrl.ports, irq, AtaCondition::NotBusy).await
-            && unsafe { ctrl.ports.command.read() } & ATA_SR_ERR == 0;
-        if ok {
+        if ata_flush(&mut ctrl.ports, irq).await {
             Ok(DriverStep::Complete)
         } else {
             Err(error(DriverErrorKind::DeviceError)).with_context(|| "flushing the IDE disk cache")
@@ -611,12 +650,14 @@ async fn ide_init_complete<'req, 'data, 'b>(
 
     let dx = dev.try_devext::<DevExt>().expect("ide: FDO DevExt missing");
     let mut channels = [Some((0x1f0, 0x3f6)), Some((0x170, 0x376))];
-    let mut primary_irq = None;
+    let mut interrupts = [None; 2];
+    let mut bus_master = None;
     if let Some(pci) = proto {
         let prog_if = pci.read_config(9, PciConfigWidth::Byte)?;
         for (index, channel) in channels.iter_mut().enumerate() {
             let bar = 2 * index as u8;
             if prog_if & (1 << bar) == 0 {
+                interrupts[index] = Some((14 + index as u32, InterruptTrigger::Edge));
                 continue;
             }
             *channel = match (pci.get_bar(bar)?, pci.get_bar(bar + 1)?) {
@@ -633,40 +674,95 @@ async fn ide_init_complete<'req, 'data, 'b>(
                 _ => None,
             };
         }
-        if prog_if & 1 != 0 {
-            primary_irq = pci.get_gsi()?;
+        if prog_if & 0x05 != 0
+            && let Some(gsi) = pci.get_gsi()?
+        {
+            for (index, interrupt) in interrupts.iter_mut().enumerate() {
+                if prog_if & (1 << (index * 2)) != 0 {
+                    *interrupt = Some((u32::from(gsi), InterruptTrigger::Level));
+                }
+            }
+        }
+        if prog_if & 0x80 != 0
+            && let Some(bar) = pci.get_bar(4)?
+            && bar.kind == BarKind::Io
+            && bar.size >= 16
+            && (1..=0xfff0).contains(&bar.base)
+            && set_address_mask(dev, u32::MAX as u64).is_ok()
+        {
+            bus_master = Some(bar.base as u16);
         }
         let command = pci.read_config(4, PciConfigWidth::Word)?;
-        if command & 1 == 0 {
-            pci.write_config(4, PciConfigWidth::Word, command | 1)?;
+        let enable = if bus_master.is_some() { 0x05 } else { 0x01 };
+        if command & enable != enable {
+            pci.write_config(4, PciConfigWidth::Word, command | enable)?;
+            if pci.read_config(4, PciConfigWidth::Word)? & 4 == 0 {
+                bus_master = None;
+            }
         }
-    }
-
-    if let (Some((base, _)), Some(gsi)) = (channels[0], primary_irq)
-        && let Some(handle) = bind_wired_interrupt(
-            HardwareInterruptId(u32::from(gsi)),
-            InterruptTrigger::Level,
-            IrqHandler::Split {
-                hard: ide_isr,
-                soft: ide_signal_interrupt,
-            },
-            base as usize,
-        )
-    {
-        if let Err(kind) = handle.set_device(dev) {
-            handle.unregister();
-            return Err(error(kind));
-        }
-        dx.irq_handle.call_once(|| handle);
     }
 
     for (index, channel) in channels.into_iter().enumerate() {
-        if let Some((base, control)) = channel {
-            let mut ports = Ports::new(base, control);
-            let polling = index != 0 || dx.irq_handle.get().is_none();
-            unsafe { ports.control.write(if polling { 2 } else { 0 }) };
-            dx.channels[index].call_once(|| AsyncMutex::new(ControllerState { ports }));
+        let Some((base, control)) = channel else {
+            continue;
+        };
+        let mut ports = Ports::new(base, control);
+        unsafe { ports.control.write(2) };
+        let mut dma = None;
+        if let Some(bm) = bus_master {
+            let io = bm + 8 * index as u16;
+            let mut status = Port::<u8>::new(io + 2);
+            let flags = unsafe { status.read() };
+            let constraints = DmaConstraints {
+                max_address: u32::MAX as u64,
+                alignment: 4,
+                boundary: DMA_REGION_BYTES as u64,
+            };
+            if flags & BM_ACTIVE == 0
+                && (index == 0 || flags & BM_SIMPLEX == 0)
+                && let Ok(region) = CoherentDmaRegion::new(dev, DMA_REGION_BYTES, constraints)
+            {
+                let mut command = Port::<u8>::new(io);
+                unsafe {
+                    command.write(0);
+                    status.write(BM_INTERRUPT | BM_ERROR);
+                }
+                dma = Some(BusMaster {
+                    command,
+                    status,
+                    table: Port::new(io + 4),
+                    region,
+                    drives: 0,
+                });
+            }
         }
+        if let Some((gsi, trigger)) = interrupts[index]
+            && let Some(handle) = bind_wired_interrupt(
+                HardwareInterruptId(gsi),
+                trigger,
+                IrqHandler::Split {
+                    hard: ide_isr,
+                    soft: ide_signal_interrupt,
+                },
+                base as usize | (dma.as_ref().map_or(0, |bm| bm.command.port() as usize) << 16),
+            )
+        {
+            if let Err(kind) = handle.set_device(dev) {
+                handle.unregister();
+                for registered in dx.irq_handles.iter().filter_map(|slot| slot.get()) {
+                    registered.unregister();
+                }
+                return Err(error(kind));
+            }
+            dx.irq_handles[index].call_once(|| handle);
+        } else {
+            dma = None;
+        }
+        dx.channels[index].call_once(|| AsyncMutex::new(ControllerState {
+            ports,
+            dma,
+            failed: false,
+        }));
     }
     dx.present.store(true, Ordering::Release);
     dx.enumerated.store(false, Ordering::Release);
@@ -702,13 +798,35 @@ async fn ide_enumerate_bus(parent: &Arc<DeviceObject>) -> Result<(), KernelError
         let Some(controller) = slot.get() else {
             continue;
         };
-        let drives = {
+        let (drives, enabled) = {
             let mut ctrl = controller.lock().await;
-            [0xe0, 0xf0].map(|dh| ata_identify_words_sync(&mut ctrl.ports, dh))
+            unsafe { ctrl.ports.control.write(2) };
+            let drives = [0xe0, 0xf0].map(|dh| ata_identify_words_sync(&mut ctrl.ports, dh));
+            let mut enabled = 0;
+            if let Some(bm) = ctrl.dma.as_mut() {
+                for (drive, words) in drives.iter().enumerate() {
+                    if let Some(id) = words
+                        && id[49] & (1 << 8) != 0
+                        && (id[63] & 0x0700 != 0 || (id[53] & 4 != 0 && id[88] & 0x7f00 != 0))
+                    {
+                        enabled |= 1 << (5 + drive);
+                    }
+                }
+                bm.drives = enabled;
+                unsafe { bm.status.write(enabled | BM_INTERRUPT | BM_ERROR) };
+            }
+            if dx.irq_handles[channel].get().is_some() {
+                unsafe {
+                    let _ = ctrl.ports.command.read();
+                    ctrl.ports.control.write(0);
+                }
+            }
+            (drives, enabled)
         };
         for (drive, words) in drives.into_iter().enumerate() {
             if let Some(words) = words {
-                create_child_pdo(parent, channel, drive, words).await?;
+                let dma = enabled & (1 << (5 + drive)) != 0;
+                create_child_pdo(parent, channel, drive, words, dma).await?;
             }
         }
     }
@@ -722,6 +840,7 @@ async fn create_child_pdo(
     channel: usize,
     drive: usize,
     words: [u16; 256],
+    dma: bool,
 ) -> Result<(), KernelError> {
     let slot = 2 * channel + drive;
     let dh = if drive == 0 { 0xE0 } else { 0xF0 };
@@ -779,6 +898,7 @@ async fn create_child_pdo(
             channel,
             dh: AtomicU8::new(dh),
             present: AtomicBool::new(true),
+            dma,
             disk_info: disk_info_from_identify(&words),
         });
         Ok(child_init)
@@ -874,6 +994,131 @@ fn ata_identify_words_sync(ports: &mut Ports, dh: u8) -> Option<[u16; 256]> {
     Some(words)
 }
 
+enum DmaBuffer<'req, 'data> {
+    Read(&'req mut IoBuffer<'data, 'data, FromDevice>),
+    Write(&'req IoBuffer<'data, 'data, ToDevice>),
+}
+
+struct ActiveDma<'a> {
+    master: &'a mut BusMaster,
+    failed: &'a mut bool,
+}
+
+impl Drop for ActiveDma<'_> {
+    fn drop(&mut self) {
+        if *self.failed {
+            unsafe {
+                self.master.command.write(0);
+                let _ = self.master.status.read();
+                self.master.status.write(self.master.drives | BM_INTERRUPT | BM_ERROR);
+            }
+        }
+    }
+}
+
+async fn ata_dma_transfer(
+    ctrl: &mut ControllerState,
+    irq: Option<&IrqHandle>,
+    dh: u8,
+    mut lba: u32,
+    mut sectors: u32,
+    mut buffer: DmaBuffer<'_, '_>,
+) -> Result<(), KernelError> {
+    let irq = irq.ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
+    let bm = ctrl.dma.as_mut().ok_or_else(|| error(DriverErrorKind::DeviceNotReady))?;
+    let table = bm.region.dma_addr_at(0)
+        .and_then(|address| u32::try_from(address).ok())
+        .ok_or_else(|| error(DriverErrorKind::DeviceError))?;
+    let (direction, command) = match buffer {
+        DmaBuffer::Read(_) => (BM_READ, ATA_CMD_READ_DMA),
+        DmaBuffer::Write(_) => (0, ATA_CMD_WRITE_DMA),
+    };
+    let mut offset = 0;
+    while sectors > 0 {
+        let chunk = min(sectors, DMA_SECTORS);
+        let bytes = chunk as usize * 512;
+        if let DmaBuffer::Write(source) = &buffer {
+            let data = unsafe {
+                from_raw_parts_mut(bm.region.as_ptr::<u8>().add(DMA_DATA_OFFSET), bytes)
+            };
+            source.copy_to_slice(offset, data)
+                .map_err(|_| error(DriverErrorKind::InvalidParameter))?;
+        }
+        unsafe {
+            let prd = bm.region.as_ptr::<u32>();
+            prd.write(table + DMA_DATA_OFFSET as u32);
+            prd.add(1).write(0x8000_0000 | bytes as u32);
+            dma_write_barrier();
+            bm.table.write(table);
+            bm.command.write(direction);
+            bm.status.write(bm.drives | BM_INTERRUPT | BM_ERROR);
+        }
+        if ata_issue_lba28(&mut ctrl.ports, Some(irq), dh, lba, chunk, command)
+            .await
+            .is_none()
+        {
+            return Err(error(DriverErrorKind::DeviceError))
+                .with_context(|| format!("selecting IDE DMA drive at LBA {lba}"));
+        }
+        ctrl.failed = true;
+        let active = ActiveDma {
+            master: bm,
+            failed: &mut ctrl.failed,
+        };
+        unsafe { active.master.command.write(direction | BM_START) };
+        let clock = KernelStopwatch::start();
+        let status = loop {
+            let status = unsafe { active.master.status.read() };
+            if status & (BM_ERROR | BM_INTERRUPT) != 0 {
+                break status;
+            }
+            if clock.elapsed() >= Duration::from_millis(TIMEOUT_MS) {
+                return Err(error(DriverErrorKind::Timeout)).with_context(|| {
+                    format!("waiting for IDE DMA at LBA {lba}, BM status {status:#x}")
+                });
+            }
+            if let Ok(result) = timeout(Duration::from_millis(10), irq.wait(IrqMeta::new())).await
+                && !irq_wait_ok(result)
+            {
+                return Err(error(DriverErrorKind::DeviceNotReady));
+            }
+        };
+        let (stopped, ata) = unsafe {
+            active.master.command.write(direction);
+            let stopped = active.master.status.read();
+            let ata = ctrl.ports.command.read();
+            active.master.status.write(active.master.drives | BM_INTERRUPT | BM_ERROR);
+            (stopped, ata)
+        };
+        *active.failed = stopped & BM_ACTIVE != 0 || ata & (ATA_SR_BSY | ATA_SR_DRQ) != 0;
+        if *active.failed
+            || status & (BM_ACTIVE | BM_ERROR | BM_INTERRUPT) != BM_INTERRUPT
+            || stopped & BM_ERROR != 0
+            || ata & (ATA_SR_DF | ATA_SR_ERR) != 0
+        {
+            return Err(error(DriverErrorKind::DeviceError)).with_context(|| {
+                format!("IDE DMA failed at LBA {lba}, BM {status:#x}/{stopped:#x}, ATA {ata:#x}")
+            });
+        }
+        dma_read_barrier();
+        drop(active);
+        if let DmaBuffer::Read(destination) = &mut buffer {
+            let data = unsafe {
+                from_raw_parts(bm.region.as_ptr::<u8>().add(DMA_DATA_OFFSET), bytes)
+            };
+            destination.copy_from_slice(offset, data)
+                .map_err(|_| error(DriverErrorKind::InvalidParameter))?;
+        }
+        offset += bytes;
+        lba += chunk;
+        sectors -= chunk;
+    }
+    if matches!(buffer, DmaBuffer::Write(_)) && !ata_flush(&mut ctrl.ports, Some(irq)).await {
+        return Err(error(DriverErrorKind::DeviceError)).with_context(|| "flushing an IDE DMA write");
+    }
+    Ok(())
+}
+
 async fn ata_pio_read_phys_async(
     ctrl: &mut ControllerState,
     irq: Option<&IrqHandle>,
@@ -885,7 +1130,7 @@ async fn ata_pio_read_phys_async(
     let p = &mut ctrl.ports;
 
     while sectors > 0 {
-        let Some(chunk) = ata_issue_pio(p, irq, dh, lba, sectors, ATA_CMD_READ_SECTORS).await
+        let Some(chunk) = ata_issue_lba28(p, irq, dh, lba, sectors, ATA_CMD_READ_SECTORS).await
         else {
             return false;
         };
@@ -928,7 +1173,7 @@ async fn ata_pio_write_phys_async(
     let p = &mut ctrl.ports;
 
     while sectors > 0 {
-        let Some(chunk) = ata_issue_pio(p, irq, dh, lba, sectors, ATA_CMD_WRITE_SECTORS).await
+        let Some(chunk) = ata_issue_lba28(p, irq, dh, lba, sectors, ATA_CMD_WRITE_SECTORS).await
         else {
             return false;
         };
@@ -961,15 +1206,17 @@ async fn ata_pio_write_phys_async(
         return false;
     }
 
-    unsafe {
-        p.command.write(ATA_CMD_FLUSH_CACHE);
-    }
-
-    wait_status_async(p, irq, AtaCondition::NotBusy).await
-        && unsafe { p.command.read() } & ATA_SR_ERR == 0
+    ata_flush(p, irq).await
 }
 
-async fn ata_issue_pio(
+async fn ata_flush(p: &mut Ports, irq: Option<&IrqHandle>) -> bool {
+    unsafe { p.command.write(ATA_CMD_FLUSH_CACHE) };
+    io_wait_400ns(&mut p.alternative_command);
+    wait_status_async(p, irq, AtaCondition::NotBusy).await
+        && unsafe { p.command.read() } & (ATA_SR_ERR | ATA_SR_DF) == 0
+}
+
+async fn ata_issue_lba28(
     ports: &mut Ports,
     irq: Option<&IrqHandle>,
     drive_head: u8,
@@ -1077,15 +1324,22 @@ async fn wait_status_async(
     irq: Option<&IrqHandle>,
     condition: AtaCondition,
 ) -> bool {
-    let Some(handle) = irq else {
-        return wait_status_sync(ports, condition, TIMEOUT_MS);
-    };
+    let clock = KernelStopwatch::start();
     loop {
         if let Some(ready) = condition.evaluate(unsafe { ports.command.read() }) {
             return ready;
         }
-        if !irq_wait_ok(handle.wait(IrqMeta::new()).await) {
+        if clock.elapsed() >= Duration::from_millis(TIMEOUT_MS) {
             return false;
+        }
+        if let Some(handle) = irq {
+            if let Ok(result) = timeout(Duration::from_millis(2), handle.wait(IrqMeta::new())).await
+                && !irq_wait_ok(result)
+            {
+                return false;
+            }
+        } else {
+            sleep(Duration::from_millis(1)).await;
         }
     }
 }
@@ -1147,16 +1401,16 @@ pub async fn ide_pdo_start<'req, 'data, 'b>(
 #[lifecycle_handler]
 async fn ide_remove(device: &Arc<DeviceObject>) -> Result<(), RemovalError> {
     if let Ok(extension) = device.try_devext::<DevExt>() {
+        extension.present.store(false, Ordering::Release);
         for channel in &extension.channels {
             if let Some(controller) = channel.get() {
                 let mut ctrl = controller.lock().await;
                 unsafe { ctrl.ports.control.write(2) };
             }
         }
-        if let Some(handle) = extension.irq_handle.get() {
+        for handle in extension.irq_handles.iter().filter_map(|slot| slot.get()) {
             handle.unregister();
         }
-        extension.present.store(false, Ordering::Release);
     } else if let Ok(extension) = device.try_devext::<ChildExt>() {
         extension.present.store(false, Ordering::Release);
     }
@@ -1170,7 +1424,7 @@ async fn ide_force_remove(
 ) -> Result<(), KernelError> {
     if let Ok(extension) = device.try_devext::<DevExt>() {
         extension.present.store(false, Ordering::Release);
-        if let Some(handle) = extension.irq_handle.get() {
+        for handle in extension.irq_handles.iter().filter_map(|slot| slot.get()) {
             handle.unregister();
         }
     } else if let Ok(extension) = device.try_devext::<ChildExt>() {

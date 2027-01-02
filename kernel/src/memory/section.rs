@@ -151,6 +151,10 @@ impl MemorySection {
         }))
     }
 
+    pub fn is_ram(&self) -> bool {
+        self.region.cache.is_none()
+    }
+
     pub fn map(&self, target: Arc<UserView>, writable: bool) -> Result<u64, PageMapError> {
         let mut state = self.region.state.lock();
         state.views.retain(|view| view.is_live());

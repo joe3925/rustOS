@@ -1,6 +1,8 @@
 #[cfg(feature = "kernel-bench")]
 use crate::benchmarking::{bench_span_guard, boot::Phase};
 use crate::debug_metadata::{DebugLoadedModule, DebugLoadedSection, module_loaded};
+use crate::drivers::pnp::driver_index::driver_integrity;
+use crate::drivers::pnp::manager::PNP_MANAGER;
 use crate::drivers::pnp::manager::unload::DriverUnloadPermit;
 use crate::println;
 use crate::executable::boot_packages::{SYSTEM_LIBRARIES, SYSTEM_LIBRARY_DIRECTORY};
@@ -42,6 +44,7 @@ use kernel_types::memory::{PeInfo, RangeManager};
 use kernel_types::object_manager::OmError;
 use user_types::message::SYSTEM_PROCESS_EXIT;
 use user_types::object::{ObjectRights, RawHandle as UserHandle};
+use user_types::syscall::MAX_DRIVER_MANIFEST_BYTES;
 use kernel_types::status::LoadError::NoSuchSymbol;
 use kernel_types::status::{LoadError, PageMapError};
 use lazy_static::lazy_static;
@@ -545,6 +548,21 @@ impl Program {
 
         Ok(())
     }
+    async fn load_driver_image(dll: &str, requested: Option<&Path>) -> Result<PELoader, LoadError> {
+        if dll.contains(['/', '\\', ':', '\0']) {
+            return Err(LoadError::NoFile);
+        }
+        let pkg = PNP_MANAGER.pkg_by_service(module_name(dll)).ok_or(LoadError::NoFile)?;
+        if requested.is_some_and(|path| path != &pkg.image_path) {
+            return Err(LoadError::NoFile);
+        }
+        let path = Path::from_string(&pkg.toml_path).map_err(|_| LoadError::NoFile)?;
+        let manifest = PELoader::read_file(&path, MAX_DRIVER_MANIFEST_BYTES, None).await?;
+        let integrity = driver_integrity(&pkg.name, &manifest)
+            .ok_or_else(|| LoadError::Parse(format!("missing or invalid checksum for {}", pkg.name)))?;
+        PELoader::new_checked(&pkg.image_path, Some(&integrity), None, None).await
+    }
+
     pub async fn load_module_for(
         program: &ProgramHandle,
         root_path: Path,
@@ -552,10 +570,12 @@ impl Program {
     ) -> Result<ModuleHandle, LoadError> {
         let root_name = root_path.file_name().ok_or(LoadError::NoFile)?.to_string();
         let (search_dirs, existing, security) = program.read().module_search_state(search_dirs);
-        let root = if security.as_ref().is_some_and(|s| s.snapshot.is_some() || system_library(&root_name).is_some()) {
-            PELoader::find_import(&root_name, &[], security.as_deref(), false).await?
-        } else {
-            PELoader::new(&root_path).await?
+        let root = match security.as_deref() {
+            None => Self::load_driver_image(&root_name, Some(&root_path)).await?,
+            Some(s) if s.snapshot.is_some() || system_library(&root_name).is_some() => {
+                PELoader::find_import(&root_name, &[], Some(s), false).await?
+            }
+            Some(s) => PELoader::new_checked(&root_path, None, Some(s), None).await?,
         };
         let loaders = Self::prepare_module_load(root, &search_dirs, existing, security.as_deref()).await?;
         program.write().commit_module_load(&root_name, loaders)
@@ -565,10 +585,7 @@ impl Program {
         mut search_dirs: Vec<Path>,
     ) -> (Vec<Path>, BTreeSet<String>, Option<Arc<Security>>) {
         let userspace = self.address_space_root != kernel_address_space_root();
-        if !userspace {
-            search_dirs.push(Path::from_string(r"C:\system\mod").expect("valid driver directory"));
-            search_dirs.push(Path::from_string(r"C:\system").expect("valid kernel directory"));
-        } else if self.security.snapshot.is_some() {
+        if !userspace || self.security.snapshot.is_some() {
             search_dirs.clear();
         } else {
             if let Some(directory) = self.image_path.parent() {
@@ -608,7 +625,10 @@ impl Program {
             if !seen.insert(module_name(&dll).to_ascii_lowercase()) {
                 continue;
             }
-            let dependency = PELoader::find_import(&dll, search_dirs, security, protected).await?;
+            let dependency = match security {
+                Some(_) => PELoader::find_import(&dll, search_dirs, security, protected).await?,
+                None => Self::load_driver_image(&dll, None).await?,
+            };
             pending.push((dependency.list_import_dlls(), dependency));
         }
         loaders.reverse();

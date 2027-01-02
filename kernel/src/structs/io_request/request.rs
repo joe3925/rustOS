@@ -4,7 +4,10 @@ use alloc::vec::Vec;
 use core::fmt::{self, Debug, Formatter};
 use crate::executable::program::{PROGRAM_MANAGER, ProcessExit, Program, ProgramHandle};
 use crate::executable::pe_loadable::PELoader;
-use crate::security::Launch;
+use crate::security::{Launch, Security};
+use crate::error::error_without_backtrace;
+use crate::file_system::{access, acl};
+use user_acl::FileRights;
 use crate::file_system::file::{File, FileTransferError};
 use crate::object_manager::manager::{OBJECT_MANAGER, Object, ObjectPayload};
 use crate::scheduling::scheduler::Timer;
@@ -12,20 +15,21 @@ use crate::scheduling::task::UserThread;
 use user_types::startup::{ExitReason, ProcessExitStatus};
 use kernel_routing::io::send_to_device;
 use kernel_types::dma::{FromDevice, IoBuffer, ToDevice};
-use kernel_types::error::{DriverErrorKind, ErrorKind, KernelError};
+use kernel_types::error::{FileErrorKind, DriverErrorKind, ErrorKind, KernelError};
 use kernel_types::fs::{FsCreateParams, Path};
 use crate::drivers::drive::vfs::VFS;
 use user_types::fs::{FILE_DIRECTORY, OpenFlags, OpenFlagsMask};
 use user_types::io::IoOpcode;
+use user_types::device::display::{IOCTL_DISPLAY_ALLOCATE, IOCTL_DISPLAY_CAPTURE};
 use user_types::object::{ObjectRights, RawHandle as UserHandle};
 use user_types::status::{
     FileStatus, IO_STATUS_BUFFER_TOO_SMALL, IO_STATUS_CANCELLED, IO_STATUS_DEVICE_ERROR,
     IO_STATUS_FILE_ERROR_BASE, IO_STATUS_INVALID_HANDLE, IO_STATUS_INVALID_PARAMETER,
     IO_STATUS_MESSAGE_ERROR_BASE, IO_STATUS_QUEUE_FULL, IO_STATUS_NOT_SUPPORTED, IO_STATUS_NO_MEMORY,
-    IO_STATUS_SUCCESS,
+    IO_STATUS_SUCCESS, IO_STATUS_TIMEOUT,
 };
 use kernel_types::io::IoTarget;
-use kernel_types::status::PageMapError;
+use kernel_types::status::{LoadError, PageMapError};
 use crate::memory::section::MemorySection;
 use kernel_types::request::DeviceControl;
 use super::message::{MessageQueue, MessageReceipt, Packet, PostError};
@@ -125,6 +129,9 @@ impl From<Result<IoOperationValue, IoOperationError>> for IoRequestOutput {
 pub struct FileObject {
     pub flags: OpenFlagsMask,
     pub(crate) file: File,
+    pub(crate) writable: bool,
+    pub(crate) appendable: bool,
+    pub(crate) attributes: bool,
 }
 
 impl Debug for FileObject {
@@ -133,15 +140,9 @@ impl Debug for FileObject {
     }
 }
 
-impl FileObject {
-    pub fn new(file: File, flags: OpenFlagsMask) -> Self {
-        Self { flags, file }
-    }
-}
-
 pub enum FileAction {
-    Delete,
-    Rename(Path),
+    Delete(Arc<Security>),
+    Rename(Path, Arc<Security>),
     SetLen(u64),
     ZeroRange { offset: u64, length: u64 },
     Metadata,
@@ -170,13 +171,15 @@ pub enum KernelIoOp {
     FileControl { file: Arc<Object>, action: FileAction },
     FileDeletePath {
         path: Path,
+        security: Arc<Security>,
     },
     ListDir {
         path: Path,
+        security: Arc<Security>,
         output: Option<IoBuffer<'static, 'static, FromDevice>>,
     },
-    CreateDir { path: Path },
-    RemoveDir { path: Path },
+    CreateDir { path: Path, security: Arc<Security> },
+    RemoveDir { path: Path, security: Arc<Security> },
     ChangeDirectory {
         owner: ProgramHandle,
         path: Path,
@@ -221,8 +224,8 @@ impl KernelIoOp {
             Self::FileDeletePath { .. } => IoOpcode::FileDelete,
             Self::FileFlush { .. } => IoOpcode::FileFlush,
             Self::FileControl { action, .. } => match action {
-                FileAction::Delete => IoOpcode::FileDelete,
-                FileAction::Rename(_) => IoOpcode::FileRename,
+                FileAction::Delete(_) => IoOpcode::FileDelete,
+                FileAction::Rename(..) => IoOpcode::FileRename,
                 FileAction::SetLen(_) => IoOpcode::FileSetLen,
                 FileAction::ZeroRange { .. } => IoOpcode::FileZeroRange,
                 FileAction::Metadata => IoOpcode::FileMetadata,
@@ -263,12 +266,23 @@ impl KernelIoOp {
                 buffer,
                 offset,
             } => run_file_write(file, buffer, offset).await.0,
-            Self::FileDeletePath { path } => run_file_delete_path(path).await.into(),
-            Self::ListDir { path, mut output } => {
-                let entries = match File::list_dir(&path).await {
+            Self::FileDeletePath { path, security } => {
+                let _guard = access::NAMESPACE.write().await;
+                remove(&path, &security, None, false).await
+                    .map(|_| IoOperationValue::Complete).map_err(IoOperationError::from).into()
+            }
+            Self::ListDir { path, mut output, security } => {
+                let _guard = access::NAMESPACE.read().await;
+                if let Err(error) = access::require(&path, &security, FileRights::LIST_DIRECTORY, true).await {
+                    return Err(IoOperationError::from(error)).into();
+                }
+                let mut entries = match File::list_dir(&path).await {
                     Ok(entries) => entries,
                     Err(error) => return Err(IoOperationError::from(error)).into(),
                 };
+                if path.components().is_empty() {
+                    entries.retain(|name| !name.eq_ignore_ascii_case("$VFS"));
+                }
                 let Some(required) = entries.iter().try_fold(0usize, |n, name| n.checked_add(name.len() + 1)) else {
                     return IoRequestOutput::error(IO_STATUS_NO_MEMORY);
                 };
@@ -288,20 +302,48 @@ impl KernelIoOp {
                 }
                 IoRequestOutput::success(required as u64, entries.len() as u64)
             }
-            Self::CreateDir { path } => VFS.create(FsCreateParams {
-                path, dir: true, flags: OpenFlags::CreateNew,
-            }).await.map(|_| IoOperationValue::Complete).map_err(IoOperationError::from).into(),
-            Self::RemoveDir { path } => File::remove_dir(&path).await
-                .map(|_| IoOperationValue::Complete).map_err(IoOperationError::from).into(),
+            Self::CreateDir { path, security } => {
+                let _guard = access::NAMESPACE.write().await;
+                if let Err(error) = access::create(&path, &security, true).await {
+                    return Err(IoOperationError::from(error)).into();
+                }
+                let result = VFS.create(FsCreateParams { path, dir: true, flags: OpenFlags::CreateNew }).await;
+                acl::finish().await.and(result).map(|_| IoOperationValue::Complete).map_err(IoOperationError::from).into()
+            }
+            Self::RemoveDir { path, security } => {
+                let _guard = access::NAMESPACE.write().await;
+                remove(&path, &security, None, true).await
+                    .map(|_| IoOperationValue::Complete).map_err(IoOperationError::from).into()
+            }
             Self::FileFlush { file } => run_file_flush(file).await,
             Self::FileControl { file, action } => {
                 let handle = file.file();
                 let result = match action {
-                    FileAction::Delete => handle.delete().await,
-                    FileAction::Rename(path) => handle.rename(&path).await,
+                    FileAction::Delete(security) => {
+                        let _guard = access::NAMESPACE.write().await;
+                        let path = handle.path.lock().await.clone();
+                        remove(&path, &security, Some(handle), false).await
+                    }
+                    FileAction::Rename(path, security) => {
+                        let _guard = access::NAMESPACE.write().await;
+                        let src = handle.path.lock().await.clone();
+                        async {
+                            let directory = acl::kind(&src).await?.ok_or_else(|| error_without_backtrace(FileErrorKind::PathNotFound))?;
+                            access::require(&src, &security, FileRights::RENAME, directory).await?;
+                            let parent = path.parent().ok_or_else(|| error_without_backtrace(FileErrorKind::BadPath))?;
+                            let right = if directory { FileRights::CREATE_DIRECTORY } else { FileRights::CREATE_FILE };
+                            access::require(&parent, &security, right, true).await?;
+                            acl::begin_rename(&src, &path).await?;
+                            let result = handle.rename(&path).await;
+                            acl::finish().await.and(result)
+                        }.await
+                    }
                     FileAction::SetLen(length) => handle.set_len(length).await,
                     FileAction::ZeroRange { offset, length } => handle.zero_range(offset, length).await,
                     FileAction::Metadata => {
+                        if !matches!(&file.payload, ObjectPayload::File(f) if f.attributes) {
+                            return Err(IoOperationError::from(error_without_backtrace(FileErrorKind::AccessDenied))).into();
+                        }
                         return handle.metadata().await.map(|info| {
                             let flags = u64::from(info.attrs) | if info.is_dir { FILE_DIRECTORY } else { 0 };
                             IoOperationValue::Values(info.size, flags)
@@ -325,14 +367,20 @@ impl KernelIoOp {
             }
             Self::ChangeDirectory { owner, path } => run_change_directory(owner, path).await.into(),
             Self::Launch { owner, launch } => {
-                if let Some(path) = &launch.working_directory
-                    && let Err(error) = File::list_dir(path).await
-                {
-                    return Err(IoOperationError::from(error)).into();
+                if let Some(path) = &launch.working_directory {
+                    let _guard = access::NAMESPACE.read().await;
+                    if let Err(error) = access::require(path, &launch.security, FileRights::TRAVERSE, true).await {
+                        return Err(IoOperationError::from(error)).into();
+                    }
+                    if let Err(error) = File::list_dir(path).await {
+                        return Err(IoOperationError::from(error)).into();
+                    }
                 }
                 let parent = owner.read().system_queue.lock().as_ref().map(Arc::downgrade).unwrap_or_default();
-                let Ok(child) = PELoader::load(launch, parent).await else {
-                    return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
+                let child = match PELoader::load(launch, parent).await {
+                    Ok(child) => child,
+                    Err(LoadError::Io(error)) => return Err(IoOperationError::from(error)).into(),
+                    Err(_) => return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR),
                 };
                 let pid = child.read().pid;
                 let program = owner.read();
@@ -402,6 +450,7 @@ impl KernelIoOp {
                 request.requestor_pid = Some(requestor_pid);
                 if let Err(error) = send_to_device(target, &mut request).await {
                     return IoRequestOutput::error(match error.kind() {
+                        ErrorKind::Driver(DriverErrorKind::Timeout) => IO_STATUS_TIMEOUT,
                         ErrorKind::Driver(DriverErrorKind::NotImplemented) => IO_STATUS_NOT_SUPPORTED,
                         ErrorKind::Driver(DriverErrorKind::InvalidParameter) => IO_STATUS_INVALID_PARAMETER,
                         ErrorKind::Driver(DriverErrorKind::InsufficientResources) => IO_STATUS_NO_MEMORY,
@@ -431,7 +480,12 @@ impl KernelIoOp {
                     let Some(section) = MemorySection::acquire(id) else {
                         return IoRequestOutput::error(IO_STATUS_DEVICE_ERROR);
                     };
-                    let handle = program.create_private_handle(ObjectPayload::MemorySection(section));
+                    let mut rights = ObjectRights::MAP;
+                    if matches!(code, IOCTL_DISPLAY_ALLOCATE | IOCTL_DISPLAY_CAPTURE)
+                        && required.contains(ObjectRights::CONFIGURE) && section.is_ram() {
+                        rights |= ObjectRights::TRANSFER;
+                    }
+                    let handle = program.create_user_handle(Object::new(ObjectPayload::MemorySection(section)), rights);
                     if handle == 0 { return IoRequestOutput::error(IO_STATUS_NO_MEMORY); }
                     handle
                 } else { 0 };
@@ -447,12 +501,42 @@ async fn run_file_open(
     path: Path,
     flags: OpenFlagsMask,
 ) -> Result<IoOperationValue, IoOperationError> {
-    let (file, info) = File::open_with_info(&path, flags).await?;
+    let security = owner.read().security.clone();
+    let creating = flags.contains(OpenFlags::Create) || flags.contains(OpenFlags::CreateNew);
+    let _write = if creating { Some(access::NAMESPACE.write().await) } else { None };
+    let _read = if !creating { Some(access::NAMESPACE.read().await) } else { None };
+    let kind = acl::kind(&path).await?;
+    let missing = kind.is_none();
+    if missing && !creating {
+        return Err(error_without_backtrace(FileErrorKind::PathNotFound).into());
+    }
+    let rights = access::rights(&path, &security, kind.unwrap_or(false)).await?;
+    let read = flags.contains(OpenFlags::ReadOnly) || flags.contains(OpenFlags::ReadWrite);
+    let write = flags.contains(OpenFlags::WriteOnly) || flags.contains(OpenFlags::ReadWrite);
+    let writable = rights.contains(FileRights::WRITE_DATA);
+    let appendable = rights.contains(FileRights::APPEND_DATA);
+    let attributes = rights.contains(FileRights::READ_ATTRIBUTES);
+    if read && !rights.contains(FileRights::READ_DATA)
+        || write && !writable && !appendable
+        || !read && !write && !attributes
+    {
+        return Err(error_without_backtrace(FileErrorKind::AccessDenied).into());
+    }
+    if missing {
+        access::create(&path, &security, false).await?;
+    }
+    let result = File::open_with_info(&path, flags).await;
+    if missing {
+        acl::finish().await?;
+    }
+    let (file, info) = result?;
     let program = owner.read();
     if owner_pid != program.pid || program.terminating {
         return Err(IoOperationError::InvalidHandle);
     }
-    let handle = program.create_private_handle(ObjectPayload::File(Box::new(FileObject::new(file, flags))));
+    let handle = program.create_private_handle(ObjectPayload::File(Box::new(FileObject {
+        file, flags, writable, appendable, attributes,
+    })));
     if handle == 0 {
         return Err(IoOperationError::NoMemory);
     }
@@ -481,13 +565,29 @@ pub(crate) async fn run_file_write(
     (result.into(), file)
 }
 
-async fn run_file_delete_path(path: Path) -> Result<IoOperationValue, IoOperationError> {
-    let file = File::open(&path, OpenFlags::Open | OpenFlags::ReadWrite).await?;
-    file.delete().await?;
-    Ok(IoOperationValue::Complete)
+async fn remove(path: &Path, security: &Security, handle: Option<&File>, directory: bool) -> Result<(), KernelError> {
+    if acl::kind(path).await? != Some(directory) {
+        return Err(error_without_backtrace(FileErrorKind::PathNotFound));
+    }
+    access::require(path, security, FileRights::DELETE, directory).await?;
+    acl::begin_delete(path).await?;
+    let result = if directory {
+        File::remove_dir(path).await
+    } else if let Some(file) = handle {
+        file.delete().await
+    } else {
+        match File::open(path, OpenFlags::Open | OpenFlags::ReadWrite).await {
+            Ok(file) => file.delete().await,
+            Err(error) => Err(error),
+        }
+    };
+    acl::finish().await.and(result)
 }
 
 async fn run_change_directory(owner: ProgramHandle, path: Path) -> Result<IoOperationValue, IoOperationError> {
+    let _guard = access::NAMESPACE.read().await;
+    let security = owner.read().security.clone();
+    access::require(&path, &security, FileRights::TRAVERSE, true).await?;
     File::list_dir(&path).await?;
     owner.write().working_dir = path;
     Ok(IoOperationValue::Complete)
@@ -499,7 +599,10 @@ async fn run_module_load(
     search_dirs: Vec<Path>,
 ) -> Result<IoOperationValue, IoOperationError> {
     let module = Program::load_module_for(&owner, path, search_dirs)
-        .await.map_err(|_| IoOperationError::InvalidParameter)?;
+        .await.map_err(|e| match e {
+            LoadError::Io(error) => IoOperationError::from(error),
+            _ => IoOperationError::InvalidParameter,
+        })?;
     let handle = owner.read().create_private_handle(ObjectPayload::Module(module));
     if handle == 0 {
         Err(IoOperationError::NoMemory)

@@ -1,11 +1,14 @@
 use super::boot_packages::{BootImage, SYSTEM_LIBRARY_DIRECTORY};
 use super::program::{PROGRAM_MANAGER, Program, ProgramHandle, in_system_directory, system_library};
 use crate::object_manager::manager::{Object, ObjectPayload};
+use crate::println;
 use crate::security::{Launch, Security};
 use crate::structs::io_request::message::MessageQueue;
 use user_types::message::QueueConfig;
 use user_types::object::ObjectRights;
+use user_types::security::MAX_IMAGE_BYTES;
 use super::tls_entry;
+use crate::file_system::access::{NAMESPACE, require};
 use crate::file_system::file::File;
 use crate::memory::paging::address_space::{create_user_address_space, kernel_address_space_root};
 use crate::memory::paging::layout::base_page_size;
@@ -31,17 +34,19 @@ use goblin::pe::dll_characteristic::IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE};
 use goblin::pe::tls::ImageTlsDirectory;
 use kernel_abi::arch::{INSTRUCTION_ALIGNMENT, PE_MACHINE};
-use user_types::startup::{PROCESS_STARTUP_VERSION, ProcessStartup, STARTUP_INITIAL};
+use user_types::startup::{ImageIntegrity, PROCESS_STARTUP_VERSION, ProcessStartup, STARTUP_INITIAL};
 use kernel_types::arch::{PageFlags, VirtAddr};
 use kernel_types::device::ModuleHandle;
 use kernel_types::error::{ErrorKind, FileErrorKind};
 use kernel_types::fs::Path;
+use user_acl::FileRights;
 use user_types::fs::OpenFlags;
 use kernel_types::memory::{
     Export, Module, PeExportInfo, PeImportInfo, PeInfo, PePdbFormat, PePdbInfo, PeSectionInfo,
     RangeGeometry, RangeManager, RangeReservation,
 };
 use kernel_types::status::LoadError;
+use registry_format::image_checksum;
 use spin::rwlock::RwLock;
 
 const EXCEPTION_DISPATCHER: &str = "leeward_exception_dispatch_v1";
@@ -101,12 +106,30 @@ impl Drop for PendingProcess {
 }
 
 impl PELoader {
-    pub async fn new(path: &Path) -> Result<Self, LoadError> {
-        let (file, info) = File::open_with_info(path, &[OpenFlags::Open, OpenFlags::ReadOnly]).await
-            .map_err(|error| match error.kind() {
-                ErrorKind::File(FileErrorKind::PathNotFound) => LoadError::NoFile,
-                _ => LoadError::Io(error),
-            })?;
+    pub(super) async fn read_file(
+        path: &Path,
+        limit: usize,
+        security: Option<&Security>,
+    ) -> Result<Box<[u8]>, LoadError> {
+        let (file, info) = async {
+            let _namespace = if let Some(security) = security {
+                let guard = NAMESPACE.read().await;
+                require(path, security, FileRights::EXECUTE, false).await?;
+                Some(guard)
+            } else {
+                None
+            };
+            File::open_with_info(path, &[OpenFlags::Open, OpenFlags::ReadOnly]).await
+        }
+        .await
+        .map_err(|error| match error.kind() {
+            ErrorKind::File(FileErrorKind::PathNotFound) => LoadError::NoFile,
+            _ => LoadError::Io(error),
+        })?;
+        if info.size > limit as u64 {
+            let _ = file.close().await;
+            return Err(LoadError::Parse("file size exceeds limit".to_string()));
+        }
         let mut buffer = Vec::new();
         if buffer.try_reserve_exact(info.size as usize).is_err() {
             let _ = file.close().await;
@@ -118,11 +141,33 @@ impl PELoader {
         let close = file.close().await;
         read.map_err(|failure| LoadError::Io(failure.error))?;
         close.map_err(LoadError::Io)?;
-
-        Self::from_source(path, ImageSource::File(buffer))
+        Ok(buffer)
     }
 
-    pub(crate) fn from_source(path: &Path, buffer: ImageSource) -> Result<Self, LoadError> {
+    pub(super) async fn new_checked(
+        path: &Path,
+        integrity: Option<&ImageIntegrity>,
+        security: Option<&Security>,
+        approved: Option<&[u8]>,
+    ) -> Result<Self, LoadError> {
+        let limit = if integrity.is_some() { MAX_IMAGE_BYTES } else { usize::MAX };
+        let limit = approved.map_or(limit, |bytes| limit.min(bytes.len()));
+        let buffer = Self::read_file(path, limit, security).await?;
+        if approved.is_some_and(|bytes| bytes != buffer.as_ref()) {
+            return Err(LoadError::Parse("approved image changed".to_string()));
+        }
+        Self::from_source(path, ImageSource::File(buffer), integrity)
+    }
+
+    pub(crate) fn from_source(
+        path: &Path,
+        buffer: ImageSource,
+        integrity: Option<&ImageIntegrity>,
+    ) -> Result<Self, LoadError> {
+        if integrity.is_some_and(|expected| image_checksum(&expected.binding, &buffer) != expected.checksum) {
+            println!("loader: checksum mismatch for {}", path.as_str());
+            return Err(LoadError::Parse("image checksum mismatch".to_string()));
+        }
         let pe = PE::parse(&buffer).map_err(|error| LoadError::Parse(error.to_string()))?;
         if !pe.is_64 {
             return Err(LoadError::Not64Bit);
@@ -382,13 +427,16 @@ impl PELoader {
         parent: Weak<MessageQueue>,
     ) -> Result<ProgramHandle, LoadError> {
         let Launch {
-            image, security, boot_image, bootstrap_queue, arguments, environment, working_directory, stdio,
+            image, image_integrity, security, boot_image, bootstrap_queue,
+            arguments, environment, working_directory, stdio,
         } = launch;
         let initial = boot_image.is_some();
+        let integrity = image_integrity.as_ref();
         let mut loader = match (boot_image, &security.snapshot) {
-            (Some(bytes), None) => Self::from_source(&image, ImageSource::Boot(bytes))?,
-            (None, Some(snapshot)) => Self::from_source(&image, ImageSource::Snapshot(snapshot.executable.clone()))?,
-            (None, None) => Self::new(&image).await?,
+            (Some(bytes), None) => Self::from_source(&image, ImageSource::Boot(bytes), integrity)?,
+            (None, snapshot) => Self::new_checked(
+                &image, integrity, Some(&security), snapshot.as_ref().map(|s| s.executable.as_slice()),
+            ).await?,
             (Some(_), Some(_)) => return Err(LoadError::IsNotExecutable),
         };
         if loader.pe.is_dll {
@@ -585,15 +633,15 @@ impl PELoader {
             let path = Path::from_string(SYSTEM_LIBRARY_DIRECTORY)
                 .and_then(|dir| dir.join(system_library(dll).unwrap_or(dll)))
                 .map_err(|_| LoadError::NoFile)?;
-            return Self::new(&path).await;
+            return Self::new_checked(&path, None, security, None).await;
         }
         if let Some(snapshot) = security.and_then(|security| security.snapshot.as_ref()) {
             let (path, bytes) = snapshot.libraries.get(&dll.to_ascii_lowercase()).ok_or(LoadError::NoFile)?;
-            return Self::from_source(path, ImageSource::Snapshot(bytes.clone()));
+            return Self::new_checked(path, None, security, Some(bytes)).await;
         }
         for directory in directories {
             let candidate = directory.clone().join(dll).map_err(|_| LoadError::NoFile)?;
-            match Self::new(&candidate).await {
+            match Self::new_checked(&candidate, None, security, None).await {
                 Err(LoadError::NoFile) => continue,
                 result => return result,
             }

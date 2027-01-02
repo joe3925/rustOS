@@ -16,3 +16,4 @@ configuration = "src/bootfb.toml"
 
 [dependencies]
 kernel_api = { workspace = true }
+user_types = { workspace = true }

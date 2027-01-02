@@ -138,6 +138,7 @@ pub enum FileStatus {
 }
 
 pub const IO_STATUS_SUCCESS: u64 = 0;
+pub const IO_STATUS_TIMEOUT: u64 = 0xC000_00B5;
 pub const IO_STATUS_CANCELLED: u64 = 0xC000_0120;
 pub const IO_STATUS_INVALID_PARAMETER: u64 = 0xC000_000D;
 pub const IO_STATUS_INVALID_HANDLE: u64 = 0xC000_0008;

@@ -4,12 +4,16 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use crate::registry::reg::{get_value, get_values, list_keys};
+use crate::registry::reg::{get_value, get_key};
+use crate::error::error;
 use kernel_types::device::DriverPackage;
-use kernel_types::error::KernelError;
+use kernel_types::error::{KernelError, RegistryErrorKind};
 use kernel_types::fs::Path;
 use kernel_types::pnp::{BootType, DriverRole, DriverUnloadPolicy};
 use kernel_types::status::Data;
+use registry_format::{IMAGE_CHECKSUM, Key, Registry, decode_checksum, image_binding, value};
+use registry_format::storage::walk;
+use user_types::startup::ImageIntegrity;
 
 #[derive(Debug, Clone)]
 pub struct HwIndex {
@@ -27,7 +31,7 @@ impl HwIndex {
         for raw in &pkg.hwids {
             self.by_id.entry(canonicalize_id(raw)).or_default().push(pkg.clone());
         }
-        self.by_driver.insert(pkg.name.clone(), pkg);
+        self.by_driver.insert(pkg.name.to_ascii_lowercase(), pkg);
     }
 
     pub fn matching(&self, ids: &[&str], role: DriverRole) -> Vec<Arc<DriverPackage>> {
@@ -84,6 +88,16 @@ pub fn service_key(service: &str) -> String {
     format!("{SERVICES_ROOT}/{service}")
 }
 
+pub(crate) fn driver_integrity(name: &str, manifest: &[u8]) -> Option<ImageIntegrity> {
+    let Data::Str(text) = get_value(&service_key(name), IMAGE_CHECKSUM)? else {
+        return None;
+    };
+    Some(ImageIntegrity {
+        binding: image_binding(name, manifest),
+        checksum: decode_checksum(&text)?,
+    })
+}
+
 pub fn class_key(class: &str) -> String {
     format!("SYSTEM/CurrentControlSet/Class/{class}")
 }
@@ -93,40 +107,39 @@ pub fn filter_key(kind: &str, id: &str, position: FilterPosition) -> String {
 }
 
 pub fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
-    let key = service_key(service);
-    if matches!(get_value(&key, "Type"), Some(Data::Str(kind)) if kind != "Driver") { return None; }
-    let image_path = match get_value(&key, "ImagePath")? {
-        Data::Str(path) => Path::from_string(&path).ok()?,
+    parse_driver_package(service, &get_key(&service_key(service))?)
+}
+
+fn parse_driver_package(service: &str, key: &Key) -> Option<Arc<DriverPackage>> {
+    if key.string("Type").is_some_and(|kind| kind != "Driver") {
+        return None;
+    }
+    let image_path = Path::from_string(key.string("ImagePath")?).ok()?;
+    let toml_path = key.string("TomlPath")?.to_string();
+    Path::from_string(&toml_path).ok()?;
+    let start = match key.number("Start")? {
+        0 => BootType::Boot,
+        1 => BootType::Demand,
+        2 => BootType::Disabled,
         _ => return None,
     };
-    let toml_path = match get_value(&key, "TomlPath")? {
-        Data::Str(path) => {
-            Path::from_string(&path).ok()?;
-            path
-        }
+    let role = match key.number("Role")? {
+        0 => DriverRole::Service,
+        1 => DriverRole::Function,
+        2 => DriverRole::Filter,
         _ => return None,
     };
-    let start = match get_value(&key, "Start")? {
-        Data::U32(0) => BootType::Boot,
-        Data::U32(1) => BootType::Demand,
-        Data::U32(2) => BootType::Disabled,
-        _ => return None,
-    };
-    let role = match get_value(&key, "Role")? {
-        Data::U32(0) => DriverRole::Service,
-        Data::U32(1) => DriverRole::Function,
-        Data::U32(2) => DriverRole::Filter,
-        _ => return None,
-    };
-    let unload = match get_value(&key, "UnloadPolicy") {
-        Some(Data::U32(1)) => DriverUnloadPolicy::Explicit,
+    let unload = match key.number("UnloadPolicy") {
+        Some(1) => DriverUnloadPolicy::Explicit,
         _ => DriverUnloadPolicy::Pinned,
     };
     let mut hwids = Vec::new();
-    for (_, value) in get_values(&format!("{key}/Hwids")).unwrap_or_default() {
-        match value {
-            Data::Str(id) if !id.is_empty() => hwids.push(id),
-            _ => return None,
+    if let Some(ids) = key.sub_keys.get("Hwids") {
+        for id in ids.values.values() {
+            match id.value.as_ref()? {
+                value::Value::Str(id) if !id.is_empty() => hwids.push(id.clone()),
+                _ => return None,
+            }
         }
     }
     Some(Arc::new(DriverPackage {
@@ -134,24 +147,14 @@ pub fn read_driver_package(service: &str) -> Option<Arc<DriverPackage>> {
     }))
 }
 
-pub fn build_hw_index() -> Result<HwIndex, KernelError> {
+pub fn build_hw_index(registry: &Registry) -> Result<HwIndex, KernelError> {
     let mut idx = HwIndex::new();
-    let services_root = SERVICES_ROOT;
-    let service_keys = list_keys(services_root)?;
-    for kpath in service_keys {
-        let rel = kpath
-            .strip_prefix(&(services_root.to_string() + "/"))
-            .unwrap_or("");
-        if rel.contains('/') {
-            continue;
+    let services = walk(registry, SERVICES_ROOT)
+        .ok_or_else(|| error(RegistryErrorKind::KeyNotFound))?;
+    for (name, key) in &services.sub_keys {
+        if let Some(pkg) = parse_driver_package(name, key) {
+            idx.insert(pkg);
         }
-        let drv_name = rel.to_string();
-
-        let Some(pkg) = read_driver_package(&drv_name) else {
-            continue;
-        };
-
-        idx.insert(pkg);
     }
     for packages in idx.by_id.values_mut() {
         packages.sort_by(|a, b| a.name.cmp(&b.name));

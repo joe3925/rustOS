@@ -8,7 +8,7 @@ use kernel_types::memory::{KernelMapping, PhysicalMappingCache};
 use crate::memory::paging::address_space::kernel_address_space_root;
 use crate::memory::paging::layout::{align_up_to_base_page, base_page_size, kernel_space_base};
 use crate::memory::paging::mmio::map_physical_pages;
-use user_types::device::display::DisplayMode;
+use kernel_types::protocol::display::BootFramebufferInfo;
 use crate::platform::{ActivePlatform, ConsolePlatform, resolve_mapping_in_root};
 use crate::util::take_framebuffer;
 use kernel_abi::{FrameBuffer, FrameBufferInfo, PixelFormat};
@@ -439,15 +439,15 @@ impl fmt::Write for Console<'_> {
 
 pub static CONSOLE: SpinMutex<Option<Console<'static>>> = SpinMutex::new(None);
 pub(crate) struct FirmwareDisplay {
-    pub info: Option<(u64, DisplayMode)>,
-    pub cache: Option<PhysicalMappingCache>,
+    pub info: Option<BootFramebufferInfo>,
     pub adapters: Vec<Weak<DevNode>>,
     pub region: Option<u64>,
     pub retired: bool,
+    pub prepared: Option<Weak<DevNode>>,
 }
 
 pub(crate) static FIRMWARE_DISPLAY: SpinMutex<FirmwareDisplay> = SpinMutex::new(FirmwareDisplay {
-    info: None, cache: None, adapters: Vec::new(), region: None, retired: false,
+    info: None, adapters: Vec::new(), region: None, retired: false, prepared: None,
 });
 
 #[derive(Clone, Copy)]

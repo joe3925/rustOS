@@ -25,6 +25,7 @@ pub use acpi;
 pub use kernel_macros::{lifecycle_handler, request_handler};
 pub mod benchmark;
 pub mod device;
+pub mod display;
 pub mod dma;
 pub mod error;
 pub mod fs;

@@ -354,6 +354,9 @@ macro_rules! x86_interrupt_entry {
                     call {softirq_eligible}
                     test al, al
                     jz 6f
+                    "#,
+                    ".endif\n",
+                    r#"
                     mov rdi, [r12 + {soft_stack_offset}]
                     mov rdx, rbx
                     sub rdx, rsp
@@ -367,7 +370,6 @@ macro_rules! x86_interrupt_entry {
                     lea rax, [rsp + {fpu_state_offset}]
                     mov [r12 + {active_fpu_offset}], rax
                     "#,
-                    ".endif\n",
                     "6:\n",
                     "mov rcx, rbx\nmov rdx, r12\ncall {irq_tail}\n",
                     "8:\n",

@@ -10,6 +10,13 @@ pub const STARTUP_INITIAL: u64 = 1;
 pub const MAX_STARTUP_BYTES: usize = 1024 * 1024;
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ImageIntegrity {
+    pub binding: [u8; 32],
+    pub checksum: [u8; 32],
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessLaunch {
     pub image: PathDescriptor,
@@ -21,6 +28,11 @@ pub struct ProcessLaunch {
     pub environment_length: u64,
     pub working_directory: PathDescriptor,
     pub stdio: [RawHandle; 3],
+    pub user_id: u64,
+    pub account_groups: u64,
+    pub group_count: u64,
+    pub deny_groups: u64,
+    pub deny_count: u64,
 }
 
 #[repr(C)]

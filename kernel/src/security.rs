@@ -11,6 +11,19 @@ use kernel_types::object_manager::OmError;
 use user_types::device::storage::PHYSICAL_DISK_INTERFACE;
 use user_types::object::{DEVICE_RIGHTS, DeviceInterfaceId, ObjectRights};
 use user_types::security::Privileges;
+use user_types::startup::ImageIntegrity;
+
+pub const SYSTEM_USER: u64 = 1;
+pub const SYSTEM_GROUP: u64 = 3;
+
+#[derive(Debug, Clone)]
+pub struct AccessToken {
+    pub user_id: u64,
+    pub groups: Arc<[u64]>,
+    pub deny_only: Arc<[u64]>,
+    pub privileges: Privileges,
+    pub devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
+}
 
 pub const INITIAL_IDENTITY: u64 = 1;
 static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(INITIAL_IDENTITY + 1);
@@ -20,6 +33,7 @@ pub enum Principal {
     Everyone,
     Process(u64),
     Identity(u64),
+    User(u64),
     Group(u64),
 }
 
@@ -52,7 +66,8 @@ impl SecurityDescriptor {
                 Principal::Everyone => true,
                 Principal::Process(owner) => *owner == pid,
                 Principal::Identity(id) => security.identity == *id,
-                Principal::Group(id) => security.groups.contains(id),
+                Principal::User(id) => security.token.as_ref().is_some_and(|t| t.user_id == *id),
+                Principal::Group(id) => security.token.as_ref().is_some_and(|t| t.groups.binary_search(id).is_ok()),
             };
             if applies {
                 rights |= *grant;
@@ -62,18 +77,16 @@ impl SecurityDescriptor {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ImageSnapshot {
     pub executable: Arc<Vec<u8>>,
     pub libraries: BTreeMap<String, (Path, Arc<Vec<u8>>)>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Security {
+    pub token: Option<AccessToken>,
     pub identity: u64,
-    pub groups: Vec<u64>,
-    pub privileges: Privileges,
-    pub devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
     pub trusted_directory: Option<Arc<Path>>,
     pub library_paths: Arc<[Path]>,
     pub(crate) snapshot: Option<ImageSnapshot>,
@@ -87,6 +100,7 @@ pub struct SecurityContext {
 
 pub struct Launch {
     pub image: Path,
+    pub image_integrity: Option<ImageIntegrity>,
     pub(crate) boot_image: Option<BootImage>,
     pub security: Arc<Security>,
     pub bootstrap_queue: Option<Arc<Object>>,
@@ -103,7 +117,7 @@ impl Security {
         } else if id.as_str() == PHYSICAL_DISK_INTERFACE {
             ObjectRights::empty()
         } else {
-            self.devices.get(id).copied().unwrap_or_default()
+            self.token.as_ref().and_then(|t| t.devices.get(id)).copied().unwrap_or_default()
         }
     }
 
@@ -111,27 +125,21 @@ impl Security {
         &self,
         image: &Path,
         privileges: Privileges,
-        groups: Vec<u64>,
         devices: BTreeMap<DeviceInterfaceId, ObjectRights>,
         snapshot: Option<ImageSnapshot>,
     ) -> Result<Arc<Self>, OmError> {
-        if !self.privileges.contains(Privileges::LAUNCH | privileges)
-            || (privileges.contains(Privileges::DRIVER_INSTALL) && self.identity != INITIAL_IDENTITY)
+        let token = self.token.as_ref().ok_or(OmError::AccessDenied)?;
+        if !token.privileges.contains(Privileges::LAUNCH | privileges)
             || devices.iter().any(|(id, rights)| !self.device_rights(id).contains(*rights))
         {
             return Err(OmError::AccessDenied);
         }
-        let privileged = privileges.intersects(
-            Privileges::DELEGATE
-                | Privileges::REGISTRY_WRITE_SYSTEM
-                | Privileges::ELEVATED_REGISTRY
-                | Privileges::DRIVER_INSTALL,
-        ) || !groups.is_empty()
+        let privileged = privileges.intersects(Privileges::DELEGATE | Privileges::ASSIGN_USER)
             || devices.values().any(|rights| !ObjectRights::OBSERVE.contains(*rights));
         if snapshot.is_some() {
-            if !self.privileges.contains(Privileges::DELEGATE)
-                || !Privileges::ELEVATED_REGISTRY.contains(privileges)
-                || !groups.is_empty() || !devices.is_empty()
+            if !token.privileges.contains(Privileges::DELEGATE)
+                || !privileges.is_empty()
+                || !devices.is_empty()
             {
                 return Err(OmError::AccessDenied);
             }
@@ -139,7 +147,7 @@ impl Security {
             let directory = self.trusted_directory.as_deref().ok_or(OmError::AccessDenied)?;
             let path = image.as_str();
             let len = directory.as_str().len();
-            if !self.privileges.contains(Privileges::DELEGATE)
+            if !token.privileges.contains(Privileges::DELEGATE)
                 || !path.get(..len).is_some_and(|prefix| prefix.eq_ignore_ascii_case(directory.as_str()))
                 || path.as_bytes().get(len) != Some(&b'/')
             {
@@ -151,9 +159,13 @@ impl Security {
         }).map_err(|_| OmError::OutOfMemory)?;
         Ok(Arc::new(Self {
             identity,
-            groups,
-            privileges,
-            devices,
+            token: Some(AccessToken {
+                user_id: token.user_id,
+                groups: token.groups.clone(),
+                deny_only: token.deny_only.clone(),
+                privileges,
+                devices,
+            }),
             trusted_directory: self.trusted_directory.clone(),
             library_paths: self.library_paths.clone(),
             snapshot,

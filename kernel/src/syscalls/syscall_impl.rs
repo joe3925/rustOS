@@ -10,9 +10,12 @@ use core::slice::from_raw_parts;
 use core::mem::{MaybeUninit, size_of};
 use core::task::Poll;
 use crate::{format, print, vec};
-use crate::drivers::pnp::install::{self, DriverInstallation};
+use crate::drivers::pnp::{install, manager::PNP_MANAGER};
+use crate::error::error;
+use crate::file_system::{access, acl};
+use user_acl::{FileRights, QUERY_SECURITY, SET_SECURITY, EFFECTIVE_ACCESS, SET_OWNER, SecurityDescriptor};
 use crate::registry::{Edit, WATCHES, reg};
-use crate::security::{INITIAL_IDENTITY, Launch, Principal, Security, SecurityContext};
+use crate::security::{SYSTEM_GROUP, SYSTEM_USER, Launch, Principal, Security, SecurityContext};
 use crate::executable::program::{
     BoundIo, HandleRead, HandleLookupError, HandleEntry, IoBinding, PROGRAM_MANAGER, Program, ProgramHandle,
 };
@@ -54,7 +57,7 @@ use kernel_executor::global_async::{ExecutorDomainConfig, GlobalAsyncExecutor};
 use kernel_abi::arch::INSTRUCTION_ALIGNMENT;
 use kernel_types::arch::VirtAddr;
 use kernel_types::dma::{FromDevice, IoBufferError, OwnedIoBufferBacking, ToDevice};
-use kernel_types::error::{DriverErrorKind, ErrorKind, KernelError, RegistryErrorKind};
+use kernel_types::error::{FileErrorKind, DriverErrorKind, ErrorKind, KernelError, RegistryErrorKind};
 use kernel_types::fs::Path;
 use kernel_types::object_manager::OmError;
 use kernel_types::status::PageMapError;
@@ -62,7 +65,7 @@ use user_types::executor::{
     EXECUTOR_UPDATE_WEIGHT as USER_EXECUTOR_UPDATE_WEIGHT,
     ExecutorDomainCreate as UserExecutorDomainCreate, ExecutorDomainUpdate as UserExecutorDomainUpdate,
 };
-use user_types::fs::{OpenFlags, OpenFlagsMask};
+use user_types::fs::OpenFlagsMask;
 use user_types::io::{
     IO_BATCH_DESCRIPTOR, IO_BATCH_INDIRECT, IoOpcode, MAX_IOCTL_INPUT, RequestId,
     BufferAccess as UserBufferAccess, IoBatch as UserIoBatch, IoCompletion as UserIoCompletion,
@@ -75,11 +78,14 @@ use user_types::message::{
 use user_types::object::{
     DEVICE_RIGHTS, DIRECTORY_RIGHTS, MAX_EXPORT_NAME, MAX_OBJECT_NAME, DeviceInterfaceId,
     ObjectInformationClass, ObjectRights, ObjectTag,
-    PRINCIPAL_EVERYONE, PRINCIPAL_GROUP, PRINCIPAL_IDENTITY, PRINCIPAL_PROCESS,
+    PRINCIPAL_EVERYONE, PRINCIPAL_GROUP, PRINCIPAL_IDENTITY, PRINCIPAL_IDENTITY_ID, PRINCIPAL_PROCESS, PRINCIPAL_USER,
     RawHandle as UserHandle, ObjectBasicInfo as UserObjectBasicInfo, PrincipalDescriptor as UserPrincipal,
 };
-use user_types::security::{DeviceGrant, MAX_DEVICE_GRANTS, MAX_GROUPS, MAX_IMAGE_BYTES, Privileges, SecurityContextCreate};
-use user_types::startup::{ExitReason, MAX_STARTUP_BYTES, ProcessExitStatus, ProcessLaunch, STDIN, SystemInfo, WallTime};
+use user_types::device::display::ADAPTER_INTERFACE;
+use user_types::security::{DeviceGrant, MAX_DEVICE_GRANTS, MAX_IMAGE_BYTES, Privileges, SecurityContextCreate};
+use user_types::startup::{
+    ExitReason, ImageIntegrity, MAX_STARTUP_BYTES, ProcessExitStatus, ProcessLaunch, STDIN, SystemInfo, WallTime,
+};
 use user_types::status::{WAIT_CHANGED, WAIT_TIMEOUT, WAIT_WOKEN};
 use user_types::status::{CommonErr, FileErr, FileStatus, MemErr, MsgErr, ProgErr, RegistryErr, SyscallError, TaskErr};
 use user_types::syscall::{
@@ -118,6 +124,7 @@ unsafe trait UserWire {}
 unsafe impl UserWire for Attachment {}
 unsafe impl UserWire for SecurityContextCreate {}
 unsafe impl UserWire for DeviceGrant {}
+unsafe impl UserWire for ImageIntegrity {}
 unsafe impl UserWire for ProcessLaunch {}
 unsafe impl UserWire for UserExecutorDomainCreate {}
 unsafe impl UserWire for UserExecutorDomainUpdate {}
@@ -216,6 +223,7 @@ fn resolve_with_working_dir(caller: &ProgramHandle, raw: &str) -> Result<Path, S
     path.normalize();
     Ok(path)
 }
+
 fn invalid_handle(handle: UserHandle) -> SyscallError {
     SyscallError::Common(CommonErr::InvalidHandle, handle as u32)
 }
@@ -403,12 +411,24 @@ fn prepare_packet(
         let spec = read_wire(memory, address as *const Attachment)?;
         let entry = handles
             .resolve_for(spec.handle, ObjectRights::TRANSFER)
+            .or_else(|error| {
+                let Ok(entry) = handles.resolve_for(spec.handle, ObjectRights::CONFIGURE | ObjectRights::SUBMIT) else {
+                    return Err(error);
+                };
+                if matches!(&entry.object.payload, ObjectPayload::Device(_)) { Ok(entry) } else { Err(error) }
+            })
             .map_err(|error| handle_lookup_error(error, spec.handle))?;
         let rights = ObjectRights::from_bits(spec.rights)
             .ok_or(SyscallError::Common(CommonErr::AccessDenied, index))?;
         let allowed = match &entry.object.payload {
             ObjectPayload::Queue(queue) => queue.owner_pid.is_some() && rights == ObjectRights::SUBMIT,
+            ObjectPayload::MemorySection(section) => section.is_ram() && rights == ObjectRights::MAP,
             ObjectPayload::MappingTarget(view) => view.is_live() && rights == ObjectRights::MAP,
+            ObjectPayload::Device(binding) => rights == ObjectRights::SUBMIT
+                && entry.rights.contains(ObjectRights::CONFIGURE)
+                && binding.user.as_ref().and_then(|target| target.resolve().ok())
+                    .is_some_and(|device| device.user_interface.as_ref()
+                        .is_some_and(|interface| interface.id.as_str() == ADAPTER_INTERFACE)),
             _ => false,
         };
         if !allowed || !entry.rights.contains(rights) {
@@ -447,6 +467,8 @@ fn resolve_file_transfer(
         };
         let direction = if opcode == IoOpcode::FileRead {
             ObjectRights::READ_DATA
+        } else if opcode == IoOpcode::FileAppend {
+            ObjectRights::APPEND_DATA
         } else {
             ObjectRights::WRITE_DATA
         };
@@ -496,20 +518,6 @@ fn build_file_transfer(
     }
 }
 
-fn check_file_change(path: &Path, security: &Security) -> Result<(), SyscallError> {
-    let raw = path.as_str();
-    let root = raw.split('/').find(|part| !part.is_empty() && !part.ends_with(':'))
-        .unwrap_or("").trim_end_matches([' ', '.']);
-    if root.is_empty() || root.eq_ignore_ascii_case("system")
-        || raw.split('/').any(|part| !part.is_empty() && part.trim_end_matches([' ', '.']).is_empty())
-        || security.trusted_directory.iter().map(Arc::as_ref).chain(security.library_paths.iter())
-            .any(|dir| dir.as_str().split('/').nth(1).is_some_and(|name| root.eq_ignore_ascii_case(name)))
-    {
-        return Err(ACCESS_DENIED);
-    }
-    Ok(())
-}
-
 fn launch_image(program: &Program, descriptor: UserPathDescriptor) -> Result<Path, SyscallError> {
     if !(1..=4096).contains(&descriptor.length) {
         return Err(INVALID_POINTER);
@@ -544,25 +552,6 @@ fn build_kernel_io_op(
             if flags.validate().is_err() {
                 return Err(INVALID_POINTER);
             }
-            if !flags.contains(OpenFlags::ReadOnly)
-                || flags.contains(OpenFlags::Create)
-                || flags.contains(OpenFlags::CreateNew)
-            {
-                let program = caller.read();
-                let security = &program.security;
-                let install = security.identity == INITIAL_IDENTITY
-                    && flags.contains(OpenFlags::CreateNew)
-                    && security.trusted_directory.as_ref().is_some_and(|directory| {
-                        let len = directory.as_str().len();
-                        let raw = path.as_str();
-                        raw.get(..len).is_some_and(|prefix| prefix.eq_ignore_ascii_case(directory.as_str()))
-                            && raw.as_bytes().get(len) == Some(&b'/')
-                            && raw[len + 1..].split('/').all(|part| !part.is_empty() && !part.ends_with([' ', '.']))
-                    });
-                if !install {
-                    check_file_change(&path, security)?;
-                }
-            }
             Ok(KernelIoOp::FileOpen {
                 owner_pid: caller_pid,
                 owner: caller.clone(),
@@ -572,16 +561,22 @@ fn build_kernel_io_op(
         }
         IoOpcode::Launch => {
             if op.flags != 0 || op.target_handle != 0 || op.length != size_of::<ProcessLaunch>() as u64
-                || op.offset != 0 || op.extra0 != 0 || op.extra1 != 0
+                || op.offset != 0 || op.extra1 != 0
             {
                 return Err(INVALID_POINTER);
             }
             let program = caller.read();
-            if !program.security.privileges.contains(Privileges::LAUNCH) {
+            let token = program.security.token.as_ref().ok_or(ACCESS_DENIED)?;
+            if !token.privileges.contains(Privileges::LAUNCH) {
                 return Err(ACCESS_DENIED);
             }
             let memory = &program.user_memory;
             let request = read_wire(memory, op.buffer as *const ProcessLaunch)?;
+            let image_integrity = if op.extra0 == 0 {
+                None
+            } else {
+                Some(read_wire(memory, op.extra0 as *const ImageIntegrity)?)
+            };
             if request.arguments_length.checked_add(request.environment_length)
                 .is_none_or(|n| n > MAX_STARTUP_BYTES as u64)
             {
@@ -589,10 +584,10 @@ fn build_kernel_io_op(
             }
             let (image, security) = if request.security_context == 0 {
                 let image = launch_image(&program, request.image)?;
-                let devices = program.security.devices.iter().filter_map(|(&id, rights)| {
+                let devices = token.devices.iter().filter_map(|(&id, rights)| {
                     rights.contains(ObjectRights::OBSERVE).then_some((id, ObjectRights::OBSERVE))
                 }).collect();
-                let security = program.security.child(&image, Privileges::LAUNCH, Vec::new(), devices, None)?;
+                let security = program.security.child(&image, Privileges::LAUNCH, devices, None)?;
                 (image, security)
             } else {
                 if request.image.address != 0 || request.image.length != 0 {
@@ -605,6 +600,44 @@ fn build_kernel_io_op(
                     return Err(invalid_handle(handle));
                 };
                 (context.image.clone(), context.security.clone())
+            };
+            let security = if request.user_id == 0 {
+                security
+            } else {
+                if !token.privileges.contains(Privileges::ASSIGN_USER)
+                    || request.user_id == SYSTEM_USER || request.group_count == 0
+                    || request.group_count.saturating_add(request.deny_count) > (MAX_STARTUP_BYTES / 8) as u64
+                {
+                    return Err(ACCESS_DENIED);
+                }
+                let read_groups = |address, count: u64| -> Result<Vec<u64>, SyscallError> {
+                    if count == 0 {
+                        return Ok(Vec::new());
+                    }
+                    let bytes = read_bytes(memory, address, count as usize * 8)?;
+                    let mut groups = Vec::new();
+                    groups.try_reserve_exact(count as usize).map_err(|_| NO_MEMORY)?;
+                    for chunk in bytes.chunks_exact(8) {
+                        let group = u64::from_le_bytes(chunk.try_into().unwrap());
+                        if group == SYSTEM_GROUP || group == 0 {
+                            return Err(ACCESS_DENIED);
+                        }
+                        groups.push(group);
+                    }
+                    groups.sort_unstable();
+                    groups.dedup();
+                    Ok(groups)
+                };
+                let mut groups = read_groups(request.account_groups, request.group_count)?;
+                let mut deny_only = read_groups(request.deny_groups, request.deny_count)?;
+                deny_only.retain(|id| groups.binary_search(id).is_ok());
+                groups.retain(|id| deny_only.binary_search(id).is_err());
+                let mut scoped = (*security).clone();
+                let assigned = scoped.token.as_mut().ok_or(ACCESS_DENIED)?;
+                assigned.user_id = request.user_id;
+                assigned.groups = groups.into();
+                assigned.deny_only = deny_only.into();
+                Arc::new(scoped)
             };
             let bootstrap_queue = if request.bootstrap_queue == 0 {
                 None
@@ -654,6 +687,7 @@ fn build_kernel_io_op(
                 owner: caller.clone(),
                 launch: Launch {
                     image,
+                    image_integrity,
                     boot_image: None,
                     security,
                     bootstrap_queue,
@@ -686,16 +720,15 @@ fn build_kernel_io_op(
         IoOpcode::FileDelete => {
             if op.target_handle != 0 {
                 return Ok(KernelIoOp::FileControl {
-                    action: FileAction::Delete,
-                    file: resolve_file_object(op.target_handle, caller, true)?,
+                    file: resolve_file_object(op.target_handle, caller, false)?,
+                    action: FileAction::Delete(caller.read().security.clone()),
                 });
             }
 
             let path = copy_user_string(caller, op.buffer, op.length as usize)?;
 
             let path = resolve_with_working_dir(caller, &path)?;
-            check_file_change(&path, &caller.read().security)?;
-            Ok(KernelIoOp::FileDeletePath { path })
+            Ok(KernelIoOp::FileDeletePath { path, security: caller.read().security.clone() })
         }
         IoOpcode::ListDir => {
             let path = copy_user_string(caller, op.buffer, op.length as usize)?;
@@ -706,18 +739,17 @@ fn build_kernel_io_op(
                 Some(backing.io_buffer().backing.lease::<FromDevice>(op.extra0 as usize, op.extra1 as usize)
                     .map_err(|error| transfer_error(error, op.target_handle))?)
             };
-            Ok(KernelIoOp::ListDir { path: resolve_with_working_dir(caller, &path)?, output })
+            Ok(KernelIoOp::ListDir { path: resolve_with_working_dir(caller, &path)?, output, security: caller.read().security.clone() })
         }
         IoOpcode::CreateDir | IoOpcode::RemoveDir | IoOpcode::FileRename => {
             let raw = copy_user_string(caller, op.buffer, op.length as usize)?;
             let path = resolve_with_working_dir(caller, &raw)?;
-            check_file_change(&path, &caller.read().security)?;
             match opcode {
-                IoOpcode::CreateDir => Ok(KernelIoOp::CreateDir { path }),
-                IoOpcode::RemoveDir => Ok(KernelIoOp::RemoveDir { path }),
+                IoOpcode::CreateDir => Ok(KernelIoOp::CreateDir { path, security: caller.read().security.clone() }),
+                IoOpcode::RemoveDir => Ok(KernelIoOp::RemoveDir { path, security: caller.read().security.clone() }),
                 _ => Ok(KernelIoOp::FileControl {
-                    file: resolve_file_object(op.target_handle, caller, true)?,
-                    action: FileAction::Rename(path),
+                    file: resolve_file_object(op.target_handle, caller, false)?,
+                    action: FileAction::Rename(path, caller.read().security.clone()),
                 }),
             }
         }
@@ -1021,15 +1053,13 @@ pub(crate) fn sys_object_query(
     output_len: usize,
 ) -> Result<u64, SyscallError> {
     let (caller_pid, caller) = current_process()?;
-    let required = if information_class == ObjectInformationClass::QueueOwner as u32 {
-        ObjectRights::SUBMIT
-    } else {
-        ObjectRights::OBSERVE
-    };
-    let entry = match caller.read().resolve_handle_for(handle, required) {
-        Ok(entry) => entry,
-        Err(error) => return Err(handle_lookup_error(error, handle)),
-    };
+    let entry = caller.read().resolve_handle_entry(handle).ok_or_else(|| invalid_handle(handle))?;
+    if !entry.rights.contains(ObjectRights::OBSERVE)
+        && !(information_class == ObjectInformationClass::QueueOwner as u32
+            && entry.rights.contains(ObjectRights::SUBMIT))
+    {
+        return Err(ACCESS_DENIED);
+    }
 
     let mut query = ObjectQueryBuffer::new();
     let result = if information_class == ObjectInformationClass::Basic as u32 {
@@ -1837,15 +1867,19 @@ fn resolve_principal(program: &Program, ptr: *const UserPrincipal) -> Result<Pri
             _ => Err(INVALID_POINTER),
         };
     }
+    match kind {
+        PRINCIPAL_IDENTITY_ID => return Ok(Principal::Identity(handle)),
+        PRINCIPAL_USER => return Ok(Principal::User(handle)),
+        PRINCIPAL_GROUP => return Ok(Principal::Group(handle)),
+        PRINCIPAL_PROCESS | PRINCIPAL_IDENTITY => {}
+        _ => return Err(INVALID_POINTER),
+    }
     let entry = program.resolve_handle_for(handle, ObjectRights::OBSERVE)
         .map_err(|error| handle_lookup_error(error, handle))?;
     match (kind, &entry.object.payload) {
         (PRINCIPAL_PROCESS, ObjectPayload::Program(target)) => Ok(Principal::Process(target.read().pid)),
         (PRINCIPAL_IDENTITY, ObjectPayload::SecurityContext(context)) => {
             Ok(Principal::Identity(context.security.identity))
-        }
-        (PRINCIPAL_GROUP, ObjectPayload::SecurityContext(context)) => {
-            Ok(Principal::Group(context.security.identity))
         }
         _ => Err(invalid_handle(handle)),
     }
@@ -1868,18 +1902,26 @@ pub(crate) fn sys_directory_create(
     Ok(handle)
 }
 
-pub(crate) fn sys_directory_set_access(
-    directory: UserHandle,
+pub(crate) fn sys_object_set_access(
+    handle: UserHandle,
     principal: *const UserPrincipal,
     rights: u64,
 ) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
     let program = caller.read();
     let rights = ObjectRights::from_bits(rights).ok_or(ACCESS_DENIED)?;
-    let entry = program.resolve_handle_for(directory, ObjectRights::CONFIGURE | rights)
-        .map_err(|error| handle_lookup_error(error, directory))?;
-    if entry.object.tag() != ObjectTag::Directory {
-        return Err(invalid_handle(directory));
+    let entry = program.resolve_handle_for(handle, ObjectRights::CONFIGURE | rights)
+        .map_err(|error| handle_lookup_error(error, handle))?;
+    match &entry.object.payload {
+        ObjectPayload::Directory(_) => {}
+        ObjectPayload::Queue(queue) => {
+            if queue.owner_pid != Some(program.pid) || queue.is_closed()
+                || !(ObjectRights::SUBMIT | ObjectRights::OBSERVE).contains(rights)
+            {
+                return Err(ACCESS_DENIED);
+            }
+        }
+        _ => return Err(invalid_handle(handle)),
     }
     let principal = resolve_principal(&program, principal)?;
     entry.object.set_access(principal, rights)?;
@@ -1890,15 +1932,12 @@ pub(crate) fn sys_directory_publish(
     parent: UserHandle,
     name: *const UserPathDescriptor,
     queue: UserHandle,
-    recipient: *const UserPrincipal,
 ) -> Result<u64, SyscallError> {
     let (_, caller) = current_process()?;
     let program = caller.read();
     let (parent, name) = directory_child(&program, parent, ObjectRights::CREATE_CHILD, name)?;
     let target = export_queue(&program, queue)?;
-    let recipient = resolve_principal(&program, recipient)?;
-    let link = Object::symlink_to(target, ObjectRights::SUBMIT);
-    link.set_access(recipient, ObjectRights::SUBMIT)?;
+    let link = Object::symlink_to(target, ObjectRights::SUBMIT | ObjectRights::OBSERVE);
     OBJECT_MANAGER.link_child(&parent, &name, link)?;
     Ok(0)
 }
@@ -1947,9 +1986,7 @@ pub(crate) fn sys_security_context_create(
     let program = caller.read();
     let memory = &program.user_memory;
     let request = read_wire(memory, request)?;
-    if request.reserved != 0 || request.device_count as usize > MAX_DEVICE_GRANTS
-        || request.group_count as usize > MAX_GROUPS
-    {
+    if request.device_count as usize > MAX_DEVICE_GRANTS {
         return Err(INVALID_POINTER);
     }
     let image = launch_image(&program, request.image)?;
@@ -1966,22 +2003,7 @@ pub(crate) fn sys_security_context_create(
             return Err(INVALID_POINTER);
         }
     }
-    let mut groups = Vec::new();
-    groups.try_reserve_exact(request.group_count as usize).map_err(|_| NO_MEMORY)?;
-    for i in 0..request.group_count as u64 {
-        let addr = request.groups.checked_add(i * size_of::<UserHandle>() as u64).ok_or(INVALID_POINTER)?;
-        let handle = read_wire(memory, addr as *const UserHandle)?;
-        let entry = program.resolve_handle_for(handle, ObjectRights::OBSERVE)
-            .map_err(|error| handle_lookup_error(error, handle))?;
-        let ObjectPayload::SecurityContext(context) = &entry.object.payload else {
-            return Err(invalid_handle(handle));
-        };
-        if groups.contains(&context.security.identity) {
-            return Err(INVALID_POINTER);
-        }
-        groups.push(context.security.identity);
-    }
-    let security = program.security.child(&image, privileges, groups, devices, None)?;
+    let security = program.security.child(&image, privileges, devices, None)?;
     let context = SecurityContext { image, security };
     checked_handle(program.create_private_handle(ObjectPayload::SecurityContext(context)))
 }
@@ -2013,38 +2035,124 @@ pub(crate) fn sys_image_path(output: *mut u8, capacity: usize) -> Result<u64, Sy
     Ok(bytes.len() as u64)
 }
 
-fn registry_access(path: &str, privileges: Privileges, write: bool) -> Result<(), SyscallError> {
+pub(crate) fn sys_file_security(
+    path: *const u8,
+    length: usize,
+    data: *mut u8,
+    control: u64,
+) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let (memory, security) = {
+        let program = caller.read();
+        (program.user_memory.clone(), program.security.clone())
+    };
+    if !(1..=4096).contains(&length) {
+        return Err(INVALID_POINTER);
+    }
+    let raw = read_bytes(&memory, path as u64, length)?;
+    let path = resolve_with_working_dir(&caller, str::from_utf8(&raw).map_err(|_| INVALID_POINTER)?)?;
+    let operation = (control >> 32) as u32;
+    let size = control as u32 as usize;
+    let (descriptor, owner) = match operation {
+        QUERY_SECURITY | EFFECTIVE_ACCESS => (None, None),
+        SET_OWNER if size == 8 => {
+            let bytes = read_bytes(&memory, data as u64, 8)?;
+            let owner = u64::from_le_bytes(bytes.try_into().unwrap());
+            if owner == 0 {
+                return Err(INVALID_POINTER);
+            }
+            (None, Some(owner))
+        }
+        SET_SECURITY => {
+            let bytes = read_bytes(&memory, data as u64, size)?;
+            (Some(SecurityDescriptor::decode(&bytes).ok_or(INVALID_POINTER)?), None)
+        }
+        _ => return Err(INVALID_POINTER),
+    };
+    let (result, bytes) = run_kernel_request(async move {
+        let write = matches!(operation, SET_OWNER | SET_SECURITY);
+        let _exclusive = if write { Some(access::NAMESPACE.write().await) } else { None };
+        let _shared = if !write { Some(access::NAMESPACE.read().await) } else { None };
+        let is_dir = acl::kind(&path).await?.ok_or_else(|| error(FileErrorKind::PathNotFound))?;
+        let granted = access::rights(&path, &security, is_dir).await?;
+        let denied = || error(FileErrorKind::AccessDenied);
+        match operation {
+            EFFECTIVE_ACCESS => Ok((granted.bits() as u64, None)),
+            QUERY_SECURITY if granted.contains(FileRights::READ_PERMISSIONS) => {
+                let bytes = acl::descriptor(&path).await?.encode();
+                Ok((bytes.len() as u64, Some(bytes)))
+            }
+            SET_SECURITY if granted.contains(FileRights::CHANGE_PERMISSIONS) => {
+                let next = descriptor.ok_or_else(denied)?;
+                if !granted.contains(FileRights::CHANGE_OWNER) && acl::descriptor(&path).await?.owner != next.owner {
+                    return Err(denied());
+                }
+                acl::set(&path, next).await?;
+                Ok((0, None))
+            }
+            SET_OWNER if granted.contains(FileRights::CHANGE_OWNER) => {
+                let mut next = acl::descriptor(&path).await?;
+                next.owner = owner.ok_or_else(denied)?;
+                acl::set(&path, next).await?;
+                Ok((0, None))
+            }
+            _ => Err(denied()),
+        }
+    })?;
+    if let Some(bytes) = bytes && bytes.len() <= size {
+        memory.lock().copy_to_user(data as u64, &bytes).map_err(|_| INVALID_POINTER)?;
+    }
+    Ok(result)
+}
+
+fn resolve_hive(path: &str, security: &Security, write: bool) -> Result<String, SyscallError> {
     let mut parts = path.split(['/', '\\']);
     if path.len() > 4096 || parts.clone().count() > 32
         || parts.clone().any(|part| matches!(part, "" | "." | "..") || part.contains('\0'))
     {
         return Err(SyscallError::File(FileErr::PathInvalid, 0));
     }
-    let required = match (parts.next(), write) {
-        (Some("SYSTEM"), false) => Privileges::REGISTRY_READ_SYSTEM,
-        (Some("SYSTEM"), true) => Privileges::REGISTRY_WRITE_SYSTEM,
-        (Some("SETTINGS"), false) => Privileges::empty(),
-        (Some("SETTINGS"), true) => Privileges::REGISTRY_WRITE_SETTINGS,
-        _ => return Err(ACCESS_DENIED),
+    let path = if parts.next() == Some("USER") {
+        let token = security.token.as_ref().ok_or(ACCESS_DENIED)?;
+        format!("USERS/{}{}", token.user_id, &path[4..]).replace('\\', "/")
+    } else {
+        path.replace('\\', "/")
     };
-    if !privileges.contains(required) {
-        return Err(ACCESS_DENIED);
-    }
-    Ok(())
+    let storage = reg::hive_path(&path).ok_or(ACCESS_DENIED)?;
+    let storage = Path::from_string(&storage).map_err(|_| ACCESS_DENIED)?;
+    let user = path.strip_prefix("USERS/").and_then(|rest| {
+        let mut parts = rest.split('/');
+        Some((parts.next()?.parse::<u64>().ok()?, write && parts.next().is_none()))
+    });
+    let security = security.clone();
+    run_kernel_request(async move {
+        let _guard = access::NAMESPACE.read().await;
+        let requested = if write { FileRights::WRITE_DATA } else { FileRights::READ_DATA };
+        access::require(&storage, &security, requested, true).await?;
+        if let Some((id, create)) = user && !reg::mounted(id) {
+            if create && acl::kind(&storage).await?.is_none() {
+                let parent = storage.parent().ok_or_else(|| error(FileErrorKind::BadPath))?;
+                access::require(&parent, &security, FileRights::CREATE_DIRECTORY, true).await?;
+            }
+            reg::mount_user(id, create).await?;
+        }
+        Ok(())
+    })?;
+    Ok(path)
 }
 
 fn registry_path(path: *const u8, length: usize, write: bool) -> Result<(Arc<UserMemoryPins>, String), SyscallError> {
     let (_, caller) = current_process()?;
-    let (memory, privileges) = {
+    let (memory, security) = {
         let program = caller.read();
-        (program.user_memory.clone(), program.security.privileges)
+        (program.user_memory.clone(), program.security.clone())
     };
     let invalid_path = SyscallError::File(FileErr::PathInvalid, 0);
     if !(1..=4096).contains(&length) {
         return Err(invalid_path);
     }
     let path = String::from_utf8(read_bytes(&memory, path as u64, length)?).map_err(|_| invalid_path)?;
-    registry_access(&path, privileges, write)?;
+    let path = resolve_hive(&path, &security, write)?;
     Ok((memory, path))
 }
 
@@ -2075,15 +2183,15 @@ pub(crate) fn sys_registry_set_value(encoded: *const u8, size: usize) -> Result<
         return Err(invalid);
     }
     let (_, caller) = current_process()?;
-    let (memory, privileges) = {
+    let (memory, security) = {
         let program = caller.read();
-        (program.user_memory.clone(), program.security.privileges)
+        (program.user_memory.clone(), program.security.clone())
     };
     let bytes = read_bytes(&memory, encoded as u64, size)?;
-    let value = SetValue::decode(bytes.as_slice()).map_err(|_| invalid)?;
-    registry_access(&value.key_path, privileges, true)?;
+    let mut value = SetValue::decode(bytes.as_slice()).map_err(|_| invalid)?;
+    value.key_path = resolve_hive(&value.key_path, &security, true)?;
     if matches!(value.name.as_str(), "" | "." | "..") || value.name.contains(['/', '\\', '\0'])
-        || value.data.as_ref().and_then(|data| data.value.as_ref()).is_none()
+        || value.data.as_ref().is_some_and(|data| data.value.is_none())
     {
         return Err(invalid);
     }
@@ -2161,59 +2269,69 @@ pub(crate) fn sys_registry_create_key(
     Ok(0)
 }
 
-struct PreparedDriver {
-    owner: u64,
-    package: Mutex<Option<DriverInstallation>>,
-}
-
-pub(crate) fn sys_driver_prepare_install(
+pub(crate) fn sys_driver_validate(
     manifest: *const u8,
     manifest_len: usize,
     image: *const u8,
     image_len: usize,
-) -> Result<UserHandle, SyscallError> {
-    let (owner, caller) = current_process()?;
-    let memory = {
-        let program = caller.read();
-        if !program.security.privileges.contains(Privileges::DRIVER_INSTALL) {
-            return Err(ACCESS_DENIED);
-        }
-        program.user_memory.clone()
-    };
+) -> Result<u64, SyscallError> {
+    let (_, caller) = current_process()?;
+    let memory = caller.read().user_memory.clone();
     if !(1..=MAX_DRIVER_MANIFEST_BYTES).contains(&manifest_len) || !(1..=MAX_IMAGE_BYTES).contains(&image_len) {
         return Err(SyscallError::File(FileErr::InvalidImage, 0));
     }
     let manifest = read_bytes(&memory, manifest as u64, manifest_len)?;
     let image = read_bytes(&memory, image as u64, image_len)?;
-    let package = run_kernel_request(async move { install::prepare(manifest, image) })?;
-    let prepared = Arc::try_new(PreparedDriver { owner, package: Mutex::new(Some(package)) })
-        .map_err(|_| NO_MEMORY)?;
-    let program = caller.read();
-    if program.terminating {
-        return Err(SyscallError::Common(CommonErr::Closed, 0));
-    }
-    checked_handle(program.create_user_handle(
-        Object::new(ObjectPayload::Generic(prepared)),
-        ObjectRights::CONFIGURE,
-    ))
+    run_kernel_request(async move { install::validate(manifest, image) })?;
+    Ok(0)
 }
 
-pub(crate) fn sys_driver_install(handle: UserHandle) -> Result<u64, SyscallError> {
-    let (pid, caller) = current_process()?;
-    let entry = {
-        let program = caller.read();
-        if !program.security.privileges.contains(Privileges::DRIVER_INSTALL) {
-            return Err(ACCESS_DENIED);
-        }
-        program.resolve_handle_for(handle, ObjectRights::CONFIGURE)
-            .map_err(|error| handle_lookup_error(error, handle))?
-    };
-    let prepared = entry.object.downcast_arc::<PreparedDriver>().ok_or_else(|| invalid_handle(handle))?;
-    if prepared.owner != pid {
-        return Err(ACCESS_DENIED);
+pub(crate) fn sys_pnp_rebuild_index() -> Result<u64, SyscallError> {
+    run_kernel_request(PNP_MANAGER.rebuild_index())?;
+    Ok(0)
+}
+
+pub(crate) fn sys_registry_update(
+    expected: *const u8,
+    expected_size: usize,
+    updated: *const u8,
+    size: usize,
+) -> Result<u64, SyscallError> {
+    let invalid = SyscallError::Registry(RegistryErr::InvalidData, 0);
+    if expected_size > MAX_IMAGE_BYTES || size > MAX_IMAGE_BYTES {
+        return Err(invalid);
     }
-    let package = prepared.package.lock().take().ok_or_else(|| invalid_handle(handle))?;
-    run_kernel_request(install::install(package))?;
+    let (_, caller) = current_process()?;
+    let (memory, security) = {
+        let program = caller.read();
+        (program.user_memory.clone(), program.security.clone())
+    };
+    resolve_hive("SYSTEM", &security, true)?;
+    let expected = read_bytes(&memory, expected as u64, expected_size)?;
+    let updated = read_bytes(&memory, updated as u64, size)?;
+    let expected = Key::decode(expected.as_slice()).map_err(|_| invalid)?;
+    let updated = Key::decode(updated.as_slice()).map_err(|_| invalid)?;
+    let valid_name = |name: &str| !matches!(name, "" | "." | "..") && !name.contains(['/', '\\', '\0']);
+    let mut pending = vec![(&updated, 1, 6)];
+    while let Some((key, depth, length)) = pending.pop() {
+        if depth > 32 || length > 4096 || key.values.iter().any(|(name, data)| !valid_name(name) || data.value.is_none()) {
+            return Err(invalid);
+        }
+        for (name, child) in &key.sub_keys {
+            if !valid_name(name) {
+                return Err(invalid);
+            }
+            pending.push((child, depth + 1, length + name.len() + 1));
+        }
+    }
+    run_kernel_request(reg::commit_batch(vec![Edit::MergePersistent(Box::new(move |registry| {
+        let current = registry.root.get_mut("SYSTEM").ok_or_else(|| error(RegistryErrorKind::KeyNotFound))?;
+        if current != &expected {
+            return Err(error(RegistryErrorKind::KeyAlreadyExists));
+        }
+        *current = updated;
+        Ok(())
+    }))]))?;
     Ok(0)
 }
 

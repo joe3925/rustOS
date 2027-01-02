@@ -1,0 +1,4 @@
+image = "ramdisplay.dll"
+start = "boot"
+role = "function"
+hwids = ["PLATFORM\\RAMDISPLAY"]

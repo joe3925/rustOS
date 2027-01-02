@@ -1,8 +1,8 @@
 use crate::message::MessageQueue;
-use crate::{Error, Handle, check};
+use crate::{Error, check};
 use core::time::Duration;
 use user_sys::{
-    sys_clock_monotonic, sys_clock_realtime, sys_driver_install, sys_driver_prepare_install,
+    sys_clock_monotonic, sys_clock_realtime, sys_pnp_rebuild_index, sys_driver_validate, sys_registry_update,
     sys_print, sys_random, sys_registry_create_key, sys_registry_read_key, sys_registry_set_value,
     sys_registry_watch, sys_system_info,
 };
@@ -31,24 +31,30 @@ pub fn monotonic() -> Result<Duration, Error> {
     check(unsafe { sys_clock_monotonic() }).map(Duration::from_nanos)
 }
 
-pub fn driver_prepare_install(manifest: &[u8], image: &[u8]) -> Result<Handle, Error> {
+pub fn driver_validate(manifest: &[u8], image: &[u8]) -> Result<(), Error> {
     if !(1..=MAX_DRIVER_MANIFEST_BYTES).contains(&manifest.len())
         || !(1..=MAX_IMAGE_BYTES).contains(&image.len())
     {
         return Err(Error::InvalidArgument);
     }
-    unsafe {
-        Handle::from_result(sys_driver_prepare_install(
-            manifest.as_ptr(),
-            manifest.len(),
-            image.as_ptr(),
-            image.len(),
-        ))
-    }
+    check(unsafe {
+        sys_driver_validate(manifest.as_ptr(), manifest.len(), image.as_ptr(), image.len())
+    })?;
+    Ok(())
 }
 
-pub fn driver_install(package: &Handle) -> Result<(), Error> {
-    check(unsafe { sys_driver_install(package.as_raw()) })?;
+pub fn pnp_rebuild_index() -> Result<(), Error> {
+    check(unsafe { sys_pnp_rebuild_index() })?;
+    Ok(())
+}
+
+pub fn registry_update(expected: &[u8], updated: &[u8]) -> Result<(), Error> {
+    if expected.len() > MAX_IMAGE_BYTES || updated.len() > MAX_IMAGE_BYTES {
+        return Err(Error::InvalidArgument);
+    }
+    check(unsafe {
+        sys_registry_update(expected.as_ptr(), expected.len(), updated.as_ptr(), updated.len())
+    })?;
     Ok(())
 }
 

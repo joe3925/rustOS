@@ -317,9 +317,10 @@ pub async fn pci_pdo_start(
         .devnode()
         .ok_or_else(|| error(DriverErrorKind::NoSuchDevice))?;
     let p = _dev.try_devext::<PciPdoExt>().map_err(|_| error(DriverErrorKind::DeviceNotReady))?;
-    if p.class == 0x03 && let Some((base, mode)) = unsafe { get_boot_framebuffer() } {
+    if p.class == 0x03 && let Some(info) = unsafe { get_boot_framebuffer() } {
+        let base = info.physical;
         if p.bars.iter().any(|bar| matches!(bar.kind, BarKind::Mem32 | BarKind::Mem64) && bar.base != 0
-            && base >= bar.base && base.checked_add(mode.size).zip(bar.base.checked_add(bar.size))
+            && base >= bar.base && base.checked_add(info.image.size).zip(bar.base.checked_add(bar.size))
                 .is_some_and(|(end, limit)| end <= limit)) {
             unsafe { register_boot_display_adapter(&dn) };
         }

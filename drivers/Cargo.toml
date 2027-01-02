@@ -4,6 +4,7 @@ members = [
     "acpi",
     "base_driver",
     "bootfb",
+    "ramdisplay",
     "monitormgr",
     "devicetree",
     "disk",

@@ -70,6 +70,7 @@ pub async fn root_query_devrels(
 
     for (present, name, instance, hardware, compatible) in [
         (unsafe { get_boot_framebuffer() }.is_some(), "BootFB", "PLATFORM\\BOOTFB\\0", "PLATFORM\\BOOTFB", None),
+        (true, "RAM display", "PLATFORM\\RAMDISPLAY\\0", "PLATFORM\\RAMDISPLAY", None),
         (get_rsdp().is_some(), "ACPI", "ACPI\\ROOT\\0", "ACPI\\ROOT", None),
         (get_device_tree().map_err(error)?.is_some(), "devicetree", "FDT\\ROOT\\0", "FDT\\ROOT", Some("OF\\root")),
     ] {

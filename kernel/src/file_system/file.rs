@@ -13,6 +13,7 @@ use crate::memory::paging::frame_alloc::used_bytes;
 use crate::executable::boot_packages::INITIAL_PROCESS;
 use crate::executable::pe_loadable::PELoader;
 use crate::registry::attach_volume;
+use super::acl;
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use crate::util::TOTAL_TIME;
 use kernel_executor::runtime::{spawn, spawn_detached};
@@ -385,6 +386,7 @@ pub async fn attach_system_volume(read_only: bool) -> Result<(), KernelError> {
         return Ok(());
     }
 
+    acl::mount(read_only).await?;
     spawn_detached::<KernelExecutorPlatform, _>(async { PNP_MANAGER.recheck_all_devices().await });
     let boot_ms = TOTAL_TIME.get().unwrap().elapsed_millis();
     #[cfg(feature = "kernel-bench")]

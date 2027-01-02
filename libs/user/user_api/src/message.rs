@@ -1,4 +1,3 @@
-use crate::object::Principal;
 use crate::{Error, Handle, check};
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, size_of};
@@ -25,6 +24,16 @@ pub struct Grant<'a> {
 
 impl<'a> Grant<'a> {
     pub fn queue(handle: &'a Handle) -> Self {
+        Self {
+            entry: Attachment {
+                handle: handle.as_raw(),
+                rights: ObjectRights::SUBMIT.bits(),
+            },
+            owner: PhantomData,
+        }
+    }
+
+    pub fn presentation(handle: &'a Handle) -> Self {
         Self {
             entry: Attachment {
                 handle: handle.as_raw(),
@@ -124,7 +133,7 @@ impl MessageQueue {
         config: QueueConfig,
     ) -> Result<Self, Error> {
         let queue = Self::create(config)?;
-        directory.publish(name, queue.handle(), Principal::CurrentProcess)?;
+        directory.publish(name, queue.handle())?;
         Ok(queue)
     }
 

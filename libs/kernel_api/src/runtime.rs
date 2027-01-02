@@ -220,6 +220,7 @@ pub fn cycle_counter() -> u64 {
 
 #[inline]
 pub fn monotonic_ns() -> u64 {
+    #[cfg_attr(irq_check, irq::trusted(unsafe))]
     unsafe { kernel_monotonic_ns() }
 }
 

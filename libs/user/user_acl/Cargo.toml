@@ -1,0 +1,17 @@
+[package]
+name = "user_acl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Leeward filesystem security descriptors and access evaluation"
+
+[features]
+api = ["dep:user_api"]
+
+[dependencies]
+user_api = { path = "../user_api", default-features = false, optional = true }
+bitflags = { version = "2.6.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Leeward userspace handles, memory, messaging and I/O"
 
 [dependencies]
+libm = { version = "0.2", default-features = false }
 pe_unwind = { path = "../../pe_unwind" }
 user_types.workspace = true
 user_sys.workspace = true

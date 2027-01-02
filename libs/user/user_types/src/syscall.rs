@@ -76,8 +76,7 @@ macro_rules! syscalls {
             SYS_DIRECTORY_PUBLISH = 17 => sys_directory_publish(
                 parent: $crate::object::RawHandle,
                 name: *const $crate::io::PathDescriptor,
-                queue: $crate::object::RawHandle,
-                recipient: *const $crate::object::PrincipalDescriptor
+                queue: $crate::object::RawHandle
             );
             SYS_DIRECTORY_REMOVE = 18 => sys_directory_remove(
                 parent: $crate::object::RawHandle,
@@ -122,8 +121,8 @@ macro_rules! syscalls {
                 parent: $crate::object::RawHandle,
                 name: *const $crate::io::PathDescriptor
             );
-            SYS_DIRECTORY_SET_ACCESS = 30 => sys_directory_set_access(
-                directory: $crate::object::RawHandle,
+            SYS_OBJECT_SET_ACCESS = 30 => sys_object_set_access(
+                handle: $crate::object::RawHandle,
                 principal: *const $crate::object::PrincipalDescriptor,
                 rights: u64
             );
@@ -197,13 +196,25 @@ macro_rules! syscalls {
                 count: usize,
                 privileges: u32
             );
-            SYS_DRIVER_PREPARE_INSTALL = 61 => sys_driver_prepare_install(
+            SYS_DRIVER_VALIDATE = 61 => sys_driver_validate(
                 manifest: *const u8,
                 manifest_len: usize,
                 image: *const u8,
                 image_len: usize
             );
-            SYS_DRIVER_INSTALL = 62 => sys_driver_install(package: $crate::object::RawHandle);
+            SYS_PNP_REBUILD_INDEX = 62 => sys_pnp_rebuild_index();
+            SYS_FILE_SECURITY = 63 => sys_file_security(
+                path: *const u8,
+                length: usize,
+                data: *mut u8,
+                control: u64
+            );
+            SYS_REGISTRY_UPDATE = 64 => sys_registry_update(
+                expected: *const u8,
+                expected_size: usize,
+                updated: *const u8,
+                size: usize
+            );
         }
     };
 }

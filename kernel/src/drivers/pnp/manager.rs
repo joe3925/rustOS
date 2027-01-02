@@ -22,7 +22,7 @@ use crate::object_manager::namespace::{
 };
 use crate::println;
 use crate::registry::Edit;
-use crate::registry::reg::{commit_batch, get_value, get_values, list_keys};
+use crate::registry::reg::{self, commit_batch, get_value, get_values, list_keys};
 use crate::scheduling::runtime::KernelExecutorPlatform;
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -199,6 +199,7 @@ struct PnpTopology {
 
 pub struct PnpManager {
     hw: RwLock<Arc<HwIndex>>,
+    hw_generation: async_lock::Mutex<Option<u64>>,
     drivers: Mutex<BTreeMap<String, Arc<DriverObject>>>,
     loads: Operations<Arc<DriverObject>>,
     children: Operations<(Arc<DevNode>, Arc<DeviceObject>)>,
@@ -219,6 +220,7 @@ impl PnpManager {
     pub fn new() -> Self {
         Self {
             hw: RwLock::new(Arc::new(HwIndex::new())),
+            hw_generation: async_lock::Mutex::new(None),
             drivers: Mutex::new(BTreeMap::new()),
             loads: Operations::new(),
             children: Operations::new(),
@@ -385,9 +387,9 @@ impl PnpManager {
         let parse = bench_span_guard("boot.driver-parse");
         let jobs = drivers.into_iter().map(|driver| move || {
             let pkg = driver.package;
-            let loader = PELoader::from_source(&pkg.image_path, ImageSource::Boot(driver.image))
+            let loader = PELoader::from_source(&pkg.image_path, ImageSource::Boot(driver.image), Some(&driver.integrity))
                 .map_err(|error| error_with_message(DriverErrorKind::DeviceError,
-                    format_args!("parsing boot driver {}: {error:?}", pkg.name)))?;
+                    format_args!("loading boot driver {}: {error:?}", pkg.name)))?;
             Ok::<_, KernelError>((pkg, loader))
         }).collect();
         let mut hw = HwIndex::new();
@@ -471,9 +473,17 @@ impl PnpManager {
         self.bind_and_start(&root).await
     }
 
-    pub fn rebuild_index(&self) -> Result<(), KernelError> {
-        let hw = build_hw_index()?;
+    pub async fn rebuild_index(&self) -> Result<(), KernelError> {
+        let mut generation = self.hw_generation.lock().await;
+        if *generation == Some(reg::generation()) {
+            return Ok(());
+        }
+        let (sequence, registry) = reg::snapshot().ok_or_else(|| {
+            error_with_message(DriverErrorKind::DeviceNotReady, format_args!("registry unavailable"))
+        })?;
+        let hw = build_hw_index(&registry)?;
         *self.hw.write() = Arc::new(hw);
+        *generation = Some(sequence);
         Ok(())
     }
 
@@ -518,7 +528,7 @@ impl PnpManager {
     }
 
     pub async fn recheck_all_devices(&self) {
-        if let Err(error) = self.rebuild_index() {
+        if let Err(error) = self.rebuild_index().await {
             println!("[MANAGER] Failed to rebuild driver index: {error}");
             return;
         }
@@ -528,7 +538,7 @@ impl PnpManager {
 
     pub async fn rebind_faulted_and_unbound(&self) {
         if self.hw.read().by_driver.is_empty() {
-            if let Err(error) = self.rebuild_index() {
+            if let Err(error) = self.rebuild_index().await {
                 println!("[MANAGER] Failed to rebuild driver index: {error}");
                 return;
             }
@@ -684,8 +694,12 @@ impl PnpManager {
             check_parent(&topology)?;
             let mut children = parent.children.write();
             children.try_reserve(1).map_err(|_| namespace_error(OmError::OutOfMemory))?;
-            OBJECT_MANAGER.link(device_path(&instance_path, "PDO"), &object)
-                .map_err(namespace_error)?;
+            let mut entries = vec![(device_path(&instance_path, "PDO"), object.clone())];
+            if let Some(interface) = &pdo.user_interface {
+                let link = interface_path(interface.id, Some(&escape_key(&instance_path)));
+                entries.push((link, Object::symlink_to(object, interface.rights)));
+            }
+            OBJECT_MANAGER.link_many(entries).map_err(namespace_error)?;
             children.push(dev_node.clone());
             created = true;
             Ok((dev_node, pdo))
@@ -1153,8 +1167,8 @@ impl PnpManager {
         (lower_rts, upper_rts)
     }
 
-    fn pkg_by_service(&self, svc: &str) -> Option<Arc<DriverPackage>> {
-        self.hw.read().by_driver.get(svc).filter(|pkg| pkg.start != BootType::Disabled).cloned()
+    pub(crate) fn pkg_by_service(&self, svc: &str) -> Option<Arc<DriverPackage>> {
+        self.hw.read().by_driver.get(&svc.to_ascii_lowercase()).filter(|pkg| pkg.start != BootType::Disabled).cloned()
     }
     #[inline]
     fn attach_layer(

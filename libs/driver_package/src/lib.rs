@@ -122,6 +122,20 @@ impl Driver {
         )
     }
 
+    pub fn parse_installation(manifest: &str) -> Result<Self, String> {
+        let driver = Self::parse(manifest)?;
+        let parameters = format!("{SERVICES_ROOT}/{}/Parameters", driver.name());
+        for write in &driver.registry {
+            let path = write.path.replace('\\', "/");
+            if path != parameters
+                && !path.strip_prefix(&parameters).is_some_and(|suffix| suffix.starts_with('/'))
+            {
+                return Err("driver settings must be under the driver's Parameters key".into());
+            }
+        }
+        Ok(driver)
+    }
+
     pub fn parse(manifest: &str) -> Result<Self, String> {
         let input: Manifest = from_str(manifest).map_err(|error| error.to_string())?;
         let (name, extension) = input.image.rsplit_once('.').ok_or("expected driver DLL")?;
@@ -192,6 +206,7 @@ impl Driver {
         registry: &mut Registry,
         name: &str,
         boot: Option<bool>,
+        checksum: [u8; 32],
     ) -> Result<bool, String> {
         if !self.name().eq_ignore_ascii_case(name) {
             return Err(format!("driver name does not match {}", self.image));
@@ -217,6 +232,7 @@ impl Driver {
             }
         }
         let service = key(registry, &format!("{SERVICES_ROOT}/{name}"))?;
+        service.set_checksum(checksum);
         set(service, "Type", value::Value::Str("Driver".into()));
         set(service, "ImagePath", value::Value::Str(image_path));
         set(service, "TomlPath", value::Value::Str(manifest_path));

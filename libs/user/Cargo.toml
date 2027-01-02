@@ -1,6 +1,6 @@
 [workspace]
-members = ["user_types", "user_sys", "user_api", "sdk"]
-default-members = ["user_types", "user_sys", "user_api"]
+members = ["user_types", "user_sys", "user_api", "user_acl", "sdk"]
+default-members = ["user_types", "user_sys", "user_api", "user_acl"]
 resolver = "3"
 
 [workspace.package]

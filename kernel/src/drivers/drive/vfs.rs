@@ -2,6 +2,9 @@ use alloc::format;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use alloc::sync::Arc;
+use kernel_types::async_ffi::AbiFuture;
+use user_acl::SecurityDescriptor;
 use core::marker::PhantomData;
 use core::str::from_utf8_unchecked;
 use crate::drivers::pnp::manager::PNP_MANAGER;
@@ -18,6 +21,35 @@ use kernel_types::request::{
     Fs, FsClose, FsCreate, FsDelete, FsOpen, FsOperation, FsPayload, FsReadDir, FsRemoveDir, FsRename,
 };
 use user_types::fs::OpenFlags;
+
+pub enum NamespaceEdit {
+    Create(Path, u64),
+    Delete(Path),
+    Rename(Path, Path),
+}
+
+pub struct FsSecurity {
+    pub query: for<'a> fn(&'a Path) -> AbiFuture<'a, Result<Option<SecurityDescriptor>, KernelError>>,
+    pub set: for<'a> fn(&'a Path, &'a SecurityDescriptor) -> AbiFuture<'a, Result<(), KernelError>>,
+    pub prepare: for<'a> fn(&'a NamespaceEdit) -> AbiFuture<'a, Result<(), KernelError>>,
+    pub complete: for<'a> fn(&'a NamespaceEdit, bool) -> AbiFuture<'a, Result<(), KernelError>>,
+}
+
+pub enum SecurityStorage {
+    Managed,
+    ExtendedAttributes(FsSecurity),
+    Native(FsSecurity),
+    Memory(SecurityDescriptor),
+}
+
+impl SecurityStorage {
+    pub(crate) fn provider(&self) -> Option<&FsSecurity> {
+        match self {
+            Self::Native(ops) | Self::ExtendedAttributes(ops) => Some(ops),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct MountedVolume {
@@ -37,21 +69,38 @@ pub(crate) struct VfsHandle {
 pub struct Vfs {
     label_map: RwLock<BTreeMap<String, String>>,
     target_cache: RwLock<BTreeMap<String, IoTarget>>,
+    storage: RwLock<BTreeMap<String, Arc<SecurityStorage>>>,
 }
 
 pub(crate) static VFS: Vfs = Vfs {
     label_map: RwLock::new(BTreeMap::new()),
     target_cache: RwLock::new(BTreeMap::new()),
+    storage: RwLock::new(BTreeMap::new()),
 };
 
 impl Vfs {
+    pub(crate) fn security_for(&self, drive: char) -> Result<(String, Arc<SecurityStorage>), KernelError> {
+        let labels = self.label_map.read();
+        let symlink = labels.get(&format!("{drive}:")).ok_or_else(|| error(FileErrorKind::DriveNotFound))?;
+        let storage = self.storage.read().get(symlink).cloned().ok_or_else(|| error(FileErrorKind::AccessDenied))?;
+        Ok((symlink.clone(), storage))
+    }
+
     pub fn set_label(&self, label: String, mount_symlink: String) {
+        self.set_label_with_security(label, mount_symlink, SecurityStorage::Managed);
+    }
+
+    pub fn set_label_with_security(&self, label: String, mount_symlink: String, storage: SecurityStorage) {
         let tgt = PNP_MANAGER.resolve_targetio_from_symlink(mount_symlink.clone());
         let mut map = self.label_map.write();
         if let Some(old) = map.insert(label, mount_symlink.clone()) {
             // drop old map entry from target cache
             self.target_cache.write().remove(&old);
+            if !map.values().any(|target| target == &old) {
+                self.storage.write().remove(&old);
+            }
         }
+        self.storage.write().entry(mount_symlink.clone()).or_insert_with(|| Arc::new(storage));
         drop(map);
         if let Some(tgt) = tgt {
             // mount_symlink is consumed here â€” no further clone needed
@@ -61,8 +110,12 @@ impl Vfs {
     }
 
     pub fn remove_label(&self, label: &str) {
-        if let Some(old) = self.label_map.write().remove(label) {
+        let mut labels = self.label_map.write();
+        if let Some(old) = labels.remove(label) {
             self.target_cache.write().remove(&old);
+            if !labels.values().any(|target| target == &old) {
+                self.storage.write().remove(&old);
+            }
         }
     }
 

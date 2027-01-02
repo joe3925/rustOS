@@ -6,15 +6,16 @@ use core::num::NonZeroU64;
 use core::str::{SplitTerminator, from_utf8};
 use user_sys::{
     sys_directory_create, sys_directory_list, sys_directory_publish, sys_directory_remove,
-    sys_directory_set_access, sys_module_resolve, sys_object_acquire, sys_object_close,
-    sys_object_duplicate, sys_object_query,
+    sys_module_resolve, sys_object_acquire, sys_object_close, sys_object_duplicate, sys_object_query,
+    sys_object_set_access,
 };
 use user_types::executor::ExecutorDomainInfo;
 use user_types::io::PathDescriptor;
 use user_types::object::{
-    MAX_EXPORT_NAME, MAX_OBJECT_NAME, ObjectInformationClass, PRINCIPAL_EVERYONE, PRINCIPAL_GROUP,
-    PRINCIPAL_IDENTITY, PRINCIPAL_PROCESS, DeviceInfo, RawHandle, IoBufferBackingInfo,
-    ModuleInfo, ObjectBasicInfo, PrincipalDescriptor, ProgramInfo, QueueInfo, QueueOwner,
+    DeviceInfo, IoBufferBackingInfo, MAX_EXPORT_NAME, MAX_OBJECT_NAME, ModuleInfo, ObjectBasicInfo,
+    ObjectInformationClass, PRINCIPAL_EVERYONE, PRINCIPAL_GROUP, PRINCIPAL_IDENTITY,
+    PRINCIPAL_IDENTITY_ID, PRINCIPAL_PROCESS, PRINCIPAL_USER, PrincipalDescriptor, ProgramInfo,
+    QueueInfo, QueueOwner, RawHandle,
 };
 pub use user_types::object::{ObjectRights, ObjectTag};
 use user_types::security::SecurityContextInfo;
@@ -29,26 +30,10 @@ pub enum Principal<'a> {
     CurrentProcess,
     CurrentIdentity,
     Process(&'a Handle),
-    Identity(&'a Handle),
-    Group(&'a Handle),
-}
-
-impl Principal<'_> {
-    fn wire(self) -> PrincipalDescriptor {
-        let (kind, handle) = match self {
-            Self::Everyone => (PRINCIPAL_EVERYONE, 0),
-            Self::CurrentProcess => (PRINCIPAL_PROCESS, 0),
-            Self::CurrentIdentity => (PRINCIPAL_IDENTITY, 0),
-            Self::Process(process) => (PRINCIPAL_PROCESS, process.as_raw()),
-            Self::Identity(context) => (PRINCIPAL_IDENTITY, context.as_raw()),
-            Self::Group(context) => (PRINCIPAL_GROUP, context.as_raw()),
-        };
-        PrincipalDescriptor {
-            kind,
-            reserved: 0,
-            handle,
-        }
-    }
+    Context(&'a Handle),
+    Identity(u64),
+    User(u64),
+    Group(u64),
 }
 
 mod private {
@@ -175,22 +160,31 @@ impl Handle {
     }
 
     pub fn set_access(&self, principal: Principal<'_>, rights: ObjectRights) -> Result<(), Error> {
-        check(unsafe {
-            sys_directory_set_access(self.as_raw(), &principal.wire(), rights.bits())
-        })?;
+        let (kind, handle) = match principal {
+            Principal::Everyone => (PRINCIPAL_EVERYONE, 0),
+            Principal::CurrentProcess => (PRINCIPAL_PROCESS, 0),
+            Principal::CurrentIdentity => (PRINCIPAL_IDENTITY, 0),
+            Principal::Process(process) => (PRINCIPAL_PROCESS, process.as_raw()),
+            Principal::Context(context) => (PRINCIPAL_IDENTITY, context.as_raw()),
+            Principal::Identity(0) | Principal::User(0) | Principal::Group(0) => {
+                return Err(Error::InvalidArgument);
+            }
+            Principal::Identity(id) => (PRINCIPAL_IDENTITY_ID, id),
+            Principal::User(id) => (PRINCIPAL_USER, id),
+            Principal::Group(id) => (PRINCIPAL_GROUP, id),
+        };
+        let descriptor = PrincipalDescriptor {
+            kind,
+            reserved: 0,
+            handle,
+        };
+        check(unsafe { sys_object_set_access(self.as_raw(), &descriptor, rights.bits()) })?;
         Ok(())
     }
 
-    pub fn publish(
-        &self,
-        name: &str,
-        queue: &Handle,
-        recipient: Principal<'_>,
-    ) -> Result<(), Error> {
+    pub fn publish(&self, name: &str, queue: &Handle) -> Result<(), Error> {
         let name = child_name(name)?;
-        check(unsafe {
-            sys_directory_publish(self.as_raw(), &name, queue.as_raw(), &recipient.wire())
-        })?;
+        check(unsafe { sys_directory_publish(self.as_raw(), &name, queue.as_raw()) })?;
         Ok(())
     }
 
